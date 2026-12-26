@@ -616,6 +616,11 @@ pub fn windows_toast_xml(n: &Notification) -> String {
     xml.push_str("<visual><binding template=\"ToastGeneric\">");
     // Bounded/sanitized even for hand-built notifications.
     let title = sanitize_text(&n.title, crate::model::MAX_TITLE_CHARS, false);
+    let title = if title.is_empty() {
+        "Notification".to_string()
+    } else {
+        title
+    };
     let body = sanitize_text(&n.body, crate::model::MAX_BODY_CHARS, true);
     xml.push_str(&format!("<text>{}</text>", xml_escape(&title)));
     if !body.is_empty() {
@@ -624,7 +629,16 @@ pub fn windows_toast_xml(n: &Notification) -> String {
     xml.push_str("</binding></visual>");
     if !n.actions.is_empty() {
         xml.push_str("<actions>");
-        for a in n.actions.iter().take(crate::model::MAX_ACTIONS) {
+        let mut seen_actions = std::collections::HashSet::new();
+        for a in n.actions.iter().take(64) {
+            let clean_id = sanitize_text(&a.id, 64, false);
+            let clean_label = sanitize_text(&a.label, 40, false);
+            if clean_id.is_empty() || clean_label.is_empty() || !seen_actions.insert(clean_id) {
+                continue;
+            }
+            if seen_actions.len() > crate::model::MAX_ACTIONS {
+                break;
+            }
             // Percent-encode ':'/'%' in the action id so the
             // colon-delimited arguments stay unambiguous.
             let encoded = sanitize_text(&a.id, 64, false)
@@ -666,8 +680,19 @@ pub struct MacPayload {
 
 pub fn mac_payload(n: &Notification) -> MacPayload {
     MacPayload {
-        identifier: format!("crabby-notifications-{}", n.id),
-        title: sanitize_text(&n.title, crate::model::MAX_TITLE_CHARS, false),
+        identifier: if n.id == 0 {
+            "crabby-notifications-unknown".to_string()
+        } else {
+            format!("crabby-notifications-{}", n.id)
+        },
+        title: {
+            let t = sanitize_text(&n.title, crate::model::MAX_TITLE_CHARS, false);
+            if t.is_empty() {
+                "Notification".to_string()
+            } else {
+                t
+            }
+        },
         body: sanitize_text(&n.body, crate::model::MAX_BODY_CHARS, true),
         // Sender category is namespaced under crabby. so it
         // cannot collide with reserved/system categories.

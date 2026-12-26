@@ -564,6 +564,14 @@ impl SavedSearches {
                 ),
             });
         }
+        if inner.refresh_failed {
+            return Ok(AppliedSavedSearch {
+                name: entry.name,
+                query: entry.query,
+                recorded: false,
+                warning: Some("saved-searches file could not be re-read; run not recorded".into()),
+            });
+        }
         let before = inner.store.clone();
         if inner.store.record_run(name, now_unix).is_none() {
             return Ok(AppliedSavedSearch {

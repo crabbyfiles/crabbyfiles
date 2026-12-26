@@ -123,7 +123,7 @@ impl Locale {
                 "Benachrichtigung ohne Titel",
                 "Notificación sin título",
             ),
-            _ => return std::borrow::Cow::Owned(key.to_string()),
+            _ => return std::borrow::Cow::Owned(key.chars().take(64).collect::<String>()),
         };
         std::borrow::Cow::Borrowed(match self {
             Locale::En => en,

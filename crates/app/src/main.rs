@@ -2442,6 +2442,27 @@ fn toolbar_y() -> f32 {
 fn content_top() -> f32 {
     TABS_H + TOOLBAR_H + HEADER_H
 }
+/// Below this window width the sidebar collapses entirely
+/// (#1333): a fixed 232px pane at the 600px minimum left the
+/// listing ~368px and covered most of it, while the places
+/// stay reachable from the address bar / Ctrl+L and return
+/// as soon as the window widens. 760px keeps at least
+/// ~528px of listing beside a visible sidebar.
+const SIDEBAR_COLLAPSE_W: f32 = 760.0;
+/// Whether the sidebar is shown at window width `w` (pure;
+/// draw, hit-test, drop, focus order, and the a11y tree all
+/// gate on this one predicate so they cannot drift apart).
+pub(crate) fn sidebar_visible(w: f32) -> bool {
+    w >= SIDEBAR_COLLAPSE_W
+}
+/// Effective sidebar width at window width `w`: full or zero.
+pub(crate) fn sidebar_w(w: f32) -> f32 {
+    if sidebar_visible(w) {
+        SIDEBAR_W
+    } else {
+        0.0
+    }
+}
 /// Sidebar left edge: left in LTR, right in RTL (mirrored chrome).
 fn sidebar_x(w: f32) -> f32 {
     if i18n::is_rtl() {
@@ -2910,7 +2931,7 @@ impl App {
                 0.0
             }
         } else {
-            SIDEBAR_W
+            sidebar_w(w)
         }
     }
     pub(crate) fn sidebar_x(&self) -> f32 {
@@ -3078,102 +3099,107 @@ impl App {
             self.focus == Focus::Search,
         );
 
-        // Sidebar (right side in RTL)
-        let side_top = ty + TOOLBAR_H;
-        let sx = sidebar_x(w);
+        // Sidebar (right side in RTL); collapsed entirely
+        // below SIDEBAR_COLLAPSE_W so the listing keeps the
+        // full width (#1333). `rtl` is also used by the
+        // listing below, so it lives outside the gate.
         let rtl = i18n::is_rtl();
-        if t.is_glass() {
-            p.glass_panel(
-                Rect::new(
-                    sx + 6.0,
-                    side_top + 6.0,
-                    SIDEBAR_W - 12.0,
-                    h - side_top - STATUS_H - self.terminal.height() - 12.0,
-                ),
-                16.0,
-                t.surface,
-                16.0,
-            );
-        } else {
-            p.fill_rect(
-                Rect::new(
-                    sx,
-                    side_top,
-                    SIDEBAR_W,
-                    h - side_top - STATUS_H - self.terminal.height(),
-                ),
-                t.surface,
-            );
-        }
-        p.fill_rect(
-            Rect::new(
-                if rtl { sx } else { sx + SIDEBAR_W - 1.0 },
-                side_top,
-                1.0,
-                h - side_top - STATUS_H - self.terminal.height(),
-            ),
-            t.border,
-        );
-        let qa = text.fit(&i18n::t("sidebar.quick_access"), 11.0, SIDEBAR_W - 36.0);
-        text.draw(
-            p,
-            &qa,
-            sidebar_text_x(text, &qa, 11.0, w, 18.0),
-            side_top + 30.0,
-            11.0,
-            t.text_muted,
-        );
-        for (i, place) in self.places.iter().enumerate() {
-            let y = side_top + 48.0 + i as f32 * 42.0;
-            let row = Rect::new(sx + 10.0, y, SIDEBAR_W - 20.0, 36.0);
-            if place.path == tab.current {
-                p.rounded_rect(row, 6.0, t.surface_selected);
-                p.rounded_rect(Rect::new(sx + 10.0, y + 10.0, 3.0, 16.0), 1.5, t.accent);
-            }
-            if self.drop_highlight_dest().as_ref() == Some(&place.path) {
-                p.rounded_rect(row, 6.0, t.accent.with_alpha(40));
-                p.border(row, 6.0, 2.0, t.accent);
-            } else if place.path != tab.current {
-                self.draw_hover(
-                    &mut p,
-                    row,
-                    6.0,
-                    format!("place:{}", place.path.display()),
-                    row.contains(self.hover),
+        if sidebar_visible(w) {
+            let side_top = ty + TOOLBAR_H;
+            let sx = sidebar_x(w);
+            if t.is_glass() {
+                p.glass_panel(
+                    Rect::new(
+                        sx + 6.0,
+                        side_top + 6.0,
+                        SIDEBAR_W - 12.0,
+                        h - side_top - STATUS_H - self.terminal.height() - 12.0,
+                    ),
+                    16.0,
+                    t.surface,
+                    16.0,
+                );
+            } else {
+                p.fill_rect(
+                    Rect::new(
+                        sx,
+                        side_top,
+                        SIDEBAR_W,
+                        h - side_top - STATUS_H - self.terminal.height(),
+                    ),
+                    t.surface,
                 );
             }
-            let icon_x = if rtl {
-                sx + SIDEBAR_W - 40.0
-            } else {
-                sx + 20.0
-            };
-            let place_glyph = match place.icon {
-                "home" => Some(icons::Glyph::Home),
-                "drive" => Some(icons::Glyph::Drive),
-                _ => None,
-            };
-            match place_glyph {
-                Some(g) => {
-                    icons::glyph(&mut p, Rect::new(icon_x, y + 8.0, 20.0, 20.0), g, t.accent)
-                }
-                None => icons::folder(&mut p, Rect::new(icon_x, y + 8.0, 20.0, 20.0), t),
-            }
-            let label = text.fit(
-                &i18n::place_label(&place.icon, &place.label),
-                t.font_size,
-                SIDEBAR_W - 64.0,
+            p.fill_rect(
+                Rect::new(
+                    if rtl { sx } else { sx + SIDEBAR_W - 1.0 },
+                    side_top,
+                    1.0,
+                    h - side_top - STATUS_H - self.terminal.height(),
+                ),
+                t.border,
             );
-            let lx = if rtl {
-                sx + SIDEBAR_W - 52.0 - text.width(&label, t.font_size)
-            } else {
-                sx + 52.0
-            };
-            text.draw(p, &label, lx, y + 24.0, t.font_size, t.text);
+            let qa = text.fit(&i18n::t("sidebar.quick_access"), 11.0, SIDEBAR_W - 36.0);
+            text.draw(
+                p,
+                &qa,
+                sidebar_text_x(text, &qa, 11.0, w, 18.0),
+                side_top + 30.0,
+                11.0,
+                t.text_muted,
+            );
+            for (i, place) in self.places.iter().enumerate() {
+                let y = side_top + 48.0 + i as f32 * 42.0;
+                let row = Rect::new(sx + 10.0, y, SIDEBAR_W - 20.0, 36.0);
+                if place.path == tab.current {
+                    p.rounded_rect(row, 6.0, t.surface_selected);
+                    p.rounded_rect(Rect::new(sx + 10.0, y + 10.0, 3.0, 16.0), 1.5, t.accent);
+                }
+                if self.drop_highlight_dest().as_ref() == Some(&place.path) {
+                    p.rounded_rect(row, 6.0, t.accent.with_alpha(40));
+                    p.border(row, 6.0, 2.0, t.accent);
+                } else if place.path != tab.current {
+                    self.draw_hover(
+                        &mut p,
+                        row,
+                        6.0,
+                        format!("place:{}", place.path.display()),
+                        row.contains(self.hover),
+                    );
+                }
+                let icon_x = if rtl {
+                    sx + SIDEBAR_W - 40.0
+                } else {
+                    sx + 20.0
+                };
+                let place_glyph = match place.icon {
+                    "home" => Some(icons::Glyph::Home),
+                    "drive" => Some(icons::Glyph::Drive),
+                    _ => None,
+                };
+                match place_glyph {
+                    Some(g) => {
+                        icons::glyph(&mut p, Rect::new(icon_x, y + 8.0, 20.0, 20.0), g, t.accent)
+                    }
+                    None => icons::folder(&mut p, Rect::new(icon_x, y + 8.0, 20.0, 20.0), t),
+                }
+                let label = text.fit(
+                    &i18n::place_label(&place.icon, &place.label),
+                    t.font_size,
+                    SIDEBAR_W - 64.0,
+                );
+                let lx = if rtl {
+                    sx + SIDEBAR_W - 52.0 - text.width(&label, t.font_size)
+                } else {
+                    sx + 52.0
+                };
+                text.draw(p, &label, lx, y + 24.0, t.font_size, t.text);
+            }
+            self.draw_pinned_sidebar(&mut p, text, h);
+            self.draw_network_sidebar(&mut p, text, h);
+            self.draw_collections_sidebar(&mut p, text, h);
+            self.draw_tags_sidebar(&mut p, text, h);
         }
-        self.draw_pinned_sidebar(&mut p, text, h);
-        self.draw_network_sidebar(&mut p, text, h);
-        self.draw_collections_sidebar(&mut p, text, h);
-        self.draw_tags_sidebar(&mut p, text, h);
         // Header / view toggles
         let list_x = self.content_left(w);
         let right = self.content_right(w);
@@ -4778,8 +4804,9 @@ impl App {
             }
             return;
         }
-        // Sidebar
-        if x >= sidebar_x(w) && x < sidebar_x(w) + SIDEBAR_W {
+        // Sidebar (collapsed below SIDEBAR_COLLAPSE_W: clicks
+        // there belong to the listing, #1333)
+        if sidebar_visible(w) && x >= sidebar_x(w) && x < sidebar_x(w) + SIDEBAR_W {
             if button == MouseButton::Left && self.pinned_sidebar_click(x, y, h) {
                 return;
             }
@@ -7126,6 +7153,27 @@ mod perf_tests {
         assert_eq!(App::top_buttons_for(610.0, false).len(), 9);
         assert_eq!(top_cluster_width(610.0), 378.0);
         assert_eq!(App::top_buttons_for(400.0, false).len(), 4);
+    }
+
+    #[test]
+    fn sidebar_collapses_below_threshold() {
+        // #1333: the fixed 232px sidebar covered most of the
+        // listing at narrow widths. Below the threshold it is
+        // gone (zero effective width, so content edges meet
+        // the window edges); at/above it, full width.
+        assert!(!sidebar_visible(600.0));
+        assert!(!sidebar_visible(SIDEBAR_COLLAPSE_W - 1.0));
+        assert!(sidebar_visible(SIDEBAR_COLLAPSE_W));
+        assert!(sidebar_visible(1180.0));
+        assert_eq!(sidebar_w(600.0), 0.0);
+        assert_eq!(sidebar_w(1180.0), SIDEBAR_W);
+        // A visible sidebar always leaves a usable listing.
+        for w in (320..=1920).step_by(20).map(|w| w as f32) {
+            assert!(
+                w - sidebar_w(w) >= 320.0 || w < 320.0,
+                "listing starved at w={w}"
+            );
+        }
     }
 
     #[test]

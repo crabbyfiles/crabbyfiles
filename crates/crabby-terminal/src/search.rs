@@ -98,7 +98,7 @@ pub const MAX_EXAMINED_CHARS: usize = 16_777_216;
 /// matches" and "0 matches" could both be lies). The
 /// legacy Vec-returning wrappers are lossy; the find bar
 /// should use this.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct SearchReport {
     pub matches: Vec<SearchMatch>,
     /// Any cap below cut the search short.
@@ -112,13 +112,42 @@ pub struct SearchReport {
 }
 
 impl SearchReport {
-    fn finish(mut self) -> Self {
-        self.truncated = self.match_cap_hit
+    /// Effective truncation: fields are public, so a
+    /// forged report with counters set but the headline
+    /// flag cleared still reads truncated (proof35).
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+            || self.match_cap_hit
             || self.lines_dropped > 0
             || self.lines_truncated > 0
             || self.query_too_long
-            || self.examined_truncated;
+            || self.examined_truncated
+            || self.matches.len() > MAX_PLAIN_MATCHES
+    }
+
+    fn finish(mut self) -> Self {
+        self.truncated = self.is_truncated();
         self
+    }
+}
+
+// Counts/flags only, capped to the producer domain: a
+// forged match vec was echoed whole by derived Debug
+// and the cleared `truncated` flag lied (proof35).
+impl std::fmt::Debug for SearchReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchReport")
+            .field("matches", &self.matches.len().min(MAX_PLAIN_MATCHES))
+            .field("truncated", &self.is_truncated())
+            .field("match_cap_hit", &self.match_cap_hit)
+            .field("lines_dropped", &self.lines_dropped.min(MAX_SEARCH_LINES))
+            .field(
+                "lines_truncated",
+                &self.lines_truncated.min(MAX_SEARCH_LINES),
+            )
+            .field("query_too_long", &self.query_too_long)
+            .field("examined_truncated", &self.examined_truncated)
+            .finish()
     }
 }
 

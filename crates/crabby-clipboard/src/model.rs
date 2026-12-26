@@ -3761,7 +3761,12 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                     && i + 5 == tokens.len())
                     || (word(i + 2) == "if"
                         && matches!(word(i + 3), "asked" | "prompted")
-                        && i + 4 == tokens.len())
+                        && (i + 4 == tokens.len()
+                            // Round-35: `enter X if
+                            // prompted/asked for it`.
+                            || (word(i + 4) == "for"
+                                && word(i + 5) == "it"
+                                && i + 6 == tokens.len())))
                     || (word(i + 2) == "to"
                         && word(i + 3) == "get"
                         && word(i + 4) == "in"
@@ -4184,6 +4189,58 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
             {
                 return true;
             }
+            // Round-35 verb forms: `unlock (it) by
+            // tapping X` and `log/sign in by tapping X`
+            // with no pin noun and no `in`. Same value
+            // guard, plus biometric/identity-provider
+            // guards so `unlock by tapping fingerprint`
+            // and `log in by tapping google` stay
+            // visible.
+            if word(i) == "unlock"
+                && ((word(i + 1) == "by"
+                    && word(i + 2) == "tapping"
+                    && value_ok(i + 3)
+                    && !matches!(
+                        word(i + 3),
+                        "fingerprint" | "thumbprint" | "biometrics" | "faceid"
+                    )
+                    && i + 4 == tokens.len())
+                    || (word(i + 1) == "it"
+                        && word(i + 2) == "by"
+                        && word(i + 3) == "tapping"
+                        && value_ok(i + 4)
+                        && !matches!(
+                            word(i + 4),
+                            "fingerprint" | "thumbprint" | "biometrics" | "faceid"
+                        )
+                        && i + 5 == tokens.len()))
+            {
+                return true;
+            }
+            if matches!(word(i), "log" | "sign")
+                && word(i + 1) == "in"
+                && word(i + 2) == "by"
+                && word(i + 3) == "tapping"
+                && value_ok(i + 4)
+                && !matches!(
+                    word(i + 4),
+                    "google"
+                        | "microsoft"
+                        | "facebook"
+                        | "apple"
+                        | "github"
+                        | "gitlab"
+                        | "okta"
+                        | "sso"
+                        | "fingerprint"
+                        | "thumbprint"
+                        | "biometrics"
+                        | "faceid"
+                )
+                && i + 5 == tokens.len()
+            {
+                return true;
+            }
             // Round-24 verb forms: `password was/has been
             // changed|set to X`, `password set/updated to
             // X`, `changed/set/update (the|your) password
@@ -4551,6 +4608,9 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | ("secret", "seed")
                         | ("wallet", "seed")
                         | ("recovery", "words")
+                        // Round-35: recovery-email label,
+                        // space-separated form.
+                        | ("recovery", "email")
                         | ("password", "hint")
                         | ("lock", "combination")
                         // Round-24 labels.
@@ -4807,6 +4867,19 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                         | "access_key_id"
                         | "sign-in-code"
                         | "sign_in_code"
+                        // Round-35 glued labels, same
+                        // value kind as their
+                        // space-separated forms.
+                        | "mother-maiden-name"
+                        | "mother_maiden_name"
+                        | "mothers-maiden-name"
+                        | "mothers_maiden_name"
+                        | "maiden-name"
+                        | "maiden_name"
+                        | "security-answer"
+                        | "security_answer"
+                        | "recovery-email"
+                        | "recovery_email"
                 ) =>
                 {
                     Some((1, 0))
@@ -5922,7 +5995,10 @@ fn has_secret_phrase_or_cli(text: &str, ctx: Option<&ScanContext>) -> bool {
                 let label_len = match (word(i), word(i + 1), word(i + 2)) {
                     ("security", "question", "answer") => Some(3),
                     ("security", "answer", _) | ("maiden", "name", _) => Some(2),
-                    ("mother's", "maiden", "name") | ("mothers", "maiden", "name") => Some(3),
+                    ("mother's", "maiden", "name")
+                    | ("mothers", "maiden", "name")
+                    // Round-35: bare `mother maiden name`.
+                    | ("mother", "maiden", "name") => Some(3),
                     _ => None,
                 };
                 if let Some(len) = label_len {
@@ -9292,6 +9368,18 @@ fn decoded_looks_sensitive(bytes: &[u8]) -> bool {
                         "unlock by",
                         "if it asks",
                         "if it prompts",
+                        // Round-35 shapes: encoded
+                        // carriers of the tapping verb
+                        // forms and the maiden/security-
+                        // answer/recovery-email labels are
+                        // not benign prose.
+                        "log in by tapping",
+                        "sign in by tapping",
+                        "maiden",
+                        "security answer",
+                        "security-answer",
+                        "recovery email",
+                        "recovery-email",
                     ],
                 ) && has_secret_phrase_or_cli(&normalize_for_detection(text), None))
         }

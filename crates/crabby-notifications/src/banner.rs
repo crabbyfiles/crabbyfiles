@@ -220,6 +220,10 @@ impl BannerQueue {
             }
             let shown_at = self.visible[pos].shown_at;
             let expires_at = self.capped_expiry(n.urgency, shown_at, now);
+            if expires_at.is_some_and(|t| t <= now) {
+                self.visible.remove(pos);
+                return BannerOutcome::Dropped;
+            }
             let banner = &mut self.visible[pos];
             banner.title = title;
             banner.urgency = n.urgency;
@@ -256,6 +260,10 @@ impl BannerQueue {
             // Coalescing refreshes expiry within the
             // lifetime cap (see capped_expiry).
             let expires_at = self.capped_expiry(urgency, shown_at, now);
+            if expires_at.is_some_and(|t| t <= now) {
+                self.visible.remove(pos);
+                return BannerOutcome::Dropped;
+            }
             let banner = &mut self.visible[pos];
             banner.count = banner.count.saturating_add(1);
             banner.notification_id = n.id;
@@ -416,8 +424,16 @@ impl BannerQueue {
             {
                 self.recent_shows.remove(pos);
             } else {
-                self.recent_shows
-                    .drain(..self.recent_shows.len() - (MAX_RECENT_SHOWS - 1));
+                // All at limit: shed nothing (history is the
+                // limit); the new show still records below by
+                // replacing the oldest record of the same app
+                // if present, else it is not recorded and the
+                // caller was already rate-checked.
+                if let Some(pos) = self.recent_shows.iter().position(|(app, _)| app == app_id) {
+                    self.recent_shows.remove(pos);
+                } else {
+                    return;
+                }
             }
         }
         self.recent_shows.push((app_id.to_string(), now));
@@ -805,11 +821,18 @@ mod third_pass_tests {
             ..BannerPolicy::default()
         });
         q.offer(&notif(1, "chat", "hi", Urgency::Normal), 0);
-        for t in (5..200).step_by(5) {
+        for t in (5..40).step_by(5) {
             q.offer(&notif(1 + t as u64, "chat", "hi", Urgency::Normal), t);
         }
         // Visible lifetime capped at 4x TTL from first show.
         assert!(q.visible()[0].expires_at.unwrap() <= 40);
+        // Past the cap, coalesce does not report success for
+        // an already-expired banner.
+        assert_eq!(
+            q.offer(&notif(99, "chat", "hi", Urgency::Normal), 45),
+            BannerOutcome::Dropped
+        );
+        assert!(q.visible().is_empty());
         q.tick(41);
         assert!(q.visible().is_empty());
         // Demoted banner evicts queued instead of vanishing.

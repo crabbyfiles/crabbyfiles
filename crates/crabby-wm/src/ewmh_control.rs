@@ -47,6 +47,9 @@ impl ControlGate {
     /// are an error (a typo must not silently widen or narrow the
     /// gate). `all` = focus+move+state+workspace, never close.
     pub fn parse(spec: &str) -> Result<ControlGate, String> {
+        if spec.len() > 256 {
+            return Err("EWMH control capability spec too long".into());
+        }
         let mut gate = ControlGate::default();
         if spec.is_empty() {
             return Ok(gate);
@@ -72,15 +75,14 @@ impl ControlGate {
                     gate.workspace = true;
                     continue;
                 }
-                other => {
-                    return Err(format!(
-                        "unknown EWMH control capability {other:?} \
+                _other => {
+                    return Err("unknown EWMH control capability \
                          (focus|move|state|workspace|close|all)"
-                    ))
+                        .into())
                 }
             };
             if *slot {
-                return Err(format!("duplicate EWMH control capability {token:?}"));
+                return Err("duplicate EWMH control capability".into());
             }
             *slot = true;
         }
@@ -603,6 +605,9 @@ fn parse_canon_i32(s: &str) -> Option<i32> {
 /// `moveresize:0x200:10,10,800,600`, `state:0x200:add:fullscreen`,
 /// `desktop:0x200:2`, `desktop:0x200:sticky`, `switch:2`.
 pub fn parse_cli_spec(spec: &str) -> Result<ControlRequest, String> {
+    if spec.len() > 256 {
+        return Err("control spec too long".into());
+    }
     let parts: Vec<&str> = spec.split(':').collect();
     let desktop_1based = |s: &str| -> Result<usize, String> {
         if s.is_empty()

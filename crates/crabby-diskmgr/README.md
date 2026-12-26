@@ -29,3 +29,7 @@ LVM/RAID/ZFS pool model; GPT probe tries 512- and 4096-byte sectors; GUI chrome 
 but CLI `--once`/`--json`, agent verbs and library denial
 reasons (other than the disabled-destructive reason) stay
 English; screen-reader proof owed.
+
+## Screenshots
+
+`crates/crabby-diskmgr/screenshots/` — Light/Dark/Glass at 2560×1440, Dark/Light laptop 1366×768, dialog and empty/error/loading states. Regenerate with `CRABBY_DISKMGR_RENDER_SIZE`, `CRABBY_DISKMGR_RENDER_STATE`, `CRABBY_DISKMGR_RENDER_DIALOG` (render refuses to overwrite; delete first).

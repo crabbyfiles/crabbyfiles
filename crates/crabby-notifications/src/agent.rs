@@ -335,6 +335,14 @@ impl AgentApi {
             self.center
                 .permission(&item.app_id)
                 .is_some_and(|perm| !perm.allowed || !perm.keep_history)
+                || (item.app_id == crate::model::DIGEST_APP_ID
+                    && self.center.permissions.iter().any(|perm| {
+                        (!perm.allowed || !perm.keep_history)
+                            && item
+                                .body
+                                .to_lowercase()
+                                .contains(&format!("({})", perm.app_id.to_lowercase()))
+                    }))
         }) {
             self.log(
                 now,
@@ -714,18 +722,21 @@ impl AgentApi {
         new.category = None;
         new.group_key = None;
         new.transient = false;
-        new.suppress_sound = false;
+        new.suppress_sound = true;
         new.sound_name = None;
         new.expires_in_secs = match new.expires_in_secs {
             Some(secs) if secs > 0 => Some(secs.min(7 * 24 * 3600)),
             // Some(<=0) is the model's never-expire signal;
             // None is the default TTL. Do not conflate them.
-            Some(_) => Some(0),
+            // Agent posts never mint never-expire items.
+            Some(_) => Some(7 * 24 * 3600),
             None => None,
         };
-        match crate::post::post_coalescing(&mut self.center, new, now) {
+        match crate::post::post_coalescing_reserved(&mut self.center, new, now, "crabby-agent") {
             Ok(outcome) => {
-                self.post_times.push(mono);
+                if outcome.id.is_some() {
+                    self.post_times.push(mono);
+                }
                 // Redacted audit: id + delivery only, never the
                 // title/body the agent posted.
                 let detail = format!(
@@ -736,7 +747,18 @@ impl AgentApi {
                         .unwrap_or_else(|| "none".into()),
                     outcome.delivery.label()
                 );
-                self.log(now, "post", detail, true, "dismiss the posted id");
+                let accepted = outcome.id.is_some();
+                self.log(
+                    now,
+                    "post",
+                    detail,
+                    accepted,
+                    if accepted {
+                        "dismiss the posted id"
+                    } else {
+                        "no state changed"
+                    },
+                );
                 Ok(outcome)
             }
             Err(e) => {
@@ -813,6 +835,8 @@ impl AgentApi {
         confirmed: bool,
         now: i64,
     ) -> Result<i64, String> {
+        // Backdated caller clock must not turn snooze into
+        // mark-read/digest-purge with a past deadline.
         let now = Self::effective_now(now);
         let critical = self
             .center
@@ -1165,10 +1189,22 @@ impl AgentApi {
                     .purge_digest_summaries_for_app(&app_id, app_name);
                 // Undo snapshots of a blocked app must not
                 // resurrect its items later.
-                self.issued_snapshots.retain(|n| n.app_id != app_id);
+                self.issued_snapshots.retain(|n| {
+                    n.app_id != app_id
+                        && !(n.app_id == crate::model::DIGEST_APP_ID
+                            && n.body
+                                .to_lowercase()
+                                .contains(&format!("({})", app_id.to_lowercase())))
+                });
             }
             if field == "keep_history" && !value {
-                self.issued_snapshots.retain(|n| n.app_id != app_id);
+                self.issued_snapshots.retain(|n| {
+                    n.app_id != app_id
+                        && !(n.app_id == crate::model::DIGEST_APP_ID
+                            && n.body
+                                .to_lowercase()
+                                .contains(&format!("({})", app_id.to_lowercase())))
+                });
                 self.center.purge_history_for_app(&app_id);
                 // The queued digest titles are retained copies
                 // too: drop them with the history bodies.
@@ -2607,5 +2643,53 @@ mod notifications6_tests {
         assert!(label.contains("\\u{a}"), "{label}");
         assert!(!label.contains('\u{1b}'));
         assert!(!label.contains('\n'));
+    }
+}
+
+#[cfg(test)]
+mod notifications7_tests {
+    use super::*;
+
+    #[test]
+    fn reserved_identities_not_impersonable_and_backdated_snooze_refused() {
+        let now = AgentApi::wall_now();
+        let mut center = Center::default();
+        for id in ["crabby-digest", "CRABBY-AGENT"] {
+            assert!(
+                center
+                    .post(NewNotification::new(id, "Fake", "Hi", "body"), now)
+                    .is_err(),
+                "{id}"
+            );
+        }
+        let id = center
+            .post(NewNotification::new("mail", "Mail", "Hi", "body"), now)
+            .unwrap()
+            .id
+            .unwrap();
+        assert!(center.snooze(id, 1, 0).is_err());
+        assert!(!center.get(id).unwrap().read);
+        assert!(center.get(id).unwrap().snoozed_until_unix.is_none());
+        // Canonical group clear.
+        assert_eq!(center.clear_group("MAIL", now), 1);
+    }
+
+    #[test]
+    fn digest_canonical_identity_and_sound_invalid_device_marker() {
+        let now = AgentApi::wall_now();
+        let mut queue = crate::digest::DigestQueue::default();
+        let lookalike = crate::digest::DigestEntry {
+            notification_id: 1,
+            app_id: "mail\u{200b}".into(),
+            app_name: "Mail".into(),
+            title: "Hi".into(),
+            urgency: Urgency::Normal,
+            queued_unix: now,
+        };
+        assert!(!queue.enqueue(lookalike, now));
+        let settings =
+            crate::sound::SoundSettings::from_env_values(Some("50"), Some("bad device!"));
+        assert_eq!(settings.volume_percent, 0);
+        assert_eq!(settings.output_device.as_deref(), Some("invalid-device!"));
     }
 }

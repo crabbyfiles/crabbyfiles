@@ -24,7 +24,7 @@
 //! [`NotificationsSettings::normalized`] clamps numeric ranges and
 //! canonicalises ids for hand-edited configs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 // ---------- small value types ----------
@@ -422,16 +422,14 @@ fn check_unique_ids<'a>(
     ids: impl Iterator<Item = &'a str>,
     what: &str,
 ) {
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     for id in ids {
         let key = id.trim().to_ascii_lowercase();
-        if seen.contains(&key) {
+        if !seen.insert(key) {
             errors.push(ConfigError::new(
                 field,
                 format!("duplicate {what} id {id:?} (ids are case-insensitive)"),
             ));
-        } else {
-            seen.push(key);
         }
     }
 }
@@ -930,6 +928,19 @@ impl Default for AuditConfig {
 
 // ---------- top-level settings ----------
 
+/// Collection caps. A hostile or corrupt config fits ~12,000
+/// three-line schedules inside the 1 MiB state-file cap, and
+/// validation's pairwise schedule-overlap check is quadratic:
+/// uncapped, the rejection path itself allocated tens of
+/// millions of errors and hung/OOMed shell startup. Past a cap,
+/// validation reports one error for the collection and skips
+/// its per-item and pairwise checks entirely. The daemon's own
+/// schedule cap is 16; these are generous for hand-written
+/// configs.
+pub const MAX_NOTIFICATION_APPS: usize = 512;
+pub const MAX_FOCUS_PROFILES: usize = 64;
+pub const MAX_FOCUS_SCHEDULES: usize = 64;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NotificationsSettings {
     pub global: GlobalNotificationSettings,
@@ -1084,14 +1095,24 @@ impl NotificationsSettings {
             "history retention days",
         );
 
-        check_unique_ids(
-            &mut errors,
-            "apps",
-            self.apps.iter().map(|a| a.app_id.as_str()),
-            "app",
-        );
-        for app in &self.apps {
-            app.validate(&mut errors);
+        if self.apps.len() > MAX_NOTIFICATION_APPS {
+            errors.push(ConfigError::new(
+                "apps",
+                format!(
+                    "too many app entries: {} (max {MAX_NOTIFICATION_APPS})",
+                    self.apps.len()
+                ),
+            ));
+        } else {
+            check_unique_ids(
+                &mut errors,
+                "apps",
+                self.apps.iter().map(|a| a.app_id.as_str()),
+                "app",
+            );
+            for app in &self.apps {
+                app.validate(&mut errors);
+            }
         }
 
         let lock = &self.lock_screen;
@@ -1122,14 +1143,28 @@ impl NotificationsSettings {
             }
         }
 
-        check_unique_ids(
-            &mut errors,
-            "focus.profiles",
-            self.focus.profiles.iter().map(|p| p.id.as_str()),
-            "focus profile",
-        );
-        let mut profile_names: Vec<String> = Vec::new();
+        let profiles_over_cap = self.focus.profiles.len() > MAX_FOCUS_PROFILES;
+        if profiles_over_cap {
+            errors.push(ConfigError::new(
+                "focus.profiles",
+                format!(
+                    "too many focus profiles: {} (max {MAX_FOCUS_PROFILES})",
+                    self.focus.profiles.len()
+                ),
+            ));
+        } else {
+            check_unique_ids(
+                &mut errors,
+                "focus.profiles",
+                self.focus.profiles.iter().map(|p| p.id.as_str()),
+                "focus profile",
+            );
+        }
+        let mut profile_names: BTreeSet<String> = BTreeSet::new();
         for profile in &self.focus.profiles {
+            if profiles_over_cap {
+                break;
+            }
             let base = format!("focus.{}", profile.id.trim().to_ascii_lowercase());
             if !is_valid_id(&profile.id) {
                 errors.push(ConfigError::new(
@@ -1139,13 +1174,11 @@ impl NotificationsSettings {
             }
             check_name(&mut errors, &format!("{base}.name"), &profile.name, "focus");
             let name_key = profile.name.trim().to_ascii_lowercase();
-            if profile_names.contains(&name_key) {
+            if !profile_names.insert(name_key) {
                 errors.push(ConfigError::new(
                     format!("{base}.name"),
                     format!("duplicate focus profile name {:?}", profile.name),
                 ));
-            } else {
-                profile_names.push(name_key);
             }
             check_unique_ids(
                 &mut errors,
@@ -1163,13 +1196,27 @@ impl NotificationsSettings {
             }
         }
 
-        check_unique_ids(
-            &mut errors,
-            "focus.schedules",
-            self.focus.schedules.iter().map(|s| s.id.as_str()),
-            "focus schedule",
-        );
+        let schedules_over_cap = self.focus.schedules.len() > MAX_FOCUS_SCHEDULES;
+        if schedules_over_cap {
+            errors.push(ConfigError::new(
+                "focus.schedules",
+                format!(
+                    "too many focus schedules: {} (max {MAX_FOCUS_SCHEDULES})",
+                    self.focus.schedules.len()
+                ),
+            ));
+        } else {
+            check_unique_ids(
+                &mut errors,
+                "focus.schedules",
+                self.focus.schedules.iter().map(|s| s.id.as_str()),
+                "focus schedule",
+            );
+        }
         for schedule in &self.focus.schedules {
+            if schedules_over_cap {
+                break;
+            }
             let base = format!("schedule.{}", schedule.id.trim().to_ascii_lowercase());
             if !is_valid_id(&schedule.id) {
                 errors.push(ConfigError::new(
@@ -1214,16 +1261,23 @@ impl NotificationsSettings {
         // Overlapping enabled schedules for *different* profiles are
         // ambiguous (which one wins depends on list order), so flag
         // them; same-profile overlaps just merge harmlessly.
-        let enabled: Vec<&FocusSchedule> =
-            self.focus.schedules.iter().filter(|s| s.enabled).collect();
+        // Skipped entirely past the cap: this pairwise loop is
+        // the quadratic the cap exists to bound.
+        let enabled: Vec<&FocusSchedule> = if schedules_over_cap {
+            Vec::new()
+        } else {
+            self.focus.schedules.iter().filter(|s| s.enabled).collect()
+        };
+        let segments: Vec<Vec<(Weekday, u16, u16)>> =
+            enabled.iter().map(|s| s.segments()).collect();
         for i in 0..enabled.len() {
             for j in (i + 1)..enabled.len() {
                 let (a, b) = (enabled[i], enabled[j]);
                 if a.profile_id.eq_ignore_ascii_case(&b.profile_id) {
                     continue;
                 }
-                let overlap = a.segments().iter().any(|(day, start, end)| {
-                    b.segments()
+                let overlap = segments[i].iter().any(|(day, start, end)| {
+                    segments[j]
                         .iter()
                         .any(|(day2, start2, end2)| day == day2 && start < end2 && start2 < end)
                 });
@@ -2072,16 +2126,29 @@ impl NotificationsSettings {
         // Dynamic records: app.<id>.<key>, focus.<id>.<key>,
         // schedule.<id>.<key>. Ids may contain dots, so match the
         // known suffix instead of splitting at the first dot.
+        // Membership in a set, order in a Vec: a linear scan per
+        // key made classification quadratic in the record count,
+        // which a schedule flood inside the state-file cap
+        // turned into a startup hang before validation even ran.
         let mut app_ids: Vec<String> = Vec::new();
         let mut profile_ids: Vec<String> = Vec::new();
         let mut schedule_ids: Vec<String> = Vec::new();
+        let mut seen_app: BTreeSet<String> = BTreeSet::new();
+        let mut seen_profile: BTreeSet<String> = BTreeSet::new();
+        let mut seen_schedule: BTreeSet<String> = BTreeSet::new();
         for key in entries.keys() {
-            let classify = |prefix: &str, suffixes: &[&str], ids: &mut Vec<String>| {
+            let classify = |prefix: &str,
+                            suffixes: &[&str],
+                            ids: &mut Vec<String>,
+                            seen: &mut BTreeSet<String>| {
                 if let Some(rest) = key.strip_prefix(prefix) {
                     for suffix in suffixes {
                         if let Some(id) = rest.strip_suffix(&format!(".{suffix}")) {
-                            if !id.is_empty() && !ids.iter().any(|i| i.eq_ignore_ascii_case(id)) {
-                                ids.push(id.to_ascii_lowercase());
+                            if !id.is_empty() {
+                                let id = id.to_ascii_lowercase();
+                                if seen.insert(id.clone()) {
+                                    ids.push(id);
+                                }
                             }
                             return true;
                         }
@@ -2089,14 +2156,19 @@ impl NotificationsSettings {
                 }
                 false
             };
-            if classify("app.", &APP_KEYS, &mut app_ids)
-                || classify("schedule.", &SCHEDULE_KEYS, &mut schedule_ids)
+            if classify("app.", &APP_KEYS, &mut app_ids, &mut seen_app)
+                || classify(
+                    "schedule.",
+                    &SCHEDULE_KEYS,
+                    &mut schedule_ids,
+                    &mut seen_schedule,
+                )
             {
                 continue;
             }
             // focus.manual_* are scalars, not profiles.
             if key != "focus.manual_dnd_until" && key != "focus.manual_profile" {
-                classify("focus.", &FOCUS_KEYS, &mut profile_ids);
+                classify("focus.", &FOCUS_KEYS, &mut profile_ids, &mut seen_profile);
             }
         }
 
@@ -4491,6 +4563,42 @@ not-a-key-value
             NotificationsSettings::from_config_text("global.enabled=true\n").is_err(),
             "missing version is an error"
         );
+    }
+
+    #[test]
+    fn hostile_schedule_flood_is_refused_without_quadratic_errors() {
+        // 5,000 three-line schedules fit well inside the 1 MiB
+        // state-file cap; uncapped, pairwise overlap validation
+        // produced ~12.5M errors and hung/OOMed startup.
+        let mut text = String::from("version=1\n");
+        for i in 0..5_000 {
+            text += &format!(
+                "schedule.s{i}.profile=p{i}\nschedule.s{i}.weekdays=mon\nschedule.s{i}.end=00:01\n"
+            );
+        }
+        assert!(text.len() < 1024 * 1024);
+        let errors = NotificationsSettings::from_config_text(&text).unwrap_err();
+        assert!(errors.len() < 10, "got {} errors", errors.len());
+        assert!(
+            errors.iter().any(|e| e.field == "focus.schedules"),
+            "{errors:?}"
+        );
+        // Hand-built settings past the cap get the same single
+        // refusal from validate() directly (agent import path).
+        let mut s = NotificationsSettings::default();
+        for i in 0..(MAX_FOCUS_SCHEDULES + 1) {
+            s.focus.schedules.push(FocusSchedule {
+                id: format!("s{i}"),
+                profile_id: format!("p{i}"),
+                enabled: true,
+                weekdays_mask: Weekday::Monday.bit(),
+                start: TimeOfDay::new(0, 0).unwrap(),
+                end: TimeOfDay::new(0, 1).unwrap(),
+            });
+        }
+        let errors = s.validate();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].field, "focus.schedules");
     }
 
     #[test]

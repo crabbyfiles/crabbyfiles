@@ -661,7 +661,10 @@ impl FamilyGate {
             return GateFreshness::ClockSkew;
         }
         let age_secs = (now_epoch_secs.max(0) as u64).saturating_sub(updated);
-        if let Some(max_age) = max_age_secs {
+        let max_age = max_age_secs
+            .unwrap_or(MAX_FAMILY_GATE_AGE_SECS)
+            .min(MAX_FAMILY_GATE_AGE_SECS);
+        {
             if age_secs > max_age {
                 return GateFreshness::StaleAge { age_secs };
             }
@@ -731,6 +734,20 @@ impl FamilyGate {
         {
             return GateVerdict::Stale { was_blocking: true };
         }
+        if let GateVerdict::Allowed {
+            remaining_mins: Some(n),
+        } = verdict
+        {
+            let age = match freshness {
+                GateFreshness::Live { age_secs } | GateFreshness::WriterGone { age_secs } => {
+                    age_secs
+                }
+                _ => u64::MAX,
+            };
+            if age > u64::from(n) * 60 {
+                return GateVerdict::Stale { was_blocking: true };
+            }
+        }
         verdict
     }
 
@@ -772,6 +789,20 @@ impl FamilyGate {
                 ))
         {
             return GateVerdict::Stale { was_blocking: true };
+        }
+        if let GateVerdict::Allowed {
+            remaining_mins: Some(n),
+        } = verdict
+        {
+            let age = match freshness {
+                GateFreshness::Live { age_secs } | GateFreshness::WriterGone { age_secs } => {
+                    age_secs
+                }
+                _ => u64::MAX,
+            };
+            if age > u64::from(n) * 60 {
+                return GateVerdict::Stale { was_blocking: true };
+            }
         }
         verdict
     }
@@ -1685,10 +1716,10 @@ mod tests {
             g.freshness_at_with(1_000_601, Some(600), alive),
             GateFreshness::StaleAge { age_secs: 601 }
         );
-        // No max age: old but writer-alive is live.
+        // No max age means the default cap, never unbounded.
         assert_eq!(
             g.freshness_at_with(2_000_000, None, alive),
-            GateFreshness::Live {
+            GateFreshness::StaleAge {
                 age_secs: 1_000_000
             }
         );

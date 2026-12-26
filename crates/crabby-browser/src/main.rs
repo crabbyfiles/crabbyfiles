@@ -10919,7 +10919,11 @@ fn main() {
             .clone()
             .or_else(|| std::env::var("CRABBY_BROWSER_PAGE").ok())
             .unwrap_or_else(|| "start".into());
-        apply_page(&mut app, &page);
+        // --page live: keep the URL navigation above (real
+        // fetched site) for live-site compat screenshots.
+        if page != "live" {
+            apply_page(&mut app, &page);
+        }
         if let Ok(scroll) = std::env::var("CRABBY_BROWSER_SCROLL") {
             app.page_scroll = scroll.parse::<f32>().unwrap_or(0.0).max(0.0);
         }
@@ -10955,6 +10959,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // The window must not shrink to a bare title bar
+    // (#1333): 640x400 keeps tab strip, omnibox and a usable page on screen; the
+    // layout degrades without overlap down to there.
+    window.set_min_size(640, 400);
     let (mut w, mut h) = window.size();
     let mut dirty = true;
     loop {

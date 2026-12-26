@@ -882,7 +882,11 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
             || s.starts_with("/*")
             // CSS `*` is the universal selector, not a
             // block-comment continuation (proof31).
-            || (s.starts_with('*') && lang != Language::Css)
+            || (s.starts_with('*')
+                && !matches!(
+                    lang,
+                    Language::Css | Language::Scss | Language::Less | Language::Sass
+                ))
             || s.starts_with("<!--")
             || (s.starts_with('#')
                 && matches!(
@@ -906,7 +910,7 @@ fn outline_line(lang: Language, raw: &str) -> Option<(String, SymbolKind, usize)
         Language::Toml => toml_line(s),
         Language::Yaml => yaml_line(raw, s),
         Language::Json => json_line(raw, s),
-        Language::Css => css_line(raw, s, depth),
+        Language::Css | Language::Scss | Language::Less | Language::Sass => css_line(raw, s, depth),
         Language::Html => html_line(s),
         Language::Plain => None,
     }

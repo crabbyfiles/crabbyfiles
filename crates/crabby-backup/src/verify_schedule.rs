@@ -401,6 +401,17 @@ impl VerifyHistory {
     }
 
     pub fn assess(&self, now_unix: u64) -> VerifyAssessment {
+        self.assess_for_snapshot(now_unix, None)
+    }
+
+    /// Currency bound to a specific (latest) snapshot: a
+    /// healthy record for an older snapshot does not make the
+    /// current snapshot verified (backup6).
+    pub fn assess_for_snapshot(
+        &self,
+        now_unix: u64,
+        expected_snapshot_id: Option<&str>,
+    ) -> VerifyAssessment {
         let last_record = self.records.last().cloned();
         let last_healthy_unix = self
             .records
@@ -420,7 +431,9 @@ impl VerifyHistory {
                     // A failed, future-dated, or weaker-tier-than-
                     // scheduled latest record is not currency:
                     // future/weak evidence is due again now.
-                    if !last.healthy {
+                    if expected_snapshot_id.is_some_and(|id| id != last.snapshot_id) {
+                        (VerifyDueState::Due, Some(now_unix))
+                    } else if !last.healthy {
                         (VerifyDueState::Failed, Some(now_unix))
                     } else if last.at_unix > now_unix
                         || (s.tier == VerifyTier::FullHash && last.tier == VerifyTier::Manifest)
@@ -753,7 +766,10 @@ pub fn run_and_record_verification(
                 at_unix: now_unix,
                 snapshot_id: snapshot.id.clone(),
                 tier,
-                healthy: report.is_healthy(),
+                // Identity binding for both tiers (backup6).
+                healthy: report.is_healthy()
+                    && snapshot.manifest.snapshot_id == snapshot.id
+                    && snapshot.manifest.job_id == job.id,
                 checked_files: report.checked,
                 failures,
             }

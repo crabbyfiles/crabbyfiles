@@ -251,6 +251,7 @@ impl TransferWindow {
         on_battery: bool,
         bytes: u64,
     ) -> Result<WindowAssessment, String> {
+        self.validate()?;
         if minute >= MINUTES_PER_DAY {
             return Err("assessment minute outside a day; refusing".into());
         }
@@ -276,7 +277,7 @@ impl TransferWindow {
             self.max_kib_per_sec
         };
         let eta_seconds = if allowed && bytes > 0 && effective > 0 {
-            Some(bytes.div_ceil(effective * 1024))
+            Some(bytes.div_ceil(effective.saturating_mul(1024)))
         } else {
             None
         };

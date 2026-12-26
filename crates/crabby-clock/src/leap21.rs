@@ -82,6 +82,22 @@ fn ok21(value: f64) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
+/// One Neumaier (improved Kahan) compensated-addition
+/// step: `(sum, compensation)` plus `x`, where the
+/// compensation accumulates the exact rounding error of
+/// each addition, so thousands of terms below half the
+/// running total's spacing are kept instead of vanishing
+/// (proof 35).
+fn compensated_add21((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
+    let total = sum + x;
+    let error = if sum.abs() >= x.abs() {
+        (sum - total) + x
+    } else {
+        (x - total) + sum
+    };
+    (total, compensation + error)
+}
+
 /// Product of `numerators` over product of `denominators`,
 /// computed on mantissas with a summed binary exponent so
 /// intermediates neither underflow to a false 0 nor
@@ -1898,7 +1914,11 @@ pub fn priority_mean_waits21(classes: &[PriorityClass21]) -> Option<Vec<f64>> {
     if classes.is_empty() || classes.len() > MAX_ITEMS21 {
         return None;
     }
-    let mut w0 = 0.0;
+    // Compensated sums: thousands of tiny loads below
+    // half the cumulative sigma's spacing vanished, and
+    // the 1 - sigma complements amplified the dropped
+    // load into a factor-of-two wait error (proof 35).
+    let mut w0 = (0.0, 0.0);
     let mut loads = Vec::with_capacity(classes.len());
     for class in classes {
         if !positive21(class.arrival, 1.0e12)
@@ -1912,18 +1932,34 @@ pub fn priority_mean_waits21(classes: &[PriorityClass21]) -> Option<Vec<f64>> {
         {
             return None;
         }
-        w0 += 0.5 * class.arrival * class.service_second_moment;
+        w0 = compensated_add21(w0, 0.5 * class.arrival * class.service_second_moment);
         loads.push(class.arrival * class.service_mean);
     }
-    if loads.iter().sum::<f64>() >= 1.0 {
+    let total_load = loads
+        .iter()
+        .fold((0.0, 0.0), |acc, &load| compensated_add21(acc, load));
+    // Pair comparison against 1, exact for either sign
+    // of compensation.
+    let load_at_least_one = if total_load.1 >= 0.0 {
+        total_load.0 >= 1.0 || 1.0 - total_load.0 <= total_load.1
+    } else {
+        total_load.0 > 1.0 && total_load.0 - 1.0 >= -total_load.1
+    };
+    if load_at_least_one {
         return None;
     }
+    let w0 = w0.0 + w0.1;
     let mut waits = Vec::with_capacity(classes.len());
-    let mut sigma_prev = 0.0;
-    let mut sigma = 0.0;
+    let mut sigma_prev = (0.0, 0.0);
+    let mut sigma = (0.0, 0.0);
     for load in loads {
-        sigma += load;
-        waits.push(w0 / ((1.0 - sigma_prev) * (1.0 - sigma)));
+        sigma = compensated_add21(sigma, load);
+        // Complements from the pair: 1 - (sum + comp)
+        // formed as (1 - sum) - comp keeps the dropped
+        // load visible at sigma near 1.
+        let complement_prev = (1.0 - sigma_prev.0) - sigma_prev.1;
+        let complement = (1.0 - sigma.0) - sigma.1;
+        waits.push(w0 / (complement_prev * complement));
         sigma_prev = sigma;
     }
     Some(waits)
@@ -2224,14 +2260,17 @@ pub fn parallel_reliability21(reliabilities: &[f64]) -> Option<f64> {
     }
     // Log domain via log1p/expm1: 1 - prod(1 - r_i)
     // cancelled to 0 for tiny reliabilities.
-    let mut log_all_fail = 0.0;
+    // Compensated log sum: tiny reliabilities' ln1p
+    // terms fell below half the running sum's spacing
+    // and vanished (proof 35).
+    let mut log_all_fail = (0.0, 0.0);
     for &r in reliabilities {
         if !probability21(r) {
             return None;
         }
-        log_all_fail += (-r).ln_1p();
+        log_all_fail = compensated_add21(log_all_fail, (-r).ln_1p());
     }
-    Some(-log_all_fail.exp_m1())
+    Some(-(log_all_fail.0 + log_all_fail.1).exp_m1())
 }
 
 /// Reliability of a k-out-of-n system of identical units
@@ -3143,14 +3182,16 @@ pub fn input_lag_total_ms21(components_ms: &[f64]) -> Option<f64> {
     if components_ms.is_empty() || components_ms.len() > MAX_ITEMS21 {
         return None;
     }
-    let mut total = 0.0;
+    // Compensated total (proof 35): tiny components
+    // below half a large component's spacing vanished.
+    let mut total = (0.0, 0.0);
     for &component in components_ms {
         if !nonnegative21(component, 10_000.0) {
             return None;
         }
-        total += component;
+        total = compensated_add21(total, component);
     }
-    Some(total)
+    Some(total.0 + total.1)
 }
 
 /// 5G NR slot duration in milliseconds for numerology
@@ -3712,14 +3753,15 @@ pub fn startup_lost_time_secs21(headways_secs: &[f64], saturation_flow_veh_h: f6
         return None;
     }
     let saturation_headway = 3_600.0 / saturation_flow_veh_h;
-    let mut lost = 0.0;
+    // Compensated total (proof 35), as input lag above.
+    let mut lost = (0.0, 0.0);
     for &headway in headways_secs {
         if !nonnegative21(headway, 600.0) {
             return None;
         }
-        lost += (headway - saturation_headway).max(0.0);
+        lost = compensated_add21(lost, (headway - saturation_headway).max(0.0));
     }
-    Some(lost)
+    Some(lost.0 + lost.1)
 }
 
 #[cfg(test)]

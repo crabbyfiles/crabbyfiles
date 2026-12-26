@@ -96,6 +96,53 @@ fn positive20(value: f64, hi: f64) -> bool {
     finite_in20(value, f64::MIN_POSITIVE, hi)
 }
 
+/// One Neumaier (improved Kahan) compensated-addition
+/// step: `(sum, compensation)` plus `x`, where the
+/// compensation accumulates the exact rounding error of
+/// each addition, so thousands of terms below half the
+/// running total's spacing are kept instead of vanishing
+/// (proof 35).
+fn compensated_add20((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
+    let total = sum + x;
+    let error = if sum.abs() >= x.abs() {
+        (sum - total) + x
+    } else {
+        (x - total) + sum
+    };
+    (total, compensation + error)
+}
+
+/// Double-double helpers for the isochron normal
+/// equations, whose centered sums cancel almost
+/// completely for a weighted cluster far from the
+/// reference point (proof 35).
+fn two_sum20(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let bb = sum - a;
+    (sum, (a - (sum - bb)) + (b - bb))
+}
+
+fn dd_add20(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (sum, residual) = two_sum20(a.0, b.0);
+    two_sum20(sum, residual + a.1 + b.1)
+}
+
+fn dd_mul20(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let product = a.0 * b.0;
+    let residual = a.0.mul_add(b.0, -product) + a.0 * b.1 + a.1 * b.0;
+    two_sum20(product, residual)
+}
+
+fn dd_sub20(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    dd_add20(a, (-b.0, -b.1))
+}
+
+fn dd_div20(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let quotient = a.0 / b.0;
+    let residual = dd_sub20(a, dd_mul20((quotient, 0.0), b));
+    two_sum20(quotient, residual.0 / b.0)
+}
+
 // ---------- relativistic time ----------
 
 /// Lorentz factor gamma for a speed given as a fraction of
@@ -725,28 +772,41 @@ pub fn isochron_fit20(system: DecaySystem20, points: &[IsochronPoint20]) -> Opti
         .map(|p| p.sigma_y)
         .fold(f64::INFINITY, f64::min);
     let (x_ref, y_ref) = (points[0].x, points[0].y);
-    let (mut sw, mut swdx, mut swdy, mut swdxdx, mut swdxdy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    // Double-double normal-equation sums (proof 35): a
+    // tiny-weight reference outlier with a unit-weight
+    // cluster far from it cancelled sxx to a negative
+    // multiple of its spacing and refused an exact line.
+    let zero = (0.0, 0.0);
+    let (mut sw, mut swdx, mut swdy, mut swdxdx, mut swdxdy) = (zero, zero, zero, zero, zero);
     for point in points {
         let ratio = sigma_min / point.sigma_y;
         let w = ratio * ratio;
         let (dx, dy) = (point.x - x_ref, point.y - y_ref);
-        sw += w;
-        swdx += w * dx;
-        swdy += w * dy;
-        swdxdx += w * dx * dx;
-        swdxdy += w * dx * dy;
+        let wdx = dd_mul20((w, 0.0), (dx, 0.0));
+        sw = dd_add20(sw, (w, 0.0));
+        swdx = dd_add20(swdx, wdx);
+        swdy = dd_add20(swdy, dd_mul20((w, 0.0), (dy, 0.0)));
+        swdxdx = dd_add20(swdxdx, dd_mul20(wdx, (dx, 0.0)));
+        swdxdy = dd_add20(swdxdy, dd_mul20(wdx, (dy, 0.0)));
     }
-    if !(sw > 0.0) || !sw.is_finite() {
+    if !(sw.0 > 0.0) || !sw.0.is_finite() {
         return None;
     }
-    let (dx_bar, dy_bar) = (swdx / sw, swdy / sw);
-    let sxx = swdxdx - sw * dx_bar * dx_bar;
-    let sxy = swdxdy - sw * dx_bar * dy_bar;
-    if !(sxx > 0.0) || !sxx.is_finite() || !sxy.is_finite() {
+    let (dx_bar, dy_bar) = (dd_div20(swdx, sw), dd_div20(swdy, sw));
+    let sxx = dd_sub20(swdxdx, dd_mul20(sw, dd_mul20(dx_bar, dx_bar)));
+    let sxy = dd_sub20(swdxdy, dd_mul20(sw, dd_mul20(dx_bar, dy_bar)));
+    if !(sxx.0 > 0.0 || (sxx.0 == 0.0 && sxx.1 > 0.0)) || !sxx.0.is_finite() || !sxy.0.is_finite() {
         return None;
     }
-    let slope = sxy / sxx;
-    let intercept = (y_ref + dy_bar) - slope * (x_ref + dx_bar);
+    let slope_dd = dd_div20(sxy, sxx);
+    let slope = slope_dd.0 + slope_dd.1;
+    let intercept_dd = dd_sub20(
+        dd_add20((y_ref, 0.0), dy_bar),
+        dd_mul20(slope_dd, dd_add20((x_ref, 0.0), dx_bar)),
+    );
+    let intercept = intercept_dd.0 + intercept_dd.1;
+    let (dx_bar, dy_bar) = (dx_bar.0 + dx_bar.1, dy_bar.0 + dy_bar.1);
+    let sxx = sxx.0 + sxx.1;
     if !positive20(slope, 1e12) || !intercept.is_finite() {
         return None;
     }
@@ -755,14 +815,14 @@ pub fn isochron_fit20(system: DecaySystem20, points: &[IsochronPoint20]) -> Opti
     // sigma itself is representable.
     let slope_sigma = sigma_min / sxx.sqrt();
     let intercept_offset = dy_bar - slope * dx_bar;
-    let mut chi2 = 0.0;
+    let mut chi2 = (0.0, 0.0);
     for point in points {
         let residual_y = (point.y - y_ref) - intercept_offset - slope * (point.x - x_ref);
         let residual = residual_y / point.sigma_y;
-        chi2 += residual * residual;
+        chi2 = compensated_add20(chi2, residual * residual);
     }
     let dof = (points.len() - 2) as f64;
-    let mswd = chi2 / dof;
+    let mswd = (chi2.0 + chi2.1) / dof;
     if !mswd.is_finite() {
         return None;
     }
@@ -2108,11 +2168,13 @@ pub fn accumulated_gdd20(days: &[DayTemps20], base_c: f64, cap_c: Option<f64>) -
     if !valid_series20(days) {
         return None;
     }
-    let mut total = 0.0;
+    // Compensated total (proof 35): thousands of tiny
+    // days below half a large day's spacing vanished.
+    let mut total = (0.0, 0.0);
     for day in days {
-        total += growing_degree_days20(*day, base_c, cap_c)?;
+        total = compensated_add20(total, growing_degree_days20(*day, base_c, cap_c)?);
     }
-    Some(total)
+    Some(total.0 + total.1)
 }
 
 /// Index (0-based) of the first day by which accumulated
@@ -2127,10 +2189,20 @@ pub fn gdd_reached_day20(
     if !valid_series20(days) || !positive20(target, 1e9) {
         return None;
     }
-    let mut total = 0.0;
+    // Compensated running total (proof 35), compared
+    // as a pair so a threshold crossed only by the
+    // accumulated tiny days is still reached.
+    let mut total = (0.0, 0.0);
     for (index, day) in days.iter().enumerate() {
-        total += growing_degree_days20(*day, base_c, cap_c)?;
-        if total >= target {
+        total = compensated_add20(total, growing_degree_days20(*day, base_c, cap_c)?);
+        // Pair comparison against the target, exact for
+        // either sign of compensation.
+        let reached = if total.1 >= 0.0 {
+            total.0 >= target || target - total.0 <= total.1
+        } else {
+            total.0 > target && total.0 - target >= -total.1
+        };
+        if reached {
             return Some(index);
         }
     }

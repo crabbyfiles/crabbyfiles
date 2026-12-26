@@ -417,12 +417,33 @@ pub fn exclusion_for<'a>(patterns: &'a [String], label: &str) -> Option<&'a str>
                 // consecutive `**` components before judging
                 // length instead of silently dropping the
                 // exclusion (a privacy leak).
-                let mut parts: Vec<&str> = Vec::new();
+                let mut parts: Vec<String> = Vec::new();
                 for part in p.split(['/', '\\']) {
-                    if part == "**" && parts.last() == Some(&"**") {
+                    // Semantically collapsing spellings must
+                    // not drop the exclusion: empty/`..`-free
+                    // `.` components and repeated `*` runs.
+                    if part.is_empty() || part == "." {
                         continue;
                     }
-                    parts.push(part);
+                    if part.chars().all(|c| c == '*') && part.len() >= 2 {
+                        if parts.last().map(String::as_str) != Some("**") {
+                            parts.push("**".into());
+                        }
+                        continue;
+                    }
+                    let mut collapsed = String::new();
+                    let mut prev_star = false;
+                    for c in part.chars() {
+                        if c == '*' && prev_star {
+                            continue;
+                        }
+                        prev_star = c == '*';
+                        collapsed.push(c);
+                    }
+                    if collapsed == "**" && parts.last().map(String::as_str) == Some("**") {
+                        continue;
+                    }
+                    parts.push(collapsed);
                 }
                 let collapsed = parts.join("/");
                 collapsed.chars().count() <= 8192 && pattern_matches(&collapsed, label)

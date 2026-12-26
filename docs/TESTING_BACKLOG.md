@@ -6,6 +6,20 @@ testing at the end"). Because testing is deferred, it must be
 recorded, or it will be forgotten. This file is that record: per
 app, the testing still owed before the app can be called done.
 
+## Chief 23:11 EST sparse-ODS/undo/markdown proof owed (2026-12-25)
+- [ ] Office: open the sparse ODS export (full-grid merge,
+      far cell, covered runs, repeated covered-only rows)
+      in LibreOffice and confirm the merge span, anchor
+      value, and far cell survive; offline round-trip
+      through our own importer covers the logic.
+- [ ] Files: batch-rename a chain (a1->a2, a2->a3) and a
+      swap on real Windows/macOS, then Ctrl+Z / Ctrl+Y;
+      case-only batch rename undo on a case-insensitive
+      volume. Offline core tests cover ordering/staging.
+- [ ] Notes/Search: hostile `[a](` note body and oversized
+      smart-folder values are covered offline; no hardware
+      proof owed beyond normal use.
+
 ## Files paste + narrow-window layout retest owed (2026-12-25, chief, #1332/#1333)
 - [ ] Real-Windows retest by the reporter (@ItsYoshiSaikono)
       or another Windows tester on a build containing the
@@ -33,15 +47,39 @@ app, the testing still owed before the app can be called done.
       compile-checked for aarch64-apple-darwin only).
       Still owed: real-Windows proof the drag stops there,
       real-compositor (Wayland) and real-Mac proof, a real
-      X11 window-manager drag test, and set_min_size
-      calls from the other 18 apps. Also still owed from
-      #1333: sidebar collapse at very narrow
-      widths (sidebar is a fixed 232px; at 400px it covers
-      most of the list), list-header/Hidden-pill overlap at
+      X11 window-manager drag test. Chief apps Browser,
+      Mail, Calendar, Notes, Backup, Office, Store, and
+      Search added set_min_size floors 2026-12-25 22:41
+      EST (compile-checked only; real drag-stop proof
+      owed per platform as above); the remaining apps
+      (Remy/Glint/Tejaswi lanes) still owe theirs. Also
+      still owed from
+      #1333: sidebar collapse landed 2026-12-25 23:11 EST
+      chief cycle (below 760px; geometry tests only, real
+      resize proof owed with the #1333 retest),
+      list-header/Hidden-pill overlap at
       very narrow widths, and an overflow menu for the top
       buttons hidden below 520px (shortcuts/menus reach them
       meanwhile). Overlay dialog fields have Ctrl+V but not
       yet Ctrl+C/Ctrl+X (edit_field_key has no window).
+
+## Chief 22:41 EST header/ODS/reserved-name proof owed (2026-12-25)
+- [ ] Browser against a real server/proxy emitting
+      duplicate Location/Content-Type/Content-Disposition
+      and stacked Content-Encoding fields: duplicates
+      surface as a fetch error (not a first-wins render),
+      stacked encodings decode fully. Offline parser and
+      read-completion tests cover the logic.
+- [ ] Office: open a LibreOffice/Excel-produced ODS with
+      merged ranges plus a hand-edited ODS carrying plain
+      cells inside a span; anchor value kept, covered
+      values dropped with the warning, unmerge does not
+      resurrect them.
+- [ ] Reserved names on real Windows: archive extraction,
+      batch rename, and Browser/Mail/Notes downloads of
+      CONIN$/CONOUT$/CLOCK$/COM0/LPT0 and `CON .txt` /
+      superscript spellings are refused or neutralized,
+      never written to a device.
 
 ## Mail sidebar overlap re-capture owed (2026-12-24, chief mail-991)
 - [ ] Native X11 re-capture of the demo inbox at the default
@@ -6810,3 +6848,33 @@ app, the testing still owed before the app can be called done.
       only so far.
 - [ ] GUI function-picker entry + Light/Dark/Glass
       screenshots owed; no real Windows/macOS proof.
+
+## Chief cycle 2026-12-25 22:11 EST (offline proof only)
+- [ ] Real-Windows hostile-server download proof owed:
+      FTP/SFTP listing with `.. `, `CON.txt`, and
+      `file.txt:stream` entries against a real Windows
+      build (VM unit/mock tests only so far); same for
+      Notes ENEX import with device/over-long resource
+      names on Windows.
+- [ ] Real-server Browser proof owed: origin closing
+      mid-body under Content-Length (cache must stay
+      empty), HEAD and over-cap download behaviour
+      unchanged on a real network.
+- [ ] Excel/LibreOffice proof owed: formulas near the
+      64-nesting / 256-chain caps evaluate identically;
+      past-cap formulas show #VALUE! in Crabby where
+      Excel may accept longer flat chains.
+- [ ] Real shell startup proof owed with a schedule-
+      flood notifications config on Windows/macOS/Linux
+      compositors (VM unit test only so far).
+
+## Browser flagship 2026-12-25
+- Boa integration owed: feature-gated, arena DOM bindings, test262 baseline; compile budget.
+- WPT external scoring owed (local compat corpus 8/8 baseline in compat.rs).
+- Renderer process sandbox enforcement owed (policy in sandbox.rs; single-process today).
+- Real Windows/Mac Browser retest owed; screenshots Light/Dark/Glass owed.
+- [ ] Browser Boa page execution proof owed on real
+      Windows/Mac hardware; YouTube/modern-site compat still
+      app-shell limited (MSE/decoders owed), layout APIs zero.
+- [ ] html5ever vs own parser corpus diff owed before
+      promotion from feature flag to default.

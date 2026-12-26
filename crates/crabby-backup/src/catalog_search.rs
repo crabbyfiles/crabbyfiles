@@ -400,6 +400,15 @@ impl CatalogSearchBook {
         timeline: &crate::Timeline,
     ) -> Result<Vec<String>, String> {
         self.validate()?;
+        // backup6: never refresh one job's book from another
+        // job's timeline; placeholder owner adopts the timeline.
+        if self.owner != "job" && self.owner != timeline.job_id() {
+            return Err(format!(
+                "catalog book belongs to job {:?}, not {:?}; refusing cross-job refresh",
+                self.owner,
+                timeline.job_id()
+            ));
+        }
         if timeline.snapshots().len() > MAX_CATALOG_SNAPSHOTS {
             return Err(format!(
                 "catalog refresh over {} snapshots refused (max {MAX_CATALOG_SNAPSHOTS})",
@@ -417,6 +426,7 @@ impl CatalogSearchBook {
         }
         let latest = timeline.latest();
         let mut next = self.clone();
+        next.owner = timeline.job_id().to_string();
         let mut lines = vec![format!(
             "Refreshed {} catalog quer(ies) from {} snapshot manifest(s) of job {:?}; latest {}.",
             next.entries.len(),

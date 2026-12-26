@@ -777,8 +777,30 @@ pub fn is_offscreen(rect: Geo, work_areas: &[Geo], titlebar_h: i32) -> bool {
     // Titlebar grabbability is the criterion: a window hung
     // above the screen with its body visible but titlebar
     // hidden is still lost to the user.
+    // wm7: test the criterion directly. Clamp-idempotence
+    // called a rect "visible" on a tiny work area (32x10)
+    // where the clamp cannot move it yet the visible
+    // titlebar is below the grabbable minimum.
     let work_areas = capped_work_areas(work_areas);
-    !work_areas.is_empty() && clamp_titlebar_visible(rect, work_areas, titlebar_h) != rect
+    if work_areas.is_empty() {
+        return false;
+    }
+    let min_visible = 64.min(rect.w.max(1));
+    let tb_h = titlebar_h.clamp(8, 128).min(rect.h.max(1));
+    !work_areas.iter().any(|a| {
+        let vis_w = rect
+            .right()
+            .min(a.right())
+            .saturating_sub(rect.x.max(a.x))
+            .max(0);
+        let titlebar = Geo::new(rect.x, rect.y, rect.w, tb_h);
+        let vis_h = titlebar
+            .bottom()
+            .min(a.bottom())
+            .saturating_sub(titlebar.y.max(a.y))
+            .max(0);
+        vis_w >= min_visible && vis_h >= tb_h.min(16)
+    })
 }
 
 /// Rescue plan for windows stranded off-screen: each lost
@@ -793,9 +815,16 @@ pub fn rescue_offscreen(
     titlebar_h: i32,
 ) -> Vec<(u64, Geo)> {
     let work_areas = capped_work_areas(work_areas);
+    // wm7: forged primary must not place rescues at extreme
+    // origins; duplicate ids rescue once; input is capped.
+    let primary = primary.sanitized();
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut n = 0usize;
-    for (id, rect) in windows {
+    for (id, rect) in windows.iter().take(1024) {
+        if !seen.insert(*id) {
+            continue;
+        }
         if is_offscreen(*rect, work_areas, titlebar_h) {
             let w = rect.w.min(primary.w).max(1);
             let h = rect.h.min(primary.h).max(1);
@@ -1354,5 +1383,23 @@ mod wm4_tests {
         assert_eq!(drag.constraints.aspect_milli, 10000);
         assert!(step.rect.w >= 1 && step.rect.w <= MAX_SIZE_PX);
         assert!(step.rect.h >= 1 && step.rect.h <= MAX_SIZE_PX);
+    }
+}
+
+#[cfg(test)]
+mod wm7_tests {
+    use super::*;
+    #[test]
+    fn wm7_tiny_area_offscreen_and_rescue_dedupes() {
+        let tiny = Geo::new(0, 0, 32, 10);
+        let rect = Geo::new(0, 0, 800, 600);
+        assert!(is_offscreen(rect, &[tiny], 32));
+        let plan = rescue_offscreen(
+            &[(7, rect), (7, rect)],
+            &[tiny],
+            Geo::new(0, 0, 1920, 1080),
+            32,
+        );
+        assert_eq!(plan.len(), 1);
     }
 }

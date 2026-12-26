@@ -223,6 +223,18 @@ pub fn post_coalescing(
     center.post(new, now_unix)
 }
 
+pub(crate) fn post_coalescing_reserved(
+    center: &mut Center,
+    mut new: NewNotification,
+    now_unix: i64,
+    reserved_id: &str,
+) -> Result<PostOutcome, String> {
+    // Agent facade path: no coalescing (agent clears group),
+    // reserved identity only for its owner.
+    new.replaces_id = None;
+    center.post_reserved(new, now_unix, reserved_id)
+}
+
 /// In-process poster for an app that already holds the center.
 pub struct Poster<'a> {
     center: &'a mut Center,
@@ -251,6 +263,19 @@ impl<'a> Poster<'a> {
     ) -> Result<PostOutcome, String> {
         new.app_id = self.app_id.clone();
         new.app_name = self.app_name.clone();
+        // In-process poster cannot claim platform provenance
+        // or replace another app's live item.
+        new.source = crate::model::Source::Local;
+        if let Some(rid) = new.replaces_id {
+            if !self
+                .center
+                .items()
+                .iter()
+                .any(|n| n.id == rid && n.app_id == new.app_id)
+            {
+                new.replaces_id = None;
+            }
+        }
         post_coalescing(self.center, new, now_unix)
     }
 }

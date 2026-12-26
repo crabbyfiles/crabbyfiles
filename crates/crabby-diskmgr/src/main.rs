@@ -12,6 +12,10 @@
 //! Env equivalents: CRABBY_DISKMGR_THEME, CRABBY_DISKMGR_RENDER.
 //! CRABBY_DISKMGR_RENDER_DIALOG=format|delete|unmount opens that
 //! confirmation dialog in the rendered frame (visual QA).
+//! CRABBY_DISKMGR_RENDER_SIZE=2560x1440|1366x768 sizes the frame;
+//! CRABBY_DISKMGR_RENDER_STATE=empty|error|loading forces that
+//! state in-frame; CRABBY_DISKMGR_ACCENT=coral|teal|navy|amber
+//! picks the accent token (header dot cycles it live).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -25,15 +29,187 @@ use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
-const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
-const SEGMENT_COLORS: [Color; 6] = [
-    Color::rgb(0xf0, 0x64, 0x23),
-    Color::rgb(0x2f, 0x81, 0xf7),
-    Color::rgb(0xa7, 0x8b, 0xfa),
-    Color::rgb(0x22, 0xc5, 0x5e),
-    Color::rgb(0x14, 0xb8, 0xa6),
-    Color::rgb(0xf5, 0x9e, 0x0b),
-];
+// ---------- design tokens (unified Crabby: navy / coral / teal) ----------
+// Derived from the shared suite palette (crabby-suite-ui `Pal`:
+// crab accent, sea-teal info, density metrics) tinted to the
+// navy reference brief. NOTE for chief: shared Pal Dark/Glass are
+// neutral charcoal, not navy — this app follows the reference
+// brief; if Pal moves navy, these tokens should collapse into it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccentChoice {
+    Coral,
+    Teal,
+    Navy,
+    Amber,
+}
+impl AccentChoice {
+    fn parse(v: &str) -> Option<Self> {
+        match v {
+            "coral" => Some(Self::Coral),
+            "teal" => Some(Self::Teal),
+            "navy" => Some(Self::Navy),
+            "amber" => Some(Self::Amber),
+            _ => None,
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Self::Coral => Self::Teal,
+            Self::Teal => Self::Navy,
+            Self::Navy => Self::Amber,
+            Self::Amber => Self::Coral,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Coral => "coral",
+            Self::Teal => "teal",
+            Self::Navy => "navy",
+            Self::Amber => "amber",
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct Tokens {
+    bg_top: Color,
+    bg_bottom: Color,
+    chrome: Color,
+    panel: Color,
+    panel2: Color,
+    ink: Color,
+    muted: Color,
+    faint: Color,
+    border: Color,
+    accent: Color,
+    accent_ink: Color,
+    accent_soft: Color,
+    teal: Color,
+    navy: Color,
+    warn: Color,
+    danger: Color,
+    good: Color,
+    track: Color,
+}
+fn tokens(kind: ThemeKind, accent: AccentChoice) -> Tokens {
+    let (a_fill, a_ink) = match (kind, accent) {
+        (_, AccentChoice::Coral) => (
+            Color::rgb(0xd9, 0x4f, 0x30),
+            if kind == ThemeKind::Light {
+                Color::rgb(0xb9, 0x3f, 0x0c)
+            } else {
+                Color::rgb(0xff, 0x8a, 0x66)
+            },
+        ),
+        (_, AccentChoice::Teal) => (
+            Color::rgb(0x0f, 0x76, 0x6e),
+            if kind == ThemeKind::Light {
+                Color::rgb(0x0b, 0x6e, 0x7a)
+            } else {
+                Color::rgb(0x2d, 0xd4, 0xbf)
+            },
+        ),
+        (_, AccentChoice::Navy) => (
+            Color::rgb(0x1d, 0x4e, 0x89),
+            if kind == ThemeKind::Light {
+                Color::rgb(0x1d, 0x4e, 0x89)
+            } else {
+                Color::rgb(0x7d, 0xb8, 0xf0)
+            },
+        ),
+        (_, AccentChoice::Amber) => (
+            Color::rgb(0xb4, 0x53, 0x09),
+            if kind == ThemeKind::Light {
+                Color::rgb(0x8a, 0x52, 0x00)
+            } else {
+                Color::rgb(0xf5, 0xc2, 0x6b)
+            },
+        ),
+    };
+    match kind {
+        ThemeKind::Light => Tokens {
+            bg_top: Color::rgb(0xe8, 0xee, 0xf6),
+            bg_bottom: Color::rgb(0xf4, 0xf6, 0xfa),
+            chrome: Color::rgb(0xf7, 0xf9, 0xfc),
+            panel: Color::WHITE,
+            panel2: Color::rgb(0xf0, 0xf4, 0xf9),
+            ink: Color::rgb(0x12, 0x23, 0x3d),
+            muted: Color::rgb(0x4c, 0x60, 0x78),
+            faint: Color::rgb(0x6b, 0x7d, 0x94),
+            border: Color::rgb(0xd5, 0xde, 0xea),
+            accent: a_fill,
+            accent_ink: a_ink,
+            accent_soft: a_fill.with_alpha(28),
+            teal: Color::rgb(0x0b, 0x6e, 0x7a),
+            navy: Color::rgb(0x1d, 0x4e, 0x89),
+            warn: Color::rgb(0x8a, 0x52, 0x00),
+            danger: Color::rgb(0xb3, 0x26, 0x1e),
+            good: Color::rgb(0x14, 0x6c, 0x43),
+            track: Color::rgb(0xdd, 0xe6, 0xf0),
+        },
+        ThemeKind::Dark => Tokens {
+            bg_top: Color::rgb(0x0a, 0x15, 0x26),
+            bg_bottom: Color::rgb(0x0d, 0x1c, 0x33),
+            chrome: Color::rgb(0x0e, 0x1d, 0x33),
+            panel: Color::rgb(0x12, 0x23, 0x3d),
+            panel2: Color::rgb(0x17, 0x2d, 0x4c),
+            ink: Color::rgb(0xf2, 0xf6, 0xfb),
+            muted: Color::rgb(0xa9, 0xbc, 0xd2),
+            faint: Color::rgb(0x7e, 0x93, 0xae),
+            border: Color::rgb(0x24, 0x40, 0x5f),
+            accent: a_fill,
+            accent_ink: a_ink,
+            accent_soft: a_fill.with_alpha(56),
+            teal: Color::rgb(0x2d, 0xd4, 0xbf),
+            navy: Color::rgb(0x3b, 0x82, 0xc4),
+            warn: Color::rgb(0xf0, 0xb3, 0x5e),
+            danger: Color::rgb(0xf5, 0xa4, 0x9a),
+            good: Color::rgb(0x6c, 0xcb, 0x8f),
+            track: Color::rgb(0x1e, 0x36, 0x56),
+        },
+        ThemeKind::Glass => Tokens {
+            bg_top: Color::rgb(0x13, 0x2a, 0x4a),
+            bg_bottom: Color::rgb(0x07, 0x12, 0x22),
+            chrome: Color::rgb(0x10, 0x22, 0x3c).with_alpha(190),
+            panel: Color::WHITE.with_alpha(26),
+            panel2: Color::WHITE.with_alpha(38),
+            ink: Color::WHITE,
+            muted: Color::rgb(0xc7, 0xd6, 0xe8),
+            faint: Color::rgb(0x9d, 0xb3, 0xcc),
+            border: Color::WHITE.with_alpha(52),
+            accent: a_fill,
+            accent_ink: a_ink,
+            accent_soft: a_fill.with_alpha(72),
+            teal: Color::rgb(0x5e, 0xea, 0xd4),
+            navy: Color::rgb(0x7d, 0xb8, 0xf0),
+            warn: Color::rgb(0xf5, 0xc2, 0x6b),
+            danger: Color::rgb(0xff, 0xa7, 0x9c),
+            good: Color::rgb(0x7f, 0xd6, 0xa4),
+            track: Color::WHITE.with_alpha(36),
+        },
+    }
+}
+fn segment_colors(tk: &Tokens) -> [Color; 6] {
+    [
+        tk.accent,
+        tk.teal,
+        tk.navy,
+        Color::rgb(0x7c, 0x6c, 0xd9),
+        Color::rgb(0x2e, 0xa6, 0x6b),
+        Color::rgb(0xd9, 0x8a, 0x2e),
+    ]
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UiState {
+    Ready,
+    Loading,
+    Empty,
+    Error,
+}
+fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (a, b) = v.split_once('x')?;
+    let (w, h): (u32, u32) = (a.parse().ok()?, b.parse().ok()?);
+    ((900..=3840).contains(&w) && (600..=2160).contains(&h)).then_some((w, h))
+}
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
 struct Text {
@@ -223,6 +399,14 @@ struct App {
     io: IoTracker,
     last_io: Instant,
     vol_sort: VolumeSort,
+    accent: AccentChoice,
+    state: UiState,
+    /// Perf caches: partition map + sorted volume order are
+    /// snapshot-derived and were rebuilt every frame; cache and
+    /// invalidate on refresh/selection/sort change only.
+    map_cache: std::cell::RefCell<Option<(String, Vec<MapSegment>)>>,
+    vol_cache: std::cell::RefCell<Option<(VolumeSort, Vec<usize>)>>,
+    cap_cache: std::cell::Cell<Option<CapacitySummary>>,
 }
 
 /// Pure selection revalidation (see `App::revalidate_selection`).
@@ -318,9 +502,20 @@ impl App {
             io,
             last_io: Instant::now(),
             vol_sort: VolumeSort::UsedPct,
+            accent: std::env::var("CRABBY_DISKMGR_ACCENT")
+                .ok()
+                .and_then(|v| AccentChoice::parse(&v))
+                .unwrap_or(AccentChoice::Coral),
+            state: UiState::Ready,
+            map_cache: std::cell::RefCell::new(None),
+            vol_cache: std::cell::RefCell::new(None),
+            cap_cache: std::cell::Cell::new(None),
         }
     }
 
+    fn tk(&self) -> Tokens {
+        tokens(self.theme.kind, self.accent)
+    }
     fn l(&self, key: &str) -> &'static str {
         label(&self.locale, key)
     }
@@ -416,7 +611,13 @@ impl App {
         );
     }
 
+    fn invalidate_caches(&self) {
+        *self.map_cache.borrow_mut() = None;
+        *self.vol_cache.borrow_mut() = None;
+        self.cap_cache.set(None);
+    }
     fn refresh(&mut self) {
+        self.invalidate_caches();
         // A confirmation dialog is bound to the snapshot it was
         // opened against; refreshing replaces that snapshot, so
         // the dialog (and its typed confirmation) is invalidated
@@ -639,7 +840,9 @@ fn sort_label_loc(locale: &str, sort: VolumeSort) -> &'static str {
 struct Layout {
     theme_btns: [Rect; 3],
     locale_btn: Rect,
+    accent_btn: Rect,
     refresh_btn: Rect,
+    header_pill: Rect,
     cards: [Rect; 4],
     disk_list: Rect,
     detail: Rect,
@@ -664,84 +867,106 @@ fn part_row_h() -> f32 {
 }
 
 fn layout(w: f32, h: f32) -> Layout {
-    let pad = 24.0;
-    let refresh_btn = Rect::new(w - pad - 112.0, 20.0, 112.0, 36.0);
-    let tx = refresh_btn.x() - 12.0 - 64.0 * 3.0;
+    // Content column caps at 1680 and centers on desktop widths;
+    // laptop widths use the full frame. Density metrics drive gaps.
+    let m = crabby_suite_ui::density_metrics();
+    let content_w = w.min(1680.0);
+    let ox = (w - content_w) / 2.0;
+    let pad = (content_w * 0.02).clamp(16.0, 32.0);
+    let gap = m.card_gap.max(12.0);
+    // Command pill (right of header): locale | accent dot | theme | refresh.
+    let pill_h = 40.0;
+    let refresh_btn = Rect::new(ox + content_w - pad - 104.0, 14.0, 96.0, 32.0);
+    let tx = refresh_btn.x() - 8.0 - 62.0 * 3.0;
     let theme_btns = [
-        Rect::new(tx, 20.0, 64.0, 36.0),
-        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
-        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+        Rect::new(tx, 14.0, 62.0, 32.0),
+        Rect::new(tx + 62.0, 14.0, 62.0, 32.0),
+        Rect::new(tx + 124.0, 14.0, 62.0, 32.0),
     ];
-    let locale_btn = Rect::new(tx - 12.0 - 56.0, 20.0, 56.0, 36.0);
-    let card_y = 84.0;
-    let card_h = 104.0;
-    let card_w = (w - pad * 2.0 - 36.0) / 4.0;
+    let accent_btn = Rect::new(tx - 8.0 - 32.0, 14.0, 32.0, 32.0);
+    let locale_btn = Rect::new(accent_btn.x() - 8.0 - 52.0, 14.0, 52.0, 32.0);
+    let header_pill = Rect::new(
+        locale_btn.x() - 8.0,
+        10.0,
+        refresh_btn.right() + 8.0 - (locale_btn.x() - 8.0),
+        pill_h,
+    );
+    let card_y = 76.0;
+    let card_h = 96.0;
+    let card_w = (content_w - pad * 2.0 - gap * 3.0) / 4.0;
     let cards = [
-        Rect::new(pad, card_y, card_w, card_h),
-        Rect::new(pad + (card_w + 12.0), card_y, card_w, card_h),
-        Rect::new(pad + (card_w + 12.0) * 2.0, card_y, card_w, card_h),
-        Rect::new(pad + (card_w + 12.0) * 3.0, card_y, card_w, card_h),
+        Rect::new(ox + pad, card_y, card_w, card_h),
+        Rect::new(ox + pad + (card_w + gap), card_y, card_w, card_h),
+        Rect::new(ox + pad + (card_w + gap) * 2.0, card_y, card_w, card_h),
+        Rect::new(ox + pad + (card_w + gap) * 3.0, card_y, card_w, card_h),
     ];
-    let main_y = card_y + card_h + 16.0;
-    let footer_h = 76.0;
-    let main_h = h - main_y - footer_h - 16.0;
-    let disk_list = Rect::new(pad, main_y, 304.0, main_h);
+    let main_y = card_y + card_h + gap;
+    let footer_h = 88.0;
+    let main_h = (h - main_y - footer_h - gap).max(220.0);
+    let sidebar_w = (content_w * 0.24).clamp(272.0, 384.0);
+    let disk_list = Rect::new(ox + pad, main_y, sidebar_w, main_h);
     let detail = Rect::new(
-        disk_list.right() + 16.0,
+        disk_list.right() + gap,
         main_y,
-        w - pad - disk_list.right() - 16.0,
+        ox + content_w - pad - disk_list.right() - gap,
         main_h,
     );
-    // Detail internals: title/meta, map bar, partition rows, volumes.
     let map_bar = Rect::new(
-        detail.x() + 18.0,
-        detail.y() + 96.0,
-        detail.width() - 36.0,
-        52.0,
+        detail.x() + 20.0,
+        detail.y() + 104.0,
+        detail.width() - 40.0,
+        48.0,
     );
-    let volumes_h = 118.0;
+    let volumes_h = (main_h * 0.30).clamp(104.0, 380.0);
     let volumes = Rect::new(
-        detail.x() + 18.0,
-        detail.bottom() - volumes_h - 14.0,
-        detail.width() - 36.0,
+        detail.x() + 20.0,
+        detail.bottom() - volumes_h - 16.0,
+        detail.width() - 40.0,
         volumes_h,
     );
     let part_rows = Rect::new(
-        detail.x() + 18.0,
-        map_bar.bottom() + 34.0,
-        detail.width() - 36.0,
-        (volumes.y() - 12.0) - (map_bar.bottom() + 34.0),
+        detail.x() + 20.0,
+        map_bar.bottom() + 30.0,
+        detail.width() - 40.0,
+        (volumes.y() - 12.0) - (map_bar.bottom() + 30.0),
     );
-    let footer = Rect::new(pad, h - footer_h - 8.0, w - pad * 2.0, footer_h);
-    let delete_btn = Rect::new(footer.right() - 158.0, footer.bottom() - 42.0, 158.0, 38.0);
+    let footer = Rect::new(
+        ox + pad,
+        h - footer_h - 8.0,
+        content_w - pad * 2.0,
+        footer_h,
+    );
+    let delete_btn = Rect::new(footer.right() - 164.0, footer.bottom() - 46.0, 164.0, 40.0);
     let format_btn = Rect::new(
-        delete_btn.x() - 12.0 - 128.0,
-        footer.bottom() - 42.0,
+        delete_btn.x() - 10.0 - 128.0,
+        footer.bottom() - 46.0,
         128.0,
-        38.0,
+        40.0,
     );
     let mount_btn = Rect::new(
-        format_btn.x() - 12.0 - 138.0,
-        footer.bottom() - 42.0,
-        138.0,
-        38.0,
+        format_btn.x() - 10.0 - 132.0,
+        footer.bottom() - 46.0,
+        132.0,
+        40.0,
     );
     let label_btn = Rect::new(
-        mount_btn.x() - 12.0 - 118.0,
-        footer.bottom() - 42.0,
-        118.0,
-        38.0,
+        mount_btn.x() - 10.0 - 112.0,
+        footer.bottom() - 46.0,
+        112.0,
+        40.0,
     );
     let check_btn = Rect::new(
-        label_btn.x() - 12.0 - 118.0,
-        footer.bottom() - 42.0,
-        118.0,
-        38.0,
+        label_btn.x() - 10.0 - 112.0,
+        footer.bottom() - 46.0,
+        112.0,
+        40.0,
     );
     Layout {
         theme_btns,
         locale_btn,
+        accent_btn,
         refresh_btn,
+        header_pill,
         cards,
         disk_list,
         detail,
@@ -777,27 +1002,36 @@ fn dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
 // ---------- drawing ----------
 
 fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
-    let t = &app.theme;
-    if t.is_glass() {
+    let tk = app.tk();
+    if app.theme.is_glass() {
         p.shadow(
             r,
             radius,
             Point::new(0.0, 6.0),
             18.0,
-            Color::BLACK.with_alpha(90),
+            Color::BLACK.with_alpha(80),
         );
-        p.glass_panel(r, radius, t.content, 6.0);
+        p.glass_panel(r, radius, tk.panel, 6.0);
     } else {
-        p.rounded_rect(r, radius, t.content);
+        p.shadow(
+            r,
+            radius,
+            Point::new(0.0, 2.0),
+            8.0,
+            Color::BLACK.with_alpha(28),
+        );
+        p.rounded_rect(r, radius, tk.panel);
     }
-    p.border(r, radius, 1.0, t.border);
+    p.border(r, radius, 1.0, tk.border);
 }
-
 fn usage_bar(p: &mut Painter, r: Rect, usage: &Usage, track: Color) {
+    usage_bar_tk(p, r, usage, track, None);
+}
+fn usage_bar_tk(p: &mut Painter, r: Rect, usage: &Usage, track: Color, normal: Option<Color>) {
     p.rounded_rect(r, r.height() / 2.0, track);
     let fill = match usage.pressure() {
-        Pressure::Normal => Color::rgb(0x2f, 0x81, 0xf7),
-        Pressure::Warning => Color::rgb(0xf5, 0x9e, 0x0b),
+        Pressure::Normal => normal.unwrap_or(Color::rgb(0x0f, 0x76, 0x6e)),
+        Pressure::Warning => Color::rgb(0xd9, 0x8a, 0x2e),
         Pressure::Critical => Color::rgb(0xdc, 0x26, 0x26),
     };
     let w =
@@ -807,11 +1041,14 @@ fn usage_bar(p: &mut Painter, r: Rect, usage: &Usage, track: Color) {
             0.0
         });
     if w > 0.0 {
+        // Clip fill inside the rounded track.
+        p.push_clip(Rect::new(r.x(), r.y(), w.min(r.width()), r.height()));
         p.rounded_rect(
             Rect::new(r.x(), r.y(), w.min(r.width()), r.height()),
             r.height() / 2.0,
             fill,
         );
+        p.pop_clip();
     }
 }
 
@@ -825,14 +1062,15 @@ fn badge(text: &Text, p: &mut Painter, x: f32, cy: f32, label: &str, fg: Color, 
 
 fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let t = &app.theme;
+    let tk = app.tk();
     let l = layout(w, h);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     let snap = &app.mgr.snapshot;
 
-    suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
-
-    // OS header band (shared suite chrome) drawn after subtitle below.
+    p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, tk.bg_top, tk.bg_bottom);
+    // Header: small 18px crab mark (no tile), title/subtitle,
+    // command pill toolbar on the right.
     let sub = app.lf(
         "subtitle",
         &[
@@ -842,72 +1080,173 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             ("cap", &human_bytes(snap.total_capacity_bytes())),
         ],
     );
-
-    suite::draw_os_header_ex(
+    let hx = l.cards[0].x();
+    suite::crab_mark(&mut p, Point::new(hx + 9.0, 31.0), 9.0, tk.accent_ink);
+    text.draw(&mut p, app.l("window_title"), hx + 28.0, 30.0, 19.0, tk.ink);
+    text.draw(
         &mut p,
-        w,
-        app.l("window_title"),
-        &sub,
-        t.kind,
-        &suite::palette(t.kind),
-        l.theme_btns,
-        l.locale_btn.x(),
-        Some((
-            app.l("refresh"),
-            l.refresh_btn,
-            l.refresh_btn.contains(app.hover),
-            false,
-        )),
-        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
-        &|s, size| text.width(s, size),
+        &text.fit(&sub, 12.5, (l.header_pill.x() - hx - 44.0).max(40.0)),
+        hx + 28.0,
+        50.0,
+        12.5,
+        tk.muted,
     );
-    // Language cycle button (EN/FR/DE/ES), ghost like Refresh.
-    {
-        let pal = suite::palette(t.kind);
-        let r = l.locale_btn;
-        p.rounded_rect(
-            r,
-            6.0,
-            if r.contains(app.hover) {
-                pal.hover
-            } else {
-                pal.key
-            },
-        );
-        p.border(r, 6.0, 1.0, pal.border);
+    // Command pill
+    p.shadow(
+        l.header_pill,
+        20.0,
+        Point::new(0.0, 3.0),
+        10.0,
+        Color::BLACK.with_alpha(36),
+    );
+    if t.is_glass() {
+        p.glass_panel(l.header_pill, 20.0, tk.chrome, 6.0);
+    } else {
+        p.rounded_rect(l.header_pill, 20.0, tk.chrome);
+    }
+    p.border(l.header_pill, 20.0, 1.0, tk.border);
+    let pill_btn = |p: &mut Painter, r: Rect, label: &str, active: bool, hover: bool| {
+        if active {
+            p.rounded_rect(r, 16.0, tk.accent);
+        } else if hover {
+            p.rounded_rect(r, 16.0, tk.panel2);
+        }
         text.draw_center(
-            &mut p,
-            &app.locale.to_uppercase(),
+            p,
+            label,
             r.center().x,
             r.center().y + 4.5,
-            13.0,
-            pal.on_chrome,
+            12.5,
+            if active { Color::WHITE } else { tk.ink },
+        );
+    };
+    pill_btn(
+        &mut p,
+        l.locale_btn,
+        &app.locale.to_uppercase(),
+        false,
+        l.locale_btn.contains(app.hover),
+    );
+    // Accent token dot (click cycles coral/teal/navy/amber)
+    p.circle(l.accent_btn.center(), 9.0, tk.accent);
+    p.circle_border(l.accent_btn.center(), 9.0, 1.5, tk.border);
+    for (i, (label, kind)) in [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ]
+    .iter()
+    .enumerate()
+    {
+        pill_btn(
+            &mut p,
+            l.theme_btns[i],
+            label,
+            t.kind == *kind,
+            l.theme_btns[i].contains(app.hover),
         );
     }
+    pill_btn(
+        &mut p,
+        l.refresh_btn,
+        app.l("refresh"),
+        false,
+        l.refresh_btn.contains(app.hover),
+    );
 
     draw_cards(app, text, &mut p, &l);
     draw_disk_list(app, text, &mut p, &l);
     draw_detail(app, text, &mut p, &l);
     draw_footer(app, text, &mut p, &l);
+    if app.state != UiState::Ready {
+        draw_state(app, text, &mut p, &l);
+    }
     if app.dialog.is_some() {
         draw_dialog(app, text, &mut p, w, h);
     }
 }
 
+fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let tk = app.tk();
+    let r = l.detail;
+    p.rounded_rect(r, 16.0, tk.bg_bottom);
+    p.border(r, 16.0, 1.0, tk.border);
+    let (title, body) = match app.state {
+        UiState::Loading => (
+            "Scanning disks…",
+            "Reading partition tables and mounted volumes.",
+        ),
+        UiState::Empty => (
+            "No disks found",
+            "Attach a drive or check permissions, then Refresh.",
+        ),
+        UiState::Error => (
+            "Could not read disks",
+            if app.status.is_empty() {
+                "The disk inventory failed. Refresh to retry."
+            } else {
+                &app.status
+            },
+        ),
+        UiState::Ready => return,
+    };
+    if app.state == UiState::Loading {
+        for i in 0..3 {
+            p.circle(
+                Point::new(r.center().x - 18.0 + i as f32 * 18.0, r.center().y - 44.0),
+                5.0,
+                if i == 1 { tk.accent } else { tk.track },
+            );
+        }
+    } else {
+        draw_disk_icon(
+            p,
+            r.center().x,
+            r.center().y - 44.0,
+            20.0,
+            tk.faint,
+            tk.panel,
+        );
+    }
+    text.draw_center(p, title, r.center().x, r.center().y + 2.0, 18.0, tk.ink);
+    text.draw_center(
+        p,
+        &text.fit(body, 13.0, r.width() - 80.0),
+        r.center().x,
+        r.center().y + 26.0,
+        13.0,
+        tk.muted,
+    );
+    let btn = Rect::new(r.center().x - 64.0, r.center().y + 44.0, 128.0, 38.0);
+    p.rounded_rect(btn, 19.0, tk.accent);
+    text.draw_center(
+        p,
+        app.l("refresh"),
+        btn.center().x,
+        btn.center().y + 5.0,
+        13.0,
+        Color::WHITE,
+    );
+}
 fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let t = &app.theme;
+    let tk = app.tk();
     let snap = &app.mgr.snapshot;
 
     // Capacity card.
     let r = l.cards[0];
-    panel(app, p, r, t.radius_lg);
+    panel(app, p, r, 16.0);
+    p.rounded_rect(
+        Rect::new(r.x() + 16.0, r.y() - 1.5, 22.0, 3.0),
+        1.5,
+        tk.accent,
+    );
     text.draw(
         p,
         app.l("total_capacity"),
         r.x() + 16.0,
         r.y() + 26.0,
         12.0,
-        t.text_muted,
+        tk.muted,
     );
     text.draw(
         p,
@@ -915,7 +1254,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         r.x() + 16.0,
         r.y() + 62.0,
         30.0,
-        t.text,
+        tk.ink,
     );
     text.draw(
         p,
@@ -927,19 +1266,24 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         r.x() + 16.0,
         r.y() + 86.0,
         12.0,
-        t.text_muted,
+        tk.muted,
     );
 
     // Mounted volumes + root free.
     let r = l.cards[1];
-    panel(app, p, r, t.radius_lg);
+    panel(app, p, r, 16.0);
+    p.rounded_rect(
+        Rect::new(r.x() + 16.0, r.y() - 1.5, 22.0, 3.0),
+        1.5,
+        tk.accent,
+    );
     text.draw(
         p,
         app.l("mounted_volumes"),
         r.x() + 16.0,
         r.y() + 26.0,
         12.0,
-        t.text_muted,
+        tk.muted,
     );
     text.draw(
         p,
@@ -947,7 +1291,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         r.x() + 16.0,
         r.y() + 62.0,
         30.0,
-        t.text,
+        tk.ink,
     );
     let root_line = match snap.usage_at("/") {
         Some(u) => app.lf(
@@ -960,14 +1304,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ),
         None => app.l("root_unavailable").into(),
     };
-    text.draw(
-        p,
-        &root_line,
-        r.x() + 16.0,
-        r.y() + 86.0,
-        12.0,
-        t.text_muted,
-    );
+    text.draw(p, &root_line, r.x() + 16.0, r.y() + 86.0, 12.0, tk.muted);
     if let Some(u) = snap.usage_at("/") {
         usage_bar(
             p,
@@ -978,20 +1315,25 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 10.0,
             ),
             &u,
-            t.control_hover,
+            tk.panel2,
         );
     }
 
     // Partitions + unallocated.
     let r = l.cards[2];
-    panel(app, p, r, t.radius_lg);
+    panel(app, p, r, 16.0);
+    p.rounded_rect(
+        Rect::new(r.x() + 16.0, r.y() - 1.5, 22.0, 3.0),
+        1.5,
+        tk.accent,
+    );
     text.draw(
         p,
         app.l("partitions"),
         r.x() + 16.0,
         r.y() + 26.0,
         12.0,
-        t.text_muted,
+        tk.muted,
     );
     text.draw(
         p,
@@ -999,7 +1341,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         r.x() + 16.0,
         r.y() + 62.0,
         30.0,
-        t.text,
+        tk.ink,
     );
     let unalloc: u64 = snap
         .disks
@@ -1016,7 +1358,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         r.x() + 16.0,
         r.y() + 86.0,
         12.0,
-        t.text_muted,
+        tk.muted,
     );
 
     // Disk I/O + drive-health card: live I/O rates/history plus
@@ -1024,14 +1366,19 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // No SMART verdict is claimed (health logs need privileged
     // ioctls this tool does not perform).
     let r = l.cards[3];
-    panel(app, p, r, t.radius_lg);
+    panel(app, p, r, 16.0);
+    p.rounded_rect(
+        Rect::new(r.x() + 16.0, r.y() - 1.5, 22.0, 3.0),
+        1.5,
+        tk.accent,
+    );
     text.draw(
         p,
         app.l("disk_io_health"),
         r.x() + 16.0,
         r.y() + 26.0,
         12.0,
-        t.text_muted,
+        tk.muted,
     );
     let disks = &app.mgr.snapshot.disks;
     let attention = disks.iter().find(|d| d.health.needs_attention());
@@ -1049,7 +1396,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         r.x() + 16.0,
         r.y() + 58.0,
         21.0,
-        t.text,
+        tk.ink,
     );
     let health_line = if let Some(d) = attention {
         app.lf(
@@ -1067,7 +1414,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         r.x() + 16.0,
         r.y() + 80.0,
         12.0,
-        t.text_muted,
+        tk.muted,
     );
     // Warning triangle only when something actually needs
     // attention (or nothing could be read) — not for the normal
@@ -1083,19 +1430,16 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
     // Dual sparkline (read orange, write blue), peak-scaled.
-    let g = Rect::new(r.x() + 16.0, r.bottom() - 22.0, r.width() - 32.0, 10.0);
+    let g = Rect::new(r.x() + 16.0, r.bottom() - 14.0, r.width() - 32.0, 6.0);
     p.line(
         Point::new(g.x(), g.bottom()),
         Point::new(g.right(), g.bottom()),
         1.0,
-        t.border,
+        tk.border,
     );
     for (hist, color) in [
-        (app.io.read_history.scaled_pct(), BRAND),
-        (
-            app.io.write_history.scaled_pct(),
-            Color::rgb(0x2f, 0x81, 0xf7),
-        ),
+        (app.io.read_history.scaled_pct(), app.tk().accent),
+        (app.io.write_history.scaled_pct(), tk.teal),
     ] {
         if hist.len() < 2 {
             continue;
@@ -1114,15 +1458,15 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 }
 
 fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let t = &app.theme;
-    panel(app, p, l.disk_list, t.radius_lg);
+    let tk = app.tk();
+    panel(app, p, l.disk_list, 16.0);
     text.draw(
         p,
         &app.l("disks").to_uppercase(),
         l.disk_list.x() + 16.0,
         l.disk_list.y() + 26.0,
         12.0,
-        t.text_muted,
+        tk.muted,
     );
     let disks = &app.mgr.snapshot.disks;
     if disks.is_empty() {
@@ -1142,7 +1486,7 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 l.disk_list.x() + 16.0,
                 l.disk_list.y() + 54.0 + i as f32 * 19.0,
                 13.0,
-                t.text_muted,
+                tk.muted,
             );
         }
         return;
@@ -1162,36 +1506,37 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             disk_row_h() - 4.0,
         );
         let selected = app.selected_disk.as_deref() == Some(disk.name.as_str());
-        suite::list_row(
-            p,
+        p.rounded_rect(
             r,
-            &suite::palette(t.kind),
-            r.contains(app.hover),
-            selected,
-        );
-        let icon_color = if selected { BRAND } else { t.text_muted };
-        draw_disk_icon(
-            p,
-            r.x() + 26.0,
-            r.center().y,
-            15.0,
-            icon_color,
-            if t.is_glass() || t.kind == ThemeKind::Dark {
-                Color::rgb(0x1b, 0x1b, 0x1b)
+            12.0,
+            if selected {
+                tk.panel2
+            } else if r.contains(app.hover) {
+                tk.panel2
             } else {
-                Color::WHITE
+                tk.panel2.with_alpha(120)
             },
         );
+        if selected {
+            p.border(r, 12.0, 1.0, tk.accent_ink);
+            p.rounded_rect(
+                Rect::new(r.x() + 3.0, r.y() + 8.0, 3.0, r.height() - 16.0),
+                1.5,
+                tk.accent,
+            );
+        }
+        let icon_color = if selected { app.tk().accent } else { tk.muted };
+        draw_disk_icon(p, r.x() + 26.0, r.center().y, 15.0, icon_color, tk.panel);
         let tx = r.x() + 52.0;
         let title = text.fit(&disk.display_name(), 14.0, r.right() - tx - 70.0);
-        text.draw(p, &title, tx, r.y() + 22.0, 14.0, t.text);
+        text.draw(p, &title, tx, r.y() + 22.0, 14.0, tk.ink);
         text.draw_right(
             p,
             &human_bytes(disk.size_bytes),
             r.right() - 12.0,
             r.y() + 22.0,
             14.0,
-            t.text,
+            tk.ink,
         );
         let mut meta = format!(
             "{}  ·  {}",
@@ -1215,7 +1560,7 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             tx,
             r.y() + 42.0,
             12.0,
-            t.text_muted,
+            tk.muted,
         );
         // Badges at the right of the meta line would collide with
         // long paths; put state dots instead: green mounted,
@@ -1223,11 +1568,33 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let dot = if disk.read_only {
             Color::rgb(0xf5, 0x9e, 0x0b)
         } else if disk.is_mounted() {
-            Color::rgb(0x22, 0xc5, 0x5e)
+            tk.good
         } else {
-            t.text_faint
+            tk.faint
         };
         p.circle(Point::new(r.right() - 16.0, r.y() + 38.0), 4.0, dot);
+        // Capacity share bar (mounted usage when known, else partition share)
+        let share = disk
+            .usage
+            .map(|u| u.used_pct() / 100.0)
+            .unwrap_or_else(|| {
+                let parts: u64 = disk.partitions.iter().map(|x| x.size_bytes).sum();
+                if disk.size_bytes > 0 {
+                    parts as f32 / disk.size_bytes as f32
+                } else {
+                    0.0
+                }
+            })
+            .clamp(0.0, 1.0);
+        let bar = Rect::new(tx, r.bottom() - 7.0, (r.right() - tx - 14.0).max(10.0), 3.0);
+        p.rounded_rect(bar, 1.5, tk.track);
+        if share > 0.0 {
+            p.rounded_rect(
+                Rect::new(bar.x(), bar.y(), (bar.width() * share).max(3.0), 3.0),
+                1.5,
+                if selected { tk.accent } else { tk.teal },
+            );
+        }
     }
     p.pop_clip();
     if disks.len() > max_rows {
@@ -1240,22 +1607,22 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             l.disk_list.x() + 16.0,
             l.disk_list.bottom() - 12.0,
             12.0,
-            t.text_faint,
+            tk.faint,
         );
     }
 }
 
-fn segment_color(i: usize, is_unallocated: bool, t: &Theme) -> Color {
+fn segment_color(i: usize, is_unallocated: bool, app: &App) -> Color {
     if is_unallocated {
-        t.control_hover
+        app.tk().track
     } else {
-        SEGMENT_COLORS[i % SEGMENT_COLORS.len()]
+        segment_colors(&app.tk())[i % 6]
     }
 }
 
 fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let t = &app.theme;
-    panel(app, p, l.detail, t.radius_lg);
+    let tk = app.tk();
+    panel(app, p, l.detail, 16.0);
     let Some(disk) = app.disk() else {
         text.draw_center(
             p,
@@ -1263,7 +1630,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             l.detail.center().x,
             l.detail.center().y,
             14.0,
-            t.text_muted,
+            tk.muted,
         );
         return;
     };
@@ -1274,7 +1641,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         x,
         l.detail.y() + 32.0,
         19.0,
-        t.text,
+        tk.ink,
     );
     text.draw_right(
         p,
@@ -1282,7 +1649,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         l.detail.right() - 18.0,
         l.detail.y() + 32.0,
         19.0,
-        t.text,
+        tk.ink,
     );
     let mut meta = format!(
         "{}  ·  {}  ·  {}",
@@ -1301,13 +1668,13 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         x,
         l.detail.y() + 54.0,
         13.0,
-        t.text_muted,
+        tk.muted,
     );
     // Badges: removable / read-only / system / health.
     let mut bx = x;
     let by = l.detail.y() + 74.0;
     if disk.removable {
-        bx = badge(text, p, bx, by, app.l("removable"), t.text, t.control_hover);
+        bx = badge(text, p, bx, by, app.l("removable"), tk.ink, tk.panel2);
     }
     if disk.read_only {
         bx = badge(
@@ -1340,14 +1707,20 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             "health",
             &[("v", health_short_loc(&app.locale, &disk.health))],
         ),
-        t.text_muted,
-        t.control_hover,
+        tk.accent_ink,
+        tk.accent_soft,
     );
 
     // Graphical partition map.
-    let segs = partition_map(disk);
+    let segs = {
+        let mut c = app.map_cache.borrow_mut();
+        if c.as_ref().map(|(n, _)| n.as_str()) != Some(disk.name.as_str()) {
+            *c = Some((disk.name.clone(), partition_map(disk)));
+        }
+        c.as_ref().unwrap().1.clone()
+    };
     let bar = l.map_bar;
-    p.rounded_rect(bar, 10.0, t.control_hover);
+    p.rounded_rect(bar, 10.0, tk.panel2);
     let mut sx = bar.x();
     for (i, seg) in segs.iter().enumerate() {
         let sw = bar.width() * seg.fraction;
@@ -1360,12 +1733,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let is_unalloc = seg.partition.is_none();
         let selected =
             seg.partition.is_some() && app.selected_part.as_deref() == seg.partition.as_deref();
-        let seg_col = segment_color(i, is_unalloc, t);
+        let seg_col = segment_color(i, is_unalloc, app);
         p.rounded_rect_gradient(
             r,
             8.0,
-            seg_col.lerp(Color::WHITE, 0.16),
-            seg_col.lerp(Color::BLACK, 0.10),
+            seg_col.lerp(tk.navy, 0.18).lerp(Color::WHITE, 0.08),
+            seg_col.lerp(Color::BLACK, 0.16),
         );
         p.fill_rect(
             Rect::new(r.x() + 8.0, r.y() + 1.0, (r.width() - 16.0).max(0.0), 1.0),
@@ -1377,37 +1750,41 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 Rect::new(r.x() - 2.0, r.y() - 2.0, r.width() + 4.0, r.height() + 4.0),
                 10.0,
                 1.5,
-                BRAND,
+                app.tk().accent,
             );
         }
         if sw > 74.0 {
-            let fg = if is_unalloc {
-                t.text_muted
-            } else {
-                Color::WHITE
-            };
-            text.draw_center(
+            let fg = if is_unalloc { tk.muted } else { Color::WHITE };
+            text.draw(
                 p,
-                &text.fit(&seg.label, 13.0, sw - 12.0),
-                r.center().x,
+                &text.fit(&seg.label, 13.0, sw - 140.0),
+                r.x() + 16.0,
                 r.center().y - 2.0,
                 13.0,
                 fg,
             );
-            text.draw_center(
+            text.draw(
+                p,
+                if is_unalloc {
+                    "unallocated"
+                } else {
+                    "partition"
+                },
+                r.x() + 16.0,
+                r.center().y + 16.0,
+                11.0,
+                fg.with_alpha(190),
+            );
+            text.draw_right(
                 p,
                 &human_bytes(seg.size_bytes),
-                r.center().x,
-                r.center().y + 16.0,
-                12.0,
+                r.right() - 16.0,
+                r.center().y + 5.0,
+                14.0,
                 fg,
             );
         } else if sw > 34.0 {
-            let fg = if is_unalloc {
-                t.text_muted
-            } else {
-                Color::WHITE
-            };
+            let fg = if is_unalloc { tk.muted } else { Color::WHITE };
             text.draw_center(
                 p,
                 &text.fit(&seg.label, 11.0, sw - 6.0),
@@ -1419,14 +1796,138 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
         sx += sw;
     }
-    p.border(bar, 10.0, 1.0, t.border);
+    p.border(bar, 10.0, 1.0, tk.border);
 
     draw_partition_rows(app, text, p, l, disk);
+    draw_insights(app, text, p, l, disk);
     draw_volumes(app, text, p, l);
 }
 
+fn draw_insights(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk: &Disk) {
+    let tk = app.tk();
+    // Fill tall detail panes with honest summary tiles instead of dead space.
+    let rows_used = 26.0 + (disk.partitions.len().max(1) as f32) * part_row_h() + 14.0;
+    let y = l.part_rows.y() + rows_used;
+    let avail = l.part_rows.bottom() - y;
+    if avail < 58.0 {
+        return;
+    }
+    let used: u64 = disk
+        .partitions
+        .iter()
+        .filter_map(|x| x.usage)
+        .map(|u| u.used_bytes())
+        .sum();
+    let free: u64 = disk
+        .partitions
+        .iter()
+        .filter_map(|x| x.usage)
+        .map(|u| u.available_bytes)
+        .sum();
+    let tiles = [
+        (
+            "USED (MOUNTED)",
+            if used > 0 {
+                human_bytes(used)
+            } else {
+                "—".into()
+            },
+            tk.accent,
+        ),
+        (
+            "FREE (MOUNTED)",
+            if free > 0 {
+                human_bytes(free)
+            } else {
+                "—".into()
+            },
+            tk.teal,
+        ),
+        (
+            "UNALLOCATED",
+            human_bytes(disk.unallocated_bytes()),
+            tk.navy,
+        ),
+        (
+            "HEALTH",
+            health_short_loc(&app.locale, &disk.health).to_string(),
+            tk.warn,
+        ),
+    ];
+    let gap = 12.0;
+    let tw = (l.part_rows.width() - gap * 3.0) / 4.0;
+    let th = avail.min(84.0);
+    for (i, (label, value, color)) in tiles.iter().enumerate() {
+        let r = Rect::new(l.part_rows.x() + i as f32 * (tw + gap), y, tw, th);
+        p.rounded_rect(r, 14.0, tk.panel2);
+        p.border(r, 14.0, 1.0, tk.border);
+        p.circle(Point::new(r.x() + 18.0, r.y() + 20.0), 4.0, *color);
+        text.draw(p, label, r.x() + 30.0, r.y() + 24.0, 11.0, tk.muted);
+        text.draw(
+            p,
+            &text.fit(value, 20.0, tw - 32.0),
+            r.x() + 16.0,
+            r.y() + 58.0,
+            20.0,
+            tk.ink,
+        );
+    }
+    if avail > 190.0 {
+        let mix: Vec<String> = filesystem_mix(&app.mgr.snapshot)
+            .iter()
+            .take(3)
+            .map(|(fs, n, _)| format!("{fs} ×{n}"))
+            .collect();
+        let tiles2 = [
+            (
+                "FILESYSTEMS",
+                if mix.is_empty() {
+                    "—".into()
+                } else {
+                    mix.join(" · ")
+                },
+                tk.teal,
+            ),
+            (
+                "DISK I/O",
+                format!(
+                    "{} / {}",
+                    human_rate(app.io.total_read_bps()),
+                    human_rate(app.io.total_write_bps())
+                ),
+                tk.accent,
+            ),
+            (
+                "MOUNTED VOLUMES",
+                app.mgr.snapshot.mounted_volume_count().to_string(),
+                tk.navy,
+            ),
+            ("DESTRUCTIVE ACTIONS", "Disabled".into(), tk.danger),
+        ];
+        for (i, (label, value, color)) in tiles2.iter().enumerate() {
+            let r = Rect::new(
+                l.part_rows.x() + i as f32 * (tw + gap),
+                y + th + gap,
+                tw,
+                th,
+            );
+            p.rounded_rect(r, 14.0, tk.panel2);
+            p.border(r, 14.0, 1.0, tk.border);
+            p.circle(Point::new(r.x() + 18.0, r.y() + 20.0), 4.0, *color);
+            text.draw(p, label, r.x() + 30.0, r.y() + 24.0, 11.0, tk.muted);
+            text.draw(
+                p,
+                &text.fit(value, 17.0, tw - 32.0),
+                r.x() + 16.0,
+                r.y() + 58.0,
+                17.0,
+                tk.ink,
+            );
+        }
+    }
+}
 fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk: &Disk) {
-    let t = &app.theme;
+    let tk = app.tk();
     let area = l.part_rows;
     // Column layout inside the rows area.
     let name_x = area.x() + 14.0;
@@ -1458,16 +1959,16 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
     ] {
         let label = text.fit(label, 12.0, max_w.max(24.0));
         if right {
-            text.draw_right(p, &label, x, hy, 12.0, t.text_muted);
+            text.draw_right(p, &label, x, hy, 12.0, tk.muted);
         } else {
-            text.draw(p, &label, x, hy, 12.0, t.text_muted);
+            text.draw(p, &label, x, hy, 12.0, tk.muted);
         }
     }
     p.line(
         Point::new(area.x() + 6.0, area.y() + 22.0),
         Point::new(area.right() - 6.0, area.y() + 22.0),
         1.0,
-        t.border,
+        tk.border,
     );
 
     // Rows: partitions, or one whole-device row when there is no
@@ -1531,18 +2032,25 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
         );
         let selected =
             row.selectable.is_some() && app.selected_part.as_deref() == row.selectable.as_deref();
-        suite::list_row(
-            p,
+        p.rounded_rect(
             r,
-            &suite::palette(t.kind),
-            r.contains(app.hover),
-            selected,
+            10.0,
+            if selected {
+                tk.panel2
+            } else if r.contains(app.hover) {
+                tk.panel2
+            } else {
+                tk.panel2.with_alpha(90)
+            },
         );
+        if selected {
+            p.border(r, 10.0, 1.0, tk.accent_ink);
+        }
         let base = r.center().y + 5.0;
         p.rounded_rect(
             Rect::new(name_x - 2.0, r.center().y - 7.0, 14.0, 14.0),
             4.0,
-            SEGMENT_COLORS[row.color_idx % SEGMENT_COLORS.len()],
+            segment_colors(&app.tk())[row.color_idx % 6],
         );
         text.draw(
             p,
@@ -1550,17 +2058,17 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
             name_x + 20.0,
             base,
             14.0,
-            t.text,
+            tk.ink,
         );
-        text.draw(p, &row.fs, fs_x, base, 13.0, t.text_muted);
-        text.draw_right(p, &human_bytes(row.size), size_r, base, 13.0, t.text);
+        text.draw(p, &row.fs, fs_x, base, 13.0, tk.muted);
+        text.draw_right(p, &human_bytes(row.size), size_r, base, 13.0, tk.ink);
         match &row.usage {
             Some(u) => {
                 usage_bar(
                     p,
                     Rect::new(bar_x, r.center().y - 5.0, bar_w, 10.0),
                     u,
-                    t.control_hover,
+                    tk.panel2,
                 );
                 text.draw(
                     p,
@@ -1568,7 +2076,7 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
                     bar_x + bar_w + 8.0,
                     base,
                     12.0,
-                    t.text_muted,
+                    tk.muted,
                 );
                 text.draw_right(
                     p,
@@ -1576,12 +2084,12 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
                     free_r,
                     base,
                     13.0,
-                    t.text,
+                    tk.ink,
                 );
             }
             None => {
-                text.draw(p, "-", bar_x, base, 13.0, t.text_faint);
-                text.draw_right(p, "-", free_r, base, 13.0, t.text_faint);
+                text.draw(p, "-", bar_x, base, 13.0, tk.faint);
+                text.draw_right(p, "-", free_r, base, 13.0, tk.faint);
             }
         }
         text.draw(
@@ -1591,9 +2099,9 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
             base,
             13.0,
             if row.mount == app.l("not_mounted") {
-                t.text_faint
+                tk.faint
             } else {
-                t.text
+                tk.ink
             },
         );
     }
@@ -1607,19 +2115,19 @@ fn draw_partition_rows(app: &App, text: &Text, p: &mut Painter, l: &Layout, disk
             name_x,
             area.bottom() - 4.0,
             12.0,
-            t.text_faint,
+            tk.faint,
         );
     }
 }
 
 fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let t = &app.theme;
+    let tk = app.tk();
     let area = l.volumes;
     p.line(
         Point::new(area.x(), area.y()),
         Point::new(area.right(), area.y()),
         1.0,
-        t.border,
+        tk.border,
     );
     text.draw(
         p,
@@ -1627,9 +2135,16 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         area.x(),
         area.y() + 20.0,
         12.0,
-        t.text_muted,
+        tk.muted,
     );
-    let cap = capacity_summary(&app.mgr.snapshot);
+    let cap = match app.cap_cache.get() {
+        Some(c) => c,
+        None => {
+            let c = capacity_summary(&app.mgr.snapshot);
+            app.cap_cache.set(Some(c));
+            c
+        }
+    };
     text.draw_right(
         p,
         &app.lf(
@@ -1644,21 +2159,44 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         area.right(),
         area.y() + 20.0,
         12.0,
-        t.text_faint,
+        tk.faint,
     );
     // Root first, then largest first: the volumes a user is
     // looking for, not every small tmpfs.
-    let mut vols: Vec<&Volume> = app.mgr.snapshot.volumes.iter().collect();
-    sort_volumes(
-        &mut vols,
-        app.vol_sort,
-        app.vol_sort != VolumeSort::MountPoint,
-    );
-    // One row per source device: bind mounts of the same volume
-    // (common in containers) collapse to their first mount point.
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    vols.retain(|v| seen.insert(v.source.as_str()));
-    let max_rows = 4;
+    let vols: Vec<&Volume> = {
+        let mut c = app.vol_cache.borrow_mut();
+        if c.as_ref().map(|(s, _)| *s) != Some(app.vol_sort) {
+            let mut idx: Vec<usize> = (0..app.mgr.snapshot.volumes.len()).collect();
+            let mut refs: Vec<&Volume> =
+                idx.iter().map(|&i| &app.mgr.snapshot.volumes[i]).collect();
+            sort_volumes(
+                &mut refs,
+                app.vol_sort,
+                app.vol_sort != VolumeSort::MountPoint,
+            );
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            refs.retain(|v| seen.insert(v.source.as_str()));
+            idx = refs
+                .iter()
+                .map(|v| {
+                    app.mgr
+                        .snapshot
+                        .volumes
+                        .iter()
+                        .position(|x| std::ptr::eq(x, *v))
+                        .unwrap_or(0)
+                })
+                .collect();
+            *c = Some((app.vol_sort, idx));
+        }
+        c.as_ref()
+            .unwrap()
+            .1
+            .iter()
+            .map(|&i| &app.mgr.snapshot.volumes[i])
+            .collect()
+    };
+    let max_rows = (((area.height() - 64.0) / 20.0).floor() as usize).clamp(4, 16);
     for (i, v) in vols.iter().take(max_rows).enumerate() {
         let y = area.y() + 42.0 + i as f32 * 20.0;
         let label = format!(
@@ -1673,7 +2211,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             area.x(),
             y,
             13.0,
-            t.text,
+            tk.ink,
         );
         if let Some(u) = &v.usage {
             usage_bar(
@@ -1685,7 +2223,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                     9.0,
                 ),
                 u,
-                t.control_hover,
+                tk.panel2,
             );
             text.draw_right(
                 p,
@@ -1700,7 +2238,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 area.right(),
                 y,
                 12.0,
-                t.text_muted,
+                tk.muted,
             );
         } else {
             text.draw_right(
@@ -1709,7 +2247,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 area.right(),
                 y,
                 12.0,
-                t.text_faint,
+                tk.faint,
             );
         }
     }
@@ -1731,7 +2269,7 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             area.x(),
             area.y() + 42.0 + max_rows as f32 * 20.0,
             12.0,
-            t.text_faint,
+            tk.faint,
         );
     }
     if vols.is_empty() {
@@ -1741,14 +2279,29 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             area.x(),
             area.y() + 42.0,
             13.0,
-            t.text_muted,
+            tk.muted,
         );
     }
 }
 
 fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let t = &app.theme;
+    let tk = app.tk();
     let f = l.footer;
+    let pill = Rect::new(
+        l.check_btn.x() - 10.0,
+        f.bottom() - 52.0,
+        l.delete_btn.right() + 10.0 - (l.check_btn.x() - 10.0),
+        52.0,
+    );
+    p.shadow(
+        pill,
+        26.0,
+        Point::new(0.0, 3.0),
+        10.0,
+        Color::BLACK.with_alpha(36),
+    );
+    p.rounded_rect(pill, 26.0, tk.chrome);
+    p.border(pill, 26.0, 1.0, tk.border);
     let detail = match (app.disk(), app.partition()) {
         (Some(d), Some(part)) => format!(
             "{} {} {}  ·  {}  ·  {}{}  ·  {}{}",
@@ -1799,7 +2352,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         f.x(),
         f.y() + 18.0,
         13.0,
-        t.text_muted,
+        tk.muted,
     );
     text.draw(
         p,
@@ -1807,7 +2360,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         f.x(),
         f.bottom() - 18.0,
         13.0,
-        t.text_faint,
+        tk.faint,
     );
 
     // Mount/Unmount (contextual, runnable) + destructive pair
@@ -1823,14 +2376,14 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let mb = l.mount_btn;
     p.rounded_rect(
         mb,
-        10.0,
+        20.0,
         if mb.contains(app.hover) {
-            t.control_hover
+            tk.panel2
         } else {
-            t.control
+            tk.panel2
         },
     );
-    p.border(mb, 10.0, 1.0, t.border);
+    p.border(mb, 20.0, 1.0, tk.border);
     text.draw_center(
         p,
         &text.fit(
@@ -1845,7 +2398,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         mb.center().x,
         mb.center().y + 5.0,
         14.0,
-        t.text,
+        tk.ink,
     );
     for (btn, label) in [
         (l.check_btn, app.l("check_btn")),
@@ -1855,19 +2408,19 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             btn,
             10.0,
             if btn.contains(app.hover) {
-                t.control_hover
+                tk.panel2
             } else {
-                t.control
+                tk.panel2
             },
         );
-        p.border(btn, 10.0, 1.0, t.border);
+        p.border(btn, 10.0, 1.0, tk.border);
         text.draw_center(
             p,
             &text.fit(label, 14.0, btn.width() - 16.0),
             btn.center().x,
             btn.center().y + 5.0,
             14.0,
-            t.text,
+            tk.ink,
         );
     }
     for (btn, label) in [
@@ -1878,17 +2431,17 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             btn,
             10.0,
             if btn.contains(app.hover) {
-                t.danger.with_alpha(30)
+                tk.danger.with_alpha(30)
             } else {
-                t.control
+                tk.panel2
             },
         );
-        p.border(btn, 10.0, 1.0, t.danger.with_alpha(170));
+        p.border(btn, 10.0, 1.0, tk.danger.with_alpha(170));
         draw_lock_icon(
             p,
             btn.x() + 20.0,
             btn.center().y - 2.0,
-            t.danger.with_alpha(200),
+            tk.danger.with_alpha(200),
         );
         text.draw_center(
             p,
@@ -1896,7 +2449,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             btn.center().x + 10.0,
             btn.center().y + 5.0,
             14.0,
-            t.danger,
+            tk.danger,
         );
     }
 }
@@ -1905,6 +2458,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 /// glass, but a data-destruction prompt must be unmistakable.
 fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let t = &app.theme;
+    let tk = app.tk();
     let Some(d) = &app.dialog else { return };
     p.rounded_rect(Rect::new(0.0, 0.0, w, h), 0.0, Color::BLACK.with_alpha(150));
     let r = dialog_rect(w, h);
@@ -1912,7 +2466,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     // Opaque surface in every theme.
     let surface = match t.kind {
         ThemeKind::Light => Color::WHITE,
-        ThemeKind::Dark | ThemeKind::Glass => Color::rgb(0x24, 0x24, 0x28),
+        ThemeKind::Dark | ThemeKind::Glass => Color::rgb(0x12, 0x23, 0x3d),
     };
     let ink = match t.kind {
         ThemeKind::Light => Color::rgb(0x1b, 0x1b, 0x1b),
@@ -1937,7 +2491,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         if destructive {
             Color::rgb(0xdc, 0x26, 0x26)
         } else {
-            t.border
+            tk.border
         },
     );
 
@@ -1952,7 +2506,14 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             Color::WHITE,
         );
     } else {
-        draw_disk_icon(p, x + 16.0, r.y() + 44.0, 16.0, BRAND, Color::WHITE);
+        draw_disk_icon(
+            p,
+            x + 16.0,
+            r.y() + 44.0,
+            16.0,
+            app.tk().accent,
+            Color::WHITE,
+        );
     }
     let title = if destructive {
         format!(
@@ -2113,9 +2674,9 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let confirm_bg = if destructive {
         Color::rgb(0xdc, 0x26, 0x26).with_alpha(if ready { 255 } else { 90 })
     } else if ready {
-        BRAND
+        app.tk().accent
     } else {
-        BRAND.with_alpha(90)
+        app.tk().accent.with_alpha(90)
     };
     p.rounded_rect(confirm, 10.0, confirm_bg);
     let confirm_label = if destructive {
@@ -2166,6 +2727,25 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             app.persist_prefs();
             return;
         }
+    }
+    if app.state != UiState::Ready {
+        let l2 = layout(w, h);
+        let btn = Rect::new(
+            l2.detail.center().x - 64.0,
+            l2.detail.center().y + 44.0,
+            128.0,
+            38.0,
+        );
+        if btn.contains(pt) {
+            app.state = UiState::Ready;
+            app.refresh();
+        }
+        return;
+    }
+    if l.accent_btn.contains(pt) {
+        app.accent = app.accent.next();
+        app.status = format!("accent: {}", app.accent.name());
+        return;
     }
     if l.refresh_btn.contains(pt) {
         app.refresh();
@@ -2272,6 +2852,32 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
+fn hover_zone(app: &App, w: f32, h: f32) -> u32 {
+    let l = layout(w, h);
+    let pt = app.hover;
+    let rects = [
+        l.locale_btn,
+        l.accent_btn,
+        l.refresh_btn,
+        l.theme_btns[0],
+        l.theme_btns[1],
+        l.theme_btns[2],
+        l.mount_btn,
+        l.check_btn,
+        l.label_btn,
+        l.format_btn,
+        l.delete_btn,
+        l.disk_list,
+        l.part_rows,
+        l.map_bar,
+        l.volumes,
+    ];
+    rects
+        .iter()
+        .position(|r| r.contains(pt))
+        .map(|i| i as u32 + 1)
+        .unwrap_or(0)
+}
 fn theme_from(choice: ThemeChoice) -> Theme {
     match choice {
         ThemeChoice::Light => suite::theme_for(ThemeKind::Light),
@@ -2482,7 +3088,30 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
         std::thread::sleep(Duration::from_millis(70));
         app.sample_io();
     }
-    let (w, h) = (1180u32, 760u32);
+    if let Ok(v) = std::env::var("CRABBY_DISKMGR_RENDER_STATE") {
+        app.state = match v.as_str() {
+            "empty" => UiState::Empty,
+            "error" => UiState::Error,
+            "loading" => UiState::Loading,
+            "" => UiState::Ready,
+            _ => {
+                eprintln!("crabby-diskmgr: CRABBY_DISKMGR_RENDER_STATE value is not a known state");
+                std::process::exit(2);
+            }
+        };
+        if app.state == UiState::Error && app.status.is_empty() {
+            app.status = "inventory read failed (render QA)".into();
+        }
+    }
+    let (w, h) = match std::env::var("CRABBY_DISKMGR_RENDER_SIZE") {
+        Ok(v) if !v.is_empty() => parse_render_size(&v).unwrap_or_else(|| {
+            eprintln!(
+                "crabby-diskmgr: CRABBY_DISKMGR_RENDER_SIZE must be WxH within 900x600..3840x2160"
+            );
+            std::process::exit(2);
+        }),
+        _ => (1180, 760),
+    };
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
@@ -2711,7 +3340,13 @@ fn main() {
                 w = width;
                 h = height;
             }
-            Some(Event::MouseMove { x, y, .. }) => app.hover = Point::new(x as f32, y as f32),
+            Some(Event::MouseMove { x, y, .. }) => {
+                // Damage-only redraw: repaint only when the hovered
+                // control/row actually changes, not per mouse pixel.
+                let old = hover_zone(&app, w as f32, h as f32);
+                app.hover = Point::new(x as f32, y as f32);
+                dirty = hover_zone(&app, w as f32, h as f32) != old;
+            }
             Some(Event::MouseDown {
                 x,
                 y,
@@ -2809,6 +3444,43 @@ mod audit_disk3_gui_tests {
         assert_eq!(pidx(126.0 + 2.0 * 36.0 + 5.0), None);
     }
 
+    #[test]
+    fn tokens_accent_and_render_size() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let tk = tokens(kind, AccentChoice::Coral);
+            assert_ne!(tk.accent, tk.teal);
+            assert_eq!(segment_colors(&tk).len(), 6);
+        }
+        assert_eq!(AccentChoice::parse("teal"), Some(AccentChoice::Teal));
+        assert_eq!(AccentChoice::parse("bogus"), None);
+        assert_eq!(
+            AccentChoice::Coral.next().next().next().next(),
+            AccentChoice::Coral
+        );
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
+        assert_eq!(parse_render_size("10x10"), None);
+        assert_eq!(parse_render_size("2560"), None);
+    }
+    #[test]
+    fn layout_fits_laptop_and_desktop() {
+        for (w, h) in [(1366.0, 768.0), (2560.0, 1440.0), (1180.0, 760.0)] {
+            let l = layout(w, h);
+            for r in [
+                l.header_pill,
+                l.cards[0],
+                l.cards[3],
+                l.disk_list,
+                l.detail,
+                l.footer,
+                l.delete_btn,
+            ] {
+                assert!(r.x() >= 0.0 && r.right() <= w + 0.5, "{w}x{h} {r:?}");
+                assert!(r.y() >= 0.0 && r.bottom() <= h + 0.5, "{w}x{h} {r:?}");
+            }
+            assert!(l.detail.width() > l.disk_list.width());
+        }
+    }
     #[test]
     fn selection_revalidated_after_snapshot_change() {
         let mk_disk = |name: &str, parts: &[&str]| Disk {

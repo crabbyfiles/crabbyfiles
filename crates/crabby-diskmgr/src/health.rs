@@ -78,6 +78,10 @@ pub struct NvmeHealth {
     /// log. Bytes 216..232 are thermal-management transition
     /// counters/times, not reserved.
     pub reserved_nonzero: bool,
+    /// Thermal-management transition count/time (bytes 216..232):
+    /// nonzero means the controller throttled itself.
+    pub thermal_transition_count: u32,
+    pub thermal_transition_seconds: u32,
     pub warning_temp_minutes: u32,
     pub critical_temp_minutes: u32,
     pub sensors_c: Vec<Option<i32>>,
@@ -124,6 +128,8 @@ pub fn parse_nvme_health_log(data: &[u8]) -> Result<NvmeHealth, String> {
         error_log_entries: u128_le(&d[176..192]),
         endurance_group_warning: d[6],
         reserved_nonzero: d[7..32].iter().chain(&d[232..512]).any(|b| *b != 0),
+        thermal_transition_count: u32le(216),
+        thermal_transition_seconds: u32le(224),
         warning_temp_minutes: u32le(192),
         critical_temp_minutes: u32le(196),
         sensors_c: (0..8).map(|i| kelvin_to_c(u16le(200 + i * 2))).collect(),
@@ -244,6 +250,33 @@ impl NvmeHealth {
                 ),
             ));
         }
+        if self.thermal_transition_count > 0 || self.thermal_transition_seconds > 0 {
+            reasons.push((
+                HealthVerdict::Warning,
+                format!(
+                    "thermal management throttled the controller ({} transitions, {}s)",
+                    self.thermal_transition_count, self.thermal_transition_seconds
+                ),
+            ));
+        }
+        // Cross-field plausibility: unsafe shutdowns cannot
+        // exceed power cycles, busy time cannot exceed powered
+        // time. Impossible counters are corrupt evidence, not Ok.
+        if self.unsafe_shutdowns > self.power_cycles {
+            reasons.push((
+                HealthVerdict::Warning,
+                format!(
+                    "unsafe shutdowns ({}) exceed power cycles ({}); log may be corrupt",
+                    self.unsafe_shutdowns, self.power_cycles
+                ),
+            ));
+        }
+        if self.controller_busy_minutes > self.power_on_hours.saturating_mul(60) {
+            reasons.push((
+                HealthVerdict::Warning,
+                "controller busy time exceeds power-on time; log may be corrupt".into(),
+            ));
+        }
         if self.warning_temp_minutes > 0 {
             reasons.push((
                 HealthVerdict::Warning,
@@ -339,6 +372,8 @@ pub struct AtaSmart {
     /// 2 interrupted, 3 fatal, 4 unknown failure, 5 electrical,
     /// 6 servo, 7 read, 8 handling damage, 15 in progress).
     pub self_test_status: u8,
+    /// Offline data-collection status (byte 362).
+    pub offline_status: u8,
     /// Structural problems (duplicate ids, bad threshold table)
     /// that keep the assessment from ever reading as a clean OK.
     pub warnings: Vec<String>,
@@ -547,6 +582,7 @@ pub fn parse_ata_smart(data: &[u8], thresholds: Option<&[u8]>) -> Result<AtaSmar
         checksum_ok,
         revision: u16::from_le_bytes([d[0], d[1]]),
         self_test_status: d[363],
+        offline_status: d[362],
         warnings,
     })
 }
@@ -578,8 +614,29 @@ impl AtaSmart {
         // A failed self-test is direct evidence even when every
         // attribute looks clean; ignoring the status tail minted
         // OK for drives that failed their own diagnostics.
+        // Offline collection aborted/fatal (0x04/0x05/0x06-ish
+        // low nibble) and in-progress self-test are incomplete
+        // evidence, not clean completion.
+        match self.offline_status & 0x0f {
+            0 | 2 => {}
+            3 => reasons.push((
+                HealthVerdict::Warning,
+                "SMART offline data collection is in progress; diagnostics incomplete".into(),
+            )),
+            _ => reasons.push((
+                HealthVerdict::Warning,
+                format!(
+                    "SMART offline data collection did not complete cleanly (status {:#04x})",
+                    self.offline_status
+                ),
+            )),
+        }
         match self.self_test_status >> 4 {
-            0 | 15 => {}
+            0 => {}
+            15 => reasons.push((
+                HealthVerdict::Warning,
+                "SMART self-test in progress; diagnostics incomplete, not a clean pass".into(),
+            )),
             1..=3 => reasons.push((
                 HealthVerdict::Warning,
                 format!(
@@ -614,7 +671,9 @@ impl AtaSmart {
             // (table absent, entry missing, threshold 0, or a
             // corrupt table whose thresholds were ignored) cannot
             // be checked against its failure line: not a clean OK.
-            if a.pre_failure && a.threshold.is_none_or(|t| t == 0) {
+            if (a.pre_failure || matches!(a.id, 5 | 179 | 189 | 191 | 197 | 198 | 200 | 252))
+                && a.threshold.is_none_or(|t| t == 0)
+            {
                 reasons.push((
                     HealthVerdict::Warning,
                     format!(
@@ -672,6 +731,11 @@ impl AtaSmart {
             ),
             (188, HealthVerdict::Warning, "command timeouts"),
             (196, HealthVerdict::Warning, "reallocation events"),
+            (179, HealthVerdict::Warning, "used reserved blocks"),
+            (189, HealthVerdict::Warning, "high fly writes"),
+            (191, HealthVerdict::Warning, "G-sense errors"),
+            (200, HealthVerdict::Warning, "multi-zone errors"),
+            (252, HealthVerdict::Warning, "newly added bad flash blocks"),
         ] {
             let raw = self
                 .attributes
@@ -2161,6 +2225,86 @@ mod disk4_health_tests {
         assert_eq!(
             assess_gpt_image(&[0u8; 100], 512).recovery,
             GptRecovery::ManualReview
+        );
+    }
+}
+
+#[cfg(test)]
+mod disk7_health_tests {
+    use super::*;
+    #[test]
+    fn disk7_nvme_thermal_and_plausibility() {
+        let mut d = vec![0u8; 512];
+        d[1..3].copy_from_slice(&313u16.to_le_bytes());
+        d[3] = 100;
+        d[4] = 10;
+        d[112..120].copy_from_slice(&10u64.to_le_bytes()); // power cycles
+        d[128..136].copy_from_slice(&5000u64.to_le_bytes());
+        assert_eq!(
+            parse_nvme_health_log(&d).unwrap().assessment().verdict,
+            HealthVerdict::Ok
+        );
+        let mut t = d.clone();
+        t[216..220].copy_from_slice(&3u32.to_le_bytes());
+        assert_ne!(
+            parse_nvme_health_log(&t).unwrap().assessment().verdict,
+            HealthVerdict::Ok
+        );
+        let mut u = d.clone();
+        u[144..152].copy_from_slice(&999u64.to_le_bytes());
+        assert_ne!(
+            parse_nvme_health_log(&u).unwrap().assessment().verdict,
+            HealthVerdict::Ok
+        );
+    }
+    #[test]
+    fn disk7_ata_offline_selftest_raw() {
+        // Build via existing parser shape: reuse a minimal table
+        // from tests by constructing bytes directly.
+        let mut d = vec![0u8; 512];
+        d[0..2].copy_from_slice(&0x10u16.to_le_bytes());
+        // attribute 5 at offset 2: id, flags, value, worst, raw(6), reserved
+        d[2] = 5;
+        d[3] = 0x02;
+        d[5] = 100;
+        d[6] = 100;
+        d[362] = 0x02;
+        let mut thr = vec![0u8; 512];
+        thr[2] = 5;
+        thr[3] = 10;
+        // checksums
+        for buf in [&mut d, &mut thr] {
+            let sum: u32 = buf[..511].iter().map(|b| *b as u32).sum();
+            buf[511] = ((256 - (sum % 256)) % 256) as u8;
+        }
+        let ok = parse_ata_smart(&d, Some(&thr)).unwrap();
+        assert_eq!(
+            ok.assessment().verdict,
+            HealthVerdict::Ok,
+            "{:?}",
+            ok.assessment().reasons
+        );
+        let mut bad = d.clone();
+        bad[362] = 0x06;
+        let sum: u32 = bad[..511].iter().map(|b| *b as u32).sum();
+        bad[511] = ((256 - (sum % 256)) % 256) as u8;
+        assert_ne!(
+            parse_ata_smart(&bad, Some(&thr))
+                .unwrap()
+                .assessment()
+                .verdict,
+            HealthVerdict::Ok
+        );
+        let mut prog = d.clone();
+        prog[363] = 0xf0;
+        let sum: u32 = prog[..511].iter().map(|b| *b as u32).sum();
+        prog[511] = ((256 - (sum % 256)) % 256) as u8;
+        assert_ne!(
+            parse_ata_smart(&prog, Some(&thr))
+                .unwrap()
+                .assessment()
+                .verdict,
+            HealthVerdict::Ok
         );
     }
 }
