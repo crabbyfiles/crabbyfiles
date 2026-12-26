@@ -3515,6 +3515,22 @@ pub fn run_backup_with_progress(
     };
     let files_root = partial.join("files");
     ensure_real_dir(&files_root)?;
+    if resumed_from.is_some() {
+        // Rebuild `files/` from the fresh scan below: an
+        // adopted partial's tree holds only the interrupted
+        // run's empty dirs and materialized symlinks, both
+        // recreated by the build loop, while anything else
+        // there is stale (the source changed since the
+        // interruption) or foreign -- left in place it would
+        // ride the rename into the landed snapshot as
+        // unlisted content verify then reports. Chunk bytes
+        // live in the store, never here, so clearing loses
+        // nothing the resume reuses. `files_root` was just
+        // proven a real directory; removal does not follow
+        // symlinks inside it.
+        fs::remove_dir_all(&files_root)?;
+        fs::create_dir(&files_root)?;
+    }
     // Checkpoint journal: created before ingest on a fresh
     // partial, reopened (torn tail truncated) on an adopted
     // one. A journal that cannot be written fails the run
