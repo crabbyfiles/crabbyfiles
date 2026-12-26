@@ -28,13 +28,9 @@ use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
 // ---------- design tokens (unified Crabby: navy / coral / teal) ----------
-// Same token values as the Disk Manager overhaul, derived from
-// the shared suite palette (`Pal` crab accent, sea-teal info,
-// density metrics) tinted to the navy reference brief. NOTE for
-// chief: shared Pal Dark/Glass are neutral charcoal, not navy —
-// this app follows the reference brief with a documented local
-// token fork; if Pal moves navy, these collapse into it. Shared
-// density/FramePacer/DamageSet are picked up, not forked.
+// Thin field mapping over the shared suite-ui palette
+// (`app_palette` + chrome `Pal`); no per-app colour copy.
+// Shared density/FramePacer/DamageSet are picked up, not forked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AccentChoice {
     Coral,
@@ -93,112 +89,40 @@ struct Tokens {
     track: Color,
 }
 fn tokens(kind: ThemeKind, accent: AccentChoice) -> Tokens {
-    let (a_fill, a_ink) = match (kind, accent) {
-        (_, AccentChoice::Coral) => (
-            Color::rgb(0xd9, 0x4f, 0x30),
-            if kind == ThemeKind::Light {
-                Color::rgb(0xb9, 0x3f, 0x0c)
-            } else {
-                Color::rgb(0xff, 0x8a, 0x66)
-            },
-        ),
-        (_, AccentChoice::Teal) => (
-            Color::rgb(0x0f, 0x76, 0x6e),
-            if kind == ThemeKind::Light {
-                Color::rgb(0x0b, 0x6e, 0x7a)
-            } else {
-                Color::rgb(0x2d, 0xd4, 0xbf)
-            },
-        ),
-        (_, AccentChoice::Navy) => (
-            Color::rgb(0x1d, 0x4e, 0x89),
-            if kind == ThemeKind::Light {
-                Color::rgb(0x1d, 0x4e, 0x89)
-            } else {
-                Color::rgb(0x7d, 0xb8, 0xf0)
-            },
-        ),
-        (_, AccentChoice::Amber) => (
-            Color::rgb(0xb4, 0x53, 0x09),
-            if kind == ThemeKind::Light {
-                Color::rgb(0x8a, 0x52, 0x00)
-            } else {
-                Color::rgb(0xf5, 0xc2, 0x6b)
-            },
-        ),
+    // Shared suite-ui palette is the single owner: surfaces/ink/
+    // teal from `app_palette`, semantic/faint/track tokens from
+    // the chrome `Pal` it derives from. No per-app hex copy.
+    // The rail is the shared sidebar (dark navy-teal in every
+    // theme), so rail labels are white, not content ink tokens.
+    let app = crabby_suite_ui::app_palette(kind);
+    let pal = suite::palette(kind);
+    let (a_fill, a_ink) = match accent {
+        AccentChoice::Coral => (app.accent, app.accent_ink),
+        AccentChoice::Teal => (app.teal, app.teal),
+        AccentChoice::Navy => (app.chrome_bottom, app.chrome_bottom),
+        AccentChoice::Amber => (pal.warn, pal.warn),
     };
-    // Deep navy rail in every theme (reference brief); content
-    // surfaces follow the theme so Light stays readable.
-    let rail = Color::rgb(0x0a, 0x1c, 0x33);
-    let rail_ink = Color::rgb(0xf2, 0xf6, 0xfb);
-    let rail_muted = Color::rgb(0x9d, 0xb3, 0xcc);
-    match kind {
-        ThemeKind::Light => Tokens {
-            bg_top: Color::rgb(0xe8, 0xee, 0xf6),
-            bg_bottom: Color::rgb(0xf4, 0xf6, 0xfa),
-            rail,
-            rail_ink,
-            rail_muted,
-            panel: Color::WHITE,
-            panel2: Color::rgb(0xf0, 0xf4, 0xf9),
-            ink: Color::rgb(0x12, 0x23, 0x3d),
-            muted: Color::rgb(0x4c, 0x60, 0x78),
-            faint: Color::rgb(0x5d, 0x71, 0x8a),
-            border: Color::rgb(0xd5, 0xde, 0xea),
-            accent: a_fill,
-            accent_ink: a_ink,
-            accent_soft: a_fill.with_alpha(28),
-            teal: Color::rgb(0x0b, 0x6e, 0x7a),
-            navy: Color::rgb(0x1d, 0x4e, 0x89),
-            warn: Color::rgb(0x8a, 0x52, 0x00),
-            danger: Color::rgb(0xb3, 0x26, 0x1e),
-            good: Color::rgb(0x14, 0x6c, 0x43),
-            track: Color::rgb(0xdd, 0xe6, 0xf0),
-        },
-        ThemeKind::Dark => Tokens {
-            bg_top: Color::rgb(0x0a, 0x15, 0x26),
-            bg_bottom: Color::rgb(0x0d, 0x1c, 0x33),
-            rail: Color::rgb(0x07, 0x14, 0x26),
-            rail_ink,
-            rail_muted,
-            panel: Color::rgb(0x12, 0x23, 0x3d),
-            panel2: Color::rgb(0x17, 0x2d, 0x4c),
-            ink: Color::rgb(0xf2, 0xf6, 0xfb),
-            muted: Color::rgb(0xa9, 0xbc, 0xd2),
-            faint: Color::rgb(0x8b, 0xa3, 0xbf),
-            border: Color::rgb(0x24, 0x40, 0x5f),
-            accent: a_fill,
-            accent_ink: a_ink,
-            accent_soft: a_fill.with_alpha(56),
-            teal: Color::rgb(0x2d, 0xd4, 0xbf),
-            navy: Color::rgb(0x3b, 0x82, 0xc4),
-            warn: Color::rgb(0xf0, 0xb3, 0x5e),
-            danger: Color::rgb(0xf5, 0xa4, 0x9a),
-            good: Color::rgb(0x6c, 0xcb, 0x8f),
-            track: Color::rgb(0x1e, 0x36, 0x56),
-        },
-        ThemeKind::Glass => Tokens {
-            bg_top: Color::rgb(0x13, 0x2a, 0x4a),
-            bg_bottom: Color::rgb(0x07, 0x12, 0x22),
-            rail: Color::rgb(0x08, 0x18, 0x30).with_alpha(215),
-            rail_ink,
-            rail_muted,
-            panel: Color::WHITE.with_alpha(26),
-            panel2: Color::WHITE.with_alpha(38),
-            ink: Color::WHITE,
-            muted: Color::rgb(0xc7, 0xd6, 0xe8),
-            faint: Color::rgb(0xa8, 0xbd, 0xd4),
-            border: Color::WHITE.with_alpha(52),
-            accent: a_fill,
-            accent_ink: a_ink,
-            accent_soft: a_fill.with_alpha(72),
-            teal: Color::rgb(0x5e, 0xea, 0xd4),
-            navy: Color::rgb(0x7d, 0xb8, 0xf0),
-            warn: Color::rgb(0xf5, 0xc2, 0x6b),
-            danger: Color::rgb(0xff, 0xa7, 0x9c),
-            good: Color::rgb(0x7f, 0xd6, 0xa4),
-            track: Color::WHITE.with_alpha(36),
-        },
+    Tokens {
+        bg_top: app.bg_top,
+        bg_bottom: app.bg_bottom,
+        rail: app.sidebar,
+        rail_ink: Color::WHITE,
+        rail_muted: Color::WHITE.with_alpha(172),
+        panel: app.card,
+        panel2: app.content,
+        ink: app.ink,
+        muted: app.muted,
+        faint: pal.faint,
+        border: app.line,
+        accent: a_fill,
+        accent_ink: a_ink,
+        accent_soft: app.teal_soft,
+        teal: app.teal,
+        navy: app.chrome_bottom,
+        warn: pal.warn,
+        danger: pal.danger,
+        good: pal.good,
+        track: pal.chip,
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2303,14 +2227,10 @@ fn confirm_layout(d: Rect) -> (Rect, Rect) {
 }
 
 fn seg_button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, active: bool) {
-    let t = &app.theme;
     let tk = app.tk();
-    // Dialog surfaces are opaque; use solid fills derived from theme.
-    let base = if t.is_dark() {
-        Color::rgb(0x2d, 0x2d, 0x2d)
-    } else {
-        Color::rgb(0xf0, 0xf0, 0xf0)
-    };
+    // Dialog surfaces are opaque; segment base is the shared
+    // card surface over the shared content dialog surface.
+    let base = tk.panel;
     p.rounded_rect(r, 9.0, if active { tk.accent } else { base });
     if !active {
         p.border(r, 9.0, 1.0, tk.border.with_alpha(255));
@@ -2326,7 +2246,6 @@ fn seg_button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, act
 }
 
 fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: &Dialog) {
-    let t = &app.theme;
     let tk = app.tk();
     // Dim backdrop, then a fully opaque card: table text must never
     // bleed through a confirmation that changes the firewall.
@@ -2340,15 +2259,9 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
         28.0,
         Color::BLACK.with_alpha(140),
     );
-    p.rounded_rect(
-        d,
-        16.0,
-        if t.is_dark() {
-            Color::rgb(0x12, 0x23, 0x3d)
-        } else {
-            Color::WHITE
-        },
-    );
+    // Opaque shared content surface (Glass content is
+    // translucent in the palette; dialogs never are).
+    p.rounded_rect(d, 16.0, tk.panel2.with_alpha(255));
     p.rounded_rect(
         Rect::new(d.x() + 20.0, d.y(), d.width() - 40.0, 5.0),
         2.5,
@@ -2395,15 +2308,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
             let cmd_lines = text.wrap(&clean(&plan.display()), 13.0, d.width() - 80.0);
             let box_h = cmd_lines.len() as f32 * 20.0 + 20.0;
             let code = Rect::new(d.x() + 28.0, y, d.width() - 56.0, box_h);
-            p.rounded_rect(
-                code,
-                10.0,
-                if t.is_dark() {
-                    Color::rgb(0x14, 0x14, 0x14)
-                } else {
-                    Color::rgb(0xee, 0xee, 0xee)
-                },
-            );
+            p.rounded_rect(code, 10.0, tk.bg_bottom.with_alpha(255));
             p.border(code, 10.0, 1.0, tk.border.with_alpha(255));
             for (i, line) in cmd_lines.iter().enumerate() {
                 text.draw(
@@ -2519,11 +2424,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
             for i in 0..3 {
                 let f = fl.fields[i];
                 text.draw(p, labels[i], f.x(), f.y() - 8.0, 12.0, tk.muted);
-                let fill = if t.is_dark() {
-                    Color::rgb(0x22, 0x22, 0x22)
-                } else {
-                    Color::WHITE
-                };
+                let fill = tk.panel;
                 p.rounded_rect(f, 10.0, fill);
                 p.border(
                     f,
@@ -3605,8 +3506,47 @@ mod firewall_ui_tests {
 
     #[test]
     fn tokens_accent_and_render_size() {
-        let tk = tokens(ThemeKind::Dark, AccentChoice::Coral);
-        assert_ne!(tk.accent, tk.teal);
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let tk = tokens(kind, AccentChoice::Coral);
+            assert_ne!(tk.accent, tk.teal);
+            assert_ne!(tk.panel, tk.ink);
+            // Tokens are the shared suite-ui palette, not a local
+            // copy: surfaces/ink/teal from `app_palette`,
+            // semantic/faint/track from the chrome `Pal`, rail
+            // from the shared sidebar with white labels.
+            let app = crabby_suite_ui::app_palette(kind);
+            let pal = suite::palette(kind);
+            assert_eq!(tk.bg_top, app.bg_top);
+            assert_eq!(tk.bg_bottom, app.bg_bottom);
+            assert_eq!(tk.rail, app.sidebar);
+            assert_eq!(tk.rail_ink, Color::WHITE);
+            assert_eq!(tk.rail_muted, Color::WHITE.with_alpha(172));
+            assert_eq!(tk.panel, app.card);
+            assert_eq!(tk.panel2, app.content);
+            assert_eq!(tk.ink, app.ink);
+            assert_eq!(tk.muted, app.muted);
+            assert_eq!(tk.faint, pal.faint);
+            assert_eq!(tk.border, app.line);
+            assert_eq!(tk.accent, app.accent);
+            assert_eq!(tk.accent_ink, app.accent_ink);
+            assert_eq!(tk.accent_soft, app.teal_soft);
+            assert_eq!(tk.teal, app.teal);
+            assert_eq!(tk.navy, app.chrome_bottom);
+            assert_eq!(tk.warn, pal.warn);
+            assert_eq!(tk.danger, pal.danger);
+            assert_eq!(tk.good, pal.good);
+            assert_eq!(tk.track, pal.chip);
+            // Accent choice maps onto shared tokens only.
+            let teal = tokens(kind, AccentChoice::Teal);
+            assert_eq!(teal.accent, app.teal);
+            assert_eq!(teal.accent_ink, app.teal);
+            let navy = tokens(kind, AccentChoice::Navy);
+            assert_eq!(navy.accent, app.chrome_bottom);
+            assert_eq!(navy.accent_ink, app.chrome_bottom);
+            let amber = tokens(kind, AccentChoice::Amber);
+            assert_eq!(amber.accent, pal.warn);
+            assert_eq!(amber.accent_ink, pal.warn);
+        }
         assert_eq!(AccentChoice::parse("teal"), Some(AccentChoice::Teal));
         assert_eq!(AccentChoice::parse("pink"), None);
         assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
