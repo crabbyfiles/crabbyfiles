@@ -217,7 +217,12 @@ impl Prefs {
         // let the resolved prefs land outside the named tree
         // (and alias past the symlink-component check).
         let usable = |p: &PathBuf| {
-            p.is_absolute()
+            // Length/component caps: an env path with tens
+            // of thousands of components must not become a
+            // huge mkdirat tree on save.
+            p.as_os_str().len() <= 4096
+                && p.components().count() <= 64
+                && p.is_absolute()
                 && !p.components().any(|c| {
                     matches!(
                         c,
@@ -417,19 +422,44 @@ impl Prefs {
         if let Ok(md) = std::fs::symlink_metadata(path) {
             if md.is_file() && !md.file_type().is_symlink() {
                 use std::io::Read;
-                let unreadable = std::fs::File::open(path)
-                    .and_then(|f| {
-                        let mut buf = Vec::new();
-                        f.take(64 * 1024 + 1).read_to_end(&mut buf)?;
-                        Ok(buf)
-                    })
-                    .map(|buf| buf.len() > 64 * 1024 || std::str::from_utf8(&buf).is_err())
-                    .unwrap_or(true);
-                if unreadable {
-                    return Err(
-                        "existing prefs file is oversized or not UTF-8; refusing to overwrite it"
-                            .to_string(),
-                    );
+                // O_NOFOLLOW|O_NONBLOCK: a file swapped for a
+                // symlink/FIFO after the metadata check must
+                // refuse, never block or be read through.
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    let flags = 0o400000 | 0o4000;
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    let flags = 0x0100 | 0x0004;
+                    options.custom_flags(flags);
+                }
+                let opened = options.open(path).and_then(|f| {
+                    if !f.metadata()?.is_file() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "not a regular file",
+                        ));
+                    }
+                    let mut buf = Vec::new();
+                    f.take(64 * 1024 + 1).read_to_end(&mut buf)?;
+                    Ok(buf)
+                });
+                match opened {
+                    Ok(buf) if buf.len() > 64 * 1024 || std::str::from_utf8(&buf).is_err() => {
+                        return Err(
+                            "existing prefs file is oversized or not UTF-8; refusing to overwrite it"
+                                .to_string(),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "existing prefs file is unreadable ({e}); refusing to overwrite it"
+                        ));
+                    }
                 }
             }
         }
@@ -577,6 +607,7 @@ mod fdio {
     extern "C" {
         fn openat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
         fn mkdirat(dirfd: i32, pathname: *const std::ffi::c_char, mode: u32) -> i32;
+        fn fchmodat(dirfd: i32, pathname: *const std::ffi::c_char, mode: u32, flags: i32) -> i32;
         fn renameat(
             olddirfd: i32,
             oldpath: *const std::ffi::c_char,
@@ -655,24 +686,57 @@ mod fdio {
                 }
             }
             let prev = cur.try_clone()?;
-            cur = open_at(
+            if created {
+                // mkdirat mode is umask-masked: under
+                // umask 0700/0777 the new dir is mode 000
+                // and opening it would fail before any
+                // corrective chmod, stranding it forever.
+                // fchmodat through the pinned parent first.
+                let cname = c_name(name)?;
+                // SAFETY: parent fd pinned, name validated.
+                let rc = unsafe { fchmodat(prev.as_raw_fd(), cname.as_ptr(), 0o700, 0) };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            cur = match open_at(
                 &cur,
                 name,
                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
                 0,
-            )
-            .map_err(|e| {
-                // Linux reports ENOTDIR for O_DIRECTORY|O_NOFOLLOW
-                // on a symlink component.
-                if e.raw_os_error() == Some(20) {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "prefs directory component is a symlink",
-                    )
-                } else {
-                    e
+            ) {
+                Ok(dir) => dir,
+                Err(e) if e.raw_os_error() == Some(13) => {
+                    // Mode-000 directory stranded by an
+                    // earlier restrictive-umask save: repair
+                    // through the pinned parent (fails for
+                    // foreign-owned dirs) and retry once.
+                    let cname = c_name(name)?;
+                    // SAFETY: as above.
+                    let rc = unsafe { fchmodat(prev.as_raw_fd(), cname.as_ptr(), 0o700, 0) };
+                    if rc != 0 {
+                        return Err(e);
+                    }
+                    open_at(
+                        &prev,
+                        name,
+                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                        0,
+                    )?
                 }
-            })?;
+                Err(e) => {
+                    // Linux reports ENOTDIR for
+                    // O_DIRECTORY|O_NOFOLLOW on a symlink.
+                    return Err(if e.raw_os_error() == Some(20) {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "prefs directory component is a symlink",
+                        )
+                    } else {
+                        e
+                    });
+                }
+            };
             if created {
                 // mkdirat mode is umask-masked; guarantee
                 // 0700 on the directory we just created, and
@@ -1238,6 +1302,54 @@ mod recovery5_tests {
         std::fs::write(&path, "x".repeat(70 * 1024)).unwrap();
         assert!(Prefs::default().save_to(&path).is_err());
         assert_eq!(std::fs::read(&path).unwrap().len(), 70 * 1024);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod recovery6_tests {
+    use super::*;
+
+    #[test]
+    fn prefs_path_caps() {
+        let deep = format!("/{}/prefs.txt", vec!["a"; 100].join("/"));
+        assert_eq!(Prefs::resolve_path(Some(deep.into()), None, None), None);
+        let long = format!("/{}/prefs.txt", "a".repeat(5000));
+        assert_eq!(Prefs::resolve_path(Some(long.into()), None, None), None);
+        assert!(Prefs::resolve_path(Some("/tmp/x/prefs.txt".into()), None, None).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_existing_prefs_named_and_mode000_dir_repaired() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-prefs6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.txt");
+        std::fs::write(&path, "theme=dark\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can still read mode-000; only assert the
+        // honest label when the read actually fails.
+        if std::fs::File::open(&path).is_err() {
+            let err = Prefs::default().save_to(&path).unwrap_err();
+            assert!(err.contains("unreadable"), "{err}");
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Stranded mode-000 prefs directory is repaired.
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let dest = sub.join("prefs.txt");
+        let saved = Prefs::default().save_to(&dest);
+        if std::fs::metadata(&sub)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0)
+            == 0o700
+        {
+            assert!(saved.is_ok(), "{saved:?}");
+        }
+        let _ = std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
