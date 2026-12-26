@@ -17,6 +17,30 @@
 //! surfaces that carry reading material (paper, canvas, display,
 //! dialog) stay opaque in every theme.
 //!
+//! Design tokens (shared naming standard; Rust field/module
+//! names are legacy spellings until the sequenced rename, token
+//! names are canonical): `color.*` lives on [`AppPalette`]
+//! (per-field docs in [`palette`]), [`Pal`] (mapping table on
+//! the struct in [`chrome`]) and [`OsTokens`] (mapping in
+//! [`os`]); `space.*` / `radius.*` are the density-scaled
+//! [`space`] / [`radius`] accessors over [`density::Metrics`]
+//! (the single owner; `os::RADIUS_*` are nominal 100% values);
+//! `type.*` is [`type_scale`] (`os::TYPE_*` alias it);
+//! `motion.*` is [`motion`] (frame pacing only; transition
+//! durations live in `ui::animation`); `density.*` is
+//! [`UiDensity`] / [`Metrics`] in [`density`]. All of
+//! `space`/`radius`/`type_scale`/`motion`/`app_palette`/
+//! `app_pal` are re-exported at the crate root; nominal
+//! `os::RADIUS_*`/`os::TYPE_*` deliberately stay under [`os`]
+//! so the scaled accessors are the obvious root surface.
+//!
+//! WARNING, opposite meanings: `Pal::accent_ink` /
+//! `AppPalette::accent_ink` is `color.accent.ink` (accent as
+//! text on resting surfaces); `OsTokens::accent_ink` is a
+//! legacy alias of `OsTokens::on_accent`
+//! (`color.accent.on-accent`, ink ON the accent fill). Map by
+//! token name, never by field name across those types.
+//!
 //! Migration guide for the remaining suite crates:
 //! `docs/SUITE_UI_MIGRATION.md` in the repository root.
 //! Pure Rust, no external dependencies, no emojis (icons are drawn
@@ -52,3 +76,113 @@ pub use png::{encode_png_argb, encode_png_rgba};
 pub use ui::{Density, DensityMetrics, UiScaleSettings};
 
 pub use a11y::{settings_from_shared_config, A11yKey, A11yKeyOutcome, SuiteA11y};
+
+#[cfg(test)]
+mod token_tests {
+    //! Pin the canonical token mapping across the three colour
+    //! types and the geometry scales, so a future rename or
+    //! value tweak cannot silently split a canonical token
+    //! from its legacy alias (or merge the two opposite
+    //! `accent_ink` meanings).
+    use super::*;
+    use ui::ThemeKind;
+
+    const KINDS: [ThemeKind; 3] = [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass];
+
+    #[test]
+    fn root_reexports_reach_token_surface() {
+        // Compile-time reachability of the root token surface
+        // (values pinned by the tests below).
+        let _ = (space::xs, radius::sm, motion::frame_pacer);
+        let _ = type_scale::BODY;
+        let _ = app_palette(ThemeKind::Light);
+        let _ = app_pal;
+    }
+
+    #[test]
+    fn accent_ink_opposite_meanings_pinned() {
+        for kind in KINDS {
+            let pal = palette(kind);
+            let app = app_palette(kind);
+            let os = default_tokens(kind);
+            // Pal/AppPalette: accent-as-text, never the on-accent
+            // ink; the two agree with each other.
+            assert_eq!(pal.accent_ink, app.accent_ink, "{kind:?}");
+            assert_eq!(pal.on_accent, app.on_accent, "{kind:?}");
+            assert_ne!(pal.accent_ink, pal.on_accent, "{kind:?} Pal");
+            assert_ne!(app.accent_ink, app.on_accent, "{kind:?} AppPalette");
+            // OsTokens: accent_ink is the legacy on_accent alias
+            // (opposite meaning) and matches Pal::on_accent.
+            assert_eq!(os.accent_ink, os.on_accent, "{kind:?} OsTokens alias");
+            assert_eq!(os.on_accent, pal.on_accent, "{kind:?} on-accent agrees");
+            assert_ne!(os.accent_ink, pal.accent_ink, "{kind:?} opposite meanings");
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn nominal_os_constants_match_canonical_scales() {
+        // os::TYPE_* alias chrome::type_scale (wired, not copied).
+        assert_eq!(os::TYPE_CAPTION, type_scale::CAPTION);
+        assert_eq!(os::TYPE_BODY, type_scale::BODY);
+        assert_eq!(os::TYPE_BODY_LG, type_scale::BODY_LG);
+        assert_eq!(os::TYPE_TITLE, type_scale::TITLE);
+        assert_eq!(os::TYPE_DISPLAY, type_scale::DISPLAY);
+        // os::RADIUS_* are the nominal (100% density) radius
+        // steps: equal to default Metrics and to the deprecated
+        // nominal chrome::radius constants for md/lg/xl.
+        let m = UiDensity::default().metrics();
+        assert_eq!(os::RADIUS_SM, m.radius_sm);
+        assert_eq!(os::RADIUS_MD, m.radius_md);
+        assert_eq!(os::RADIUS_LG, m.radius_lg);
+        assert_eq!(os::RADIUS_XL, m.radius_xl);
+        assert_eq!(os::RADIUS_MD, radius::CONTROL);
+        assert_eq!(os::RADIUS_LG, radius::CARD);
+        assert_eq!(os::RADIUS_XL, radius::DIALOG);
+        // The documented traps stay traps, pinned so nobody
+        // "fixes" them by accident: WINDOW_TITLE_H (44) is not
+        // the drawn title height (48), and nominal PILL (11)
+        // is not the real pill radius (chip_h/2 = 13 default).
+        assert_ne!(os::WINDOW_TITLE_H, TITLE_H);
+        assert_eq!(m.title_h, TITLE_H);
+        assert_ne!(radius::PILL, m.pill_radius());
+        assert_eq!(m.pill_radius(), 13.0);
+    }
+
+    #[test]
+    fn scaled_accessors_alias_density_metrics() {
+        let _guard = density::TEST_DENSITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set_density(UiDensity::default());
+        let m = density_metrics();
+        assert_eq!(space::xs(), m.space_xs);
+        assert_eq!(space::sm(), m.space_sm);
+        assert_eq!(space::md(), m.space_md);
+        assert_eq!(space::lg(), m.space_lg);
+        assert_eq!(space::xl(), m.space_xl);
+        // Canonical radius names and semantic aliases agree.
+        assert_eq!(radius::sm(), m.radius_sm);
+        assert_eq!(radius::md(), m.radius_md);
+        assert_eq!(radius::lg(), m.radius_lg);
+        assert_eq!(radius::xl(), m.radius_xl);
+        assert_eq!(radius::control(), radius::md());
+        assert_eq!(radius::card(), radius::lg());
+        assert_eq!(radius::dialog(), radius::xl());
+        assert_eq!(radius::pill(), m.pill_radius());
+        assert_eq!(title_h(), m.title_h);
+        assert_eq!(status_h(), m.status_h);
+        set_density(UiDensity::default());
+    }
+
+    #[test]
+    fn motion_tokens_pinned() {
+        assert_eq!(motion::FRAME_INTERVAL.as_micros(), 16_667);
+        assert_eq!(motion::FRAME_INTERVAL_FAST.as_micros(), 8_333);
+        assert!(motion::FRAME_INTERVAL_FAST < motion::FRAME_INTERVAL);
+        // Both pacer constructors build (interval wiring is
+        // render-owned; this pins the token surface exists).
+        let _ = motion::frame_pacer();
+        let _ = motion::frame_pacer_fast();
+    }
+}
