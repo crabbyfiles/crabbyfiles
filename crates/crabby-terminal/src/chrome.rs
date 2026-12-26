@@ -193,11 +193,7 @@ pub(crate) fn small_button(
     let (fill, ink, border) = match style {
         Btn::Accent => (pal.accent, pal.on_accent, pal.accent),
         Btn::Selected => (pal.card_sel, pal.ink, pal.accent_ink),
-        Btn::Disabled => (
-            pal.chip.with_alpha(90),
-            pal.faint,
-            pal.border.with_alpha(90),
-        ),
+        Btn::Disabled => (Color::TRANSPARENT, pal.faint, pal.border.with_alpha(90)),
         Btn::Ghost => (
             if hover { pal.hover } else { Color::TRANSPARENT },
             pal.ink,

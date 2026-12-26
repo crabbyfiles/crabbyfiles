@@ -508,7 +508,10 @@ mod tests {
         assert!(l.surface_canvas.r > 0xf0 && l.surface_canvas.b < l.surface_canvas.r);
         assert!(l.surface_chrome.b > l.surface_chrome.r, "navy chrome");
         // Pane stays a dark terminal surface in Light too.
-        assert!(l.surface_pane.relative_luminance() < 0.05, "dark pane in Light");
+        assert!(
+            l.surface_pane.relative_luminance() < 0.05,
+            "dark pane in Light"
+        );
         let d = TerminalDesign::derive(ThemeKind::Dark, AccentChoice::Coral, false, false);
         assert!(
             d.surface_canvas.b > d.surface_canvas.r,

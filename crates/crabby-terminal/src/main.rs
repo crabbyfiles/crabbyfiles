@@ -5125,6 +5125,70 @@ mod tests {
         assert!(app.notice.is_none());
     }
     #[test]
+    fn shared_damage_drives_partial_present() {
+        use render::framebuffer::{partial_present_region, DamageRect, DamageSet};
+        // The shared policy the present loop wires in:
+        // empty damage presents nothing, small damage
+        // presents its region, full-frame damage falls back
+        // to a full present (never downgraded).
+        assert!(DamageSet::new().is_empty());
+        assert_eq!(partial_present_region(&DamageSet::new(), 100, 100), None);
+        let mut dmg = DamageSet::new();
+        dmg.add_rect(DamageRect::new(10, 10, 20, 20));
+        assert_eq!(
+            partial_present_region(&dmg, 100, 100),
+            Some((10, 10, 20, 20))
+        );
+        let mut full = DamageSet::new();
+        full.add_rect(DamageRect::new(0, 0, 100, 100));
+        assert_eq!(partial_present_region(&full, 100, 100), None);
+        // Identical frames diff to empty damage; a changed
+        // cell (cursor blink) diffs to a partial region.
+        let text = Text::load();
+        let mono = MonoText::load();
+        let mut app = test_app();
+        let mut a = Framebuffer::new(1280, 800);
+        let mut b = Framebuffer::new(1280, 800);
+        draw(&mut app, &text, &mono, &mut a, 1280.0, 800.0, 1.0);
+        draw(&mut app, &text, &mono, &mut b, 1280.0, 800.0, 1.0);
+        assert!(b.compute_damage(&a).is_empty());
+        app.blink_on = !app.blink_on;
+        draw(&mut app, &text, &mono, &mut b, 1280.0, 800.0, 1.0);
+        let dmg = b.compute_damage(&a);
+        assert!(!dmg.is_empty());
+        assert!(partial_present_region(&dmg, 1280, 800).is_some());
+    }
+
+    #[test]
+    fn frame_pacer_is_the_shared_motion_token() {
+        assert_eq!(
+            suite::motion::frame_pacer().interval(),
+            suite::motion::FRAME_INTERVAL
+        );
+    }
+
+    #[test]
+    fn render_size_grammar_is_canonical_and_bounded() {
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("1440x900"), Some((1440, 900)));
+        for bad in [
+            "2560",
+            "2560X1440",
+            "02560x1440",
+            "2560x",
+            "x1440",
+            "999x720",
+            "3841x1440",
+            "2560x719",
+            "2560x2161",
+            "2560x1440x1",
+            "",
+        ] {
+            assert_eq!(parse_render_size(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn o_nonblock_flag_matches_target_os() {
         // Pin the per-OS value: a regression to one unix-wide
         // constant (the Linux 0o4000 on macOS, where it is
