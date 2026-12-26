@@ -265,6 +265,16 @@ fn validate_replacement(wm: &Wm) -> Option<&'static str> {
     if wm.monitors.len() > MAX_MONITORS {
         return Some("monitor count over cap");
     }
+    // MRU/z-order are window-id lists: past the window cap
+    // they can only be forged duplicates/dangling ids, and
+    // every focus/close retain over them is linear in the
+    // forged length (wm5).
+    if wm.mru.len() > MAX_WINDOWS || wm.z_order.len() > MAX_WINDOWS {
+        return Some("mru/z-order over cap");
+    }
+    if wm.layout_cfg.sanitized() != wm.layout_cfg {
+        return Some("layout config outside supported range");
+    }
     let mut seen = std::collections::HashSet::new();
     for id in wm
         .windows
@@ -278,6 +288,80 @@ fn validate_replacement(wm: &Wm) -> Option<&'static str> {
         }
         if !seen.insert(id) {
             return Some("duplicate id");
+        }
+    }
+    // Labels: byte-length cap first (O(1)), so a megabyte
+    // title is refused without sanitising/cloning it into
+    // snapshots and pending-close fingerprints (wm5).
+    let over = |s: &str, cap: usize| s.len() > cap.saturating_mul(4);
+    if wm
+        .windows
+        .iter()
+        .any(|w| over(&w.title, MAX_TITLE_CHARS) || over(&w.app, MAX_APP_CHARS))
+        || wm
+            .workspaces
+            .iter()
+            .any(|w| over(&w.name, MAX_WORKSPACE_NAME_CHARS))
+        || wm
+            .monitors
+            .iter()
+            .any(|m| over(&m.name, MAX_MONITOR_NAME_CHARS))
+    {
+        return Some("label over cap");
+    }
+    // References must resolve and names must stay
+    // unambiguous after sanitisation: a dangling
+    // focused/workspace/monitor reference or two
+    // workspaces sanitising to one name makes every
+    // name/id-targeted verb guess (wm5).
+    let ws_ids: std::collections::HashSet<u64> = wm.workspaces.iter().map(|w| w.id).collect();
+    let mon_ids: std::collections::HashSet<u64> = wm.monitors.iter().map(|m| m.id).collect();
+    let win_ids: std::collections::HashSet<u64> = wm.windows.iter().map(|w| w.id).collect();
+    if wm.focused.is_some_and(|id| !win_ids.contains(&id)) {
+        return Some("focused window does not exist");
+    }
+    if wm
+        .mru
+        .iter()
+        .chain(&wm.z_order)
+        .any(|id| !win_ids.contains(id))
+    {
+        return Some("mru/z-order references a missing window");
+    }
+    let mut names = std::collections::HashSet::new();
+    for ws in &wm.workspaces {
+        if !names.insert(sanitize_display_text(&ws.name, MAX_WORKSPACE_NAME_CHARS).to_lowercase()) {
+            return Some("duplicate workspace name after sanitisation");
+        }
+    }
+    names.clear();
+    for m in &wm.monitors {
+        if !names.insert(sanitize_display_text(&m.name, MAX_MONITOR_NAME_CHARS).to_lowercase()) {
+            return Some("duplicate monitor name after sanitisation");
+        }
+        if !ws_ids.contains(&m.workspace) {
+            return Some("monitor shows a missing workspace");
+        }
+        if !m.rect.is_plausible()
+            || !m.work_area.is_plausible()
+            || !(250..=4000).contains(&m.scale_milli)
+        {
+            return Some("monitor geometry/scale outside plausible range");
+        }
+    }
+    if wm.monitors.iter().filter(|m| m.primary).count() > 1 {
+        return Some("multiple primary monitors");
+    }
+    for w in &wm.windows {
+        if !ws_ids.contains(&w.workspace) || !mon_ids.contains(&w.monitor) {
+            return Some("window references a missing workspace/monitor");
+        }
+        if !w.rect.is_plausible()
+            || !w.restore_rect.is_plausible()
+            || !(0..=16384).contains(&w.min_w)
+            || !(0..=16384).contains(&w.min_h)
+        {
+            return Some("window geometry/min-size outside plausible range");
         }
     }
     None
@@ -302,7 +386,16 @@ pub struct AgentApi {
 }
 
 impl AgentApi {
-    pub fn new(wm: Wm, permissions: AgentPermissions) -> Self {
+    pub fn new(mut wm: Wm, permissions: AgentPermissions) -> Self {
+        // Construction keeps the host model as-is for
+        // diagnostics/list-truncation honesty (a forged
+        // model is reported, not silently rewritten), but
+        // MRU/z-order are bounded to the window cap (wm5):
+        // focus/close retains over a forged million-entry
+        // list were linear in the forged length.
+        wm.mru.truncate(MAX_WINDOWS);
+        wm.z_order.truncate(MAX_WINDOWS);
+        wm.layout_cfg = wm.layout_cfg.sanitized();
         Self {
             wm,
             permissions,
@@ -630,7 +723,10 @@ impl AgentApi {
         }
         let read = self.permissions.can_read;
         let control = self.permissions.can_control;
-        let close = self.permissions.can_close;
+        // Close issuance reveals the window identity the
+        // confirmer must verify, so it needs can_read as
+        // well as can_close (wm5).
+        let close = self.permissions.can_close && read;
         let mk = |name, description, allowed, requires_confirmation, reason: &str| ActionInfo {
             name,
             description,
@@ -1059,11 +1155,16 @@ impl AgentApi {
     /// Step 1 of close: issue a single-use confirmation
     /// token bound to this window's id + title + app,
     /// expiring after [`CLOSE_TOKEN_TTL_SECS`]. Requires
-    /// `can_close`. Issuing a new token for a window voids
-    /// its previous one; at most 16 tokens are outstanding.
+    /// `can_read` + `can_close` (issuance returns the
+    /// sanitised title/app for confirmation, so a
+    /// close-only holder must not enumerate identities).
+    /// Issuing a new token for a window voids its previous
+    /// one; at most 16 live tokens are outstanding and a
+    /// 17th is refused rather than silently evicting the
+    /// oldest holder's confirmation (wm5).
     pub fn request_close(&mut self, id: u64, now: i64) -> Result<CloseToken, String> {
         let now = now.min(MAX_UNIX_TIME);
-        if !self.permissions.can_close {
+        if !self.permissions.can_read || !self.permissions.can_close {
             self.log(
                 now,
                 "request_close",
@@ -1084,9 +1185,21 @@ impl AgentApi {
             return Err(format!("no window {id}"));
         };
         let (title, app) = (win.title.clone(), win.app.clone());
-        self.pending_closes.retain(|p| p.window_id != id);
-        while self.pending_closes.len() >= 16 {
-            self.pending_closes.remove(0);
+        // Expired tokens free their slots first; live ones
+        // are never silently evicted (wm5).
+        self.pending_closes
+            .retain(|p| p.window_id != id && now <= p.expires_at_unix);
+        if self.pending_closes.len() >= 16 {
+            self.log(
+                now,
+                "request_close",
+                format!("window {id}: 16 live close confirmations already outstanding"),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "too many outstanding close confirmations; redeem or let one expire".into(),
+            );
         }
         self.close_counter = self.close_counter.wrapping_add(1);
         let token = close_token_value(self.close_counter, id, now);
@@ -1124,7 +1237,7 @@ impl AgentApi {
     /// replaced) since the prompt cancels the close.
     pub fn close_with_token(&mut self, id: u64, token: &str, now: i64) -> Result<(), String> {
         let now = now.min(MAX_UNIX_TIME);
-        if !self.permissions.can_close {
+        if !self.permissions.can_read || !self.permissions.can_close {
             self.log(
                 now,
                 "close",
@@ -1172,7 +1285,11 @@ impl AgentApi {
                 "confirmation token unknown, already used, or voided; request_close again".into(),
             );
         };
-        self.close_guess_failures = 0;
+        // A matched-but-invalid token (wrong window,
+        // expired, changed identity) does not reset guess
+        // accounting (wm5): interleaving a known token
+        // must not launder wrong guesses. Only a
+        // successful close resets the count, below.
         let pending = self.pending_closes.remove(pos);
         let refuse = |api: &mut Self, reason: String| -> String {
             api.log(now, "close", reason.clone(), false, "no state changed");
@@ -1209,6 +1326,7 @@ impl AgentApi {
         }
         match self.wm.close_window(id) {
             Ok(_gone) => {
+                self.close_guess_failures = 0;
                 self.log(
                     now,
                     "close",
@@ -1712,5 +1830,94 @@ mod wm4_tests {
         let _ = api.attempt_action("kill_window", true, 5);
         assert!(api.audit().iter().all(|e| e.at_unix <= MAX_UNIX_TIME));
         assert!(api.audit().windows(2).all(|w| w[0].at_unix <= w[1].at_unix));
+    }
+}
+
+#[cfg(test)]
+mod wm5_tests {
+    use super::*;
+    fn full() -> AgentPermissions {
+        AgentPermissions {
+            can_read: true,
+            can_control: true,
+            can_close: true,
+        }
+    }
+    #[test]
+    fn wm5_close_only_cannot_enumerate_identity() {
+        let mut api = AgentApi::new(
+            crate::model::demo_wm(),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                can_close: true,
+            },
+        );
+        let id = api.wm.windows[0].id;
+        // Neither existence nor title/app leaks.
+        let err = api.request_close(id, 10).unwrap_err();
+        assert!(!err.contains("Crabby"), "{err}");
+        assert!(api.request_close(999_999, 10).is_err());
+        assert!(api.close_with_token(id, "x", 10).is_err());
+    }
+    #[test]
+    fn wm5_pending_cap_refuses_instead_of_evicting_and_guess_reset_on_success_only() {
+        let mut wm = crate::model::demo_wm();
+        let base = wm.windows[0].clone();
+        for i in 0..20u64 {
+            let mut w = base.clone();
+            w.id = 700_000 + i;
+            wm.windows.push(w);
+        }
+        let mut api = AgentApi::new(wm, full());
+        let ids: Vec<u64> = api.wm.windows.iter().map(|w| w.id).collect();
+        let first = api.request_close(ids[0], 100).unwrap();
+        for id in &ids[1..16] {
+            api.request_close(*id, 100).unwrap();
+        }
+        // 17th live token refused; oldest still redeemable.
+        assert!(api.request_close(ids[16], 100).is_err());
+        // Wrong-window redemption does not reset guesses:
+        // 4 guesses + wrong-window token + 1 guess voids all.
+        for i in 0..(MAX_CLOSE_TOKEN_GUESSES - 1) {
+            assert!(api.close_with_token(ids[1], &format!("g{i}"), 101).is_err());
+        }
+        assert!(api.close_with_token(ids[1], &first.token, 101).is_err());
+        assert!(api.close_with_token(ids[1], "last", 101).is_err());
+        assert!(api.pending_closes.is_empty());
+        // Expired slots are reusable.
+        let t = api.request_close(ids[0], 200).unwrap();
+        for id in &ids[1..16] {
+            api.request_close(*id, 200).unwrap();
+        }
+        assert!(api
+            .request_close(ids[16], 200 + CLOSE_TOKEN_TTL_SECS + 1)
+            .is_ok());
+        let _ = t;
+    }
+    #[test]
+    fn wm5_replace_refuses_forged_refs_labels_and_mru() {
+        let mut api = AgentApi::new(crate::model::demo_wm(), full());
+        let mut bad = crate::model::demo_wm();
+        bad.mru = vec![bad.windows[0].id; MAX_WINDOWS + 1];
+        assert!(!api.replace_wm(bad));
+        let mut bad = crate::model::demo_wm();
+        bad.windows[0].title = "x".repeat(MAX_TITLE_CHARS * 4 + 1);
+        assert!(!api.replace_wm(bad));
+        let mut bad = crate::model::demo_wm();
+        bad.focused = Some(999_999);
+        assert!(!api.replace_wm(bad));
+        let mut bad = crate::model::demo_wm();
+        bad.windows[0].workspace = 999_999;
+        assert!(!api.replace_wm(bad));
+        let mut bad = crate::model::demo_wm();
+        bad.monitors[1].primary = true;
+        assert!(!api.replace_wm(bad));
+        // Construction bounds forged MRU/z-order.
+        let mut wm = crate::model::demo_wm();
+        wm.mru = vec![1; MAX_WINDOWS + 500];
+        wm.z_order = vec![1; MAX_WINDOWS + 500];
+        let api = AgentApi::new(wm, full());
+        assert!(api.wm.mru.len() <= MAX_WINDOWS && api.wm.z_order.len() <= MAX_WINDOWS);
     }
 }

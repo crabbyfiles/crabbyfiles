@@ -167,7 +167,7 @@ impl EwmhSnapshot {
                 .unwrap_or_else(|| "?".into()),
             self.current_desktop
                 .filter(|d| self.desktop_count.is_some_and(|n| *d < n))
-                .map(|d| (d + 1).to_string())
+                .map(|d| d.saturating_add(1).to_string())
                 .unwrap_or_else(|| "?".into()),
             crate::shell::sanitize_display_text(self.wm_name.as_deref().unwrap_or("unknown"), 64),
         )
@@ -205,6 +205,25 @@ pub fn parse_client_list(values: &[u32]) -> Vec<u64> {
 /// list must never override a non-empty client list, and
 /// a subset stacking list must not drop the rest.
 /// Zeroes dropped, duplicates removed, capped.
+/// True when the merged client lists name more unique
+/// windows than [`MAX_EWMH_WINDOWS`] (wm5): the merged
+/// list is then a partial prefix, and a snapshot built
+/// from it must not sync/control/publish as complete
+/// truth. Scan is bounded by the property caps upstream;
+/// counting stops at cap+1 unique ids.
+pub fn client_lists_truncated(stacking: Option<&[u32]>, plain: Option<&[u32]>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    for list in [stacking, plain].into_iter().flatten() {
+        for v in list {
+            let id = u64::from(*v);
+            if id != 0 && seen.insert(id) && seen.len() > MAX_EWMH_WINDOWS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn merge_client_lists(stacking: Option<&[u32]>, plain: Option<&[u32]>) -> Vec<u64> {
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<u64> = Vec::new();
@@ -467,9 +486,13 @@ pub fn sync_into(wm: &mut Wm, snap: &EwmhSnapshot) {
     if wm.workspaces.is_empty() {
         return;
     }
-    // Cap a forged snapshot at the reader's own cap: sync
-    // must not do unbounded/quadratic work on it.
-    let windows = &snap.windows[..snap.windows.len().min(MAX_EWMH_WINDOWS)];
+    // An over-cap snapshot is partial truth (wm5):
+    // syncing its prefix would delete every model window
+    // past the cap. Refuse whole, like duplicate ids.
+    if snap.windows.len() > MAX_EWMH_WINDOWS {
+        return;
+    }
+    let windows = &snap.windows[..];
     // Duplicate or zero window ids are ambiguous identity
     // evidence (proof16): refuse the whole sync rather
     // than letting the last copy win and take focus.
@@ -1107,6 +1130,9 @@ pub(crate) mod linux {
             .and_then(|v| v.first().copied())
             .map(u64::from)
             .filter(|id| *id != 0);
+        // A client list past the window cap is partial
+        // truth (wm5): report unsupported rather than
+        // syncing/controlling from the prefix.
         let supported = ewmh_supported(
             supported_prop
                 .as_ref()
@@ -1114,7 +1140,7 @@ pub(crate) mod linux {
             plain.as_deref(),
             stacking.as_deref(),
             active_window,
-        );
+        ) && !client_lists_truncated(stacking.as_deref(), plain.as_deref());
 
         let desktop_count = desktop_count_of(
             conn.cardinals_prop(root, "_NET_NUMBER_OF_DESKTOPS")
@@ -2047,5 +2073,58 @@ mod wm3_tests {
             "{}",
             imported.app.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod wm5_tests {
+    use super::*;
+    #[test]
+    fn wm5_client_list_truncation_detected() {
+        let full: Vec<u32> = (1..=MAX_EWMH_WINDOWS as u32).collect();
+        assert!(!client_lists_truncated(Some(&full), None));
+        let mut over = full.clone();
+        over.push(999_999);
+        assert!(client_lists_truncated(Some(&over), None));
+        // Extra unique id only in the plain list counts too;
+        // duplicates/zeroes do not.
+        assert!(client_lists_truncated(Some(&full), Some(&[999_999])));
+        assert!(!client_lists_truncated(Some(&full), Some(&[0, 1, 2])));
+    }
+    #[test]
+    fn wm5_over_cap_snapshot_never_syncs() {
+        let windows: Vec<EwmhWindow> = (0..=MAX_EWMH_WINDOWS as u64)
+            .map(|i| EwmhWindow {
+                id: 500_000 + i,
+                title: String::new(),
+                app: String::new(),
+                desktop: Some(0),
+                sticky: false,
+                pid: None,
+                rect: None,
+                minimized: false,
+                maximized: false,
+                fullscreen: false,
+                always_on_top: false,
+                urgent: false,
+                state_atoms: Vec::new(),
+                wm_state: None,
+            })
+            .collect();
+        let snap = EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: None,
+            current_desktop: Some(0),
+            desktop_count: Some(1),
+            desktop_names: vec!["one".into()],
+            workareas: Vec::new(),
+            windows,
+        };
+        let mut wm = crate::model::demo_wm();
+        let before = wm.windows.len();
+        sync_into(&mut wm, &snap);
+        assert_eq!(wm.windows.len(), before);
     }
 }

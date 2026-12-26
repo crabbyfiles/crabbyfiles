@@ -788,6 +788,24 @@ impl Wm {
     pub fn window_mut(&mut self, id: u64) -> Option<&mut Window> {
         self.windows.iter_mut().find(|w| w.id == id)
     }
+    /// True when `id` names more than one window (forged/
+    /// restored model): id-targeted mutators refuse rather
+    /// than silently acting on the first record while the
+    /// twin survives (wm5).
+    fn ambiguous_window(&self, id: u64) -> bool {
+        self.windows.iter().filter(|w| w.id == id).take(2).count() > 1
+    }
+    fn ambiguous_workspace(&self, id: u64) -> bool {
+        self.workspaces
+            .iter()
+            .filter(|w| w.id == id)
+            .take(2)
+            .count()
+            > 1
+    }
+    fn ambiguous_monitor(&self, id: u64) -> bool {
+        self.monitors.iter().filter(|m| m.id == id).take(2).count() > 1
+    }
     pub fn workspace(&self, id: u64) -> Option<&Workspace> {
         self.workspaces.iter().find(|w| w.id == id)
     }
@@ -956,6 +974,9 @@ impl Wm {
     /// monitor (rects remapped), never destroyed. Refuses to
     /// remove the last monitor.
     pub fn remove_monitor(&mut self, id: u64) -> Result<(), String> {
+        if self.ambiguous_monitor(id) {
+            return Err(format!("ambiguous duplicate monitor id {id}; refusing"));
+        }
         if self.monitors.len() <= 1 {
             return Err("cannot remove the only monitor".into());
         }
@@ -1073,6 +1094,9 @@ impl Wm {
     }
 
     pub fn rename_workspace(&mut self, id: u64, name: &str) -> Result<(), String> {
+        if self.ambiguous_workspace(id) {
+            return Err(format!("ambiguous duplicate workspace id {id}; refusing"));
+        }
         if self.workspace(id).is_none() {
             return Err(format!("no workspace {id}"));
         }
@@ -1113,6 +1137,9 @@ impl Wm {
     /// workspace no other monitor shows when one exists, so
     /// the delete never creates a duplicate-shown workspace.
     pub fn delete_workspace(&mut self, id: u64) -> Result<(), String> {
+        if self.ambiguous_workspace(id) {
+            return Err(format!("ambiguous duplicate workspace id {id}; refusing"));
+        }
         if self.workspaces.len() <= 1 {
             return Err("cannot delete the only workspace".into());
         }
@@ -1172,6 +1199,9 @@ impl Wm {
     /// shows it, the two monitors swap (the usual tiling-WM rule,
     /// so a workspace is never shown twice).
     pub fn switch_workspace(&mut self, monitor: u64, workspace: u64) -> Result<(), String> {
+        if self.ambiguous_monitor(monitor) || self.ambiguous_workspace(workspace) {
+            return Err("ambiguous duplicate monitor/workspace id; refusing".into());
+        }
         if self.workspace(workspace).is_none() {
             return Err(format!("no workspace {workspace}"));
         }
@@ -1226,6 +1256,11 @@ impl Wm {
     }
 
     pub fn set_layout(&mut self, workspace: u64, layout: LayoutKind) -> Result<(), String> {
+        if self.ambiguous_workspace(workspace) {
+            return Err(format!(
+                "ambiguous duplicate workspace id {workspace}; refusing"
+            ));
+        }
         let ws = self
             .workspaces
             .iter_mut()
@@ -1448,6 +1483,9 @@ impl Wm {
     /// Mark a window urgent (demands attention). The focused
     /// window never becomes urgent; focusing clears urgency.
     pub fn set_urgent(&mut self, id: u64, urgent: bool) {
+        if self.ambiguous_window(id) {
+            return;
+        }
         if urgent && self.focused == Some(id) {
             return;
         }
@@ -1460,6 +1498,9 @@ impl Wm {
     /// both gate this behind explicit confirmation; the model
     /// itself just removes and repairs focus/MRU/z-order.
     pub fn close_window(&mut self, id: u64) -> Result<Window, String> {
+        if self.ambiguous_window(id) {
+            return Err(format!("ambiguous duplicate window id {id}; refusing"));
+        }
         let pos = self
             .windows
             .iter()
@@ -1476,6 +1517,9 @@ impl Wm {
     }
 
     pub fn move_window_to_workspace(&mut self, id: u64, workspace: u64) -> Result<(), String> {
+        if self.ambiguous_window(id) {
+            return Err(format!("ambiguous duplicate window id {id}; refusing"));
+        }
         if self.workspace(workspace).is_none() {
             return Err(format!("no workspace {workspace}"));
         }
@@ -1502,6 +1546,9 @@ impl Wm {
     }
 
     pub fn move_window_to_monitor(&mut self, id: u64, monitor: u64) -> Result<(), String> {
+        if self.ambiguous_window(id) {
+            return Err(format!("ambiguous duplicate window id {id}; refusing"));
+        }
         let target = self
             .monitor(monitor)
             .cloned()
@@ -1609,6 +1656,9 @@ impl Wm {
     }
 
     pub fn set_floating(&mut self, id: u64, floating: bool) -> Result<(), String> {
+        if self.ambiguous_window(id) {
+            return Err(format!("ambiguous duplicate window id {id}; refusing"));
+        }
         let ws = {
             let w = self
                 .window_mut(id)
@@ -1638,6 +1688,14 @@ impl Wm {
                 .map(|m| m.work_area);
             if let (Some(area), Some(w)) = (area, self.window_mut(id)) {
                 w.rect = w.rect.clamped_inside(area);
+                // The popped-out rect is the Normal geometry
+                // minimize/restore must return to (wm5),
+                // unless this float exited maximize/
+                // fullscreen, whose restore rect is already
+                // the pre-state geometry now in `rect` too.
+                if w.state == WindowState::Normal {
+                    w.restore_rect = w.rect;
+                }
             }
         }
         self.retile(ws);
@@ -1645,6 +1703,9 @@ impl Wm {
     }
 
     pub fn snap(&mut self, id: u64, zone: SnapZone) -> Result<(), String> {
+        if self.ambiguous_window(id) {
+            return Err(format!("ambiguous duplicate window id {id}; refusing"));
+        }
         let area = {
             let w = self.window(id).ok_or_else(|| format!("no window {id}"))?;
             // Snap must not silently un-minimize or exit
@@ -1664,7 +1725,11 @@ impl Wm {
         let gap = self.layout_cfg.gap;
         let ws = {
             let w = self.window_mut(id).expect("checked above");
-            if w.placement != Placement::Snapped(zone) && w.state == WindowState::Normal {
+            // Only leaving a non-snapped Normal placement
+            // saves restore geometry (wm5): snap Left ->
+            // snap Right must keep the pre-snap rect, not
+            // overwrite it with the Left snap rect.
+            if !matches!(w.placement, Placement::Snapped(_)) && w.state == WindowState::Normal {
                 w.restore_rect = w.rect;
             }
             w.placement = Placement::Snapped(zone);
@@ -1742,6 +1807,9 @@ impl Wm {
     /// restore returns to `prev_state`; maximizing a maximized
     /// window restores it (toggle).
     pub fn set_state(&mut self, id: u64, target: WindowState) -> Result<(), String> {
+        if self.ambiguous_window(id) {
+            return Err(format!("ambiguous duplicate window id {id}; refusing"));
+        }
         let gap = self.layout_cfg.gap;
         let (ws, area, full) = {
             let w = self.window(id).ok_or_else(|| format!("no window {id}"))?;
@@ -1843,6 +1911,9 @@ impl Wm {
 
     // ----- focus -----
     pub fn focus(&mut self, id: u64) -> bool {
+        if self.ambiguous_window(id) {
+            return false;
+        }
         let Some(w) = self.window(id) else {
             return false;
         };
@@ -3330,16 +3401,51 @@ mod wm4_tests {
         let ws2 = wm.workspaces[1].id;
         let ws3 = wm.workspaces[2].id;
         // Forged duplicate of the primary monitor record,
-        // showing ws3. Switching `primary` to ws2 must move
-        // only the first record; the duplicate keeps ws3
-        // and the second monitor swaps to ws1.
+        // showing ws3. WM5: an ambiguous duplicate id is
+        // refused whole instead of moving only the first
+        // record while its twin keeps a stale workspace.
         let mut dup = wm.monitors[0].clone();
         dup.workspace = ws3;
         dup.primary = false;
         wm.monitors.push(dup);
-        wm.switch_workspace(primary, ws2).unwrap();
-        assert_eq!(wm.monitors[0].workspace, ws2);
-        assert_eq!(wm.monitors[1].workspace, ws1);
-        assert_eq!(wm.monitors[2].workspace, ws3, "duplicate moved in lockstep");
+        assert!(wm.switch_workspace(primary, ws2).is_err());
+        assert_eq!(wm.monitors[0].workspace, ws1);
+        assert_eq!(wm.monitors[1].workspace, ws2);
+        assert_eq!(wm.monitors[2].workspace, ws3);
+    }
+}
+
+#[cfg(test)]
+mod wm5_tests {
+    use super::*;
+    #[test]
+    fn wm5_duplicate_id_mutators_refuse() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let dup = wm.windows[0].clone();
+        wm.windows.push(dup);
+        assert!(wm.close_window(id).is_err());
+        assert!(wm.snap(id, SnapZone::LeftHalf).is_err());
+        assert!(wm.set_floating(id, true).is_err());
+        assert!(wm.set_state(id, WindowState::Minimized).is_err());
+        assert!(!wm.focus(id));
+        assert_eq!(wm.windows.iter().filter(|w| w.id == id).count(), 2);
+    }
+    #[test]
+    fn wm5_restore_rect_survives_snap_change_and_float_popout() {
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        let orig = wm.window(id).unwrap().rect;
+        wm.snap(id, SnapZone::LeftHalf).unwrap();
+        wm.snap(id, SnapZone::RightHalf).unwrap();
+        assert_eq!(wm.window(id).unwrap().restore_rect, orig);
+        // Tiled -> float -> minimize -> restore stays popped out.
+        let mut wm = demo_wm();
+        let id = wm.windows[0].id;
+        wm.set_floating(id, true).unwrap();
+        let popped = wm.window(id).unwrap().rect;
+        wm.set_state(id, WindowState::Minimized).unwrap();
+        wm.set_state(id, WindowState::Normal).unwrap();
+        assert_eq!(wm.window(id).unwrap().rect, popped);
     }
 }

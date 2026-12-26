@@ -112,7 +112,17 @@ pub fn work_area_with_struts(monitor: Geo, struts: &[Strut]) -> Geo {
             Edge::Bottom => b = b.min(m.bottom().saturating_sub(s.thickness)),
         }
     }
-    Geo::new(x, y, (r - x).max(1), (b - y).max(1))
+    // Opposing struts can consume the whole monitor: the
+    // degenerate 1px strip stays inside the monitor
+    // (wm5) instead of landing inside the far strut.
+    let x = x.min(m.right().saturating_sub(1)).max(m.x);
+    let y = y.min(m.bottom().saturating_sub(1)).max(m.y);
+    Geo::new(
+        x,
+        y,
+        (r - x).max(1).min(m.right() - x),
+        (b - y).max(1).min(m.bottom() - y),
+    )
 }
 
 /// True when `rect` does not intrude into any strut
@@ -123,21 +133,28 @@ pub fn rect_avoids_struts(rect: Geo, monitor: Geo, struts: &[Strut]) -> bool {
         if s.thickness == 0 {
             continue;
         }
+        // True strip intersection (wm5): a rect wholly
+        // outside the monitor on the strut side does not
+        // intrude into the strip inside it.
         let intrudes = match s.edge {
             Edge::Left => {
                 rect.x < m.x.saturating_add(s.thickness)
+                    && rect.right() > m.x
                     && s.covers(rect.y, rect.bottom().saturating_sub(1))
             }
             Edge::Right => {
                 rect.right() > m.right().saturating_sub(s.thickness)
+                    && rect.x < m.right()
                     && s.covers(rect.y, rect.bottom().saturating_sub(1))
             }
             Edge::Top => {
                 rect.y < m.y.saturating_add(s.thickness)
+                    && rect.bottom() > m.y
                     && s.covers(rect.x, rect.right().saturating_sub(1))
             }
             Edge::Bottom => {
                 rect.bottom() > m.bottom().saturating_sub(s.thickness)
+                    && rect.y < m.bottom()
                     && s.covers(rect.x, rect.right().saturating_sub(1))
             }
         };
@@ -156,6 +173,9 @@ pub fn rect_avoids_struts(rect: Geo, monitor: Geo, struts: &[Strut]) -> bool {
 pub fn push_out_of_struts(rect: Geo, monitor: Geo, struts: &[Strut]) -> Geo {
     let m = monitor.sanitized();
     let mut r = rect.sanitized();
+    // Strut lists are caller/forged input: scan a bounded
+    // prefix (real desktops have a handful) (wm5).
+    let struts = &struts[..struts.len().min(64)];
     for _ in 0..8 {
         let mut moved = false;
         for s in struts.iter().map(|s| s.sanitized(m)) {
@@ -165,6 +185,7 @@ pub fn push_out_of_struts(rect: Geo, monitor: Geo, struts: &[Strut]) -> Geo {
             match s.edge {
                 Edge::Left
                     if r.x < m.x.saturating_add(s.thickness)
+                        && r.right() > m.x
                         && s.covers(r.y, r.bottom().saturating_sub(1)) =>
                 {
                     r.x = m.x.saturating_add(s.thickness);
@@ -172,6 +193,7 @@ pub fn push_out_of_struts(rect: Geo, monitor: Geo, struts: &[Strut]) -> Geo {
                 }
                 Edge::Right
                     if r.right() > m.right().saturating_sub(s.thickness)
+                        && r.x < m.right()
                         && s.covers(r.y, r.bottom().saturating_sub(1)) =>
                 {
                     r.x = m.right().saturating_sub(s.thickness).saturating_sub(r.w);
@@ -179,6 +201,7 @@ pub fn push_out_of_struts(rect: Geo, monitor: Geo, struts: &[Strut]) -> Geo {
                 }
                 Edge::Top
                     if r.y < m.y.saturating_add(s.thickness)
+                        && r.bottom() > m.y
                         && s.covers(r.x, r.right().saturating_sub(1)) =>
                 {
                     r.y = m.y.saturating_add(s.thickness);
@@ -186,6 +209,7 @@ pub fn push_out_of_struts(rect: Geo, monitor: Geo, struts: &[Strut]) -> Geo {
                 }
                 Edge::Bottom
                     if r.bottom() > m.bottom().saturating_sub(s.thickness)
+                        && r.y < m.bottom()
                         && s.covers(r.x, r.right().saturating_sub(1)) =>
                 {
                     r.y = m.bottom().saturating_sub(s.thickness).saturating_sub(r.h);
@@ -198,7 +222,57 @@ pub fn push_out_of_struts(rect: Geo, monitor: Geo, struts: &[Strut]) -> Geo {
             break;
         }
     }
-    r.clamped_inside(work_area_with_struts(m, struts))
+    let work = work_area_with_struts(m, struts);
+    let clamped = r.clamped_inside(work);
+    if rect_avoids_struts(clamped, m, struts) {
+        return clamped;
+    }
+    // Final clamping can push a rect back into a partial
+    // strut (wm5): try the work-area edges and past each
+    // partial span; first candidate that truly avoids
+    // every strut wins. If none fits, the clamped rect is
+    // the documented fallback.
+    let mut candidates = vec![
+        Geo::new(work.x, clamped.y, clamped.w, clamped.h),
+        Geo::new(work.right() - clamped.w, clamped.y, clamped.w, clamped.h),
+        Geo::new(clamped.x, work.y, clamped.w, clamped.h),
+        Geo::new(clamped.x, work.bottom() - clamped.h, clamped.w, clamped.h),
+    ];
+    for s in struts.iter().map(|s| s.sanitized(m)) {
+        if let Some((lo, hi)) = s.span {
+            candidates.push(Geo::new(
+                clamped.x,
+                hi.saturating_add(1),
+                clamped.w,
+                clamped.h,
+            ));
+            candidates.push(Geo::new(
+                clamped.x,
+                lo.saturating_sub(clamped.h),
+                clamped.w,
+                clamped.h,
+            ));
+            candidates.push(Geo::new(
+                hi.saturating_add(1),
+                clamped.y,
+                clamped.w,
+                clamped.h,
+            ));
+            candidates.push(Geo::new(
+                lo.saturating_sub(clamped.w),
+                clamped.y,
+                clamped.w,
+                clamped.h,
+            ));
+        }
+    }
+    for cand in candidates {
+        let cand = cand.clamped_inside(work);
+        if rect_avoids_struts(cand, m, struts) {
+            return cand;
+        }
+    }
+    clamped
 }
 
 // ---------- overlap scoring & placement strategies ----------
@@ -1290,5 +1364,33 @@ mod wm4_tests {
         let dup = wm.windows[0].clone();
         wm.windows.push(dup);
         assert_eq!(occupying_rects(&wm, ws1, None).len(), base);
+    }
+}
+
+#[cfg(test)]
+mod wm5_tests {
+    use super::*;
+    #[test]
+    fn wm5_strut_strip_intersection_and_pushout() {
+        let mon = Geo::new(0, 0, 1000, 1000);
+        // Wholly left of the monitor: no intrusion.
+        let struts = [Strut::full(Edge::Left, 100)];
+        assert!(rect_avoids_struts(
+            Geo::new(-500, 0, 300, 100),
+            mon,
+            &struts
+        ));
+        // Oversized rect vs partial strut: pushed past the
+        // span when the axis push cannot fit.
+        let partial = [Strut::partial(Edge::Left, 400, 0, 100)];
+        let pushed = push_out_of_struts(Geo::new(0, 0, 700, 100), mon, &partial);
+        assert!(rect_avoids_struts(pushed, mon, &partial), "{pushed:?}");
+        // Opposing half struts: degenerate work area stays
+        // inside the monitor.
+        let wa = work_area_with_struts(
+            Geo::new(0, 0, 100, 100),
+            &[Strut::full(Edge::Left, 50), Strut::full(Edge::Right, 50)],
+        );
+        assert!(wa.x >= 0 && wa.right() <= 100 && wa.w >= 1, "{wa:?}");
     }
 }

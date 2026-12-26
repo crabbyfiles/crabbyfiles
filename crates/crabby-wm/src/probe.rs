@@ -427,6 +427,11 @@ fn scan_compositor(proc_root: &Path) -> Option<String> {
 }
 
 fn scan_compositor_for_uid(proc_root: &Path, own_uid: Option<u32>) -> Option<String> {
+    // Unknown own uid establishes nothing (wm5): without
+    // it another user's compositor could be reported as
+    // this session's.
+    let own_uid = own_uid?;
+    let mut found: Option<String> = None;
     let entries = std::fs::read_dir(proc_root).ok()?;
     for entry in entries.flatten().take(MAX_PROC_ENTRIES) {
         let name = entry.file_name();
@@ -446,10 +451,8 @@ fn scan_compositor_for_uid(proc_root: &Path, own_uid: Option<u32>) -> Option<Str
         // Stat owner before reading `comm`: another user's
         // process is skipped without opening its files,
         // and an unstat'able entry establishes nothing.
-        if let Some(uid) = own_uid {
-            if owner_uid(&dir) != Some(uid) {
-                continue;
-            }
+        if owner_uid(&dir) != Some(own_uid) {
+            continue;
         }
         let Some(comm) = read_bounded_string(&dir.join("comm"), MAX_COMM_BYTES) else {
             continue;
@@ -457,16 +460,22 @@ fn scan_compositor_for_uid(proc_root: &Path, own_uid: Option<u32>) -> Option<Str
         // Re-stat after the read: a pid recycled between
         // the owner check and the comm read must not lend
         // its name to the previous owner's uid.
-        if let Some(uid) = own_uid {
-            if owner_uid(&dir) != Some(uid) {
-                continue;
-            }
+        if owner_uid(&dir) != Some(own_uid) {
+            continue;
         }
         if let Some(c) = known_compositor(&comm) {
-            return Some(c.to_string());
+            // Two distinct same-uid compositors (nested or
+            // another session) are ambiguous (wm5): neither
+            // is bound to this display, so report none
+            // rather than the first scanned.
+            match &found {
+                None => found = Some(c.to_string()),
+                Some(prev) if prev == c => {}
+                Some(_) => return None,
+            }
         }
     }
-    None
+    found
 }
 
 /// Probe the real host. Read-only; safe anywhere.
@@ -765,13 +774,14 @@ mod wm3_tests {
         let pid = root.join("4194304");
         std::fs::create_dir_all(&pid).unwrap();
         std::fs::write(pid.join("comm"), "sway\n".repeat(10_000)).unwrap();
+        let own = owner_uid(&root);
+        assert_eq!(scan_compositor_for_uid(&root, own), None);
+        // Unknown own uid establishes nothing (wm5).
         assert_eq!(scan_compositor_for_uid(&root, None), None);
         // The same pid with an exact comm is found.
         std::fs::write(pid.join("comm"), "sway\n").unwrap();
-        assert_eq!(
-            scan_compositor_for_uid(&root, None).as_deref(),
-            Some("sway")
-        );
+        assert_eq!(scan_compositor_for_uid(&root, own).as_deref(), Some("sway"));
+        assert_eq!(scan_compositor_for_uid(&root, None), None);
         // Oversized DRM status is not "connected"; an
         // oversized modes list still yields its first line.
         let drm = root.join("card0-HDMI-A-1");
@@ -797,12 +807,17 @@ mod wm3_tests {
             std::fs::write(dir.join("comm"), comm).unwrap();
         }
         let own = owner_uid(&root).expect("temp dir has an owner");
-        // Both entries are own-uid here, so the scan returns
-        // one of them. With a foreign own-uid both are
-        // other-uid: another user's compositor is never
-        // reported as this session's, not even as fallback.
-        let found = scan_compositor_for_uid(&root, Some(own)).unwrap();
-        assert!(found == "sway" || found == "labwc", "{found}");
+        // Both entries are own-uid but distinct compositors:
+        // ambiguous (wm5), neither is bound to this
+        // display, so none is reported. With a foreign
+        // own-uid both are other-uid: another user's
+        // compositor is never reported as this session's.
+        assert_eq!(scan_compositor_for_uid(&root, Some(own)), None);
+        std::fs::remove_dir_all(root.join("200")).unwrap();
+        assert_eq!(
+            scan_compositor_for_uid(&root, Some(own)).as_deref(),
+            Some("sway")
+        );
         assert_eq!(
             scan_compositor_for_uid(&root, Some(own.wrapping_add(1))),
             None
@@ -836,6 +851,9 @@ mod wm4_tests {
             .map(|status| status.success())
             .unwrap_or(false);
         if made {
+            let own = owner_uid(&root);
+            assert_eq!(scan_compositor_for_uid(&root, own), None);
+            // Unknown own uid establishes nothing (wm5).
             assert_eq!(scan_compositor_for_uid(&root, None), None);
             assert!(read_bounded(&pid.join("comm"), MAX_COMM_BYTES)
                 .map(|(bytes, _)| bytes.is_empty())
