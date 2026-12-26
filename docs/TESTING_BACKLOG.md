@@ -6,6 +6,20 @@ testing at the end"). Because testing is deferred, it must be
 recorded, or it will be forgotten. This file is that record: per
 app, the testing still owed before the app can be called done.
 
+## Chief 23:11 EST sparse-ODS/undo/markdown proof owed (2026-12-25)
+- [ ] Office: open the sparse ODS export (full-grid merge,
+      far cell, covered runs, repeated covered-only rows)
+      in LibreOffice and confirm the merge span, anchor
+      value, and far cell survive; offline round-trip
+      through our own importer covers the logic.
+- [ ] Files: batch-rename a chain (a1->a2, a2->a3) and a
+      swap on real Windows/macOS, then Ctrl+Z / Ctrl+Y;
+      case-only batch rename undo on a case-insensitive
+      volume. Offline core tests cover ordering/staging.
+- [ ] Notes/Search: hostile `[a](` note body and oversized
+      smart-folder values are covered offline; no hardware
+      proof owed beyond normal use.
+
 ## Files paste + narrow-window layout retest owed (2026-12-25, chief, #1332/#1333)
 - [ ] Real-Windows retest by the reporter (@ItsYoshiSaikono)
       or another Windows tester on a build containing the
@@ -40,9 +54,10 @@ app, the testing still owed before the app can be called done.
       owed per platform as above); the remaining apps
       (Remy/Glint/Tejaswi lanes) still owe theirs. Also
       still owed from
-      #1333: sidebar collapse at very narrow
-      widths (sidebar is a fixed 232px; at 400px it covers
-      most of the list), list-header/Hidden-pill overlap at
+      #1333: sidebar collapse landed 2026-12-25 23:11 EST
+      chief cycle (below 760px; geometry tests only, real
+      resize proof owed with the #1333 retest),
+      list-header/Hidden-pill overlap at
       very narrow widths, and an overflow menu for the top
       buttons hidden below 520px (shortcuts/menus reach them
       meanwhile). Overlay dialog fields have Ctrl+V but not

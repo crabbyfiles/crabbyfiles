@@ -6,6 +6,34 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 23:11 EST: correctness fixes
+
+- Files: the sidebar collapses entirely below 760px
+  window width (#1333) instead of covering most of the
+  listing at narrow widths; draw, click, drop-target,
+  keyboard focus order, and the accessibility tree all
+  gate on the same predicate, and the listing takes the
+  full width until the window widens again.
+- Office: ODS export is sparse. A full-grid merge or a
+  single far cell (XFD1048576) previously materialised
+  the whole used rectangle -- ~17B covered cells from a
+  one-cell sheet -- hanging or OOMing export; covered
+  runs and covered-only/empty row runs now collapse into
+  repeated ODF elements, matching XLSX export's cost.
+- Core: batch-rename undo/redo orders chains tail-first
+  and stages swaps/case-only renames through a temp name
+  (the journal planner's ordering), and a retry after a
+  partial undo skips already-restored items instead of
+  erroring on them forever with a stuck record.
+- Notes: inline link parsing precomputes paren matches
+  with a stack and caps the angle-destination scan, so
+  `[a]([a]([a](...` in an imported note is linear instead
+  of quadratic.
+- Search: smart-folder validation bounds duplicate keys
+  and error text for oversized criterion values with a
+  streaming fingerprint instead of copying, sorting,
+  retaining, and echoing hostile megabyte strings.
+
 ### Chief cycle 2026-12-25 22:41 EST: correctness fixes
 
 - Browser: duplicate singleton response headers
