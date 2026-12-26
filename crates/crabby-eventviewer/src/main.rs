@@ -42,6 +42,35 @@ use ui::{Theme, ThemeKind};
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
 
+/// `radius.*` token-plus-offset helper: this app's corner
+/// radii sit above the shared WinUI scale (sm/md/lg/xl =
+/// 4/6/8/12 at 100% density), so a nominal radius resolves
+/// as the nearest shared token at or below it plus its
+/// offset, with the offset scaled by the same factor as the
+/// token. Pixel-identical at default density; honours the
+/// radius/UI-scale sliders instead of freezing literals.
+/// Square (0) and sub-4 detail radii stay literal at call
+/// sites — they are geometry, not corner tokens.
+fn radius_token(nominal: f32) -> f32 {
+    radius_token_with(crabby_suite_ui::density_metrics(), nominal)
+}
+
+fn radius_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 12.0 {
+        (m.radius_xl, 12.0)
+    } else if nominal >= 8.0 {
+        (m.radius_lg, 8.0)
+    } else if nominal >= 6.0 {
+        (m.radius_md, 6.0)
+    } else {
+        (m.radius_sm, 4.0)
+    };
+    (token + (nominal - base) * (token / base)).max(0.0)
+}
+
 /// Render/demo forced UI state (reload is synchronous, so
 /// loading never claims async progress in the live app).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1165,10 +1194,10 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, danger:
     } else {
         (pal.card, pal.ink)
     };
-    p.rounded_rect(r, 10.0, fill);
+    p.rounded_rect(r, radius_token(10.0), fill);
     p.border(
         r,
-        10.0,
+        radius_token(10.0),
         1.0,
         if danger {
             suite::palette(app.theme.kind).danger.with_alpha(160)
@@ -1432,8 +1461,8 @@ fn draw_clipped(
 
     // Footer status pill + hints.
     let fr = l.status_bar;
-    p.rounded_rect(fr, 16.0, pal.card);
-    p.border(fr, 16.0, 1.0, pal.line);
+    p.rounded_rect(fr, radius_token(16.0), pal.card);
+    p.border(fr, radius_token(16.0), 1.0, pal.line);
     p.circle(Point::new(fr.x() + 18.0, fr.center().y), 4.0, accent_fill);
     let hints =
         "Type to search · Ctrl+S view · F6 views · Ctrl+F follow · Ctrl+E export · F5 refresh";
@@ -1469,8 +1498,8 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         l.refresh_btn.right() - l.accent_btn.x() + 16.0,
         44.0,
     );
-    p.rounded_rect(pill_r, 22.0, pal.card);
-    p.border(pill_r, 22.0, 1.0, pal.line);
+    p.rounded_rect(pill_r, radius_token(22.0), pal.card);
+    p.border(pill_r, radius_token(22.0), 1.0, pal.line);
     p.circle(l.accent_btn.center(), 10.0, accent_fill);
     p.circle_border(l.accent_btn.center(), 10.0, 1.5, pal.line);
     for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
@@ -1510,7 +1539,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette_with_accent(app.theme.kind, app.accent);
     let accent_fill = pal.accent;
     let card = Rect::new(l.content.center().x - 300.0, 260.0, 600.0, 220.0);
-    panel(app, p, card, 18.0);
+    panel(app, p, card, radius_token(18.0));
     suite::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
@@ -1579,9 +1608,9 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         let selected = src.id == app.current;
         if selected {
-            p.rounded_rect(r, 12.0, accent_fill);
+            p.rounded_rect(r, radius_token(12.0), accent_fill);
         } else if r.contains(app.hover) && app.confirm_clear.is_none() {
-            p.rounded_rect(r, 12.0, pal.teal_soft);
+            p.rounded_rect(r, radius_token(12.0), pal.teal_soft);
         }
         let fg = if selected {
             pal.on_accent
@@ -1663,12 +1692,12 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let (level, count) = counts[4 - i];
         let r = l.levels[i];
         if r.contains(app.hover) && app.confirm_clear.is_none() {
-            p.rounded_rect(r, 10.0, pal.teal_soft);
+            p.rounded_rect(r, radius_token(10.0), pal.teal_soft);
         }
         let on = app.filter.levels.contains(level);
         let box_r = Rect::new(r.x() + 8.0, r.center().y - 9.0, 18.0, 18.0);
         if on {
-            p.rounded_rect(box_r, 5.0, accent_fill);
+            p.rounded_rect(box_r, radius_token(5.0), accent_fill);
             p.line(
                 Point::new(box_r.x() + 4.0, box_r.center().y),
                 Point::new(box_r.center().x - 1.0, box_r.bottom() - 5.0),
@@ -1682,7 +1711,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 pal.on_accent,
             );
         } else {
-            p.border(box_r, 5.0, 1.0, white_a);
+            p.border(box_r, radius_token(5.0), 1.0, white_a);
         }
         level_icon(
             text,
@@ -1711,7 +1740,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
     // Honest-clear note pinned to sidebar foot.
     let note = Rect::new(16.0, l.sidebar.bottom() - 86.0, 232.0, 70.0);
-    p.rounded_rect(note, 12.0, pal.teal_soft);
+    p.rounded_rect(note, radius_token(12.0), pal.teal_soft);
     for (i, line) in text
         .wrap(
             "Clear only clears this view. System logs are never truncated.",
@@ -1740,8 +1769,8 @@ fn draw_main(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEve
     let s = l.search;
     let pal = app_palette_with_accent(t.kind, app.accent);
     let accent_fill = pal.accent;
-    p.rounded_rect(s, 19.0, pal.card);
-    p.border(s, 19.0, 1.0, pal.line);
+    p.rounded_rect(s, radius_token(19.0), pal.card);
+    p.border(s, radius_token(19.0), 1.0, pal.line);
     p.circle_border(
         Point::new(s.x() + 20.0, s.center().y - 2.0),
         6.0,
@@ -1776,8 +1805,8 @@ fn draw_main(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEve
 
     // Export format segmented control + Export + Clear view.
     let seg = Rect::new(l.format_btns[0].x(), l.format_btns[0].y(), 56.0 * 3.0, 38.0);
-    p.rounded_rect(seg, 19.0, pal.card);
-    p.border(seg, 19.0, 1.0, pal.line);
+    p.rounded_rect(seg, radius_token(19.0), pal.card);
+    p.border(seg, radius_token(19.0), 1.0, pal.line);
     for (i, fmt) in [ExportFormat::Text, ExportFormat::Csv, ExportFormat::Json]
         .iter()
         .enumerate()
@@ -1786,7 +1815,7 @@ fn draw_main(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEve
         if app.export_format == *fmt {
             p.rounded_rect(
                 Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                16.0,
+                radius_token(16.0),
                 accent_fill,
             );
         }
@@ -1943,16 +1972,16 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&LogEv
         let pal = app_palette_with_accent(t.kind, app.accent);
         let accent_fill = pal.accent;
         if selected {
-            p.rounded_rect(r, 8.0, pal.teal_soft);
+            p.rounded_rect(r, radius_token(8.0), pal.teal_soft);
             p.rounded_rect(
                 Rect::new(r.x(), r.y() + 4.0, 3.0, r.height() - 8.0),
                 1.5,
                 accent_fill,
             );
         } else if r.contains(app.hover) && app.confirm_clear.is_none() {
-            p.rounded_rect(r, 8.0, pal.teal_soft);
+            p.rounded_rect(r, radius_token(8.0), pal.teal_soft);
         } else if idx % 2 == 1 && !t.is_glass() {
-            p.rounded_rect(r, 8.0, pal.teal_soft.with_alpha(40));
+            p.rounded_rect(r, radius_token(8.0), pal.teal_soft.with_alpha(40));
         }
         let base = r.center().y + 5.0;
         level_icon(
@@ -2046,8 +2075,17 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // Level pill, top right.
     let pill_w = 118.0;
     let pill = Rect::new(d.right() - 16.0 - pill_w, d.y() + 12.0, pill_w, 26.0);
-    p.rounded_rect(pill, 13.0, level_color(e.level, t).with_alpha(36));
-    p.border(pill, 13.0, 1.0, level_color(e.level, t).with_alpha(140));
+    p.rounded_rect(
+        pill,
+        radius_token(13.0),
+        level_color(e.level, t).with_alpha(36),
+    );
+    p.border(
+        pill,
+        radius_token(13.0),
+        1.0,
+        level_color(e.level, t).with_alpha(140),
+    );
     level_icon(
         text,
         p,
@@ -2134,13 +2172,13 @@ fn draw_confirm_dialog(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f
     let d = l.dialog;
     p.shadow(
         d,
-        16.0,
+        radius_token(16.0),
         Point::new(0.0, 10.0),
         28.0,
         Color::BLACK.with_alpha(140),
     );
-    p.rounded_rect(d, 16.0, t.dialog_surface());
-    p.border(d, 16.0, 1.0, t.border);
+    p.rounded_rect(d, radius_token(16.0), t.dialog_surface());
+    p.border(d, radius_token(16.0), 1.0, t.border);
 
     level_icon(
         text,
@@ -2186,8 +2224,8 @@ fn draw_confirm_dialog(app: &App, text: &Text, p: &mut Painter, l: &Layout, w: f
     // Filled danger confirm.
     let r = l.dialog_clear;
     let danger = suite::palette(t.kind).danger;
-    p.rounded_rect(r, 10.0, danger.with_alpha(52));
-    p.border(r, 10.0, 1.0, danger.with_alpha(180));
+    p.rounded_rect(r, radius_token(10.0), danger.with_alpha(52));
+    p.border(r, radius_token(10.0), 1.0, danger.with_alpha(180));
     text.draw_center(
         p,
         "Clear view",
@@ -3356,5 +3394,24 @@ mod audit_resume1_main_tests {
         assert!(app.visible().is_empty());
         let (counts, ..) = app.analytics();
         assert_eq!(counts.iter().map(|c| c.1).sum::<usize>(), 0);
+    }
+    #[test]
+    fn radius_token_offset_preserves_nominal_and_scales() {
+        let at = |radius_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                radius_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [4.0, 8.0, 10.0, 12.0, 16.0, 18.0, 22.0, 26.0] {
+            assert_eq!(super::radius_token_with(at(100), nominal), nominal);
+        }
+        // Radius slider scales token and offset together.
+        assert_eq!(super::radius_token_with(at(200), 16.0), 32.0);
+        assert_eq!(super::radius_token_with(at(50), 16.0), 8.0);
+        assert_eq!(super::radius_token_with(at(0), 16.0), 0.0);
+        assert_eq!(super::radius_token_with(at(100), f32::NAN), 0.0);
     }
 }
