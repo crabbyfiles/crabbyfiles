@@ -1332,7 +1332,12 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// a stated InterColorProfile in the same IFD
 /// states a GRAY data colour space, never RGB or
 /// CMYK, while Thresholding 1 states no profile
-/// space here), FillOrder
+/// space here), T4Options/T6Options state the
+/// CCITT Group 3/4 encoding options (that
+/// encoding codes a bilevel image, so beside
+/// either a stated InterColorProfile in the
+/// same IFD states a GRAY data colour space,
+/// never RGB or CMYK), FillOrder
 /// states 1 or 2,
 /// JPEGProc
 /// states 1 or 14 (1, baseline sequential, coding
@@ -1851,6 +1856,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut ycbcr_tag, mut refbw_tag, mut gray_tag) = (false, false, false);
         let mut ycbcr_subsampling: Option<(u16, u16)> = None;
         let mut ccitt_tag = false;
+        let mut ccitt_options_tag = false;
         let (mut bad_fax_lines, mut clean_fax_data, mut consecutive_bad_fax_lines) =
             (None::<u32>, None::<u16>, None::<u32>);
         let (mut white_point, mut primaries) = (None::<Vec<(u32, u32)>>, None::<Vec<(u32, u32)>>);
@@ -2498,6 +2504,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // a stated Compression is checked below.
                 0x0124 | 0x0125 => {
                     ccitt_tag = true;
+                    ccitt_options_tag = true;
                     ty == 4 && n == 1 && longs(value)[0] & !if tag == 0x0124 { 7 } else { 2 } == 0
                 }
                 0x0129 => {
@@ -5087,6 +5094,22 @@ fn png_exif_exact(data: &[u8]) -> bool {
         if (matches!(thresholding_value, Some(2 | 3)) || cell_width)
             && icc_space.is_some_and(|space| &space != b"GRAY")
         {
+            return false;
+        }
+        // T4Options and T6Options state the options
+        // for CCITT Group 3 and Group 4 encoding,
+        // which encode a bilevel image, so either
+        // tag states bilevel grayscale samples, as
+        // a stated thresholding conversion does,
+        // and InterColorProfile in this IFD states
+        // that image's ICC profile, whose data
+        // colour space states its samples' colour
+        // model, so beside either option word the
+        // profile states GRAY, never RGB or CMYK.
+        // Either tag alone states as before, and an
+        // option word in another IFD states that
+        // image's encoding.
+        if ccitt_options_tag && icc_space.is_some_and(|space| &space != b"GRAY") {
             return false;
         }
         // The CCITT option words and fax line tags
@@ -73806,7 +73829,11 @@ mod proof223b_tests {
                 true,
                 "pin: IFD0 T4Options GRAY profile",
             ),
-            (pair(1, 0x0125, 2, &gray), true, "pin: IFD1 T6Options GRAY profile"),
+            (
+                pair(1, 0x0125, 2, &gray),
+                true,
+                "pin: IFD1 T6Options GRAY profile",
+            ),
             (
                 pair(3, 0x0124, 1, &gray),
                 true,
@@ -73836,7 +73863,11 @@ mod proof223b_tests {
                 true,
                 "pin: IFD0 GRAY beside IFD1 RGB profile",
             ),
-            (pair(1, 0x0124, 1, &rgb), false, "IFD1 T4Options RGB profile"),
+            (
+                pair(1, 0x0124, 1, &rgb),
+                false,
+                "IFD1 T4Options RGB profile",
+            ),
             (
                 pair(1, 0x0125, 2, &cmyk),
                 false,
