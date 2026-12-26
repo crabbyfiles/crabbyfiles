@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 use crabby_devmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    content, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
-    wash_alpha, HoverFades,
+    content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha,
+    stroke, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -239,10 +239,10 @@ const UNDO_ARM_TTL: Duration = Duration::from_secs(30);
 const SEARCH_MAX_BYTES: usize = 2048;
 const SEARCH_MAX_CHARS: usize = 512;
 const SEARCH_MAX_TOKENS: usize = 16;
-/// Smallest window in which the 480x260 confirmation dialog (plus
+/// Smallest window in which the confirmation dialog (plus
 /// margin) is fully visible; confirming below this is refused.
-const DIALOG_MIN_W: f32 = 520.0;
-const DIALOG_MIN_H: f32 = 320.0;
+const DIALOG_MIN_W: f32 = dialog::STANDARD_SM.width + 40.0;
+const DIALOG_MIN_H: f32 = dialog::STANDARD_SM.height + 20.0;
 
 /// Strip terminal/GUI injection characters (controls incl. ESC and
 /// newline, bidi overrides, zero-width/invisible format chars) and
@@ -1734,7 +1734,12 @@ fn page_size(l: &Layout) -> usize {
     (((l.list.height() - LIST_HEAD_H - 12.0) / row_h()).floor() as usize).max(1)
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
-    Rect::new(w / 2.0 - 240.0, h / 2.0 - 150.0, 480.0, 300.0)
+    Rect::new(
+        w / 2.0 - dialog::STANDARD_SM.width / 2.0,
+        h / 2.0 - dialog::STANDARD_SM.height / 2.0,
+        dialog::STANDARD_SM.width,
+        dialog::STANDARD_SM.height,
+    )
 }
 fn dialog_buttons(d: Rect) -> (Rect, Rect) {
     let cancel = Rect::new(
@@ -4394,5 +4399,21 @@ mod breakpoint_token_tests {
         // must use instead of a fresh literal.
         assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
         assert_eq!(breakpoint::COMPACT_W, 720.0);
+    }
+}
+
+#[cfg(test)]
+mod dialog_token_tests {
+    use super::dialog;
+
+    #[test]
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::STANDARD_SM.width, 480.0);
+        assert_eq!(dialog::STANDARD_SM.height, 300.0);
+        assert_eq!(super::DIALOG_MIN_W, 520.0);
+        assert_eq!(super::DIALOG_MIN_H, 320.0);
     }
 }
