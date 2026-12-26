@@ -29,22 +29,6 @@ pub(crate) fn active_pill(accent: Color) -> Color {
     c
 }
 
-/// Strict `WxH` render-QA size: digits only, clamped to a sane
-/// screenshot range, `None` on anything malformed (fail closed).
-pub(crate) fn parse_render_size(v: &str) -> Option<(u32, u32)> {
-    let (w, h) = v.split_once(['x', 'X'])?;
-    if w.is_empty()
-        || h.is_empty()
-        || !w.bytes().all(|b| b.is_ascii_digit())
-        || !h.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let w: u32 = w.parse().ok()?;
-    let h: u32 = h.parse().ok()?;
-    Some((w.clamp(640, 5120), h.clamp(480, 2880)))
-}
-
 /// Resolved unified surfaces for one frame: shared
 /// `app_palette` unless accessibility resolved a different
 /// palette (high contrast / reduced transparency wins verbatim).
@@ -166,15 +150,6 @@ mod tests {
             Color::rgb(0, 200, 255),
         ] {
             assert!(Color::WHITE.contrast_ratio(active_pill(a)) >= 4.5);
-        }
-    }
-    #[test]
-    fn render_size_strict_and_clamped() {
-        assert_eq!(parse_render_size("1920x1080"), Some((1920, 1080)));
-        assert_eq!(parse_render_size("10x10"), Some((640, 480)));
-        assert_eq!(parse_render_size("99999x99999"), Some((5120, 2880)));
-        for bad in ["", "1920", "x1080", "1920x", "-5x10", "19 20x1080", "aXb"] {
-            assert_eq!(parse_render_size(bad), None, "{bad:?}");
         }
     }
     #[test]

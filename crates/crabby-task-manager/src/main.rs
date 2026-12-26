@@ -6175,7 +6175,7 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
     apply_render_state(app, std::env::var("CRABBY_TM_RENDER_STATE").ok().as_deref());
     // Bounded screenshot size QA (strict WxH, fail closed).
     let (w, h) = match std::env::var("CRABBY_TM_RENDER_SIZE") {
-        Ok(v) => match design::parse_render_size(&v) {
+        Ok(v) => match suite::parse_render_size(&v) {
             Some(size) => size,
             None => {
                 eprintln!("crabby-task-manager: invalid CRABBY_TM_RENDER_SIZE {v:?} (want WxH)");
