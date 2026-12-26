@@ -247,7 +247,7 @@ fn palette_from(kind: ThemeKind, pal: suite::Pal) -> Pal {
             teal_soft: pal.accent_soft,
             shadow: pal.shadow,
             on_accent: pal.on_accent,
-            active_pill: design::active_pill(pal.accent),
+            active_pill: suite::active_pill(pal.accent),
         };
     }
     let app = crabby_suite_ui::app_palette(kind);
@@ -278,7 +278,7 @@ fn palette_from(kind: ThemeKind, pal: suite::Pal) -> Pal {
         teal_soft: app.teal_soft,
         shadow: app.shadow,
         on_accent: app.on_accent,
-        active_pill: design::active_pill(app.accent),
+        active_pill: suite::active_pill(app.accent),
     }
 }
 
