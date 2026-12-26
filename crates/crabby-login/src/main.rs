@@ -29,7 +29,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    border_alpha, hover_fill, ink_alpha, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -2117,7 +2118,7 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
     // Accent keyline along the top edge.
     p.fill_rect(
         Rect::new(x + 24.0, y + 1.0, w - 48.0, 2.0),
-        pal.accent.with_alpha(170),
+        pal.accent.with_alpha(border_alpha::KEYLINE),
     );
     p.pop_clip();
 }
@@ -2164,7 +2165,12 @@ fn draw_caps_chip_label(
             true,
         );
     } else {
-        p.border(chip, radius_token(8.0), 1.0, pal.border.with_alpha(150));
+        p.border(
+            chip,
+            radius_token(8.0),
+            1.0,
+            pal.border.with_alpha(border_alpha::CHIP),
+        );
         text.draw_center(
             p,
             label,
@@ -2195,7 +2201,7 @@ fn draw_clipped(
     if app.a11y.high_contrast {
         pal.muted = pal.ink;
         pal.faint = pal.muted;
-        pal.border = pal.ink.with_alpha(160);
+        pal.border = pal.ink.with_alpha(border_alpha::STANDARD);
     }
     let glass = app.kind == ThemeKind::Glass;
     app.hits.clear();
@@ -2398,7 +2404,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal
         Point::new(dot.x() + 12.0, dot.y() + 12.0),
         9.0,
         1.2,
-        Color::WHITE.with_alpha(160),
+        Color::WHITE.with_alpha(border_alpha::STANDARD),
     );
     app.hits.push(dot, "accent-cycle");
     let labels = [
@@ -2521,7 +2527,7 @@ fn draw_greeter_panel(
         chip,
         radius_token(11.0),
         1.0,
-        pal.accent_ink.with_alpha(150),
+        pal.accent_ink.with_alpha(border_alpha::CHIP),
     );
     text.draw_center(
         p,
@@ -2580,8 +2586,18 @@ fn draw_greeter_panel(
         // Layered avatar: soft halo, accent disc, white ring.
         p.circle(center, 40.0, pal.accent.with_alpha(wash_alpha::TINT));
         p.circle(center, 34.0, pal.accent);
-        p.circle_border(center, 34.0, 2.0, Color::WHITE.with_alpha(200));
-        p.circle_border(center, 40.0, 1.2, pal.accent.with_alpha(120));
+        p.circle_border(
+            center,
+            34.0,
+            2.0,
+            Color::WHITE.with_alpha(border_alpha::RING),
+        );
+        p.circle_border(
+            center,
+            40.0,
+            1.2,
+            pal.accent.with_alpha(border_alpha::RING_SOFT),
+        );
         text.draw_center(
             p,
             &clean(&user.initials(), 4),
@@ -2633,8 +2649,8 @@ fn draw_greeter_panel(
     p.shadow(
         field,
         radius_token(10.0),
-        elevation::FIELD.offset(),
-        elevation::FIELD.blur,
+        Point::new(0.0, 3.0),
+        8.0,
         Color::BLACK.with_alpha(shadow_alpha::FLOATING),
     );
     p.rounded_rect(field, radius_token(10.0), pal.paper);
@@ -3420,8 +3436,8 @@ fn opaque_dialog(p: &mut Painter, w: f32, h: f32, dw: f32, dh: f32, pal: &Pal) -
     p.shadow(
         r,
         radius_token(14.0),
-        elevation::CARD_SM.offset(),
-        elevation::CARD_SM.blur,
+        Point::new(0.0, 6.0),
+        16.0,
         Color::BLACK.with_alpha(shadow_alpha::CARD),
     );
     p.rounded_rect(r, radius_token(14.0), pal.sidebar.with_alpha(255));
@@ -3456,7 +3472,12 @@ fn dialog_button(
             radius_token(9.0),
             Color::WHITE.with_alpha(wash_alpha::CARD),
         );
-        p.border(r, radius_token(9.0), 1.0, Color::WHITE.with_alpha(60));
+        p.border(
+            r,
+            radius_token(9.0),
+            1.0,
+            Color::WHITE.with_alpha(border_alpha::GLASS),
+        );
         text.draw_center(
             p,
             label,
@@ -3513,7 +3534,7 @@ fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
             r.x() + 96.0,
             r.y() + 82.0 + i as f32 * 20.0,
             13.5,
-            Color::WHITE.with_alpha(205),
+            Color::WHITE.with_alpha(ink_alpha::BODY),
         );
     }
     let btn = Rect::new(r.x() + dw - 16.0 - 170.0, r.y() + 300.0 - 58.0, 170.0, 42.0);
@@ -3583,7 +3604,7 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
             r.x() + 96.0,
             r.y() + 82.0 + i as f32 * 20.0,
             13.5,
-            Color::WHITE.with_alpha(205),
+            Color::WHITE.with_alpha(ink_alpha::BODY),
         );
     }
     let by = r.y() + 344.0 - 58.0;
@@ -5469,6 +5490,17 @@ mod ui_overhaul_tests {
     }
 
     #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(border_alpha::KEYLINE, 170);
+        assert_eq!(border_alpha::CHIP, 150);
+        assert_eq!(border_alpha::STANDARD, 160);
+        assert_eq!(border_alpha::RING, 200);
+        assert_eq!(border_alpha::RING_SOFT, 120);
+        assert_eq!(border_alpha::GLASS, 60);
+        assert_eq!(ink_alpha::BODY, 205);
+    }
+
+    #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
@@ -5489,25 +5521,5 @@ mod ui_overhaul_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
-    }
-}
-
-#[cfg(test)]
-mod elevation_token_tests {
-    use super::elevation;
-
-    #[test]
-    fn elevation_levels_preserve_shadow_pairs() {
-        // Shared elevation.* levels pin the exact nominal
-        // (offset, blur) pairs this app drew before adoption;
-        // the painter applies UI scale downstream.
-        for (level, offset_y, blur) in [
-            (elevation::FIELD, 3.0, 8.0),
-            (elevation::CARD_SM, 6.0, 16.0),
-        ] {
-            assert_eq!(level.offset_y, offset_y);
-            assert_eq!(level.blur, blur);
-            assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
-        }
     }
 }
