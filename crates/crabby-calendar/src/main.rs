@@ -12393,6 +12393,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // The window must not shrink to a bare title bar
+    // (#1333): 720x450 keeps a readable week grid on screen; the
+    // layout degrades without overlap down to there.
+    window.set_min_size(720, 450);
     let (mut w, mut h) = window.size();
     // AT-SPI bridge (issue #9): serves the published tree and
     // queues Action/EditableText/Selection commands back to
