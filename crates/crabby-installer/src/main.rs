@@ -34,7 +34,7 @@
 //! LICENSE, README.md and docs/ (as the Inno [Files] list).
 
 use crabby_suite_ui::chrome::{
-    parse_render_size, theme_segment_rects, DamagePresenter, PresentDecision,
+    parse_render_size, theme_segment_rects, write_render_png, DamagePresenter, PresentDecision,
 };
 use crabby_suite_ui::{app_palette, chrome};
 use std::path::PathBuf;
@@ -4369,61 +4369,6 @@ fn run_app_install_cli(args: &[String]) -> i32 {
 /// Refuse a render destination that would be written through a symlink:
 /// the destination file itself and every existing parent component must
 /// be plain (macOS canonical /tmp, /var, /etc links exempt).
-fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "refusing symlinked/non-regular render destination {}",
-                path.display()
-            ));
-        }
-    }
-    let mut cur = path.parent();
-    while let Some(dir) = cur {
-        if dir.as_os_str().is_empty() {
-            break;
-        }
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
-                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
-                        && canonical
-                            .to_str()
-                            .map(|c| c.starts_with("/private/"))
-                            .unwrap_or(false);
-                    if !exempt {
-                        return Err(format!(
-                            "refusing symlinked render parent {}",
-                            dir.display()
-                        ));
-                    }
-                } else if !meta.is_dir() {
-                    return Err(format!(
-                        "render parent is not a directory: {}",
-                        dir.display()
-                    ));
-                }
-            }
-            Err(_) => break,
-        }
-        cur = dir.parent();
-    }
-    Ok(())
-}
-
-fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
-    let dest = std::path::Path::new(path);
-    check_render_destination(dest)?;
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
-            check_render_destination(dest)?;
-        }
-    }
-    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
-}
-
 /// Read the `--invoke-helper` manifest file: O_NOFOLLOW
 /// regular file only, hard-capped, UTF-8.
 fn read_invoke_manifest(path: &std::path::Path) -> Result<String, String> {
@@ -6505,7 +6450,7 @@ mod keyboard_nav_tests {
 
 #[cfg(test)]
 mod render_dest_tests {
-    use super::check_render_destination;
+    use crabby_suite_ui::chrome::check_render_destination;
     #[test]
     fn symlinked_destination_and_parent_refused() {
         let base = std::env::temp_dir().join(format!("crabby-render-guard-{}", std::process::id()));
