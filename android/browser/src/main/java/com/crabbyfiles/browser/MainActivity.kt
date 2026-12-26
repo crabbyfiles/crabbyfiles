@@ -202,10 +202,15 @@ class MainActivity : Activity() {
                 } else {
                     // Hostname may resolve private: confirm like a
                     // literal-private link instead of hard-blocking.
+                    val generation = loadGeneration
                     thread(name = "crabby-intent-dns") {
                         val priv = resolvesPrivate(parsed.host)
                         runOnUiThread {
-                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            if (isFinishing || isDestroyed ||
+                                generation != loadGeneration
+                            ) {
+                                return@runOnUiThread
+                            }
                             if (priv) confirmOpen(url, pushHistory)
                             else navigate(url, pushHistory, allowPrivate = false)
                         }
@@ -230,10 +235,15 @@ class MainActivity : Activity() {
                     ) {
                         confirmOpen(target, pushHistory)
                     } else if (parsed != null) {
+                        val generation = loadGeneration
                         thread(name = "crabby-intent-dns") {
                             val priv = resolvesPrivate(parsed.host)
                             runOnUiThread {
-                                if (isFinishing || isDestroyed) return@runOnUiThread
+                                if (isFinishing || isDestroyed ||
+                                    generation != loadGeneration
+                                ) {
+                                    return@runOnUiThread
+                                }
                                 if (priv) confirmOpen(target, pushHistory)
                                 else navigate(target, pushHistory, allowPrivate = false)
                             }
@@ -314,30 +324,51 @@ class MainActivity : Activity() {
         isClickable = true
         setOnClickListener {
             // Reader links show text only, not the destination:
-            // confirm before following one to a private/http target.
+            // confirm before following one to a private/http target,
+            // including a hostname that resolves to a private address
+            // (same DNS-thread check as the intent path). A confirmed
+            // open may reach the LAN; an unconfirmed public open is
+            // navigated with allowPrivate=false so fetch re-checks
+            // DNS and fails closed on a rebind.
             val parsed = try { URL(url) } catch (_: Exception) { null }
-            if (confirmRisky && parsed != null &&
-                (parsed.protocol == "http" || isPrivateHost(parsed.host))
-            ) {
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Open this link?")
-                    .setMessage(
-                        "This link points at a " +
-                            if (isPrivateHost(parsed.host)) {
-                                "private/local network address"
-                            } else {
-                                "unencrypted http address"
-                            } + ":\n\n$url"
-                    )
-                    .setPositiveButton("Open") { _, _ ->
-                        navigate(url, pushHistory = true)
-                    }
-                    .setNegativeButton("Cancel") { _, _ -> }
-                    .show()
-            } else {
+            if (!confirmRisky || parsed == null) {
                 navigate(url, pushHistory = true)
+            } else if (parsed.protocol == "http" || isPrivateHost(parsed.host)) {
+                confirmReaderLink(url, privateTarget = isPrivateHost(parsed.host))
+            } else {
+                val generation = loadGeneration
+                thread(name = "crabby-link-dns") {
+                    val priv = resolvesPrivate(parsed.host)
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed ||
+                            generation != loadGeneration
+                        ) {
+                            return@runOnUiThread
+                        }
+                        if (priv) confirmReaderLink(url, privateTarget = true)
+                        else navigate(url, pushHistory = true, allowPrivate = false)
+                    }
+                }
             }
         }
+    }
+
+    private fun confirmReaderLink(url: String, privateTarget: Boolean) {
+        AlertDialog.Builder(this)
+            .setTitle("Open this link?")
+            .setMessage(
+                "This link points at a " +
+                    if (privateTarget) {
+                        "private/local network address"
+                    } else {
+                        "unencrypted http address"
+                    } + ":\n\n$url"
+            )
+            .setPositiveButton("Open") { _, _ ->
+                navigate(url, pushHistory = true, allowPrivate = true)
+            }
+            .setNegativeButton("Cancel") { _, _ -> }
+            .show()
     }
 
     private fun showHome() {
