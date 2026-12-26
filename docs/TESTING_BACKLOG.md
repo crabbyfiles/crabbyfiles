@@ -6852,3 +6852,9 @@ app, the testing still owed before the app can be called done.
 - [ ] Real shell startup proof owed with a schedule-
       flood notifications config on Windows/macOS/Linux
       compositors (VM unit test only so far).
+
+## Browser flagship 2026-12-25
+- Boa integration owed: feature-gated, arena DOM bindings, test262 baseline; compile budget.
+- WPT external scoring owed (local compat corpus 8/8 baseline in compat.rs).
+- Renderer process sandbox enforcement owed (policy in sandbox.rs; single-process today).
+- Real Windows/Mac Browser retest owed; screenshots Light/Dark/Glass owed.

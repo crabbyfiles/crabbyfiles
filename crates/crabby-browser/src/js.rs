@@ -6248,7 +6248,8 @@ impl<'d> Interp<'d> {
                     String::new(),
                     false,
                     headers,
-                    body,
+                    body.clone(),
+                    body.into_bytes(),
                 )
             }
             "Request" => {
@@ -12063,6 +12064,7 @@ fn response_object(
     redirected: bool,
     headers: Vec<(String, String)>,
     body: String,
+    body_bytes: Vec<u8>,
 ) -> Value {
     use std::cell::Cell;
     let used = Rc::new(Cell::new(false));
@@ -12091,11 +12093,11 @@ fn response_object(
     let json_body = body.clone();
     let clone_used = used.clone();
     let buffer_used = used.clone();
-    let buffer_body = body.clone();
+    let buffer_body = body_bytes.clone();
     let blob_used = used.clone();
-    let blob_body = body.clone();
+    let blob_body = body_bytes.clone();
     let bytes_used = used.clone();
-    let bytes_body = body.clone();
+    let bytes_body = body_bytes.clone();
     let blob_type = visible
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
@@ -12108,6 +12110,7 @@ fn response_object(
         redirected,
         visible,
         body.clone(),
+        body_bytes.clone(),
     );
     let used_getter = used.clone();
     Value::obj(vec![
@@ -12173,9 +12176,7 @@ fn response_object(
                         ),
                     ])));
                 }
-                Ok(resolved_promise(make_array_buffer(
-                    buffer_body.clone().into_bytes(),
-                )))
+                Ok(resolved_promise(make_array_buffer(buffer_body.clone())))
             }),
         ),
         (
@@ -12191,7 +12192,7 @@ fn response_object(
                     ])));
                 }
                 Ok(resolved_promise(make_blob(
-                    blob_body.clone().into_bytes(),
+                    blob_body.clone(),
                     blob_type.clone(),
                     None,
                 )))
@@ -12209,7 +12210,7 @@ fn response_object(
                         ),
                     ])));
                 }
-                let bytes = bytes_body.clone().into_bytes();
+                let bytes = bytes_body.clone();
                 let len = bytes.len();
                 Ok(resolved_promise(make_typed(
                     TypedKind::Uint8,
@@ -12227,7 +12228,8 @@ fn response_object(
                         "cannot clone a response whose body was already read".into(),
                     ));
                 }
-                let (status, status_text, url, redirected, headers, body) = clone_parts.clone();
+                let (status, status_text, url, redirected, headers, body, body_bytes) =
+                    clone_parts.clone();
                 Ok(response_object(
                     status,
                     status_text,
@@ -12235,6 +12237,7 @@ fn response_object(
                     redirected,
                     headers,
                     body,
+                    body_bytes,
                 ))
             }),
         ),
@@ -14482,6 +14485,7 @@ fn cached_response_value(resp: &sw::CachedResponse, url: &str) -> Value {
         false,
         resp.headers.clone(),
         String::from_utf8_lossy(&resp.body).into_owned(),
+        resp.body.clone(),
     )
 }
 
@@ -15564,6 +15568,7 @@ fn sw_fetch_interceptor(
             fetched.final_url != url,
             fetched.headers.clone(),
             fetched.body.clone(),
+            fetched.bytes.clone(),
         )),
         None => resolved_promise(Value::Undefined),
     };
@@ -17647,6 +17652,7 @@ impl<'d> Interp<'d> {
                                 false,
                                 Vec::new(),
                                 String::new(),
+                                Vec::new(),
                             )));
                         }
                         if cross_origin && mode == "cors" {
@@ -17668,6 +17674,7 @@ impl<'d> Interp<'d> {
                                 fetched.final_url != url,
                                 visible,
                                 fetched.body.clone(),
+                                fetched.bytes.clone(),
                             )));
                         }
                         Ok(resolved_promise(response_object(
@@ -17677,6 +17684,7 @@ impl<'d> Interp<'d> {
                             fetched.final_url != url,
                             fetched.headers.clone(),
                             fetched.body.clone(),
+                            fetched.bytes.clone(),
                         )))
                     }
                     Err(e) => reject(e.to_string()),

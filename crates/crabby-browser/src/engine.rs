@@ -815,7 +815,20 @@ impl Document {
     /// (nav/header/footer/aside/form) dropped.
     pub fn reader_paragraphs(&self) -> Vec<String> {
         let mut out = Vec::new();
-        collect_reader(self, &[self.body()], &ComputedStyle::default(), &mut out);
+        // Prefer article/main subtree when it carries real text;
+        // fall back to whole body. Dedupe repeated blocks.
+        let root = self
+            .root
+            .find_first("article")
+            .filter(|e| collapse_ws(&e.text_content()).chars().count() >= 200)
+            .or_else(|| {
+                self.root
+                    .find_first("main")
+                    .filter(|e| collapse_ws(&e.text_content()).chars().count() >= 200)
+            })
+            .unwrap_or_else(|| self.body());
+        collect_reader(self, &[root], &ComputedStyle::default(), &mut out);
+        out.dedup();
         if out.is_empty() {
             let text = self.plain_text();
             if !text.is_empty() {
@@ -1429,10 +1442,26 @@ fn collect_reader(
     }
     if matches!(
         el.tag.as_str(),
-        "p" | "h1" | "h2" | "h3" | "h4" | "li" | "blockquote" | "pre"
+        "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "blockquote" | "pre" | "figcaption"
     ) {
         let text = collapse_ws(&el.text_content());
-        if text.chars().count() >= 2 {
+        let link_chars: usize = {
+            fn links(el: &Element, n: &mut usize) {
+                if el.tag == "a" {
+                    *n += collapse_ws(&el.text_content()).chars().count();
+                }
+                for c in &el.children {
+                    if let Node::Element(e) = c {
+                        links(e, n);
+                    }
+                }
+            }
+            let mut n = 0;
+            links(el, &mut n);
+            n
+        };
+        let total = text.chars().count();
+        if total >= 2 && !(total > 40 && link_chars * 2 > total) {
             out.push(text);
         }
         return;
