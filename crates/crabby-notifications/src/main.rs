@@ -24,7 +24,7 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
+    breakpoint, content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
     shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 
@@ -2602,8 +2602,8 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
     if !app.toast_eligible(&n) {
         return;
     }
-    let tw = 384.0f32.min(l.content_w);
-    let th = 114.0;
+    let tw = dialog::TOAST.width.min(l.content_w);
+    let th = dialog::TOAST.height;
     let x = l.content_x + l.content_w - tw;
     let y = l.content_y + 8.0;
     let r = Rect::new(x, y, tw, th);
@@ -2735,8 +2735,8 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
             let Some(n) = app.center.get(*nid).cloned() else {
                 return;
             };
-            let dw = 580.0f32.min(w - 48.0);
-            let dh = 416.0;
+            let dw = dialog::DETAILS.width.min(w - dialog::EDGE_MARGIN);
+            let dh = dialog::DETAILS.height;
             let x = (w - dw) / 2.0;
             let y = (h - dh) / 2.0;
             let r = Rect::new(x, y, dw, dh);
@@ -2984,8 +2984,8 @@ fn confirm_dialog(
     body: &str,
     buttons: &[(&str, &str, Btn)],
 ) {
-    let dw = 520.0f32.min(w - 48.0);
-    let dh = 212.0;
+    let dw = dialog::CONFIRM_SM.width.min(w - dialog::EDGE_MARGIN);
+    let dh = dialog::CONFIRM_SM.height;
     let x = (w - dw) / 2.0;
     let y = (h - dh) / 2.0;
     let r = Rect::new(x, y, dw, dh);
@@ -5857,5 +5857,24 @@ mod breakpoint_token_tests {
         assert_eq!(breakpoint::COMPACT_W, 720.0);
         assert_eq!(breakpoint::COMPACT_H, 520.0);
         assert_eq!(breakpoint::SIDE_PANEL_WIDE_W, 1400.0);
+    }
+}
+
+#[cfg(test)]
+mod dialog_token_tests {
+    use super::dialog;
+
+    #[test]
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::DETAILS.width, 580.0);
+        assert_eq!(dialog::DETAILS.height, 416.0);
+        assert_eq!(dialog::CONFIRM_SM.width, 520.0);
+        assert_eq!(dialog::CONFIRM_SM.height, 212.0);
+        assert_eq!(dialog::TOAST.width, 384.0);
+        assert_eq!(dialog::TOAST.height, 114.0);
+        assert_eq!(dialog::EDGE_MARGIN, 48.0);
     }
 }
