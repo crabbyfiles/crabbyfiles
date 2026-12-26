@@ -47,6 +47,18 @@ use crate::sheet::{format_number, CellAddr, CellValue, Sheet};
 
 /// Most data rows one pivot will aggregate.
 pub const MAX_PIVOT_ROWS: usize = 100_000;
+/// Most source columns `pivot_from_sheet` will read. A pivot
+/// spec addresses a handful of fields; 1024 source columns is
+/// far past any real source table, and the bound stops a
+/// hostile rectangle (last column at u32::MAX) from sizing
+/// the header vector before any other check runs.
+pub const MAX_PIVOT_SOURCE_COLS: usize = 1_024;
+/// Most source cells `pivot_from_sheet` will materialise
+/// (data rows x source columns), matching the sheet sort
+/// cap. The row cap alone does not bound memory: 100k rows x
+/// 1024 columns is ~102M dense `CellValue`s. 100k rows x 40
+/// columns -- a large real pivot source -- fits exactly.
+pub const MAX_PIVOT_SOURCE_CELLS: u64 = 4_000_000;
 /// Most row groups (after top-N folding, before it the cap
 /// still applies to distinct keys so memory stays bounded).
 pub const MAX_PIVOT_GROUPS: usize = 10_000;
@@ -244,6 +256,13 @@ pub enum PivotError {
     TooManyRows(usize),
     TooManyGroups(usize),
     TooManyCols(usize),
+    /// Source rectangle wider than [`MAX_PIVOT_SOURCE_COLS`]
+    /// (`pivot_from_sheet` only; `build_pivot` takes rows the
+    /// caller already materialised).
+    TooManySourceCols(usize),
+    /// Source rectangle over [`MAX_PIVOT_SOURCE_CELLS`] cells
+    /// (`pivot_from_sheet` only).
+    TooManySourceCells(u64),
     TopNZero,
     /// Date grouping named a field that is not grouped.
     DateGroupFieldNotGrouped(usize),
@@ -274,6 +293,18 @@ impl std::fmt::Display for PivotError {
                 write!(f, "{n} row groups exceeds the {MAX_PIVOT_GROUPS} cap")
             }
             Self::TooManyCols(n) => write!(f, "{n} column groups exceeds the {MAX_PIVOT_COLS} cap"),
+            Self::TooManySourceCols(n) => {
+                write!(
+                    f,
+                    "{n} source columns exceeds the {MAX_PIVOT_SOURCE_COLS} cap"
+                )
+            }
+            Self::TooManySourceCells(n) => {
+                write!(
+                    f,
+                    "{n} source cells exceeds the {MAX_PIVOT_SOURCE_CELLS} cap"
+                )
+            }
             Self::TopNZero => write!(f, "top-N must be at least 1"),
             Self::DateGroupFieldNotGrouped(field) => write!(
                 f,
@@ -1545,6 +1576,15 @@ pub fn build_pivot(
 /// field names between `first_col..=last_col`, data runs from
 /// the next row to `last_row`. Formula cells contribute their
 /// evaluated values, as a pivot over a live sheet should.
+///
+/// The rectangle is bounded before anything is collected:
+/// data rows past [`MAX_PIVOT_ROWS`], source columns past
+/// [`MAX_PIVOT_SOURCE_COLS`], or a dense rectangle past
+/// [`MAX_PIVOT_SOURCE_CELLS`] refuse by name. Checking only
+/// inside `build_pivot` was too late -- this function had
+/// already materialised every row, so one stray cell at
+/// XFD1048576 in the used range sized the vectors at
+/// billions of entries and aborted instead of refusing.
 pub fn pivot_from_sheet(
     sheet: &Sheet,
     header_row: u32,
@@ -1553,6 +1593,25 @@ pub fn pivot_from_sheet(
     last_row: u32,
     spec: &PivotSpec,
 ) -> Result<PivotTable, PivotError> {
+    // u64 throughout: the extents are caller-supplied u32s
+    // and their product overflows u32 (and, at the extremes,
+    // u64 -- hence saturating_mul).
+    let data_rows = u64::from(last_row.saturating_sub(header_row));
+    if data_rows > MAX_PIVOT_ROWS as u64 {
+        return Err(PivotError::TooManyRows(data_rows as usize));
+    }
+    let source_cols = if last_col >= first_col {
+        u64::from(last_col - first_col) + 1
+    } else {
+        0
+    };
+    if source_cols > MAX_PIVOT_SOURCE_COLS as u64 {
+        return Err(PivotError::TooManySourceCols(source_cols as usize));
+    }
+    let source_cells = data_rows.saturating_mul(source_cols);
+    if source_cells > MAX_PIVOT_SOURCE_CELLS {
+        return Err(PivotError::TooManySourceCells(source_cells));
+    }
     let headers: Vec<String> = (first_col..=last_col)
         .map(|col| {
             let label = sheet.display(CellAddr::new(col, header_row));
@@ -1564,12 +1623,18 @@ pub fn pivot_from_sheet(
         })
         .collect();
     let mut rows = Vec::new();
-    for row in (header_row + 1)..=last_row {
-        rows.push(
-            (first_col..=last_col)
-                .map(|col| sheet.value(CellAddr::new(col, row)))
-                .collect(),
-        );
+    // saturating_add: header_row at u32::MAX has no data rows
+    // (data_rows == 0 above, since last_row <= header_row),
+    // and the range must stay empty rather than wrap/panic.
+    let first_data_row = header_row.saturating_add(1);
+    if last_row > header_row {
+        for row in first_data_row..=last_row {
+            rows.push(
+                (first_col..=last_col)
+                    .map(|col| sheet.value(CellAddr::new(col, row)))
+                    .collect(),
+            );
+        }
     }
     build_pivot(&headers, &rows, spec)
 }
@@ -2329,6 +2394,44 @@ mod tests {
         let table = pivot_from_sheet(&sheet, 0, 0, 1, 3, &spec).unwrap();
         assert_eq!(table.rows[0].cells, vec![Some(82.0)]);
         assert_eq!(table.value_field_name, "Sales");
+    }
+
+    #[test]
+    fn pivot_from_sheet_bounds_rectangle_before_collecting() {
+        let mut sheet = Sheet::new("Data");
+        sheet.set(CellAddr::new(0, 0), "Region");
+        sheet.set(CellAddr::new(1, 0), "Sales");
+        sheet.set(CellAddr::new(16_383, 1_048_575), "far");
+        let spec = PivotSpec::new(vec![0], 1, PivotAgg::Sum);
+        // The used range a stray far cell creates: refused by
+        // name from the extents alone, before any row is
+        // materialised (this returned only after building
+        // ~17 billion cells before the pre-check).
+        assert_eq!(
+            pivot_from_sheet(&sheet, 0, 0, 16_383, 1_048_575, &spec),
+            Err(PivotError::TooManyRows(1_048_575))
+        );
+        // Source width cap, even with a single data row.
+        assert_eq!(
+            pivot_from_sheet(&sheet, 0, 0, MAX_PIVOT_SOURCE_COLS as u32, 1, &spec),
+            Err(PivotError::TooManySourceCols(MAX_PIVOT_SOURCE_COLS + 1))
+        );
+        // Dense-cell cap: rows at the row cap, width inside
+        // the column cap, product past the cell cap.
+        assert_eq!(
+            pivot_from_sheet(&sheet, 0, 0, 40, MAX_PIVOT_ROWS as u32, &spec),
+            Err(PivotError::TooManySourceCells(MAX_PIVOT_ROWS as u64 * 41))
+        );
+        // Header at the last possible row: no data rows, no
+        // overflow, an empty table.
+        let table = pivot_from_sheet(&sheet, u32::MAX, 0, 1, u32::MAX, &spec).unwrap();
+        assert!(table.rows.is_empty());
+        // Exactly at the row cap builds (empty source cells
+        // group under the blank label).
+        let table = pivot_from_sheet(&sheet, 0, 0, 1, MAX_PIVOT_ROWS as u32, &spec).unwrap();
+        assert_eq!(table.included_rows, MAX_PIVOT_ROWS);
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.rows[0].key, vec![BLANK_LABEL.to_string()]);
     }
 
     #[test]

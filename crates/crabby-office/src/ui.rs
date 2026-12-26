@@ -42,7 +42,7 @@ use crate::print_titles::PrintTitlesBook;
 use crate::readability::ReadabilityBook;
 use crate::sheet::{
     recalc_workbook, unix_to_excel_serial, AutoFilter, CellAddr, CellValue, NumFmt, Sheet,
-    SheetClipboard,
+    SheetClipboard, MAX_SORT_CELLS,
 };
 use crate::slide_animation::SlideAnimationBook;
 use crate::slide_master::SlideMasterBook;
@@ -5053,18 +5053,26 @@ impl OfficeApp {
                 match self.sheet.used_range() {
                     Some((_, max_row)) if max_row >= 2 => {
                         let col = self.sheet.selected.col;
-                        self.sort_ascending = !self.sort_ascending;
-                        self.sheet.sort_rows(1, max_row, col, self.sort_ascending);
-                        self.status = format!(
-                            "Sorted rows 2..{} by column {}, {} (header kept). Undo reverts.",
-                            max_row + 1,
-                            CellAddr::col_letters(col),
-                            if self.sort_ascending {
-                                "ascending"
-                            } else {
-                                "descending"
-                            }
-                        );
+                        let ascending = !self.sort_ascending;
+                        if self.sheet.sort_rows(1, max_row, col, ascending) {
+                            self.sort_ascending = ascending;
+                            self.status = format!(
+                                "Sorted rows 2..{} by column {}, {} (header kept). Undo reverts.",
+                                max_row + 1,
+                                CellAddr::col_letters(col),
+                                if ascending { "ascending" } else { "descending" }
+                            );
+                        } else {
+                            // Refused (dense range over the sort
+                            // cap -- a stray far cell inflates
+                            // the used range): nothing changed,
+                            // direction toggle not consumed.
+                            self.dirty = was_dirty;
+                            self.status = format!(
+                                "Sort refused: rows 2..{} span over the {MAX_SORT_CELLS}-cell sort limit (a stray far cell inflates the used range). Nothing changed.",
+                                max_row + 1
+                            );
+                        }
                     }
                     _ => {
                         self.dirty = was_dirty;
@@ -8430,7 +8438,7 @@ fn draw_sheets(
             let bottom = row_ys[r1] + row_h;
             Some(Rect::new(x, y, right - x, bottom - y))
         };
-        for (lo, hi) in app.sheet.merges.clone() {
+        for (lo, hi) in app.sheet.merges().iter().copied() {
             let Some(r) = rect_for(lo, hi) else { continue };
             p.border(r, 0.0, 1.0, pal.border.with_alpha(170));
             let fmt = app.sheet.effective_format(lo);
@@ -13561,7 +13569,7 @@ mod gui_wiring_tests {
         // Merge with no range is an honest hint, not a no-op edit.
         app.activate("cell:A1");
         app.activate("act:merge");
-        assert!(app.sheet.merges.is_empty());
+        assert!(app.sheet.merges().is_empty());
         assert!(app.status.contains("Shift+click"), "{}", app.status);
         assert!(!app.dirty);
         // Shift+arrows extend; status carries range stats.
@@ -13572,7 +13580,7 @@ mod gui_wiring_tests {
         );
         app.activate("act:merge");
         assert_eq!(
-            app.sheet.merges,
+            app.sheet.merges().to_vec(),
             vec![(CellAddr::new(0, 0), CellAddr::new(2, 0))]
         );
         assert_eq!(app.sheet.selected, CellAddr::new(0, 0));
@@ -13588,7 +13596,7 @@ mod gui_wiring_tests {
         app.activate("cell:B1");
         app.extend_selection_to(CellAddr::new(2, 1));
         app.activate("act:merge");
-        assert_eq!(app.sheet.merges.len(), 1);
+        assert_eq!(app.sheet.merges().len(), 1);
         assert!(app.status.contains("overlaps"), "{}", app.status);
         // Plain move collapses the range; unmerge from a covered
         // cell splits, undo restores the merge.
@@ -13596,10 +13604,10 @@ mod gui_wiring_tests {
         assert!(app.sheet_range().is_none());
         app.activate("cell:C1");
         app.activate("act:unmerge");
-        assert!(app.sheet.merges.is_empty());
+        assert!(app.sheet.merges().is_empty());
         assert!(app.status.contains("Unmerged A1:C1"), "{}", app.status);
         app.activate("act:undo");
-        assert_eq!(app.sheet.merges.len(), 1);
+        assert_eq!(app.sheet.merges().len(), 1);
         // Unmerge outside a merge is a hint, not an edit.
         app.activate("cell:A3");
         app.activate("act:unmerge");
