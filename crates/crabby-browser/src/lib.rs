@@ -269,6 +269,7 @@ pub mod boa_bridge;
 pub mod content_script_injection;
 pub mod css_anim;
 pub mod declarative_net;
+pub mod dom_arena;
 pub mod download_queue;
 pub mod downloads;
 pub mod editor;
@@ -293,6 +294,8 @@ pub mod extensions;
 pub mod favicon;
 pub mod forms;
 pub mod gzip;
+#[cfg(feature = "html5ever-parser")]
+pub mod html5ever_sink;
 pub mod i18n;
 pub mod import_export;
 pub mod js;

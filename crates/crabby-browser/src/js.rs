@@ -18765,6 +18765,24 @@ pub fn run_document_scripts(doc: &mut Document) -> ScriptReport {
 /// even when the page has no scripts, so inline `on*`
 /// handlers still work.
 pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, PageRuntime) {
+    // Boa page execution (feature `boa-js`): arena DOM + Web API
+    // prelude. Own JS subset remains the default build.
+    #[cfg(feature = "boa-js")]
+    if std::env::var("CRABBY_BROWSER_JS").as_deref() == Ok("boa") {
+        let r = crate::boa_bridge::run_page_scripts_boa(doc);
+        let report = ScriptReport {
+            ran: r.ran,
+            failed: r.failed,
+            skipped: r.skipped,
+            console: r.console,
+            errors: r.errors,
+            listeners: r.listeners,
+            navigation: r.navigation,
+            ..Default::default()
+        };
+        return (report, Interp::new(doc).into_runtime());
+    }
+    {
     let mut scripts = Vec::new();
     collect_scripts(&doc.root.clone(), &mut scripts);
     let mut report = ScriptReport::default();
@@ -18991,6 +19009,7 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
         doc.notes.insert(0, note);
     }
     (report, runtime)
+    }
 }
 
 /// Dispatch one shell input event into a loaded page,

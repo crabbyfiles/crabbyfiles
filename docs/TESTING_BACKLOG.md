@@ -6873,3 +6873,8 @@ app, the testing still owed before the app can be called done.
 - WPT external scoring owed (local compat corpus 8/8 baseline in compat.rs).
 - Renderer process sandbox enforcement owed (policy in sandbox.rs; single-process today).
 - Real Windows/Mac Browser retest owed; screenshots Light/Dark/Glass owed.
+- [ ] Browser Boa page execution proof owed on real
+      Windows/Mac hardware; YouTube/modern-site compat still
+      app-shell limited (MSE/decoders owed), layout APIs zero.
+- [ ] html5ever vs own parser corpus diff owed before
+      promotion from feature flag to default.

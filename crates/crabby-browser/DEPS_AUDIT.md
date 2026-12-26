@@ -7,3 +7,6 @@ html5ever (MIT/Apache), cssparser/selectors/stylo (MPL-2.0 — file-level copyle
 
 ## html5ever / cssparser / taffy audit (2026-12-25)
 Cached crates inspected: html5ever 0.40.1 + markup5ever 0.40.0 + tendril 0.5.1 (MIT/Apache-2.0, Servo), cssparser 0.38.0 (MPL-2.0, file-level copyleft — keep unmodified, selectors/stylo same), taffy 0.17.0 (MIT). All pure Rust, no native build scripts in the crates themselves. Not yet integrated: own HTML/CSS/layout are deeply wired; adopt one at a time behind features with corpus diffing, html5ever first. Parley not yet fetched/audited.
+
+## 2026-12-26 adoption
+Boa wired to page scripts via arena DOM (feature boa-js). html5ever =0.40.1 integrated feature-gated (html5ever-parser) with own TreeSink into arena; deps markup5ever/tendril/web-atoms/memchr/log, all pure Rust MIT/Apache, no native build scripts in tree checked at adoption. Default build unchanged (zero external deps in crabby-browser).

@@ -6,6 +6,26 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Browser flagship 2026-12-26: arena DOM + Boa page wiring
+
+- Browser: arena/index DOM (`dom_arena.rs`) — script-facing
+  nodes are stable indices with parent/children links, query
+  (id/tag/class/simple selectors), mutation, innerHTML
+  round-trip, write-back to the render tree. JS wrappers hold
+  only numeric ids, so Boa GC never traces DOM cycles.
+- Browser: Boa now runs page scripts (feature `boa-js`, off by
+  default; select with
+  CRABBY_BROWSER_JS=boa) against the arena DOM with a Web API prelude:
+  window/document/Element, events, timers drained after load,
+  console, local/session storage, location/navigator/history,
+  synchronous fetch/XHR under Promise. Own JS subset remains
+  the default build. Honest limits: layout APIs return zeros,
+  no MSE/video decoders, no live event loop yet.
+- Browser: html5ever 0.40.1 adopted feature-gated
+  (`html5ever-parser`, exact-pinned, audited) with a TreeSink
+  straight into the arena DOM; own parser stays default until
+  corpus diffing promotes it.
+
 ### Chief cycle 2026-12-25 23:11 EST: correctness fixes
 
 - Files: the sidebar collapses entirely below 760px
