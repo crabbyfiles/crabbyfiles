@@ -8,6 +8,13 @@
 //!                     [--store PATH]
 //!   crabby-calculator --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_CALCULATOR_THEME / _RENDER / _STORE.
+//! Screenshot QA: CRABBY_CALCULATOR_RENDER_SIZE=2560x1440 sizes
+//! the headless frame (1000x720..3840x2160),
+//! CRABBY_CALCULATOR_RENDER_STATE=<state> seeds a named surface
+//! (standard|scientific|units|programmer|graphing|date-stats|
+//! error|empty-history|graph-empty|stats-empty|multi-arg|
+//! tangent|a11y-focus|...), CRABBY_CALCULATOR_ACCENT=<family>
+//! overrides the shared appearance.accent family.
 //! With --store, the history tape, memory register, angle
 //! mode and graphing functions persist across runs
 //! (demo/render never write).
@@ -43,7 +50,7 @@ mod theme;
 use theme::CalculatorDesign;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crabby_calculator::analysis::{
     breakdown_between, business_days_between, geometric_mean, harmonic_mean, histogram,
@@ -58,7 +65,7 @@ use crabby_calculator::graph::{
     GraphFunction, GraphState, Intersection, MAX_GRAPH_FUNCTIONS,
 };
 use crabby_calculator::persist::{load_full_into, resolve_store, save_full, UiState};
-use crabby_calculator::{encode_png_argb, Calculator, Key, Lang};
+use crabby_calculator::{Calculator, Key, Lang};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -1742,9 +1749,49 @@ fn apply_render_state(app: &mut App, state: &str) -> bool {
             app.calc.set_memory(None);
             app.status = app.lang.tr("status.ready").into();
         }
+        "scientific" => {
+            app.tab = 1;
+            app.status = "Scientific: function keys wrap the current expression.".into();
+        }
+        "graphing" => {
+            app.tab = 4;
+            app.status =
+                "Graphing: up to 4 functions in x (radians), legend toggles and intersections."
+                    .into();
+        }
+        "date-stats" => {
+            app.tab = 5;
+            app.status = "Date difference, dataset statistics and loan maths.".into();
+        }
+        "graph-empty" => {
+            app.tab = 4;
+            for f in &mut app.graph.functions {
+                f.visible = false;
+            }
+            app.graph_cache = None;
+            app.status = "No visible function: show a legend slot to plot.".into();
+        }
+        "stats-empty" => {
+            app.tab = 5;
+            app.stats_text.clear();
+            app.status = "Statistics: type a dataset to summarize it.".into();
+        }
         _ => return false,
     }
     true
+}
+
+/// `CRABBY_CALCULATOR_RENDER_SIZE` grammar: canonical
+/// `WxH`, 1000x720..3840x2160 (screenshot QA sizes sit
+/// inside; hostile values refuse instead of allocating).
+fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (w, h) = v.split_once('x')?;
+    if w.is_empty() || h.is_empty() || w.starts_with('0') || h.starts_with('0') {
+        return None;
+    }
+    let w: u32 = w.parse().ok()?;
+    let h: u32 = h.parse().ok()?;
+    ((1000..=3840).contains(&w) && (720..=2160).contains(&h)).then_some((w, h))
 }
 
 fn main() {
@@ -1810,6 +1857,9 @@ fn main() {
         || std::env::var("CRABBY_CALCULATOR_THEME")
             .map(|v| !v.is_empty())
             .unwrap_or(false);
+    // Shared density/scale/text settings drive chrome text,
+    // buttons and rows (Text::load publishes them once too).
+    crabby_suite_ui::load_and_publish_density();
     let mut app = App::with_store_lang(kind, demo, store, lang, lang_explicit, theme_explicit);
     if let Some(tab) = args.tab {
         app.tab = tab;
@@ -1828,7 +1878,21 @@ fn main() {
         }
     }
     if let Some(path) = render {
-        let (w, h) = (1280u32, 820u32);
+        // Screenshot QA sizes (2560x1440 desktop, 1440x900
+        // laptop); bounds keep a hostile env value from
+        // allocating an unbounded framebuffer.
+        let (w, h) = match std::env::var("CRABBY_CALCULATOR_RENDER_SIZE") {
+            Err(_) => (1280u32, 820u32),
+            Ok(v) => match parse_render_size(&v) {
+                Some(sz) => sz,
+                None => {
+                    eprintln!(
+                        "crabby-calculator: CRABBY_CALCULATOR_RENDER_SIZE must be WxH within 1000x720..3840x2160"
+                    );
+                    std::process::exit(2);
+                }
+            },
+        };
         let mut fb = Framebuffer::new(w, h);
         if std::env::var("CRABBY_CALCULATOR_RENDER_STATE").as_deref() == Ok("a11y-focus") {
             // Warm draw registers the controls; Tab through to
@@ -1842,7 +1906,11 @@ fn main() {
             }
         }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
-        let png = encode_png_argb(fb.pixels(), w, h);
+        let png = crabby_suite_ui::encode_png_argb(fb.pixels(), w, h);
+        if png.is_empty() {
+            eprintln!("crabby-calculator: render encoding failed; nothing written");
+            std::process::exit(1);
+        }
         if let Some(parent) = PathBuf::from(&path).parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
@@ -1885,7 +1953,24 @@ fn main() {
     } else {
         None
     };
+    // Shared damage + pacing (same pickup as Paint/Text
+    // Editor/Terminal): two retained framebuffers swapped
+    // after each present. draw() repaints every region over
+    // an opaque background, so the back buffer needs no
+    // clearing; `compute_damage` against the previously
+    // presented frame gives exact device-pixel damage
+    // (empty = skip the present, full/near-full = full
+    // present via the shared partial-present policy, never
+    // downgraded). The pacer only ever delays a present —
+    // `dirty` is never cleared without presenting.
+    let mut back: Option<Framebuffer> = None;
+    let mut presented: Option<Framebuffer> = None;
+    let mut pacer = suite::motion::frame_pacer();
     let mut dirty = true;
+    // True when this iteration's redraw was triggered by
+    // pointer motion alone (hover): those presents are paced
+    // to display rate; discrete actions present immediately.
+    let mut pointer_dirty = false;
     loop {
         match window.next_event(Duration::from_millis(120)) {
             Some(Event::Close) => {
@@ -1899,6 +1984,9 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 app.hover = Point::new(x as f32, y as f32);
+                if !dirty {
+                    pointer_dirty = true;
+                }
                 dirty = true;
             }
             Some(Event::MouseDown {
@@ -1996,12 +2084,46 @@ fn main() {
             window.request_clipboard_text();
         }
         if dirty {
+            // Frame pacing (shared pacer, suite motion
+            // token): cap pointer-motion presents at display
+            // rate instead of pointer-event rate. The wait
+            // only delays; the redraw below still happens in
+            // full, so no damage is lost or downgraded.
+            if pointer_dirty {
+                pacer.request_redraw();
+                if let Some(wait) = pacer.wait_duration(Instant::now()) {
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                }
+            }
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            let (pw, ph) = (pw.max(1), ph.max(1));
+            let fb = back.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if fb.width() != pw || fb.height() != ph {
+                *fb = Framebuffer::new(pw, ph);
+            }
+            let prev = presented.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if prev.width() != pw || prev.height() != ph {
+                *prev = Framebuffer::new(pw, ph);
+            }
+            draw(&mut app, &text, fb, w as f32, h as f32, scale);
+            let damage = fb.compute_damage(prev);
+            if !damage.is_empty() {
+                match render::framebuffer::partial_present_region(&damage, pw, ph) {
+                    Some(region) => window.present_region(fb.pixels(), pw, ph, region),
+                    None => window.present(fb.pixels(), pw, ph),
+                }
+            }
+            // The just-drawn frame is now the presented one
+            // (also when damage was empty: it is identical);
+            // the old presented buffer becomes the next back
+            // buffer and is fully repainted next frame.
+            std::mem::swap(&mut back, &mut presented);
+            pacer.record_present(Instant::now());
             dirty = false;
+            pointer_dirty = false;
         }
     }
 }
@@ -2068,9 +2190,9 @@ mod gui_wiring_tests {
         // Slot colours are distinct in every theme.
         for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
             let themed = App::new(kind, true);
-            let pal = suite::palette(kind);
+            let pal = themed.design().pal(&themed.a11y, false);
             let colors: Vec<_> = (0..4)
-                .map(|i| graph_color(&themed, &pal, i).to_argb_u32())
+                .map(|i| content::graph_color(&pal, i).to_argb_u32())
                 .collect();
             let mut dedup = colors.clone();
             dedup.sort_unstable();
@@ -2352,7 +2474,7 @@ mod gui_wiring_tests {
         let mut app = drawn_app(1);
         // Every strip key is registered with a spoken name; the
         // comma starts disabled (demo expression is closed).
-        for (_, id) in MULTI_KEYS {
+        for (_, id) in content::MULTI_KEYS {
             let meta = app
                 .hits
                 .entries()
@@ -2480,6 +2602,25 @@ mod gui_wiring_tests {
         assert_eq!(app.tab, 1);
         assert!(app.status.contains("Keyboard focus"));
 
+        // Overhaul screenshot states: every tab + empties.
+        for (state, tab) in [
+            ("scientific", 1),
+            ("graphing", 4),
+            ("date-stats", 5),
+            ("graph-empty", 4),
+            ("stats-empty", 5),
+            ("error", 1),
+            ("empty-history", 0),
+        ] {
+            assert!(apply_render_state(&mut app, state), "{state}");
+            assert_eq!(app.tab, tab, "{state}");
+        }
+        assert!(app.graph.functions.iter().all(|f| !f.visible) || app.tab == 0);
+        assert!(apply_render_state(&mut app, "stats-empty"));
+        assert!(app.stats_text.is_empty());
+        assert!(apply_render_state(&mut app, "empty-history"));
+        assert!(app.calc.history.is_empty());
+
         // Unknown names change nothing.
         let (tab, status, expr) = (
             app.tab,
@@ -2490,6 +2631,61 @@ mod gui_wiring_tests {
         assert_eq!(app.tab, tab);
         assert_eq!(app.status, status);
         assert_eq!(app.calc.expression(), expr);
+    }
+
+    #[test]
+    fn render_size_grammar_is_bounded() {
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("1440x900"), Some((1440, 900)));
+        for bad in [
+            "2560",
+            "2560X1440",
+            "02560x1440",
+            "2560x",
+            "x1440",
+            "999x1440",
+            "3841x1440",
+            "2560x719",
+            "2560x2161",
+            "2560x1440x1",
+            "-2560x1440",
+            "99999999999999999999x1440",
+        ] {
+            assert_eq!(parse_render_size(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn shared_damage_drives_partial_present() {
+        use render::framebuffer::{partial_present_region, DamageRect, DamageSet};
+        // The shared policy the present loop wires in:
+        // empty damage presents nothing, small damage
+        // presents its region, full-frame damage falls back
+        // to a full present (never downgraded).
+        assert_eq!(partial_present_region(&DamageSet::new(), 100, 100), None);
+        let mut dmg = DamageSet::new();
+        dmg.add_rect(DamageRect::new(10, 10, 20, 20));
+        assert_eq!(
+            partial_present_region(&dmg, 100, 100),
+            Some((10, 10, 20, 20))
+        );
+        let mut full = DamageSet::new();
+        full.add_rect(DamageRect::new(0, 0, 100, 100));
+        assert_eq!(partial_present_region(&full, 100, 100), None);
+        // Identical frames damage nothing; a hover move
+        // damages only a partial region.
+        let text = Text::load();
+        let mut app = App::new(ThemeKind::Light, true);
+        let mut a = Framebuffer::new(1280, 820);
+        let mut b = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut a, 1280.0, 820.0, 1.0);
+        draw(&mut app, &text, &mut b, 1280.0, 820.0, 1.0);
+        assert!(b.compute_damage(&a).is_empty());
+        app.hover = Point::new(200.0, 200.0);
+        draw(&mut app, &text, &mut b, 1280.0, 820.0, 1.0);
+        let dmg = b.compute_damage(&a);
+        assert!(!dmg.is_empty());
+        assert!(partial_present_region(&dmg, 1280, 820).is_some());
     }
 }
 

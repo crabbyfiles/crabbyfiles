@@ -250,7 +250,7 @@ const SCI_KEYS: [[KeyDef; 4]; 6] = [
 /// round-9 functions were keyboard/paste only because the
 /// scientific grid is full, so they get their own row plus the
 /// argument-separator comma (disabled outside such a call).
-const MULTI_KEYS: [(&str, &str); 12] = [
+pub(crate) const MULTI_KEYS: [(&str, &str); 12] = [
     ("min", "mfn-min"),
     ("max", "mfn-max"),
     ("gcd", "mfn-gcd"),
@@ -941,7 +941,7 @@ pub(crate) fn step_date(date: Date, part: &str, delta: i64) -> Date {
 
 /// Theme-aware slot colours: deep crab / teal / green / amber
 /// on Light paper, bright equivalents on Dark/Glass paper.
-fn graph_color(pal: &Pal, index: usize) -> Color {
+pub(crate) fn graph_color(pal: &Pal, index: usize) -> Color {
     // Accent / teal / good / warn from the shared palette
     // (accent-ink reads AA on the opaque plot card in every
     // theme; high contrast keeps its AAA tokens).
