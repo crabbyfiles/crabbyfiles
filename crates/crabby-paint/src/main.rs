@@ -79,6 +79,8 @@
 //! real screen reader.
 
 use crabby_suite_ui::chrome;
+
+mod theme;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
 
 use std::path::PathBuf;
@@ -292,6 +294,9 @@ enum PanDrag {
 
 struct App {
     kind: ThemeKind,
+    /// User accent colour (shared settings / QA env), cached
+    /// at startup; design tokens derive from it per theme.
+    accent: Color,
     hover: Point,
     hits: Hits,
     a11y: SuiteA11y,
@@ -526,6 +531,7 @@ impl App {
     fn new(kind: ThemeKind, demo: bool) -> Self {
         let mut app = Self {
             kind,
+            accent: theme::load_accent(),
             hover: Point::new(-10.0, -10.0),
             hits: Hits::default(),
             a11y: SuiteA11y::load(),
@@ -658,6 +664,22 @@ impl App {
         }
         app.refresh();
         app
+    }
+
+    /// Paint design tokens for the current theme/accent/a11y
+    /// preferences (cached derivation in `theme`).
+    fn design(&self) -> theme::PaintDesign {
+        let settings = self.a11y.settings();
+        theme::PaintDesign::derive(
+            self.kind,
+            self.accent,
+            settings.reduced_transparency == ui::Preference::On,
+            settings.reduced_motion == ui::Preference::On,
+        )
+    }
+
+    fn high_contrast(&self) -> bool {
+        matches!(self.a11y.settings().contrast, ui::ContrastMode::Theme(_))
     }
 
     fn refresh(&mut self) {
@@ -3759,7 +3781,8 @@ fn clamp_pan_axis(pan: f32, home: f32, dest_len: f32, vp_origin: f32, vp_len: f3
 }
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let pal = app.a11y.palette(app.kind);
+    let design = app.design();
+    let pal = design.pal(app.a11y.palette(app.kind), app.high_contrast());
     let glass = app.kind == ThemeKind::Glass;
     app.hits.clear();
 
