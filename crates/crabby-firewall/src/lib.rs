@@ -1261,6 +1261,20 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
             {
                 recognized = true;
                 table = Some((words[1].to_string(), words[2].to_string()));
+                // Compact one-line form (`table inet filter {
+                // chain input { ... policy drop; ... } }`):
+                // contents on the header line are not parsed,
+                // so the verdict is partial, never "off".
+                let after_brace = line.split_once('{').map(|(_, r)| r.trim()).unwrap_or("");
+                if !after_brace.is_empty() {
+                    partial = true;
+                    warn(
+                        &mut snap,
+                        &mut suppressed,
+                        "nft: compact table contents on the header line are not parsed; ruleset is partial"
+                            .into(),
+                    );
+                }
             } else if line != "}" {
                 partial = true;
                 warn(
@@ -1297,6 +1311,16 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
                         &mut suppressed,
                         &mut partial,
                         &mut chain_capped,
+                    );
+                }
+                let after_brace = line.split_once('{').map(|(_, r)| r.trim()).unwrap_or("");
+                if !after_brace.is_empty() {
+                    partial = true;
+                    warn(
+                        &mut snap,
+                        &mut suppressed,
+                        "nft: compact chain contents on the header line are not parsed; ruleset is partial"
+                            .into(),
                     );
                 }
                 let (family, tname) = table.clone().unwrap_or_default();
@@ -1518,6 +1542,38 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
         {
             chain.has_jump_or_return = true;
         }
+        // Interface/owner/state scope is not modelled: an
+        // `iifname "lo" drop` is not an anywhere Block and
+        // must not count as filtering coverage.
+        let scoped = words.iter().any(|w| {
+            matches!(
+                *w,
+                "iifname"
+                    | "oifname"
+                    | "iif"
+                    | "oif"
+                    | "iifgroup"
+                    | "oifgroup"
+                    | "ct"
+                    | "meta"
+                    | "skuid"
+                    | "skgid"
+                    | "vmap"
+                    | "queue"
+            )
+        });
+        if scoped {
+            // Representation-partial (warning + disabled), not
+            // verdict-partial: a drop policy covering both
+            // families still confirms filtering beside a
+            // standard `ct state established accept`.
+            warn(
+                &mut snap,
+                &mut suppressed,
+                "nft rule: interface/owner/state scope is not represented; rule shown disabled (partial representation)"
+                    .into(),
+            );
+        }
         let Some(action) = action else {
             if chain.has_jump_or_return
                 && words
@@ -1628,7 +1684,7 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
             canonical_u64(&orig_line[pos + " # handle ".len()..])
         });
         let chain_name = chain.name.clone();
-        if action == Action::Block {
+        if action == Action::Block && !scoped {
             chain.has_block = true;
         }
         let raw_key = format!(
@@ -1687,7 +1743,7 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
         snap.rules.push(Rule {
             id,
             name,
-            enabled: true,
+            enabled: !scoped,
             action,
             direction,
             protocol,
@@ -1937,7 +1993,26 @@ fn nft_remote_for(line: &str, direction: Direction) -> Option<String> {
 }
 
 fn extract_quoted(line: &str, key: &str) -> Option<String> {
-    let pos = line.find(key)?;
+    // The key must occur outside a quoted string: a value like
+    // iifname "comment" must not truncate the rule at the
+    // quoted word and lose its verdict/name.
+    let bytes = line.as_bytes();
+    let mut pos = None;
+    let mut in_quote = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_quote => i += 1,
+            b'"' => in_quote = !in_quote,
+            _ if !in_quote && line[i..].starts_with(key) => {
+                pos = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let pos = pos?;
     let rest = &line[pos + key.len()..];
     let start = rest.find('"')? + 1;
     let end = rest[start..].find('"')? + start;
@@ -2191,7 +2266,44 @@ pub fn parse_iptables_s(text: &str) -> Snapshot {
                     .into(),
             );
         }
+        // Interface/module scope beyond the model (`-i lo`,
+        // `-m owner --uid-owner 0`, `-m conntrack --ctstate
+        // NEW`) must not widen to anywhere: only the tcp/udp/
+        // icmp/comment match modules are modelled.
+        let unmodelled_module = words.iter().enumerate().any(|(i, w)| {
+            (*w == "-m" || *w == "--match")
+                && !matches!(
+                    words.get(i + 1).copied(),
+                    Some("tcp" | "udp" | "icmp" | "comment")
+                )
+        });
+        let unmodelled_scope = unmodelled_module
+            || words.iter().any(|w| {
+                matches!(
+                    *w,
+                    "-i" | "-o"
+                        | "--in-interface"
+                        | "--out-interface"
+                        | "--uid-owner"
+                        | "--gid-owner"
+                        | "--ctstate"
+                        | "--state"
+                ) || w.starts_with("--in-interface=")
+                    || w.starts_with("--out-interface=")
+                    || w.starts_with("--uid-owner=")
+                    || w.starts_with("--ctstate=")
+            });
+        if unmodelled_scope {
+            partial = true;
+            warn(
+                &mut snap,
+                &mut suppressed,
+                "iptables rule: interface/owner/state scope is not represented; shown as Log, ruleset is partial"
+                    .into(),
+            );
+        }
         let ambiguous_scope = custom_jump
+            || unmodelled_scope
             || invalid_port
             || words.contains(&"!")
             || words.iter().any(|w| {
@@ -2380,6 +2492,17 @@ pub fn parse_pf_rules(text: &str) -> Snapshot {
         let line = raw_line.trim();
         let words: Vec<&str> = line.split_whitespace().collect();
         let Some(action) = words.first().and_then(|w| action_word(w)) else {
+            // anchor/nat/rdr/match/scrub/garbage lines filter
+            // or redirect traffic this list does not represent:
+            // partial, never invisible beside pass/block lines.
+            if !line.is_empty() && !line.starts_with('#') {
+                warn(
+                    &mut snap,
+                    &mut suppressed,
+                    "pf: unrecognised directive line is not represented; rule list is partial"
+                        .into(),
+                );
+            }
             continue;
         };
         if snap.rules.len() >= MAX_PARSE_RULES {
@@ -2474,6 +2597,24 @@ pub fn parse_pf_rules(text: &str) -> Snapshot {
                 &mut snap,
                 &mut suppressed,
                 "pf rule: interface/family or duplicate scope is not represented; rule shown disabled"
+                    .into(),
+            );
+        }
+        // user/group scope, `quick` (first-match, breaking the
+        // last-match model), and log/queue/tag modifiers are
+        // not represented: `pass ... user root` is not an
+        // anywhere Allow.
+        if words.iter().any(|w| {
+            matches!(
+                *w,
+                "user" | "group" | "quick" | "log" | "queue" | "tag" | "tagged" | "rtable"
+            )
+        }) {
+            represented = false;
+            warn(
+                &mut snap,
+                &mut suppressed,
+                "pf rule: user/group/quick/log scope is not represented; rule shown disabled"
                     .into(),
             );
         }
@@ -2965,22 +3106,48 @@ fn which_in(prog: &str, dirs: &[std::path::PathBuf]) -> Option<std::path::PathBu
 /// environment is attacker-influencable, so a SystemRoot of
 /// `C:\evil` must not redirect a privileged plan there.
 fn netsh_path(system_root: Option<&str>) -> String {
-    let valid = system_root.is_some_and(|r| {
+    // On Windows the system directory comes from the OS, never
+    // from the attacker-influencable SystemRoot environment:
+    // `D:\Windows` in env must not redirect a privileged plan
+    // to a user-writable volume.
+    #[cfg(windows)]
+    {
+        let _ = system_root;
+        extern "system" {
+            fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
+        }
+        let mut buf = [0u16; 260];
+        // SAFETY: buf is a valid writable 260-u16 buffer; the
+        // API writes at most `size` u16s and returns the length
+        // (excluding NUL) or the required size.
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if len > 0 && (len as usize) < buf.len() {
+            let dir = String::from_utf16_lossy(&buf[..len as usize]);
+            return format!("{dir}\\netsh.exe");
+        }
+        return r"C:\Windows\System32\netsh.exe".into();
+    }
+    #[cfg(not(windows))]
+    {
         // Byte comparison only: slicing `r[1..3]` panics when a
-        // multibyte char straddles the boundary (e.g. `C€window`
+        // multibyte char straddles the boundary (e.g. a euro sign after C)
         // is also 10 bytes), and SystemRoot is untrusted input.
-        let b = r.as_bytes();
-        b.len() == 10
-            && b[0].is_ascii_alphabetic()
-            && &b[1..3] == b":\\"
-            && b[3..].eq_ignore_ascii_case(b"windows")
-    });
-    let root = if valid {
-        system_root.unwrap()
-    } else {
-        r"C:\Windows"
-    };
-    format!(r"{root}\System32\netsh.exe")
+        // Only the canonical C: system root is accepted from
+        // env; any other drive is refused (see Windows path).
+        let valid = system_root.is_some_and(|r| {
+            let b = r.as_bytes();
+            b.len() == 10
+                && (b[0] == b'C' || b[0] == b'c')
+                && &b[1..3] == b":\\"
+                && b[3..].eq_ignore_ascii_case(b"windows")
+        });
+        let root = if valid {
+            system_root.unwrap()
+        } else {
+            r"C:\Windows"
+        };
+        format!("{root}\\System32\\netsh.exe")
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -4562,6 +4729,9 @@ pub struct AgentSession {
     permissions: BTreeSet<Permission>,
     audit: Vec<AuditEntry>,
     audit_dropped: u64,
+    /// Entries not recorded (flood suppression / seq exhausted):
+    /// counted, never silent.
+    audit_suppressed: u64,
     /// Hash/seq of the newest dropped entry: the checkpoint anchor
     /// the retained chain verifies against ("genesis"/0 initially).
     anchor_hash: String,
@@ -4576,6 +4746,7 @@ impl AgentSession {
             permissions: permissions.into_iter().collect(),
             audit: Vec::new(),
             audit_dropped: 0,
+            audit_suppressed: 0,
             anchor_hash: "genesis".into(),
             anchor_seq: 0,
             seq: 0,
@@ -4596,6 +4767,11 @@ impl AgentSession {
     /// Older entries dropped by the retention cap.
     pub fn audit_dropped(&self) -> u64 {
         self.audit_dropped
+    }
+    /// Entries suppressed instead of recorded (read/denied
+    /// flooding past the retention cap, or seq exhaustion).
+    pub fn audit_suppressed(&self) -> u64 {
+        self.audit_suppressed
     }
     /// Checkpoint anchor: (seq, hash) of the newest dropped entry,
     /// or (0, "genesis") when nothing has been dropped/restored.
@@ -4717,9 +4893,19 @@ impl AgentSession {
             prev = e.hash.clone();
             expect = e.seq.checked_add(1);
         }
+        // Writer invariant: retained == min(tip, AUDIT_CAP).
+        // A checkpoint retaining only seq 10 with dropped=9
+        // (tip 10 <= cap) erases seq 1-9 the writer would have
+        // kept; refuse the truncated history.
+        let new_tip = entries.last().map(|e| e.seq).unwrap_or(anchor_seq);
+        if entries.len() as u64 != new_tip.min(AUDIT_CAP as u64) {
+            return Err(
+                "audit checkpoint retained count does not match the writer invariant; refusing truncated history"
+                    .into(),
+            );
+        }
         // No rollback: restoring into a live session must not
         // wipe/reset history or adopt an older/foreign chain.
-        let new_tip = entries.last().map(|e| e.seq).unwrap_or(anchor_seq);
         if new_tip < self.seq {
             return Err("audit restore would roll the log back; refusing".into());
         }
@@ -4772,10 +4958,14 @@ impl AgentSession {
                 .iter()
                 .any(|e| matches!(e.outcome.as_str(), "planned" | "executed" | "failed"))
         {
+            self.audit_suppressed = self.audit_suppressed.saturating_add(1);
             return;
         }
         let Some(next) = self.seq.checked_add(1) else {
-            return; // seq exhausted: refuse rather than wrap/panic
+            // Seq exhausted: refuse rather than wrap/panic, and
+            // count the unrecorded entry.
+            self.audit_suppressed = self.audit_suppressed.saturating_add(1);
+            return;
         };
         self.seq = next;
         let mut entry = AuditEntry {
@@ -5832,6 +6022,13 @@ mod chunk3_guard_tests {
         ));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("real")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for d in [&base, &base.join("real")] {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
         std::fs::write(base.join("real/victim.png"), b"keep").unwrap();
         #[cfg(unix)]
         {
@@ -8214,9 +8411,11 @@ mod firewall2_toctou_tests {
 
     #[test]
     fn netsh_path_rejects_hostile_system_root() {
+        // A non-C drive from env is never trusted (on Windows
+        // the OS system directory is used instead).
         assert_eq!(
             netsh_path(Some(r"D:\Windows")),
-            r"D:\Windows\System32\netsh.exe"
+            r"C:\Windows\System32\netsh.exe"
         );
         for evil in [
             r"C:\evil",
@@ -8480,6 +8679,12 @@ mod audit_fix_tests {
             std::env::temp_dir().join(format!("crabby-fw-audit-render-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("real")).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for d in [&base, &base.join("real")] {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
         std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
         // The intermediate dir does not exist; the walk must
         // continue up to the symlinked grandparent and refuse.
@@ -8892,5 +9097,59 @@ mod firewall5_tests {
         let h = bundle::health_json(&demo);
         assert!(h.contains("\"demo\":true"), "{h}");
         assert!(h.contains("\"partial\":"), "{h}");
+    }
+}
+
+#[cfg(test)]
+mod firewall6_tests {
+    use super::*;
+
+    #[test]
+    fn unmodelled_scope_does_not_widen() {
+        // iptables loopback/owner drops are not anywhere Blocks.
+        let snap = parse_iptables_s(
+            "-P INPUT ACCEPT\n-P OUTPUT ACCEPT\n-P FORWARD ACCEPT\n-A INPUT -i lo -j DROP\n",
+        );
+        assert_ne!(snap.status.enabled, Some(true));
+        assert!(snap
+            .rules
+            .iter()
+            .all(|r| r.action != Action::Block || !r.enabled));
+        let snap = parse_iptables_s(
+            "-P INPUT ACCEPT\n-P OUTPUT ACCEPT\n-P FORWARD ACCEPT\n-A INPUT -m owner --uid-owner 0 -j DROP\n",
+        );
+        assert_ne!(snap.status.enabled, Some(true));
+        // nft interface-scoped drop does not count as coverage.
+        let snap = parse_nft_ruleset(
+            "table inet filter {\n chain input {\n  type filter hook input priority 0; policy accept;\n  iifname \"lo\" drop\n }\n}\n",
+        );
+        assert_ne!(snap.status.enabled, Some(true));
+        assert!(snap.rules.iter().all(|r| !r.enabled));
+        // Compact one-line nft is partial, never off.
+        let snap = parse_nft_ruleset(
+            "table inet filter { chain input { type filter hook input priority 0; policy drop; } }\n",
+        );
+        assert_ne!(snap.status.enabled, Some(false));
+        // pf user-scoped pass is not an anywhere Allow; anchor
+        // lines warn partial.
+        let snap = parse_pf_rules(
+            "pass in proto tcp from any to any port 22 user root\nanchor \"com.apple/*\"\n",
+        );
+        assert!(snap.rules.iter().all(|r| !r.enabled));
+        assert!(!snap.warnings.is_empty());
+    }
+
+    #[test]
+    fn audit_restore_retained_invariant() {
+        // Only seq 10 retained with dropped=9 (tip <= cap)
+        // erases seq 1-9: refused.
+        let mut s = AgentSession::read_only("a");
+        for _ in 0..10 {
+            s.record_external("x", "t", "read", "d");
+        }
+        let last = s.audit_log().last().unwrap().clone();
+        let anchor_hash = s.audit_log()[8].hash.clone();
+        let mut s2 = AgentSession::read_only("b");
+        assert!(s2.restore_audit(vec![last], 9, 9, anchor_hash).is_err());
     }
 }

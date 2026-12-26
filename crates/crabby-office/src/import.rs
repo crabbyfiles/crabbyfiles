@@ -409,8 +409,22 @@ struct Warnings {
 impl Warnings {
     fn push(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
-        if !self.seen.insert(msg.clone()) {
+        if self.seen.contains(&msg) {
             return;
+        }
+        // Remember only a bounded number of distinct
+        // messages, and only short ones: warning text can
+        // embed attacker-controlled names, so an unbounded
+        // `seen` would let a package with a million distinct
+        // names grow memory past the warning cap it exists
+        // to enforce. Past the bound, repeats of a
+        // suppressed message may be counted more than once
+        // in the "and N more" tail -- an honest count of
+        // suppressed warnings, if not of distinct ones.
+        const MAX_SEEN_WARNINGS: usize = 1_024;
+        const MAX_SEEN_WARNING_BYTES: usize = 1_024;
+        if self.seen.len() < MAX_SEEN_WARNINGS && msg.len() <= MAX_SEEN_WARNING_BYTES {
+            self.seen.insert(msg.clone());
         }
         if self.list.len() >= MAX_WARNINGS {
             self.suppressed += 1;
@@ -3175,11 +3189,14 @@ fn xlsx_sheet(
     // Merged ranges: <mergeCells><mergeCell ref="A1:C2"/></...>.
     // Only the top-left anchor holds a value in Excel, so any
     // value a covered cell carries is dropped (formatting is
-    // kept) and reported; invalid, single-cell, out-of-grid or
-    // overlapping ranges are skipped and reported, never faked.
+    // kept) and reported; invalid, single-cell, out-of-grid,
+    // overlapping or past-the-per-sheet-limit ranges are
+    // skipped and reported, never faked. Covered values are
+    // cleared in one sweep after all merges are recorded --
+    // scanning every cell per merge was quadratic in two
+    // attacker-controlled counts.
     if let Some(merged) = root.child("mergeCells") {
         let mut skipped = false;
-        let mut dropped_values = false;
         for mc in merged.children_named("mergeCell") {
             let range = mc.attr("ref").and_then(|r| {
                 let (a, b) = r.split_once(':')?;
@@ -3195,23 +3212,14 @@ fn xlsx_sheet(
                 skipped = true;
                 continue;
             }
-            for (addr, cell) in sheet.cells.iter_mut() {
-                if *addr != lo
-                    && addr.col >= lo.col
-                    && addr.col <= hi.col
-                    && addr.row >= lo.row
-                    && addr.row <= hi.row
-                    && !cell.input.is_empty()
-                {
-                    cell.input.clear();
-                    dropped_values = true;
-                }
-            }
         }
         if skipped {
-            w.push("some merged ranges were invalid or overlapping and were skipped");
+            w.push(
+                "some merged ranges were invalid or overlapping \
+                 (or past the per-sheet merge limit) and were skipped",
+            );
         }
-        if dropped_values {
+        if sheet.clear_covered_merge_values() {
             w.push("values in cells covered by a merge were dropped (anchor kept)");
         }
     }
@@ -6512,6 +6520,7 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
         }
         let mut sheet = Sheet::new(name);
         let mut marks = OdsSheetMarks::default();
+        let mut skipped_merges = false;
         // Column widths from table:table-column styles
         // (style:column-width in cm/in/pt -> px at 96 dpi).
         fn collect_columns<'a>(el: &'a Xml, out: &mut Vec<&'a Xml>) {
@@ -6587,14 +6596,17 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                 if (span_cols > 1 || span_rows > 1)
                     && cell_el.local() == "table-cell"
                     && rows_repeated == 1
-                {
-                    sheet.add_merge(
+                    && !sheet.add_merge(
                         CellAddr::new(col_idx, row_idx),
                         CellAddr::new(
                             col_idx.saturating_add(span_cols - 1),
                             row_idx.saturating_add(span_rows - 1),
                         ),
-                    );
+                    )
+                {
+                    // Overlapping span or past the per-sheet
+                    // merge limit: skipped, reported below.
+                    skipped_merges = true;
                 }
                 if cell_el.local() == "table-cell" {
                     let validation = cell_el.attr("content-validation-name");
@@ -6734,6 +6746,12 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
         }
         if body.has_descendant("named-range") || body.has_descendant("named-expressions") {
             w.push("defined names not imported");
+        }
+        if skipped_merges {
+            w.push(
+                "some merged ranges were overlapping \
+                 (or past the per-sheet merge limit) and were skipped",
+            );
         }
         sheet.recalc();
         sheet.dirty = false;
@@ -8082,6 +8100,26 @@ mod tests {
             "{:?}",
             report.warnings
         );
+    }
+
+    #[test]
+    fn warnings_seen_set_is_bounded() {
+        // Distinct warning text can embed attacker-controlled
+        // names; the de-duplication set must not grow with
+        // the number of distinct messages past the cap.
+        let mut w = Warnings::default();
+        for i in 0..100_000 {
+            w.push(format!("feature {i} not imported"));
+        }
+        assert!(w.seen.len() <= 1_024, "seen grew to {}", w.seen.len());
+        assert_eq!(w.list.len(), MAX_WARNINGS);
+        // Duplicates of a remembered message still de-dupe.
+        let suppressed_before = w.suppressed;
+        w.push("feature 0 not imported");
+        assert_eq!(w.suppressed, suppressed_before);
+        let finished = w.finish();
+        assert_eq!(finished.len(), MAX_WARNINGS + 1);
+        assert!(finished.last().unwrap().contains("more unsupported"));
     }
 
     #[test]

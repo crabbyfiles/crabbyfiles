@@ -39,10 +39,57 @@ use std::path::{Path, PathBuf};
 // over; rename never writes through a symlink or hardlink target,
 // so the worst case is forking/clobbering that swapped-in entry,
 // never mutating the file it points at. Other platforms keep a
-// path-based fallback with the same checks/rechecks; the
-// component-swap window there remains (no dirfd rename in std).
+// path-based fallback with the same symlink checks/rechecks
+// (and, on Unix, the same mode/owner trust checks); the
+// component-swap window there remains (no dirfd rename in std),
+// and Windows has no ACL owner/mode check in std, so parent
+// trust there is unchecked beyond reparse refusal.
 // openat/mkdirat/renameat/unlinkat are libc (OS API) declarations;
 // no new dependency.
+
+/// 128-bit OS-CSPRNG nonce (foundation: /dev/urandom,
+/// BCryptGenRandom on Windows) for import ids and temp names.
+/// Time+pid was predictable and collides across pid namespaces;
+/// the time/pid/counter mix below is a uniqueness-only fallback
+/// for when the OS RNG is unavailable, never the primary source.
+pub(crate) fn os_random_u128() -> u128 {
+    let mut buf = [0u8; 16];
+    if foundation::tls::fill_random(&mut buf).is_ok() {
+        return u128::from_be_bytes(buf);
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    nanos
+        ^ (u128::from(std::process::id()) << 64)
+        ^ u128::from(SEQ.fetch_add(1, Ordering::Relaxed))
+        ^ 0x9e37_79b9_7f4a_7c15_9e37_79b9_7f4a_7c15
+}
+
+/// Parent-directory trust predicate, shared by fdio, the
+/// fallback, and audit preflight: owned by us or root, and not
+/// group/world-writable (0o022, matching lib.rs tool-dir
+/// trust). A sticky directory is the one exception: only the
+/// entry owner can rename/delete inside it, so a sticky /tmp
+/// ancestor does not let another account swap our subdir.
+/// An own-group-writable parent is NOT trusted: every group
+/// member could swap/delete the audit/prefs entry.
+#[cfg(unix)]
+pub(crate) fn dir_trusted(mode: u32, uid: u32, euid: u32) -> bool {
+    (uid == euid || uid == 0) && (mode & 0o022 == 0 || mode & 0o1000 != 0)
+}
+
+#[cfg(unix)]
+pub(crate) fn euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: plain libc getter.
+    unsafe { geteuid() }
+}
 
 fn split_parent_file(path: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
     let file = path.file_name()?.to_os_string();
@@ -175,6 +222,17 @@ mod fdio {
     /// 0700 first when `create` is set. A symlinked or
     /// non-directory component fails the walk at the moment of
     /// use, not at an earlier check.
+    fn check_dir_trusted(dir: &File) -> io::Result<()> {
+        let meta = dir.metadata()?;
+        if !meta.is_dir() || !super::dir_trusted(meta.mode(), meta.uid(), super::euid()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "parent directory is group/world-writable or owned by another user; refusing to trust it",
+            ));
+        }
+        Ok(())
+    }
+
     fn open_parent(parent: &Path, create: bool) -> io::Result<File> {
         #[cfg(target_os = "macos")]
         let parent = canonical_macos_parent(parent);
@@ -183,6 +241,10 @@ mod fdio {
         } else {
             File::open(".")?
         };
+        // Every component, not just the final parent: a
+        // group/world-writable or foreign-owned ancestor can
+        // rename the final parent and plant a replacement.
+        check_dir_trusted(&cur)?;
         for comp in parent.components() {
             let name = match comp {
                 Component::RootDir | Component::CurDir => continue,
@@ -214,16 +276,9 @@ mod fdio {
                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
                 0,
             )?;
+            check_dir_trusted(&cur)?;
         }
         Ok(cur)
-    }
-
-    fn egid() -> u32 {
-        extern "C" {
-            fn getegid() -> u32;
-        }
-        // SAFETY: plain libc getter.
-        unsafe { getegid() }
     }
 
     fn same_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
@@ -264,11 +319,9 @@ mod fdio {
         // swapped by another account; do not trust its bytes.
         {
             let meta = dir.metadata().map_err(|e| e.to_string())?;
-            if (meta.mode() & 0o002 != 0 || (meta.mode() & 0o020 != 0 && meta.gid() != egid()))
-                && meta.mode() & 0o1000 == 0
-            {
+            if !super::dir_trusted(meta.mode(), meta.uid(), super::euid()) {
                 return Err(format!(
-                    "{}: parent directory is group/world-writable; refusing to trust the file",
+                    "{}: parent directory is group/world-writable or owned by another user; refusing to trust the file",
                     path.display()
                 ));
             }
@@ -287,7 +340,7 @@ mod fdio {
         }
         // Group/world-writable or other-owned prefs/audit bytes
         // could have been planted by another account.
-        if meta.mode() & 0o002 != 0 || (meta.mode() & 0o020 != 0 && meta.gid() != egid()) {
+        if meta.mode() & 0o022 != 0 {
             return Err(format!(
                 "{} is group/world-writable; refusing to trust it",
                 path.display()
@@ -358,7 +411,7 @@ mod fdio {
                 path.display()
             ));
         }
-        if meta.mode() & 0o007 != 0 || (meta.mode() & 0o070 != 0 && meta.gid() != egid()) {
+        if meta.mode() & 0o077 != 0 {
             return Err(format!(
                 "{} is group/world-accessible; refusing to overwrite it (expected 0600)",
                 path.display()
@@ -395,11 +448,9 @@ mod fdio {
         // see) and plant temp names: refuse to persist there.
         {
             let meta = dir.metadata().map_err(|e| e.to_string())?;
-            if (meta.mode() & 0o002 != 0 || (meta.mode() & 0o020 != 0 && meta.gid() != egid()))
-                && meta.mode() & 0o1000 == 0
-            {
+            if !super::dir_trusted(meta.mode(), meta.uid(), super::euid()) {
                 return Err(format!(
-                    "{}: parent directory is group/world-writable; refusing to save audit/preferences there",
+                    "{}: parent directory is group/world-writable or owned by another user; refusing to save audit/preferences there",
                     path.display()
                 ));
             }
@@ -408,10 +459,7 @@ mod fdio {
         let file_name = file.to_string_lossy().into_owned();
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let nonce = super::os_random_u128();
         for attempt in 0..16u32 {
             let tmp_name = short_temp_name(
                 &file_name,
@@ -586,6 +634,21 @@ fn refuse_symlinked_parents(path: &Path) -> Result<(), String> {
                     cur.display()
                 ));
             }
+            // Same trust predicate as fdio on Unix: a
+            // group/world-writable or foreign-owned ancestor
+            // can swap the final parent. (Windows: no ACL
+            // check in std; reparse refusal above only.)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if meta.is_dir() && !dir_trusted(meta.mode(), meta.uid(), euid()) {
+                    return Err(format!(
+                        "{}: parent component {} is group/world-writable or owned by another user; refused",
+                        path.display(),
+                        cur.display()
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -660,6 +723,16 @@ fn read_bytes_bounded_fallback(path: &Path, cap: u64) -> Result<Vec<u8>, String>
             "{} is not a regular file (symlinks refused)",
             path.display()
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.mode() & 0o022 != 0 || (euid() != 0 && meta.uid() != euid()) {
+            return Err(format!(
+                "{} is group/world-writable or owned by another user; refusing to trust it",
+                path.display()
+            ));
+        }
     }
     let mut buf = Vec::new();
     (&handle)
@@ -754,7 +827,29 @@ fn write_bytes_atomic_fallback(
     let existed_before = destination_check_fallback(path)?;
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
+            // Remember which components we create: under a
+            // group-writable umask (002/007) they would fail
+            // the strict parent-trust re-check below, so
+            // tighten exactly the dirs we minted to 0700.
+            #[cfg(unix)]
+            let missing: Vec<std::path::PathBuf> = {
+                let mut v = Vec::new();
+                let mut cur = Some(dir);
+                while let Some(d) = cur {
+                    if d.as_os_str().is_empty() || d.exists() {
+                        break;
+                    }
+                    v.push(d.to_path_buf());
+                    cur = d.parent();
+                }
+                v
+            };
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            for d in &missing {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+            }
             // create_dir_all traverses planted links happily;
             // re-check what now stands before writing through it.
             refuse_symlinked_parents(path)?;
@@ -765,10 +860,7 @@ fn write_bytes_atomic_fallback(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "crabby-firewall".into());
     for attempt in 0..16u32 {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let nonce = os_random_u128();
         let tmp = path.with_file_name(short_temp_name(
             &name,
             nonce,
@@ -1281,11 +1373,11 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
             // Writer alphabet only: genesis or 64 lowercase hex.
             // Tab/newline-bearing anchors escaped in-file but raw
             // in any UI that prints the field (forged lines).
-            let anchor_ok = !anchor_hash.is_empty()
-                && anchor_hash.len() <= 128
-                && anchor_hash
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+            let anchor_ok = anchor_hash == "genesis"
+                || (anchor_hash.len() == 64
+                    && anchor_hash
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
             if !anchor_ok {
                 return Err("bad checkpoint anchor hash".into());
             }
@@ -1301,6 +1393,11 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
         // Oversized fields are refused, not silently truncated
         // (truncation would also break the hash chain confusingly).
         let field = |raw: &str| -> Result<String, String> {
+            // Raw-length cap before unescaping allocates: an
+            // escaped field is at most ~4x the decoded cap.
+            if raw.len() > crate::AUDIT_FIELD_CAP * 4 + 16 {
+                return Err("audit field exceeds cap".into());
+            }
             let v = unesc(raw).ok_or("non-canonical escape in audit field")?;
             if v.chars().count() > crate::AUDIT_FIELD_CAP {
                 return Err("audit field exceeds cap".into());
@@ -1317,14 +1414,16 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
             Ok(v)
         };
         let hash_field = |raw: &str| -> Result<String, String> {
-            let v = unesc(raw).ok_or("non-canonical escape in audit hash field")?;
-            if v.is_empty() || v.chars().count() > 128 {
+            if raw.len() > 128 {
                 return Err("bad audit hash field".into());
             }
-            let hash_ok = !v.is_empty()
-                && v.len() <= 128
-                && v.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+            let v = unesc(raw).ok_or("non-canonical escape in audit hash field")?;
+            // Writer alphabet exactly: "genesis" (prev of the
+            // first entry) or 64 lowercase hex (SHA-256).
+            let hash_ok = v == "genesis"
+                || (v.len() == 64
+                    && v.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
             if !hash_ok {
                 return Err(
                     "audit hash field contains characters outside the writer alphabet".into(),
@@ -1561,29 +1660,16 @@ pub fn audit_preflight(
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::MetadataExt as _;
-                    let mode = meta.mode();
-                    let foreign_group = {
-                        extern "C" {
-                            fn getegid() -> u32;
-                        }
-                        // SAFETY: plain libc getter.
-                        meta.gid() != unsafe { getegid() }
-                    };
-                    if meta.is_dir()
-                        && (mode & 0o002 != 0 || (mode & 0o020 != 0 && foreign_group))
-                        && mode & 0o1000 == 0
-                    {
-                        // Root-owned system ancestors (/ , /home)
-                        // with group write are still replaceable by
-                        // the group; only the final parent is
-                        // strictly required private, ancestors must
-                        // not be world-writable.
-                        if cur == parent || mode & 0o002 != 0 {
-                            return Err(format!(
-                                "audit parent {} is group/world-writable; changes are disabled",
-                                cur.display()
-                            ));
-                        }
+                    // Every ancestor, not just the final parent:
+                    // a group/world-writable or foreign-owned
+                    // ancestor can rename the final parent and
+                    // plant a replacement (fdio enforces the
+                    // same predicate at save time).
+                    if meta.is_dir() && !dir_trusted(meta.mode(), meta.uid(), euid()) {
+                        return Err(format!(
+                            "audit parent {} is group/world-writable or owned by another user; changes are disabled",
+                            cur.display()
+                        ));
                     }
                 }
             }
@@ -1699,20 +1785,32 @@ pub struct LogEvent {
 /// invented. This reads text only; it does not tail any system log.
 pub const MAX_LOG_EVENTS: usize = 100_000;
 pub fn parse_log(text: &str) -> Vec<LogEvent> {
+    parse_log_detailed(text).0
+}
+
+/// Like [`parse_log`], but reports whether the scan was
+/// truncated (64 MiB scan budget, event cap, or an over-long
+/// line skipped): a truncated scan must not read as a
+/// complete count.
+pub fn parse_log_detailed(text: &str) -> (Vec<LogEvent>, bool) {
     let mut out = Vec::new();
+    let mut truncated = false;
     // Total scan budget: event/line caps alone let unbounded
     // non-event text be scanned line by line forever.
     let mut scanned: usize = 0;
     for line in text.lines() {
         scanned = scanned.saturating_add(line.len() + 1);
         if scanned > 64 * 1024 * 1024 {
+            truncated = true;
             break;
         }
         if out.len() >= MAX_LOG_EVENTS {
+            truncated = true;
             break;
         }
         // One hostile line must not be uppercased/scanned whole.
         if line.len() > 16 * 1024 {
+            truncated = true;
             continue;
         }
         // Kernel/ufw lines are ASCII-space separated. Tab or
@@ -1905,7 +2003,7 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
             raw,
         });
     }
-    out
+    (out, truncated)
 }
 fn parse_log_port(v: &str) -> Option<u16> {
     if v.is_empty()
@@ -1920,11 +2018,15 @@ fn parse_log_port(v: &str) -> Option<u16> {
 }
 
 pub fn log_summary(events: &[LogEvent]) -> String {
+    log_summary_detailed(events, false)
+}
+
+pub fn log_summary_detailed(events: &[LogEvent], truncated: bool) -> String {
     let blocked = events
         .iter()
         .filter(|e| e.action == "BLOCK" || e.action == "DENY")
         .count();
-    if events.len() >= MAX_LOG_EVENTS {
+    if truncated || events.len() >= MAX_LOG_EVENTS {
         format!(
             "at least {} events (capped), {} blocked/denied in shown set",
             events.len(),
@@ -2109,7 +2211,12 @@ pub fn health_json(snap: &Snapshot) -> String {
     let other = enabled - allow - block;
     let demo = snap.status.detail.starts_with("Demo data")
         || snap.rules.iter().any(|r| r.id.starts_with("demo:"));
-    let partial = !snap.warnings.is_empty();
+    // Partial is not warnings-only: an unknown enabled state
+    // or a rule list past the analysis cap is partial evidence
+    // even with no warnings attached.
+    let partial = !snap.warnings.is_empty()
+        || snap.status.enabled.is_none()
+        || snap.rules.len() > crate::analysis::MAX_ANALYZE_RULES;
     format!("{{\"backend\":\"{}\",\"available\":{},\"enabled\":{},\"demo\":{},\"partial\":{},\"rules\":{},\"enabled_rules\":{},\"allow\":{},\"block\":{},\"other\":{},\"warnings\":{},\"captured_at\":{},\"privileged\":{}}}",
         json_escape_local(snap.status.backend.label()), snap.status.available,
         snap.status.enabled.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
@@ -2263,6 +2370,11 @@ mod tests {
     fn audit_load_verifies_chain_and_atomic_write() {
         let dir = std::env::temp_dir().join(format!("crabby-fw-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let path = dir.join("audit.txt");
         let mut e = AuditEntry {
             seq: 1,
@@ -2299,7 +2411,7 @@ mod tests {
             outcome: "read".into(),
             detail: "x\ny".into(),
             prev_hash: "genesis".into(),
-            hash: "abc".into(),
+            hash: "a".repeat(64),
         };
         assert_eq!(
             audit_from_text(&audit_to_text(&[e.clone()])).unwrap(),
@@ -2326,7 +2438,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("crabby-fw-bounded-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::write(dir.join("real.txt"), "hello").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir.join("real.txt"), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
         assert_eq!(
             read_text_bounded(&dir.join("real.txt"), u64::MAX).unwrap(),
             "hello"
@@ -2362,7 +2485,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("crabby-fw-ckpt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let path = dir.join("audit.txt");
+        let anchor = "b".repeat(64);
         let mut e = AuditEntry {
             seq: 10,
             unix: 42,
@@ -2371,16 +2500,16 @@ mod tests {
             target: "-".into(),
             outcome: "read".into(),
             detail: "x".into(),
-            prev_hash: "anchorhash".into(),
+            prev_hash: anchor.clone(),
             hash: String::new(),
         };
         e.hash = crate::audit_hash(&e);
-        save_audit_checkpoint(&path, &[e.clone()], 9, 9, "anchorhash").unwrap();
+        save_audit_checkpoint(&path, &[e.clone()], 9, 9, &anchor).unwrap();
         let (entries, dropped, anchor_seq, anchor_hash) = load_audit_checkpoint(&path).unwrap();
         assert_eq!(entries, vec![e]);
         assert_eq!(
             (dropped, anchor_seq, anchor_hash.as_str()),
-            (9, 9, "anchorhash")
+            (9, 9, anchor.as_str())
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2554,8 +2683,11 @@ mod proof138_tests {
 
     #[test]
     fn proof138_audit_exact_lines_and_hash_fields() {
-        let good = "1\t1\tactor\tact\ttgt\tok\tdet\tgenesis\th1";
-        assert!(audit_from_text(good).is_ok());
+        let good = format!(
+            "1\t1\tactor\tact\ttgt\tok\tdet\tgenesis\t{}",
+            "a".repeat(64)
+        );
+        assert!(audit_from_text(&good).is_ok());
         for bad in [
             format!("\n{good}"),
             format!("{good}\n"),
@@ -2640,6 +2772,11 @@ mod proof158_tests {
         let dir = std::env::temp_dir().join(format!("crabby-fw-noclobber-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let path = dir.join("audit.txt");
         let mk = |seq: u64, prev: &str| {
             let mut e = AuditEntry {
@@ -2699,6 +2836,11 @@ mod firewall2_toctou_tests {
         let dir = std::env::temp_dir().join(format!("crabby-fw2-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         dir
     }
 
@@ -2736,6 +2878,11 @@ mod firewall2_toctou_tests {
         let dir = fixture("fallback-link");
         let victim = dir.join("victim.txt");
         std::fs::write(&victim, "keep").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert_eq!(read_bytes_bounded_fallback(&victim, 1024).unwrap(), b"keep");
         #[cfg(unix)]
         for name in ["prefs.txt", "audit.txt"] {
@@ -2755,6 +2902,11 @@ mod firewall2_toctou_tests {
         // Absent expectation: a file appearing after validation
         // is not clobbered.
         std::fs::write(&path, "appeared").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert!(write_bytes_atomic(&path, b"new", 0o600, Expected::Absent).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "appeared");
         // Contents expectation: exact validated bytes may be
@@ -2796,6 +2948,11 @@ mod resume2_bundle_tests {
             std::env::temp_dir().join(format!("crabby-fw-resume2-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         dir
     }
 
@@ -2965,5 +3122,56 @@ mod firewall4_bundle_tests {
     #[test]
     fn locale_length_checked() {
         assert_eq!(Locale::parse(&"en-".repeat(100)), None);
+    }
+}
+
+#[cfg(test)]
+mod firewall6_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_trusted_strict_group_write_and_owner() {
+        // Own-group-writable parent is not trusted (0o022).
+        assert!(!dir_trusted(0o770, 1000, 1000));
+        assert!(!dir_trusted(0o775, 1000, 1000));
+        assert!(!dir_trusted(0o777, 0, 1000));
+        // Foreign-owned 0755 is not trusted.
+        assert!(!dir_trusted(0o755, 1001, 1000));
+        assert!(dir_trusted(0o755, 1000, 1000));
+        assert!(dir_trusted(0o755, 0, 1000));
+        // Sticky exception (/tmp ancestor).
+        assert!(dir_trusted(0o1777, 0, 1000));
+        // Root euid trusts only root-owned.
+        assert!(!dir_trusted(0o755, 1000, 0));
+    }
+
+    #[test]
+    fn parse_log_truncation_is_reported() {
+        let long = format!(
+            "{}\n[UFW BLOCK] IN=eth0 SRC=1.2.3.4 DST=5.6.7.8 PROTO=TCP DPT=22\n",
+            "x".repeat(20_000)
+        );
+        let (events, truncated) = parse_log_detailed(&long);
+        assert!(truncated);
+        assert_eq!(events.len(), 1);
+        assert!(log_summary_detailed(&events, truncated).contains("at least"));
+        let (_, clean) =
+            parse_log_detailed("[UFW BLOCK] IN=eth0 SRC=1.2.3.4 DST=5.6.7.8 PROTO=TCP DPT=22\n");
+        assert!(!clean);
+    }
+
+    #[test]
+    fn health_json_partial_on_unknown_enabled() {
+        let mut snap = Snapshot::default();
+        snap.status.enabled = None;
+        assert!(health_json(&snap).contains("\"partial\":true"));
+    }
+
+    #[test]
+    fn audit_hash_alphabet_is_strict() {
+        // Non-hex hash refused by the bundle parser alone.
+        let text = "1\t42\ta\tfirewall.status\t-\tread\td\tgenesis\tabc\n";
+        assert!(audit_from_text(text).is_err());
     }
 }
