@@ -757,9 +757,48 @@ pub struct AuthorList {
 }
 pub fn parse_authors(field: &str) -> AuthorList {
     let field = truncate_to(field, MAX_FIELD_VALUE_BYTES);
-    let normalised = field.replace(" AND ", " and ");
-    let mut list = AuthorList::default();
+    // Oxford-comma lists imported from prose ("John
+    // Smith, Jane Doe, and Bob Ray" / "Smith, John, and
+    // Doe, Jane") are not canonical BibTeX "and" lists:
+    // the first comma pair was read as one Last, First
+    // author (proof35).
+    let mut normalised = field.replace(" AND ", " and ");
+    if normalised.contains(", and ") {
+        normalised = normalised.replace(", and ", " and ");
+    }
+    // Borrowed parts: cloning every part into a String
+    // measurably slowed sort_entries' cached-key surname
+    // parse over long author fields (proof19 timing).
+    let mut parts: Vec<&str> = Vec::new();
     for part in normalised.split(" and ") {
+        let part = part.trim();
+        // Cheap gate first: canonical "Last, First" has a
+        // single-token first segment and must not pay for
+        // segment collection on long fields (proof19).
+        let first_segment = part.split(',').next().unwrap_or(part);
+        let segments: Vec<&str> = if first_segment.split_whitespace().nth(1).is_some()
+            && part.contains(',')
+            && !part.contains('{')
+        {
+            part.split(',').map(str::trim).collect()
+        } else {
+            Vec::new()
+        };
+        if segments.len() >= 2
+            && segments
+                .iter()
+                .all(|seg| seg.split_whitespace().count() >= 2)
+        {
+            // "John Smith, Jane Doe": each segment is a
+            // First Last author. (Canonical "Smith, John"
+            // segments are single tokens and stay one.)
+            parts.extend(segments);
+        } else {
+            parts.push(part);
+        }
+    }
+    let mut list = AuthorList::default();
+    for part in parts {
         let part = part.trim();
         if part.eq_ignore_ascii_case("others") {
             list.et_al = true;
@@ -839,7 +878,20 @@ pub fn parse_authors(field: &str) -> AuthorList {
     list
 }
 pub fn normalize_doi(raw: &str) -> Option<String> {
-    let s = raw.trim().to_ascii_lowercase();
+    // DOIs copied from prose arrive wrapped — "(10.…)",
+    // "<https://doi.org/10.…>", "[10.…]" — or with the
+    // sentence's closing paren glued on (proof35). Strip
+    // one balanced wrapper pair, and a trailing closer
+    // that has no opener in the suffix; a balanced paren
+    // inside the suffix is part of the DOI.
+    let mut raw = raw.trim();
+    for (open, close) in [('(', ')'), ('<', '>'), ('[', ']')] {
+        if raw.len() > 2 && raw.starts_with(open) && raw.ends_with(close) {
+            raw = raw[1..raw.len() - 1].trim();
+            break;
+        }
+    }
+    let s = raw.to_ascii_lowercase();
     // Legacy dx.doi.org and plain-http resolver spellings
     // are common in older bibliographies (proof33).
     let mut s = [
@@ -856,6 +908,14 @@ pub fn normalize_doi(raw: &str) -> Option<String> {
     .to_string();
     while s.ends_with(['.', ',', ';']) {
         s.pop();
+    }
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        while s.ends_with(close) && s.matches(close).count() > s.matches(open).count() {
+            s.pop();
+            while s.ends_with(['.', ',', ';']) {
+                s.pop();
+            }
+        }
     }
     let valid = s.split_once('/').map_or(false, |(reg, suffix)| {
         !suffix.is_empty()

@@ -17,10 +17,7 @@ mod tests {
             crate::references::identifier_at(text, 4),
             Some(((4, 8), "$foo".to_string()))
         );
-        assert_eq!(
-            crate::references::identifier_at(text, 6).unwrap().1,
-            "$foo"
-        );
+        assert_eq!(crate::references::identifier_at(text, 6).unwrap().1, "$foo");
         // Guard: a bare `$` is not an identifier.
         assert!(crate::references::identifier_at("a $ b", 2).is_none());
     }
@@ -45,11 +42,9 @@ mod tests {
         // identifier char, so the boundary check passed):
         // renaming `foo` would have rewritten `$foo` too.
         let text = "$foo + foo + $foo";
-        let report =
-            crate::references::find_references(text, "foo", crate::Language::JavaScript);
+        let report = crate::references::find_references(text, "foo", crate::Language::JavaScript);
         assert_eq!(report.code_count(), 1, "{report:?}");
-        let report =
-            crate::references::find_references(text, "$foo", crate::Language::JavaScript);
+        let report = crate::references::find_references(text, "$foo", crate::Language::JavaScript);
         assert_eq!(report.code_count(), 2, "{report:?}");
     }
 
@@ -69,7 +64,8 @@ mod tests {
             spans.iter().flatten().any(|s| s.kind == TokenKind::Comment),
             "{spans:?}"
         );
-        let report = crate::references::find_references("// color\nx { color: red; }", "color", lang);
+        let report =
+            crate::references::find_references("// color\nx { color: red; }", "color", lang);
         assert_eq!(report.code_count(), 1, "{report:?}");
         assert_eq!(report.comment_count(), 1, "{report:?}");
         // Guard: plain CSS still has no line comment.
@@ -122,10 +118,7 @@ mod tests {
             "three over four"
         );
         // Guard: a slash between words is not a fraction.
-        assert_eq!(
-            verbalize("and/or", &AnnounceOptions::default()),
-            "and or"
-        );
+        assert_eq!(verbalize("and/or", &AnnounceOptions::default()), "and or");
     }
 
     #[test]
@@ -141,10 +134,7 @@ mod tests {
             verbalize("20°", &AnnounceOptions::default()),
             "twenty degrees"
         );
-        assert_eq!(
-            verbalize("1°", &AnnounceOptions::default()),
-            "one degree"
-        );
+        assert_eq!(verbalize("1°", &AnnounceOptions::default()), "one degree");
     }
 
     #[test]
@@ -315,7 +305,10 @@ mod tests {
         // as Email — a ready-looking link that mails nobody.
         use crate::links::{classify_target, TargetKind};
         assert_eq!(classify_target("mailto:"), TargetKind::OtherScheme);
-        assert_eq!(classify_target("mailto:not-an-email"), TargetKind::OtherScheme);
+        assert_eq!(
+            classify_target("mailto:not-an-email"),
+            TargetKind::OtherScheme
+        );
         // Guards: real mailto forms, incl. query and several
         // recipients, stay Email.
         assert_eq!(classify_target("mailto:a@b.com"), TargetKind::Email);
@@ -323,10 +316,7 @@ mod tests {
             classify_target("mailto:a@b.com?subject=Hi"),
             TargetKind::Email
         );
-        assert_eq!(
-            classify_target("mailto:a@b.com,c@d.com"),
-            TargetKind::Email
-        );
+        assert_eq!(classify_target("mailto:a@b.com,c@d.com"), TargetKind::Email);
     }
 
     #[test]
@@ -336,10 +326,7 @@ mod tests {
         // dedupe/conflict checks missed the collision.
         use crate::workspace::normalize_path;
         assert_eq!(normalize_path("C:\\a\\.\\b.txt"), "C:/a/b.txt");
-        assert_eq!(
-            normalize_path("C:\\a\\b.txt"),
-            normalize_path("C:/a/b.txt")
-        );
+        assert_eq!(normalize_path("C:\\a\\b.txt"), normalize_path("C:/a/b.txt"));
         assert_eq!(
             normalize_path("\\\\server\\share\\f.txt"),
             "//server/share/f.txt"

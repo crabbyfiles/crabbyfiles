@@ -677,6 +677,18 @@ pub fn parse_output(text: &str) -> ParseReport {
             push(&mut report, item);
             continue;
         }
+        // tsc pretty form: path:line:col - severity CODE: msg
+        if let Some(item) = parse_tsc_dash_form(trimmed) {
+            eslint_path = None;
+            push(&mut report, item);
+            continue;
+        }
+        // Node stack frame: at fn (path:line:col)
+        if let Some(item) = parse_node_frame(trimmed) {
+            eslint_path = None;
+            push(&mut report, item);
+            continue;
+        }
         // Go form: path:line:col: message (no severity).
         if let Some(item) = parse_go_form(trimmed) {
             eslint_path = None;
@@ -1015,6 +1027,67 @@ fn parse_go_form(line: &str) -> Option<QuickfixItem> {
         ));
     }
     None
+}
+
+/// tsc pretty form: `path:line:col - error TS2304: message`
+/// (proof35: matched no form, so tsc diagnostics vanished
+/// from the problems list). The path must be file-shaped,
+/// like the Go form, so prose with a dash is not guessed.
+fn parse_tsc_dash_form(line: &str) -> Option<QuickfixItem> {
+    let (loc, rest) = line.split_once(" - ")?;
+    let (path, l, c) = split_path_line_col(loc.trim())?;
+    let last = path.rsplit(['/', '\\']).next().unwrap_or(&path);
+    let file_shaped = !path.contains(char::is_whitespace)
+        && last.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && !ext.is_empty()
+                && ext.len() <= 10
+                && ext.chars().all(|ch| ch.is_ascii_alphanumeric())
+        });
+    if !file_shaped {
+        return None;
+    }
+    let (severity, code, message) = parse_severity_prefix(rest.trim())?;
+    if message.is_empty() {
+        return None;
+    }
+    let mut item = QuickfixItem::new(path, l, c.unwrap_or(0), severity, message.to_string());
+    item.code = code;
+    item.source = Some("tsc".into());
+    Some(item)
+}
+
+/// Node/V8 stack frame: `at fn (path:line:col)` or the
+/// anonymous `at path:line:col` (proof35). The location
+/// must be file-shaped (a slash or a dotted final
+/// component) so prose starting with "at" is not a frame.
+fn parse_node_frame(line: &str) -> Option<QuickfixItem> {
+    let rest = line.strip_prefix("at ")?;
+    let (func, loc) = match rest.rsplit_once(" (") {
+        Some((func, loc)) => (Some(func.trim()), loc.strip_suffix(')')?),
+        None => (None, rest.trim()),
+    };
+    let (path, l, c) = split_path_line_col(loc.trim())?;
+    let c = c?;
+    let last = path.rsplit(['/', '\\']).next().unwrap_or(&path);
+    let file_shaped = !path.contains(char::is_whitespace)
+        && (path.contains(['/', '\\'])
+            || last.rsplit_once('.').is_some_and(|(stem, ext)| {
+                !stem.is_empty()
+                    && !ext.is_empty()
+                    && ext.len() <= 10
+                    && ext.chars().all(|ch| ch.is_ascii_alphanumeric())
+            }));
+    if !file_shaped {
+        return None;
+    }
+    let message = match func {
+        Some(func) if !func.is_empty() => format!("at {func}"),
+        _ => "stack frame".to_string(),
+    };
+    let mut item = QuickfixItem::new(path, l, c, Severity::Error, message);
+    item.source = Some("node".into());
+    Some(item)
 }
 
 fn parse_colon_form(line: &str) -> Option<QuickfixItem> {
