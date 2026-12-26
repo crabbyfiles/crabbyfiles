@@ -1856,7 +1856,6 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let (mut ycbcr_tag, mut refbw_tag, mut gray_tag) = (false, false, false);
         let mut ycbcr_subsampling: Option<(u16, u16)> = None;
         let mut ccitt_tag = false;
-        let mut ccitt_options_tag = false;
         let (mut bad_fax_lines, mut clean_fax_data, mut consecutive_bad_fax_lines) =
             (None::<u32>, None::<u16>, None::<u32>);
         let (mut white_point, mut primaries) = (None::<Vec<(u32, u32)>>, None::<Vec<(u32, u32)>>);
@@ -2504,7 +2503,6 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // a stated Compression is checked below.
                 0x0124 | 0x0125 => {
                     ccitt_tag = true;
-                    ccitt_options_tag = true;
                     ty == 4 && n == 1 && longs(value)[0] & !if tag == 0x0124 { 7 } else { 2 } == 0
                 }
                 0x0129 => {
@@ -5098,18 +5096,22 @@ fn png_exif_exact(data: &[u8]) -> bool {
         }
         // T4Options and T6Options state the options
         // for CCITT Group 3 and Group 4 encoding,
-        // which encode a bilevel image, so either
-        // tag states bilevel grayscale samples, as
-        // a stated thresholding conversion does,
-        // and InterColorProfile in this IFD states
-        // that image's ICC profile, whose data
-        // colour space states its samples' colour
-        // model, so beside either option word the
-        // profile states GRAY, never RGB or CMYK.
-        // Either tag alone states as before, and an
-        // option word in another IFD states that
-        // image's encoding.
-        if ccitt_options_tag && icc_space.is_some_and(|space| &space != b"GRAY") {
+        // and BadFaxLines, CleanFaxData, and
+        // ConsecutiveBadFaxLines state the bad scan
+        // lines of a received CCITT fax; Group 3
+        // and Group 4 encode a bilevel image, so
+        // each of those tags states bilevel
+        // grayscale samples, as a stated
+        // thresholding conversion does, and
+        // InterColorProfile in this IFD states that
+        // image's ICC profile, whose data colour
+        // space states its samples' colour model,
+        // so beside any of them the profile states
+        // GRAY, never RGB or CMYK. Either side
+        // alone states as before, and a CCITT tag
+        // in another IFD states that image's
+        // encoding.
+        if ccitt_tag && icc_space.is_some_and(|space| &space != b"GRAY") {
             return false;
         }
         // The CCITT option words and fax line tags
