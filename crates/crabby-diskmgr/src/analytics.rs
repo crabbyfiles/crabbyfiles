@@ -15,7 +15,7 @@ pub struct RingBuffer {
 impl RingBuffer {
     pub fn new(cap: usize) -> Self {
         Self {
-            cap: cap.max(1),
+            cap: cap.clamp(1, 10_000),
             buf: VecDeque::new(),
         }
     }
@@ -246,9 +246,20 @@ impl IoTracker {
         // Duplicate device rows: first wins, never double-counted
         // in rates, totals or the next sample's baseline.
         let mut seen: HashSet<&str> = HashSet::new();
+        let mut seen_id: HashSet<(u32, u32)> = HashSet::new();
+        // Alias rows (same major:minor under another name),
+        // identity-less rows and empty/oversized names mint no
+        // rate and never double-count totals. Cap retained rows.
         let now: Vec<&DiskIo> = now
             .iter()
-            .filter(|d| seen.insert(d.name.as_str()))
+            .filter(|d| {
+                !d.name.is_empty()
+                    && d.name.len() <= 128
+                    && (d.major, d.minor) != (0, 0)
+                    && seen.insert(d.name.as_str())
+                    && seen_id.insert((d.major, d.minor))
+            })
+            .take(8192)
             .collect();
         self.rates = now
             .iter()
@@ -286,7 +297,9 @@ impl IoTracker {
                 }
             })
             .collect();
-        if self.primed && dt_valid {
+        // An empty sample is unknown, not idle: never push a
+        // minted 0.0 history point for it.
+        if self.primed && dt_valid && !now.is_empty() {
             self.read_history.push(self.total_read_bps());
             self.write_history.push(self.total_write_bps());
         }

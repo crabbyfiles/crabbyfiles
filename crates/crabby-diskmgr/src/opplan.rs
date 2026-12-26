@@ -1552,6 +1552,48 @@ fn attribute_issues(
     blockers: &mut Vec<PlanIssue>,
     warnings: &mut Vec<PlanIssue>,
 ) {
+    // Reserved GPT attribute bits (3..=47) have unknown
+    // semantics; a hand-built table must not bypass the parser
+    // warning and plan a destructive op on them.
+    if p.attributes & ((1u64 << 48) - 1) & !0b111 != 0 {
+        blockers.push(PlanIssue::new(
+            "reserved-attributes",
+            format!(
+                "partition #{} carries reserved GPT attribute bits {:#x}; refusing to plan on unknown semantics",
+                p.index, p.attributes
+            ),
+        ));
+    }
+    // Raw type and stored type name naming different known
+    // types is contradictory identity (displayed ESP, raw Linux).
+    {
+        let canonical = canonical_partition_type(p);
+        let named = [
+            "EFI System",
+            "BIOS Boot",
+            "Microsoft Reserved",
+            "Linux filesystem",
+            "Linux swap",
+            "Linux root (x86-64)",
+            "Linux home",
+            "Linux /var",
+            "Windows Recovery",
+            "Windows Basic Data",
+        ]
+        .iter()
+        .find(|k| p.type_name.eq_ignore_ascii_case(k));
+        if let Some(named) = named {
+            if !canonical.eq_ignore_ascii_case(named) && canonical != "Unknown type" {
+                blockers.push(PlanIssue::new(
+                    "type-identity-contradiction",
+                    format!(
+                        "partition #{} type name {:?} contradicts raw type ({canonical}); refusing to guess",
+                        p.index, p.type_name
+                    ),
+                ));
+            }
+        }
+    }
     for (bit, code, label) in [
         (0u32, "required-partition", "required (GPT attribute bit 0)"),
         (1, "hidden-partition", "hidden (GPT attribute bit 1)"),
@@ -2466,7 +2508,16 @@ pub fn plan_delete(
                 ));
             }
             let canonical = canonical_partition_type(p);
-            if matches!(canonical.as_str(), "EFI System" | "BIOS Boot") {
+            if matches!(
+                canonical.as_str(),
+                "EFI System"
+                    | "BIOS Boot"
+                    | "Microsoft Reserved"
+                    | "Linux root (x86-64)"
+                    | "Linux home"
+                    | "Linux /var"
+                    | "Windows Recovery"
+            ) {
                 blockers.push(PlanIssue::new(
                     "boot-critical-type",
                     format!(
@@ -2486,12 +2537,6 @@ pub fn plan_delete(
                         "partition #{} overlaps another partition; the layout is ambiguous",
                         p.index
                     ),
-                ));
-            }
-            if canonical == "Microsoft Reserved" {
-                warnings.push(PlanIssue::new(
-                    "microsoft-reserved",
-                    "Microsoft Reserved partitions are expected by Windows disk management; deleting one is unusual".into(),
                 ));
             }
             if canonical.contains("swap") {
@@ -2901,8 +2946,14 @@ pub fn plan_resize(
                                     ));
                                 }
                                 let canonical = canonical_partition_type(p);
-                                if matches!(canonical.as_str(), "EFI System" | "BIOS Boot")
-                                    || request.flags.boot
+                                if matches!(
+                                    canonical.as_str(),
+                                    "EFI System"
+                                        | "BIOS Boot"
+                                        | "Microsoft Reserved"
+                                        | "Linux root (x86-64)"
+                                        | "Windows Recovery"
+                                ) || request.flags.boot
                                     || p.bootable
                                 {
                                     blockers.push(PlanIssue::new(
@@ -3174,6 +3225,26 @@ pub fn cross_check_table_vs_disk(
         warnings.push(
             "partition count exceeds the 4096 cross-check cap; comparison is incomplete".into(),
         );
+    }
+    // An untrusted table cannot cross-check as consistent:
+    // parser warnings, CRC failure, hybrid kind, unknown disk
+    // size and index 0 are inconsistencies, not decoration.
+    for w in table.warnings.iter().take(16) {
+        warnings.push(format!("table warning: {w}"));
+    }
+    if table.header_crc_ok == Some(false) || table.entries_crc_ok == Some(false) {
+        warnings.push("table CRC check failed; table is untrusted".into());
+    }
+    if table.kind == "hybrid" {
+        warnings.push("hybrid MBR/GPT table; cross-check cannot prove consistency".into());
+    }
+    if disk.size_bytes == 0 {
+        warnings.push("live disk size is unknown (0); beyond-disk checks cannot pass".into());
+    }
+    if table.partitions.iter().any(|p| p.index == 0)
+        || disk.partitions.iter().any(|p| p.number == Some(0))
+    {
+        warnings.push("partition index 0 is invalid".into());
     }
     let sector_valid = sector_size_valid(sector_size);
     if !sector_valid {
