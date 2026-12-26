@@ -301,6 +301,9 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
     // verbosity.
     let mut last_was_number = false;
     let mut last_number_one = false;
+    // Plain-integer value of the last number, for the
+    // time-colon rule (proof36).
+    let mut last_number_value: Option<i64> = None;
     // Pending currency unit (singular, plural) from a
     // leading $/€/£/¥: proof33 kept dollars, the other
     // common symbols were still dropped (proof34).
@@ -373,6 +376,7 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
             }
             let spoken = speak_number_token(&number);
             last_number_one = number.replace(',', "").parse::<f64>() == Ok(1.0);
+            last_number_value = number.parse::<i64>().ok();
             push_word(&mut out, &spoken, &mut pending_space);
             if let Some((singular, plural)) = pending_currency.take() {
                 let one = number.replace(',', "").parse::<f64>() == Ok(1.0);
@@ -443,6 +447,67 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
             push_word(
                 &mut out,
                 if one { "degree" } else { "degrees" },
+                &mut pending_space,
+            );
+            last_was_number = false;
+            continue;
+        }
+        // Time colon: "3:05" spoke as "three zero five"
+        // and "12:00" as "twelve zero zero" (proof36).
+        // Exactly two minute digits under 60 after an
+        // hour-shaped number; a one-digit right side
+        // (ratio "3:1") is not claimed as a time, and at
+        // punctuation verbosity the colon is named.
+        if ch == ':'
+            && last_was_number
+            && !options.punctuation()
+            && last_number_value.is_some_and(|h| (0..=23).contains(&h))
+        {
+            let mins: String = chars.clone().take(2).collect();
+            let third_ok = chars.clone().nth(2).is_none_or(|c| !c.is_ascii_digit());
+            if third_ok
+                && mins.len() == 2
+                && mins.bytes().all(|b| b.is_ascii_digit())
+                && mins.parse::<i64>().is_ok_and(|m| m < 60)
+            {
+                let m: i64 = mins.parse().unwrap_or(0);
+                chars.next();
+                chars.next();
+                if m == 0 {
+                    push_word(&mut out, "o'clock", &mut pending_space);
+                } else if m < 10 {
+                    push_word(
+                        &mut out,
+                        &format!("oh {}", spell_number(m)),
+                        &mut pending_space,
+                    );
+                } else {
+                    push_word(&mut out, &spell_number(m), &mut pending_space);
+                }
+                // Chain for h:mm:ss.
+                last_number_value = Some(m);
+                last_number_one = m == 1;
+                last_was_number = true;
+                continue;
+            }
+        }
+        // Prime/inch units after a number: 5'6" spoke as
+        // "five six", losing both units (proof36).
+        if matches!(ch, '\'' | '\u{2032}') && last_was_number {
+            let one = last_number_one;
+            push_word(
+                &mut out,
+                if one { "foot" } else { "feet" },
+                &mut pending_space,
+            );
+            last_was_number = false;
+            continue;
+        }
+        if matches!(ch, '"' | '\u{2033}') && last_was_number {
+            let one = last_number_one;
+            push_word(
+                &mut out,
+                if one { "inch" } else { "inches" },
                 &mut pending_space,
             );
             last_was_number = false;

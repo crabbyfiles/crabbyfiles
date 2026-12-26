@@ -136,7 +136,7 @@ mod tests {
             vec![vec!["a", "", "c"], vec!["1", "", "3"]],
             "{table:?}"
         );
-        assert_eq!(table.report(true).empty_cells, 2, "{table:?}");
+        assert_eq!(table.report(false).empty_cells, 2, "{table:?}");
     }
 
     #[test]
@@ -264,7 +264,10 @@ mod tests {
         assert_eq!(report.items[0].path, "tests/test_app.py");
         assert_eq!(report.items[0].severity, crate::quickfix::Severity::Error);
         assert!(report.items[0].message.contains("test_login"), "{report:?}");
-        assert!(report.items[0].message.contains("AssertionError"), "{report:?}");
+        assert!(
+            report.items[0].message.contains("AssertionError"),
+            "{report:?}"
+        );
         assert_eq!(report.items[1].path, "tests/test_app.py");
         assert!(report.items[1].message.contains("test_token"), "{report:?}");
         // Guard: prose starting with FAILED is not a test.

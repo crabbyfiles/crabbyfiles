@@ -169,13 +169,24 @@ impl Bookmarks {
 
     /// Track an edit replacing `removed` lines at `start`
     /// with `inserted` lines. Bookmarks that collapse onto
-    /// the same line dedupe (first label wins).
+    /// the same line dedupe. A bookmark from a deleted
+    /// line loses the dedupe to one whose line survived
+    /// the edit (proof36: the collapsed label claimed the
+    /// surviving text); among deleted-line bookmarks the
+    /// first label wins, as before.
     pub fn apply_edit(&mut self, start: usize, removed: usize, inserted: usize) {
-        for mark in &mut self.marks {
-            mark.line = shift_line(mark.line, start, removed, inserted);
-        }
-        self.marks.sort_by_key(|m| m.line);
-        self.marks.dedup_by_key(|m| m.line);
+        let end = start.saturating_add(removed);
+        let mut ranked: Vec<(bool, Bookmark)> = std::mem::take(&mut self.marks)
+            .into_iter()
+            .map(|mut mark| {
+                let deleted = removed > 0 && mark.line >= start && mark.line < end;
+                mark.line = shift_line(mark.line, start, removed, inserted);
+                (deleted, mark)
+            })
+            .collect();
+        ranked.sort_by_key(|(deleted, mark)| (mark.line, *deleted));
+        ranked.dedup_by_key(|(_, mark)| mark.line);
+        self.marks = ranked.into_iter().map(|(_, mark)| mark).collect();
     }
 
     /// Drop bookmarks at or past `line_count` (document
@@ -272,10 +283,28 @@ impl JumpHistory {
     }
 
     /// Track an edit (same contract as [`Bookmarks::apply_edit`]).
+    /// Entries collapsing onto a neighbour dedupe
+    /// (proof36: consecutive duplicates made back()
+    /// "move" to the location already current), with the
+    /// cursor remapped onto the surviving entry.
     pub fn apply_edit(&mut self, start: usize, removed: usize, inserted: usize) {
         for entry in &mut self.entries {
             entry.line = shift_line(entry.line, start, removed, inserted);
         }
+        let mut kept: Vec<JumpLocation> = Vec::with_capacity(self.entries.len());
+        let mut remap: Vec<usize> = Vec::with_capacity(self.entries.len());
+        for entry in std::mem::take(&mut self.entries) {
+            if kept.last() == Some(&entry) {
+                remap.push(kept.len() - 1);
+            } else {
+                remap.push(kept.len());
+                kept.push(entry);
+            }
+        }
+        self.cursor = self
+            .cursor
+            .and_then(|c| remap.get(c).copied().or_else(|| kept.len().checked_sub(1)));
+        self.entries = kept;
     }
 
     /// Drop entries at or past `line_count`, keeping the

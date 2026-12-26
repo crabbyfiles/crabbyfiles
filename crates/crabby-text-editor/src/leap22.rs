@@ -773,26 +773,63 @@ pub fn parse_authors(field: &str) -> AuthorList {
     for part in normalised.split(" and ") {
         let part = part.trim();
         // Cheap gate first: canonical "Last, First" has a
-        // single-token first segment and must not pay for
-        // segment collection on long fields (proof19).
+        // single-token first segment and one comma and
+        // must not pay for segment collection on long
+        // fields (proof19). Segment parsing (proof36)
+        // only runs for a multi-token first segment
+        // (prose First Last list) or 2+ commas (comma
+        // pairs / mixed lists).
         let first_segment = part.split(',').next().unwrap_or(part);
-        let segments: Vec<&str> = if first_segment.split_whitespace().nth(1).is_some()
-            && part.contains(',')
-            && !part.contains('{')
-        {
-            part.split(',').map(str::trim).collect()
-        } else {
-            Vec::new()
-        };
-        if segments.len() >= 2
-            && segments
-                .iter()
-                .all(|seg| seg.split_whitespace().count() >= 2)
-        {
-            // "John Smith, Jane Doe": each segment is a
-            // First Last author. (Canonical "Smith, John"
-            // segments are single tokens and stay one.)
-            parts.extend(segments);
+        let first_multi = first_segment.split_whitespace().nth(1).is_some();
+        let eligible = !part.contains('{')
+            && ((first_multi && part.contains(',')) || part.matches(',').take(2).count() >= 2);
+        // Segments as (byte start, trimmed text, tokens);
+        // pair slices stay borrowed from `part`.
+        let mut segments: Vec<(usize, &str, usize)> = Vec::new();
+        if eligible {
+            let mut offset = 0usize;
+            for seg in part.split(',') {
+                let trimmed = seg.trim();
+                let lead = seg.len() - seg.trim_start().len();
+                segments.push((offset + lead, trimmed, trimmed.split_whitespace().count()));
+                offset += seg.len() + 1;
+            }
+        }
+        // A name suffix segment ("King, Jr., Martin
+        // Luther") or an empty segment means this is not
+        // a prose author list: keep the canonical parse.
+        let bail = segments.iter().any(|(_, seg, tokens)| {
+            *tokens == 0
+                || (*tokens == 1
+                    && matches!(
+                        seg.trim_end_matches('.').to_ascii_lowercase().as_str(),
+                        "jr" | "sr" | "ii" | "iii" | "iv" | "v" | "phd" | "md" | "esq"
+                    ))
+        });
+        if segments.len() >= 2 && !bail {
+            // Greedy segment walk (proof36): a multi-token
+            // segment is a First Last author; two adjacent
+            // single tokens are a Last, First pair; a lone
+            // single token after a prose author is a
+            // surname-only author ("John Smith, Doe, and
+            // Bob Ray"); a leading single token before a
+            // multi-token segment is the canonical
+            // "Last, First Middle" pair.
+            let mut i = 0usize;
+            while i < segments.len() {
+                let (start, seg, tokens) = segments[i];
+                if tokens >= 2 {
+                    parts.push(seg);
+                    i += 1;
+                } else if i + 1 < segments.len() && (segments[i + 1].2 == 1 || i == 0) {
+                    let (next_start, next_seg, _) = segments[i + 1];
+                    parts.push(&part[start..next_start + next_seg.len()]);
+                    i += 2;
+                } else {
+                    parts.push(seg);
+                    i += 1;
+                }
+            }
         } else {
             parts.push(part);
         }
@@ -894,11 +931,23 @@ pub fn normalize_doi(raw: &str) -> Option<String> {
     let s = raw.to_ascii_lowercase();
     // Legacy dx.doi.org and plain-http resolver spellings
     // are common in older bibliographies (proof33).
+    // proof36: www. spellings and scheme-less resolver
+    // hosts (pasted from prose / an address bar) too.
+    // Exact host-plus-slash prefixes, so lookalike hosts
+    // (doi.org.example.com) do not strip.
     let mut s = [
         "https://doi.org/",
         "http://doi.org/",
         "https://dx.doi.org/",
         "http://dx.doi.org/",
+        "https://www.doi.org/",
+        "http://www.doi.org/",
+        "https://www.dx.doi.org/",
+        "http://www.dx.doi.org/",
+        "www.doi.org/",
+        "www.dx.doi.org/",
+        "doi.org/",
+        "dx.doi.org/",
         "doi:",
     ]
     .iter()
