@@ -29,8 +29,9 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    row_pitch, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha, HoverFades,
+    breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token, panel_size,
+    radius_token, row_pitch, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha,
+    HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -2147,7 +2148,12 @@ fn draw_caps_chip_label(
     pal: &Pal,
     label: &str,
 ) -> Rect {
-    let chip = Rect::new(field.right() - 64.0, field.y() + 11.0, 52.0, 26.0);
+    let chip = Rect::new(
+        field.right() - 64.0,
+        field.y() + 11.0,
+        52.0,
+        control_token(26.0),
+    );
     if caps_on {
         p.rounded_rect(
             chip,
@@ -2265,7 +2271,7 @@ fn draw_clipped(
                 14.0,
                 96.0 + i as f32 * row_pitch::NAV_COMPACT,
                 sidebar_w - 28.0,
-                36.0,
+                control_token(36.0),
             );
             // No instant hover fill existed here; fade in the
             // same white wash the active row uses (without its
@@ -2369,7 +2375,7 @@ fn draw_clipped(
         draw_power_dialog(app, text, &mut p, w, h, &pal);
     }
     // Footer status pill.
-    let pill = Rect::new(x0 + 16.0, h - 44.0, cw - 32.0, 32.0);
+    let pill = Rect::new(x0 + 16.0, h - 44.0, cw - 32.0, control_token(32.0));
     p.rounded_rect(pill, radius_token(16.0), pal.sidebar);
     p.circle(
         Point::new(pill.x() + 18.0, pill.y() + 16.0),
@@ -2406,7 +2412,7 @@ fn draw_clipped(
 /// Light/Dark/Glass segmented control. Right-aligned at `right`.
 fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal: &Pal) {
     let pill_w = 320.0;
-    let pill = Rect::new(right - pill_w, 20.0, pill_w, 40.0);
+    let pill = Rect::new(right - pill_w, 20.0, pill_w, control_token(40.0));
     p.rounded_rect(pill, radius_token(20.0), pal.sidebar);
     let dot = Rect::new(pill.x() + 8.0, pill.y() + 8.0, 24.0, 24.0);
     p.circle(
@@ -2432,7 +2438,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal
             pill.x() + 44.0 + i as f32 * (seg_w + 4.0),
             pill.y() + 6.0,
             seg_w,
-            28.0,
+            control_token(28.0),
         );
         // As in the sidebar: no instant hover fill existed;
         // fade in the active row's white wash on the pill.
@@ -2536,7 +2542,7 @@ fn draw_greeter_panel(
         "PREVIEW ONLY"
     };
     let cw = text.width(chip_label, 11.0) + 18.0;
-    let chip = Rect::new(x + 14.0, y + 12.0, cw, 22.0);
+    let chip = Rect::new(x + 14.0, y + 12.0, cw, control_token(22.0));
     p.rounded_rect(
         chip,
         radius_token(11.0),
@@ -2557,7 +2563,7 @@ fn draw_greeter_panel(
         pal.accent_ink,
         true,
     );
-    let toggle = Rect::new(x + w - 14.0 - 84.0, y + 10.0, 84.0, 26.0);
+    let toggle = Rect::new(x + w - 14.0 - 84.0, y + 10.0, 84.0, control_token(26.0));
     chrome::button(
         text,
         p,
@@ -2654,7 +2660,12 @@ fn draw_greeter_panel(
         .map(|t| shake_offset_ms(t.elapsed().as_millis() as u64, app.a11y.reduce_motion))
         .unwrap_or(0.0);
     let field_w = 360.0f32.min((w - 32.0).max(140.0));
-    let field = Rect::new(cx - field_w / 2.0 + shake, y + 252.0, field_w, 48.0);
+    let field = Rect::new(
+        cx - field_w / 2.0 + shake,
+        y + 252.0,
+        field_w,
+        control_token(48.0),
+    );
     p.shadow(
         field,
         radius_token(10.0),
@@ -2754,7 +2765,7 @@ fn draw_greeter_panel(
         cx - field_w / 2.0,
         y + 314.0,
         (field_w / 2.0 - 10.0).max(90.0),
-        32.0,
+        control_token(32.0),
     );
     chrome::button(
         text,
@@ -2768,7 +2779,7 @@ fn draw_greeter_panel(
     );
     app.hits.push(kind_btn, "kind-toggle");
     if app.demo {
-        let r = Rect::new(cx, y + 314.0, 180.0, 32.0);
+        let r = Rect::new(cx, y + 314.0, 180.0, control_token(32.0));
         chrome::button(
             text,
             p,
@@ -2936,7 +2947,7 @@ fn draw_greeter_panel(
         let total: f32 = widths.iter().sum::<f32>() + 16.0;
         let mut ox = cx - total / 2.0;
         for (i, (label, id, selected)) in options.iter().enumerate() {
-            let r = Rect::new(ox, oy, widths[i], 34.0);
+            let r = Rect::new(ox, oy, widths[i], control_token(34.0));
             chrome::button(
                 text,
                 p,
@@ -2959,7 +2970,12 @@ fn draw_greeter_panel(
     }
     let remaining = app.controller.current_lockout().remaining_secs(now);
     let signin_w = panel_size::PIN_PANEL_W.min((w - 32.0).max(140.0));
-    let signin = Rect::new(cx - signin_w / 2.0, y + h - 104.0, signin_w, 46.0);
+    let signin = Rect::new(
+        cx - signin_w / 2.0,
+        y + h - 104.0,
+        signin_w,
+        control_token(46.0),
+    );
     if remaining > 0 {
         p.rounded_rect(signin, radius_token(9.0), pal.chip);
         p.border(signin, radius_token(9.0), stroke::FINE, pal.border);
@@ -3057,7 +3073,11 @@ fn draw_side_cards(
             x + 12.0,
             ry,
             w - 24.0,
-            if h < breakpoint::SHORT_H { 36.0 } else { 44.0 },
+            if h < breakpoint::SHORT_H {
+                control_token(36.0)
+            } else {
+                control_token(44.0)
+            },
         );
         let selected = i == app.controller.selected_user;
         if selected {
@@ -3177,7 +3197,11 @@ fn draw_side_cards(
             x + 12.0,
             ry,
             w - 24.0,
-            if h < breakpoint::SHORT_H { 32.0 } else { 36.0 },
+            if h < breakpoint::SHORT_H {
+                control_token(36.0)
+            } else {
+                control_token(44.0)
+            },
         );
         let selected = i == app.controller.selected_session;
         if selected {
@@ -3291,8 +3315,8 @@ fn draw_side_cards(
                    prev: &str,
                    next: &str| {
         text.draw(p, label, x + 16.0, row_y + 21.0, 13.0, pal.muted);
-        let minus = Rect::new(x + 16.0 + col_w - 150.0, row_y, 34.0, 30.0);
-        let plus = Rect::new(x + 16.0 + col_w - 34.0, row_y, 34.0, 30.0);
+        let minus = Rect::new(x + 16.0 + col_w - 150.0, row_y, 34.0, control_token(30.0));
+        let plus = Rect::new(x + 16.0 + col_w - 34.0, row_y, 34.0, control_token(30.0));
         chrome::button(
             text,
             p,
@@ -3394,7 +3418,7 @@ fn draw_side_cards(
             ax + (i % 2) as f32 * (bw + 8.0),
             by + 44.0 + (i / 2) as f32 * 40.0,
             bw,
-            32.0,
+            control_token(32.0),
         );
         chrome::button(
             text,
@@ -3454,7 +3478,7 @@ fn draw_side_cards(
         ("Restart", "power:restart"),
         ("Shut down", "power:shutdown"),
     ] {
-        let r = Rect::new(bx, py, 118.0, 42.0);
+        let r = Rect::new(bx, py, 118.0, control_token(42.0));
         chrome::button(
             text,
             p,
@@ -3588,7 +3612,12 @@ fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
             Color::WHITE.with_alpha(205),
         );
     }
-    let btn = Rect::new(r.x() + dw - 16.0 - 170.0, r.y() + 300.0 - 58.0, 170.0, 42.0);
+    let btn = Rect::new(
+        r.x() + dw - 16.0 - 170.0,
+        r.y() + 300.0 - 58.0,
+        170.0,
+        control_token(42.0),
+    );
     dialog_button(app, text, p, btn, "Back to greeter", true, "signout", pal);
 }
 
@@ -3662,9 +3691,14 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
     }
     let by = r.y() + 344.0 - 58.0;
     if confirming {
-        let cancel = Rect::new(r.x() + dw - 16.0 - 150.0 - 12.0 - 170.0, by, 150.0, 42.0);
+        let cancel = Rect::new(
+            r.x() + dw - 16.0 - 150.0 - 12.0 - 170.0,
+            by,
+            150.0,
+            control_token(42.0),
+        );
         dialog_button(app, text, p, cancel, "Cancel", false, "power-cancel", pal);
-        let confirm = Rect::new(r.x() + dw - 16.0 - 170.0, by, 170.0, 42.0);
+        let confirm = Rect::new(r.x() + dw - 16.0 - 170.0, by, 170.0, control_token(42.0));
         dialog_button(
             app,
             text,
@@ -3676,7 +3710,7 @@ fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
             pal,
         );
     } else {
-        let ok = Rect::new(r.x() + dw - 16.0 - 150.0, by, 150.0, 42.0);
+        let ok = Rect::new(r.x() + dw - 16.0 - 150.0, by, 150.0, control_token(42.0));
         dialog_button(app, text, p, ok, "OK", true, "power-ok", pal);
     }
 }
@@ -5736,5 +5770,35 @@ mod sidebar_token_tests {
             );
         }
         assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod control_token_tests {
+    #[test]
+    fn control_heights_preserve_nominal_and_scale() {
+        // Shared control.height.* bands pin the exact
+        // heights this app drew before adoption:
+        // pixel-identical at default density, scaling
+        // with the UI slider instead of freezing literals.
+        let at = |ui_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                ui_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [
+            22.0, 26.0, 28.0, 30.0, 32.0, 34.0, 36.0, 40.0, 42.0, 44.0, 46.0, 48.0,
+        ] {
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
     }
 }
