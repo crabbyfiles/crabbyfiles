@@ -72932,4 +72932,217 @@ mod proof223b_tests {
             "ComponentsConfiguration InterColorProfile placement",
         );
     }
+
+    // Place: 0 no second IFD, 1 second entries in
+    // IFD1, 3 in a SubIFD. Main entries state in
+    // IFD0; index states InteroperabilityIndex in
+    // the Interoperability IFD (inside the Exif
+    // IFD) when present. Entries state (tag, type,
+    // value bytes), sorted within each IFD.
+    fn proof358_case(
+        place: u8,
+        main: &[(u16, u16, Vec<u8>)],
+        second: &[(u16, u16, Vec<u8>)],
+        index: Option<[u8; 4]>,
+    ) -> Vec<u8> {
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let size = |n: usize| 2 + 12 * n + 4;
+        let external_len = |entries: &[(u16, u16, Vec<u8>)]| {
+            entries
+                .iter()
+                .filter(|(_, _, value)| value.len() > 4)
+                .map(|(_, _, value)| value.len() + value.len() % 2)
+                .sum::<usize>()
+        };
+        let stated = |entries: &[(u16, u16, Vec<u8>)], at: usize| {
+            let mut value_at = at + size(entries.len());
+            let mut stated = Vec::new();
+            let mut external = Vec::new();
+            for (tag, ty, value) in entries {
+                let field = if value.len() <= 4 {
+                    let mut f = [0u8; 4];
+                    f[..value.len()].copy_from_slice(value);
+                    f
+                } else {
+                    let field = (value_at as u32).to_le_bytes();
+                    external.extend_from_slice(value);
+                    value_at += value.len();
+                    if value_at % 2 != 0 {
+                        external.push(0);
+                        value_at += 1;
+                    }
+                    field
+                };
+                let unit = match *ty {
+                    3 => 2,
+                    4 => 4,
+                    _ => 1,
+                };
+                stated.push(entry(*tag, *ty, (value.len() / unit) as u32, field));
+            }
+            (stated, external)
+        };
+        let exif_at = 8
+            + size(main.len() + usize::from(index.is_some()) + usize::from(place == 3))
+            + external_len(main);
+        let interop_at = exif_at + if index.is_some() { size(1) } else { 0 };
+        let second_at = interop_at + if index.is_some() { size(1) } else { 0 };
+        let mut ifd0 = main.to_vec();
+        if index.is_some() {
+            ifd0.push((0x8769, 4, (exif_at as u32).to_le_bytes().to_vec()));
+        }
+        if place == 3 {
+            ifd0.push((0x014A, 4, (second_at as u32).to_le_bytes().to_vec()));
+        }
+        ifd0.sort_by_key(|e| e.0);
+        let mut d = b"II*\0".to_vec();
+        d.extend_from_slice(&8u32.to_le_bytes());
+        let (stated0, external0) = stated(&ifd0, 8);
+        d.extend_from_slice(&ifd(
+            &stated0,
+            if place == 1 { second_at as u32 } else { 0 },
+        ));
+        d.extend_from_slice(&external0);
+        if let Some(index) = index {
+            assert_eq!(d.len(), exif_at);
+            let exif = [(0xA005, 4, (interop_at as u32).to_le_bytes().to_vec())];
+            let (stated_exif, _) = stated(&exif, exif_at);
+            d.extend_from_slice(&ifd(&stated_exif, 0));
+            assert_eq!(d.len(), interop_at);
+            let interop = [(0x0001, 2, index.to_vec())];
+            let (stated_interop, _) = stated(&interop, interop_at);
+            d.extend_from_slice(&ifd(&stated_interop, 0));
+        }
+        if place != 0 {
+            assert_eq!(d.len(), second_at);
+            let (stated_second, external_second) = stated(second, second_at);
+            d.extend_from_slice(&ifd(&stated_second, 0));
+            d.extend_from_slice(&external_second);
+        }
+        p234_png(&[
+            (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+            (b"eXIf", d),
+            (b"IDAT", zlib(&[0, 1, 2, 3])),
+            (b"IEND", Vec::new()),
+        ])
+    }
+
+    #[test]
+    fn proof358_png_exif_interop_index_intercolor_profile() {
+        // InteroperabilityIndex R98 states a DCF
+        // basic file, the sRGB interoperability
+        // rule, so it states the main image's
+        // colour space as the sRGB (RGB) space, and
+        // IFD0's InterColorProfile states that
+        // image's ICC profile, whose data colour
+        // space states its samples' colour model,
+        // so beside R98 the profile states RGB,
+        // never GRAY or CMYK. THM states a DCF
+        // thumbnail file, not the sRGB rule, so any
+        // profile states beside it; either tag
+        // alone, and absent, state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let pair = |index: [u8; 4], profile: &[u8]| {
+            proof358_case(0, &[proof355_prof(profile)], &[], Some(index))
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (pair(*b"R98\0", &rgb), true, "pin: R98 RGB profile"),
+            (pair(*b"THM\0", &rgb), true, "pin: THM RGB profile"),
+            (pair(*b"THM\0", &gray), true, "pin: THM GRAY profile"),
+            (pair(*b"THM\0", &cmyk), true, "pin: THM CMYK profile"),
+            (
+                proof358_case(0, &[], &[], Some(*b"R98\0")),
+                true,
+                "pin: R98 alone",
+            ),
+            (
+                proof358_case(0, &[proof355_prof(&rgb)], &[], None),
+                true,
+                "pin: RGB profile no index",
+            ),
+            (
+                proof358_case(0, &[proof355_prof(&gray)], &[], None),
+                true,
+                "pin: GRAY profile no index",
+            ),
+            (
+                proof358_case(0, &[proof355_prof(&cmyk)], &[], None),
+                true,
+                "pin: CMYK profile no index",
+            ),
+            (proof358_case(0, &[], &[], None), true, "pin: both absent"),
+            (pair(*b"R98\0", &gray), false, "R98 GRAY profile"),
+            (pair(*b"R98\0", &cmyk), false, "R98 CMYK profile"),
+        ];
+        proof351_run(&cases, "InteroperabilityIndex InterColorProfile");
+    }
+
+    #[test]
+    fn proof358_png_exif_interop_index_intercolor_profile_placement() {
+        // R98 and IFD0's InterColorProfile state
+        // the main image, so a thumbnail (IFD1) or
+        // SubIFD image's profile states that
+        // image's colour model and states as before
+        // beside R98, while an IFD0 profile denying
+        // the sRGB rule states against it however a
+        // second image's profile states.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let index = Some(*b"R98\0");
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof358_case(1, &[], &[proof355_prof(&gray)], index),
+                true,
+                "pin: R98 beside IFD1 GRAY profile",
+            ),
+            (
+                proof358_case(3, &[], &[proof355_prof(&gray)], index),
+                true,
+                "pin: R98 beside SubIFD GRAY profile",
+            ),
+            (
+                proof358_case(1, &[], &[proof355_prof(&cmyk)], index),
+                true,
+                "pin: R98 beside IFD1 CMYK profile",
+            ),
+            (
+                proof358_case(1, &[proof355_prof(&rgb)], &[proof355_prof(&gray)], index),
+                true,
+                "pin: IFD0 RGB beside IFD1 GRAY profile",
+            ),
+            (
+                proof358_case(3, &[proof355_prof(&rgb)], &[proof355_prof(&cmyk)], index),
+                true,
+                "pin: IFD0 RGB beside SubIFD CMYK profile",
+            ),
+            (
+                proof358_case(1, &[proof355_prof(&gray)], &[proof355_prof(&rgb)], index),
+                false,
+                "IFD0 GRAY beside IFD1 RGB profile",
+            ),
+            (
+                proof358_case(3, &[proof355_prof(&cmyk)], &[proof355_prof(&rgb)], index),
+                false,
+                "IFD0 CMYK beside SubIFD RGB profile",
+            ),
+        ];
+        proof351_run(&cases, "InteroperabilityIndex InterColorProfile placement");
+    }
 }
