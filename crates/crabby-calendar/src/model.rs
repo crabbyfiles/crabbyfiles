@@ -327,7 +327,7 @@ impl Reminder {
     ) -> Option<DateTime> {
         match &self.trigger {
             ReminderTrigger::Relative { minutes_before } => {
-                Some(occurrence_start.add_minutes(-minutes_before))
+                Some(occurrence_start.add_minutes(minutes_before.saturating_neg()))
             }
             ReminderTrigger::Absolute { at, timezone } => {
                 absolute_trigger_wall(*at, timezone, event_timezone)
@@ -371,11 +371,11 @@ impl Reminder {
         } else {
             (m, "minute")
         };
-        let plural = if n.abs() == 1 { "" } else { "s" };
+        let plural = if n.unsigned_abs() == 1 { "" } else { "s" };
         if n > 0 {
             format!("{n} {unit}{plural} before")
         } else {
-            format!("{} {unit}{plural} after start", -n)
+            format!("{} {unit}{plural} after start", n.saturating_neg())
         }
     }
 }
@@ -1096,7 +1096,7 @@ impl Event {
         }
         for reminder in &self.reminders {
             if let Some(minutes) = reminder.minutes_before() {
-                if minutes.abs() > MAX_REMINDER_LEAD_MINUTES {
+                if minutes.unsigned_abs() > MAX_REMINDER_LEAD_MINUTES as u64 {
                     problems.push(format!(
                         "reminder lead of {minutes} minutes exceeds the {MAX_REMINDER_LEAD_MINUTES}-minute bound"
                     ));
@@ -2287,6 +2287,9 @@ impl CalendarStore {
     }
 
     pub fn add_calendar(&mut self, cal: Calendar) {
+        if cal.id.trim().is_empty() {
+            return;
+        }
         if let Some(existing) = self.calendar_mut(&cal.id) {
             *existing = cal;
         } else {
@@ -2297,7 +2300,11 @@ impl CalendarStore {
     /// Insert or replace by id. Returns validation problems (the
     /// event is still stored unless the id is empty).
     pub fn add_event(&mut self, event: Event) -> Vec<String> {
-        let problems = event.validate();
+        let mut problems = event.validate();
+        if event.id.trim().is_empty() {
+            problems.push("event id is empty; event not stored".into());
+            return problems;
+        }
         if let Some(existing) = self.events.iter_mut().find(|e| e.id == event.id) {
             *existing = event;
         } else {
@@ -2413,6 +2420,8 @@ impl CalendarStore {
                 .get(over.uid())
                 .map(Vec::as_slice)
                 .unwrap_or(&[])
+                .iter()
+                .filter(|m| m.calendar_id == over.calendar_id)
             {
                 let Some(wall) =
                     absolute_trigger_wall(rid, &over.recurrence_id_timezone, &master.timezone)

@@ -6,6 +6,121 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 23:11 EST: correctness fixes
+
+- Files: the sidebar collapses entirely below 760px
+  window width (#1333) instead of covering most of the
+  listing at narrow widths; draw, click, drop-target,
+  keyboard focus order, and the accessibility tree all
+  gate on the same predicate, and the listing takes the
+  full width until the window widens again.
+- Office: ODS export is sparse. A full-grid merge or a
+  single far cell (XFD1048576) previously materialised
+  the whole used rectangle -- ~17B covered cells from a
+  one-cell sheet -- hanging or OOMing export; covered
+  runs and covered-only/empty row runs now collapse into
+  repeated ODF elements, matching XLSX export's cost.
+- Core: batch-rename undo/redo orders chains tail-first
+  and stages swaps/case-only renames through a temp name
+  (the journal planner's ordering), and a retry after a
+  partial undo skips already-restored items instead of
+  erroring on them forever with a stuck record.
+- Notes: inline link parsing precomputes paren matches
+  with a stack and caps the angle-destination scan, so
+  `[a]([a]([a](...` in an imported note is linear instead
+  of quadratic.
+- Search: smart-folder validation bounds duplicate keys
+  and error text for oversized criterion values with a
+  streaming fingerprint instead of copying, sorting,
+  retaining, and echoing hostile megabyte strings.
+### Browser flagship pass 2026-12-25
+
+- Browser: Boa 0.22.0 pure-Rust ECMAScript engine integrated
+  feature-gated (`boa-js`, off by default, exact-pinned,
+  audited in crates/crabby-browser/DEPS_AUDIT.md) behind an
+  isolated eval bridge; page execution still uses the own
+  JS subset until DOM arena bindings land.
+- Browser: local meta-search rework module — user-chosen
+  engines queried from the user's machine, results deduped,
+  tracking parameters stripped, blocked/boosted host rules
+  applied locally; no Crabby server, no query database.
+- Browser: compat corpus expanded to 16 cases with a
+  baseline report; WPT/test262 remain unscored and are
+  never conflated with the local number.
+- Browser: live-site compat probes (YouTube, YouTube watch,
+  GitHub, Wikipedia, Hacker News) through own fetch+parse,
+  honest verdicts: YouTube HTML/title load, app shell needs
+  full JS/DOM compat, video playback not possible yet
+  (no MSE, no H.264/VP9/AV1 decoder in Browser, no EME).
+- Browser: sandbox policy, fuzz harness, reader scoring,
+  private netstate files, binary fetch bodies (flagship
+  pass base commit).
+
+### Chief cycle 2026-12-25 22:41 EST: correctness fixes
+
+- Browser: duplicate singleton response headers
+  (Location, Content-Type, Content-Disposition) are
+  rejected instead of first-wins, so a redirect, media
+  type, or download disposition is never read from one
+  copy while another recipient reads the other.
+  List-valued fields stay legal in multiples, and
+  repeated Content-Encoding fields now combine in
+  order and are all unwound instead of only the first.
+- Office: ODS import clears values in plain table-cells
+  inside a merge span (only the anchor keeps its value),
+  with the same warning XLSX import already gave;
+  well-formed covered-table-cell values were already
+  dropped.
+- Apps: Browser, Mail, Calendar, Notes, Backup, Office,
+  Store, and Search now request minimum window sizes
+  (640x400 to 760x450) so their windows cannot shrink
+  to a bare title bar, joining Files' 600x400.
+- Core/Browser/Mail/Notes: Windows reserved-device
+  name sets are aligned across archive extraction,
+  name audit, batch rename, and the download/attachment
+  sanitizers -- CONIN$, CONOUT$, CLOCK$, COM0, and LPT0
+  are refused or neutralized everywhere, and the
+  Browser download sanitizer now sees through trailing
+  space/dot and superscript-digit device spellings
+  (`CON .txt`, `COM\u{b9}.txt`) like Mail and Notes.
+
+### Chief cycle 2026-12-25 22:11 EST: correctness fixes
+
+- Core/Explorer: recursive remote downloads (FTP and the
+  SFTP/SMB/WebDAV/HTTP tree walker) now require
+  Windows-legal child names. A hostile server listing a
+  directory named `.. ` (trailing space) previously joined
+  as the parent directory on Windows and could climb out
+  of the chosen download folder; ADS/drive-relative colon
+  spellings, reserved devices, and trailing-dot names are
+  likewise skipped with an error. Remote-only recursive
+  delete keeps the looser check, so a Unix server file
+  named `a:b` can still be deleted.
+- Browser: a body short of its Content-Length at EOF is
+  a truncated-message error, not a complete response --
+  it is no longer delivered, redirected from, or cached
+  as the full representation. HEAD (would-be length, no
+  wire body) and the intentional size cap keep their
+  explicit allowance.
+- Notes: attachment `safe_file_name` neutralizes Windows
+  reserved device names (`CON.txt`, `nul`, `Com1.png`,
+  superscript spellings) and bounds names to 200 bytes
+  preserving the extension, so a hostile ENEX resource
+  name imports truncated instead of aborting mid-import.
+- Office: the formula parser carries a depth budget
+  (64 nested levels, 256-deep flat chains). Hostile
+  XLSX/ODS formulas with 100,000 nested parentheses,
+  unary signs, percents, or chain terms are now the
+  ordinary #VALUE! error instead of a stack-overflow
+  abort on import.
+- Shell: notifications config validation caps app
+  entries (512), focus profiles (64), and focus
+  schedules (64), reporting one error past a cap and
+  skipping the quadratic pairwise overlap check; id
+  classification and duplicate checks are logarithmic.
+  A schedule-flood config inside the 1 MiB state cap can
+  no longer hang or OOM startup validation.
+
 ### Chief cycle 2026-12-25 21:11 EST: correctness fixes
 
 - Core: host paths spelled through a not-yet-created

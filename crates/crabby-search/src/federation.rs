@@ -898,6 +898,13 @@ pub fn plan_federation(
             reason: "empty query is not recorded; selection feeds local recents",
             local_only: true,
         }
+    } else if crate::providers::looks_sensitive(&query.text) {
+        HistoryPlan {
+            record_query: false,
+            record_selection: true,
+            reason: "secret-shaped query is not recorded; selection feeds local recents",
+            local_only: true,
+        }
     } else {
         HistoryPlan {
             record_query: true,

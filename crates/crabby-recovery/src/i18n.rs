@@ -10,6 +10,16 @@ pub enum Locale {
     Es,
 }
 
+/// Set-but-non-UTF8 counts as set-but-unparseable at its
+/// precedence level (LC_ALL=C\xff must override LANG),
+/// never as unset.
+fn env_locale_var(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|v| {
+        v.into_string()
+            .unwrap_or_else(|_| "\u{0}non-utf8".to_string())
+    })
+}
+
 impl Locale {
     pub fn parse(s: &str) -> Option<Locale> {
         // Well-formed shape only: lang[-_]region[.codeset]
@@ -144,17 +154,17 @@ impl Locale {
     pub fn from_system_env() -> Locale {
         Self::from_vars(
             None,
-            std::env::var("LC_ALL").ok().as_deref(),
-            std::env::var("LC_MESSAGES").ok().as_deref(),
-            std::env::var("LANG").ok().as_deref(),
+            env_locale_var("LC_ALL").as_deref(),
+            env_locale_var("LC_MESSAGES").as_deref(),
+            env_locale_var("LANG").as_deref(),
         )
     }
     pub fn from_env() -> Locale {
         Self::from_vars(
-            std::env::var("CRABBY_RECOVERY_LOCALE").ok().as_deref(),
-            std::env::var("LC_ALL").ok().as_deref(),
-            std::env::var("LC_MESSAGES").ok().as_deref(),
-            std::env::var("LANG").ok().as_deref(),
+            env_locale_var("CRABBY_RECOVERY_LOCALE").as_deref(),
+            env_locale_var("LC_ALL").as_deref(),
+            env_locale_var("LC_MESSAGES").as_deref(),
+            env_locale_var("LANG").as_deref(),
         )
     }
 
@@ -176,7 +186,7 @@ impl Locale {
             return l;
         }
         for v in [lc_all, lc_messages, lang] {
-            if let Some(v) = v.filter(|v| !v.trim().is_empty()) {
+            if let Some(v) = v.filter(|v| !v.is_empty()) {
                 return Locale::parse(v).unwrap_or(Locale::En);
             }
         }
@@ -433,5 +443,37 @@ mod resume2_tests {
         ] {
             assert_eq!(Locale::parse(bad), None, "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod recovery6_tests {
+    use super::*;
+
+    #[test]
+    fn non_utf8_lc_all_decides() {
+        // The sentinel env_locale_var produces for
+        // set-but-non-UTF8 values is unparseable and
+        // overrides LANG at its precedence level.
+        assert_eq!(
+            Locale::from_vars(None, Some("\u{0}non-utf8"), None, Some("fr_FR.UTF-8")),
+            Locale::En
+        );
+    }
+}
+
+#[cfg(test)]
+mod recovery7_tests {
+    use super::*;
+    #[test]
+    fn whitespace_lc_all_decides_english() {
+        assert_eq!(
+            Locale::from_vars(None, Some("  "), None, Some("fr_FR.UTF-8")),
+            Locale::En
+        );
+        assert_eq!(
+            Locale::from_vars(None, Some(""), None, Some("fr_FR.UTF-8")),
+            Locale::Fr
+        );
     }
 }

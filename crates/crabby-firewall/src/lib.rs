@@ -362,9 +362,11 @@ impl Rule {
             // Any /0 spelling (`0.0.0.1/0`, `0::/0`) canonicalises
             // to the anywhere network; exact-string matching let
             // those suppress the exposure warning.
-            Some(r) => matches!(
+            // Uncanonicalisable scope must not suppress the
+            // exposure warning: treat it as anywhere.
+            Some(r) => !matches!(
                 analysis::canonical_remote(r).as_deref(),
-                Some("0.0.0.0/0" | "::/0")
+                Some(c) if c != "0.0.0.0/0" && c != "::/0"
             ),
         };
         if self.action == Action::Allow && self.direction == Direction::Inbound && anywhere {
@@ -481,25 +483,11 @@ pub(crate) fn has_identity_format_char(s: &str) -> bool {
 }
 
 pub fn valid_remote(s: &str) -> bool {
-    if s.len() > 64 {
-        return false;
-    }
-    let (addr, prefix) = match s.split_once('/') {
-        Some((a, p)) => (a, Some(p)),
-        None => (s, None),
-    };
-    let ip: std::net::IpAddr = match addr.parse() {
-        Ok(ip) => ip,
-        Err(_) => return false,
-    };
-    match prefix {
-        None => true,
-        // Strict: "+24" / "024" / " 24" are garbage, not prefixes.
-        Some(p) => match analysis::parse_prefix_strict(p) {
-            Some(n) => n <= if ip.is_ipv4() { 32 } else { 128 },
-            None => false,
-        },
-    }
+    // One definition of validity: a mapped CIDR below /96
+    // (`::ffff:10.0.0.0/8`) has no IPv4 equivalent and masks to
+    // a far broader v6 network; it must not validate here while
+    // canonicalisation (warnings/analysis) rejects it.
+    analysis::canonical_remote(s).is_some()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1652,6 +1640,15 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
             );
         }
         let remote = nft_remote_for(line, direction);
+        // Unrepresented scope (set/range remote, lossy ports,
+        // both-side scope, rate limit on a terminal verdict)
+        // must not read as enabled anywhere/any-port.
+        let unrepresented = lossy
+            || (remote.is_none()
+                && (find_token(line, "saddr").is_some() || find_token(line, "daddr").is_some()))
+            || (find_token(line, "saddr").is_some() && find_token(line, "daddr").is_some())
+            || (find_token(line, "sport").is_some() && find_token(line, "dport").is_some())
+            || (words.contains(&"limit") && matches!(action, Action::Allow | Action::Block));
         if remote.is_none() && (line.contains("saddr") || line.contains("daddr")) {
             warn(
                 &mut snap,
@@ -1684,7 +1681,7 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
             canonical_u64(&orig_line[pos + " # handle ".len()..])
         });
         let chain_name = chain.name.clone();
-        if action == Action::Block && !scoped {
+        if action == Action::Block && !scoped && !unrepresented {
             chain.has_block = true;
         }
         let raw_key = format!(
@@ -1743,7 +1740,7 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
         snap.rules.push(Rule {
             id,
             name,
-            enabled: !scoped,
+            enabled: !scoped && !unrepresented,
             action,
             direction,
             protocol,
@@ -1795,7 +1792,44 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
             "nft: truncated/incomplete ruleset (unbalanced braces); verdict unknown".into(),
         );
     }
+    // Custom-chain rules filter nothing until jumped to and
+    // their direction is unknown: never enabled.
+    {
+        let mut starts: Vec<(usize, bool)> = chains
+            .iter()
+            .map(|c| (c.rule_start, c.hook.is_none()))
+            .collect();
+        starts.sort();
+        for (i, (start, custom)) in starts.iter().enumerate() {
+            if *custom {
+                let end = starts.get(i + 1).map(|s| s.0).unwrap_or(snap.rules.len());
+                let end = end.min(snap.rules.len());
+                for r in &mut snap.rules[*start..end] {
+                    r.enabled = false;
+                }
+            }
+        }
+    }
     for c in &chains {
+        if let Some(h) = &c.hook {
+            if !matches!(
+                h.as_str(),
+                "prerouting"
+                    | "input"
+                    | "forward"
+                    | "output"
+                    | "postrouting"
+                    | "ingress"
+                    | "egress"
+            ) {
+                partial = true;
+                warn(
+                    &mut snap,
+                    &mut suppressed,
+                    "nft: chain hook was not understood; verdict unknown".into(),
+                );
+            }
+        }
         if c.hook.is_none() {
             warn(
                 &mut snap,
@@ -1870,7 +1904,18 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
             .any(|c| c.policy == Some(Action::Block) || c.has_block);
         let covered = filtering("inet") || (filtering("ip") && filtering("ip6"));
         let jumpy = input_chains.iter().any(|c| c.has_jump_or_return);
-        snap.status.enabled = if partial || in_conflict {
+        let pre_filtering = chains.iter().any(|c| {
+            matches!(c.hook.as_deref(), Some("prerouting" | "ingress"))
+                && (c.policy == Some(Action::Block) || c.has_block)
+        });
+        if pre_filtering && !covered {
+            warn(
+                &mut snap,
+                &mut suppressed,
+                "nft: prerouting/ingress filtering is present but inbound coverage cannot be confirmed from it alone".into(),
+            );
+        }
+        snap.status.enabled = if partial || in_conflict || (pre_filtering && !covered) {
             None
         } else if covered {
             Some(true)
@@ -1905,9 +1950,28 @@ pub fn parse_nft_ruleset(text: &str) -> Snapshot {
     snap
 }
 
+fn find_token(line: &str, key: &str) -> Option<usize> {
+    // Token-boundary search: `dportx`, `@dport22`, `xsaddr`
+    // must not mint port/remote scope by substring.
+    let bytes = line.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = line[from..].find(key) {
+        let pos = from + rel;
+        let before_ok = pos == 0 || bytes[pos - 1].is_ascii_whitespace();
+        let after = pos + key.len();
+        let after_ok =
+            after >= bytes.len() || bytes[after].is_ascii_whitespace() || bytes[after] == b'{';
+        if before_ok && after_ok {
+            return Some(pos);
+        }
+        from = pos + 1;
+    }
+    None
+}
+
 fn nft_ports(line: &str) -> (Option<(u16, u16)>, bool) {
     for key in ["dport", "sport"] {
-        if let Some(pos) = line.find(key) {
+        if let Some(pos) = find_token(line, key) {
             // A source port is not the local port: flag as lossy.
             let mut lossy = key == "sport";
             let rest = line[pos + key.len()..].trim_start();
@@ -1975,7 +2039,7 @@ fn nft_remote_for(line: &str, direction: Direction) -> Option<String> {
         ["saddr ", "daddr "]
     };
     for key in keys {
-        if let Some(pos) = line.find(key) {
+        if let Some(pos) = find_token(line, key.trim_end()) {
             let tok = line[pos + key.len()..]
                 .split_whitespace()
                 .next()
@@ -2004,7 +2068,7 @@ fn extract_quoted(line: &str, key: &str) -> Option<String> {
         match bytes[i] {
             b'\\' if in_quote => i += 1,
             b'"' => in_quote = !in_quote,
-            _ if !in_quote && line[i..].starts_with(key) => {
+            _ if !in_quote && bytes[i..].starts_with(key.as_bytes()) => {
                 pos = Some(i);
                 break;
             }
@@ -3804,10 +3868,12 @@ pub fn plan_create(rule: &Rule, backend: Backend) -> Result<PlannedCommand, Stri
     };
     // Canonical remote for argv: backends disagree on host-bits-set
     // and /0 spellings, so never pass the user's spelling verbatim.
-    let remote: Option<String> = rule
-        .remote
-        .as_deref()
-        .map(|r| analysis::canonical_remote(r).unwrap_or_else(|| r.to_string()));
+    let remote: Option<String> = match rule.remote.as_deref() {
+        Some(r) => Some(analysis::canonical_remote(r).ok_or_else(|| {
+            "remote scope cannot be canonicalised; refusing to plan it verbatim".to_string()
+        })?),
+        None => None,
+    };
     match backend {
         Backend::Ufw => {
             if rule.app.is_some() {
@@ -6142,7 +6208,7 @@ command), F5 refresh. Mutations always confirm + need root/admin.
 pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
     fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
         match inline {
-            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            Some(_) => Err(format!("{name} takes no value")),
             None => Ok(()),
         }
     }
@@ -6214,12 +6280,13 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
             }
             "--locale" => {
                 let v = take_value(inline, &mut it, "--locale")?;
-                a.locale = Some(bundle::Locale::parse(&v).ok_or(format!("unknown locale {v:?}"))?);
+                a.locale =
+                    Some(bundle::Locale::parse(&v).ok_or("unknown locale (expected en|fr|de|es)")?);
             }
             "--log" => a.log = Some(take_value(inline, &mut it, "--log")?),
             "--theme" => {
                 let v = take_value(inline, &mut it, "--theme")?;
-                a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
+                a.theme = Some(parse_theme(&v).ok_or("unknown theme (expected light|dark|glass)")?);
             }
             "--render" => a.render = Some(take_value(inline, &mut it, "--render")?),
             other => {
@@ -9151,5 +9218,66 @@ mod firewall6_tests {
         let anchor_hash = s.audit_log()[8].hash.clone();
         let mut s2 = AgentSession::read_only("b");
         assert!(s2.restore_audit(vec![last], 9, 9, anchor_hash).is_err());
+    }
+}
+
+#[cfg(test)]
+mod firewall7_tests {
+    use super::*;
+
+    #[test]
+    fn mapped_cidr_and_nonascii_and_cli_echo() {
+        assert!(!valid_remote("::ffff:10.0.0.0/8"));
+        assert!(valid_remote("::ffff:10.0.0.0/120"));
+        // Non-ASCII before comment must not panic.
+        let snap = parse_nft_ruleset(
+            "table inet filter {\n chain input {\n  type filter hook input priority 0; policy drop;\n  é tcp dport 22 accept comment \"ssh\"\n }\n}\n",
+        );
+        assert_eq!(snap.rules.len(), 1);
+        let _ = parse_iptables_s("-P INPUT DROP\n-A INPUT é -p tcp --dport 22 -j ACCEPT\n");
+        for bad in [
+            "--theme=hunter2secret",
+            "--once=hunter2secret",
+            "--locale=hunter2secret",
+        ] {
+            let e = parse_args([bad.to_string()].into_iter()).unwrap_err();
+            assert!(!e.contains("hunter2secret"), "{e}");
+        }
+    }
+
+    #[test]
+    fn nft_unrepresented_scope_and_hooks_not_enabled_or_off() {
+        for line in [
+            "tcp dport 22 limit rate 5/minute accept",
+            "ip saddr { 10.0.0.0/8, 192.168.0.0/16 } tcp dport 443 accept",
+            "ip saddr 10.0.0.1-10.0.0.9 tcp dport 8443 accept",
+            "ip saddr @dport22 tcp accept",
+        ] {
+            let text = format!(
+                "table inet filter {{\n chain input {{\n  type filter hook input priority 0; policy accept;\n  {line}\n }}\n}}\n"
+            );
+            let snap = parse_nft_ruleset(&text);
+            assert!(
+                snap.rules.iter().all(|r| !r.enabled),
+                "{line}: {:?}",
+                snap.rules
+            );
+        }
+        // Substring scope must not mint a port.
+        let snap = parse_nft_ruleset(
+            "table inet filter {\n chain input {\n  type filter hook input priority 0; policy accept;\n  tcp dportx 80 accept\n }\n}\n",
+        );
+        assert!(snap.rules.iter().all(|r| r.ports.is_none()));
+        for hook in ["prerouting", "ingress", "banana"] {
+            let text = format!(
+                "table inet filter {{\n chain c {{\n  type filter hook {hook} priority 0; policy drop;\n }}\n}}\n"
+            );
+            let snap = parse_nft_ruleset(&text);
+            assert_ne!(snap.status.enabled, Some(false), "{hook}");
+        }
+        // Custom chain rules never enabled.
+        let snap =
+            parse_nft_ruleset("table inet filter {\n chain mine {\n  tcp dport 22 drop\n }\n}\n");
+        assert!(snap.rules.iter().all(|r| !r.enabled));
     }
 }

@@ -203,7 +203,9 @@ impl SessionLockMachine {
         self.outputs.difference(&self.covered).copied().collect()
     }
     pub fn all_outputs_covered(&self) -> bool {
-        !self.outputs.is_empty() && self.outputs.is_subset(&self.covered)
+        !self.overflow_untracked
+            && !self.outputs.is_empty()
+            && self.outputs.is_subset(&self.covered)
     }
 
     /// Begin locking over `outputs` (compositor output ids).

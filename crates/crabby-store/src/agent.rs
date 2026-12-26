@@ -2093,8 +2093,12 @@ impl AgentApi {
             Some(config) => RemoteStatusView {
                 configured: true,
                 source_label: Some(config.source_label.clone()),
-                manifest_url: Some(config.manifest_url.clone()),
-                mirror_urls: config.mirror_urls.clone(),
+                manifest_url: Some(crate::remote::redact_url_for_display(&config.manifest_url)),
+                mirror_urls: config
+                    .mirror_urls
+                    .iter()
+                    .map(|u| crate::remote::redact_url_for_display(u))
+                    .collect(),
                 pinned_key_configured: self.pinned_key.is_some(),
                 blockers,
             },
@@ -2583,9 +2587,20 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        // Cap total edges, not just rows: one row with
+        // 100k dependencies must refuse before the merge
+        // in the resolver turns quadratic.
+        let total_edges: usize = relations
+            .iter()
+            .map(|r| r.depends_on.len() + r.conflicts_with.len())
+            .sum::<usize>()
+            + ranged.len()
+            + policy.opt_in.len();
         if requested.len() > crate::deps::MAX_RESOLVE_APPS
             || relations.len() > crate::deps::MAX_RELATIONS
             || ranged.len() > crate::version_range::MAX_OPTIONAL_RELATIONS
+            || total_edges > crate::deps::MAX_RELATIONS
+            || policy.opt_in.len() > crate::deps::MAX_RESOLVE_APPS
         {
             self.log(
                 now,
@@ -4321,11 +4336,32 @@ impl AgentApi {
                 manifest.channel, self.expected_channel
             ));
         }
+        // Refresh the anti-rollback clock from disk: another
+        // instance may have accepted a newer manifest since
+        // this facade was seeded. Malformed persisted state
+        // fails closed (preview must not approve a rollback).
+        let mut disk_epoch = None;
+        let mut disk_digest = None;
+        if let Some(home) = &self.store_home {
+            match load_state(home) {
+                Ok(Some(state)) => {
+                    disk_epoch = state.last_seen_manifest_epoch;
+                    disk_digest = state.last_seen_manifest_digest;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "persisted store state is unreadable ({e}); refusing manifest"
+                    ));
+                }
+            }
+        }
         let last_seen = [
             self.last_manifest_at
                 .as_deref()
                 .and_then(generated_at_epoch),
             self.last_manifest_epoch,
+            disk_epoch,
         ]
         .into_iter()
         .flatten()
@@ -4359,16 +4395,21 @@ impl AgentApi {
         }
         // Persisted binding: after a restart the accepted
         // manifest itself is gone, but its epoch+digest remain.
-        if let (Some(epoch), Some(accepted_digest)) =
-            (self.last_manifest_epoch, &self.last_manifest_digest)
-        {
-            if generated_at_epoch(&manifest.generated_at) == Some(epoch)
-                && &digest != accepted_digest
-            {
-                return Err(
-                    "a different manifest with the same generated_at as the accepted                      manifest; refusing replay variant"
-                        .into(),
-                );
+        // Check both the seeded and the freshly-read disk
+        // binding; a tie with conflicting digests refuses.
+        for (epoch, accepted_digest) in [
+            (self.last_manifest_epoch, &self.last_manifest_digest),
+            (disk_epoch, &disk_digest),
+        ] {
+            if let (Some(epoch), Some(accepted_digest)) = (epoch, accepted_digest) {
+                if generated_at_epoch(&manifest.generated_at) == Some(epoch)
+                    && &digest != accepted_digest
+                {
+                    return Err(
+                        "a different manifest with the same generated_at as the accepted manifest; refusing replay variant"
+                            .into(),
+                    );
+                }
             }
         }
         Ok(())
@@ -4445,7 +4486,15 @@ impl AgentApi {
         ) {
             let persisted = load_state(&home).and_then(|existing| {
                 let mut state = existing.unwrap_or_default();
-                state.note_accepted_manifest_digest(epoch, &digest);
+                // Verify the note took effect before saving:
+                // a stale facade must not accept (or rebind)
+                // against a newer on-disk clock.
+                state.try_note_accepted_manifest_digest(epoch, &digest)?;
+                if state.last_seen_manifest_epoch != Some(epoch)
+                    || state.last_seen_manifest_digest.as_deref() != Some(digest.as_str())
+                {
+                    return Err("anti-rollback note did not take effect; refusing manifest".into());
+                }
                 crate::state::save_state(&home, &state)
             });
             if let Err(e) = persisted {

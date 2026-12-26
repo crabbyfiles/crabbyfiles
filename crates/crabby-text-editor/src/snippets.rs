@@ -195,6 +195,9 @@ impl SnippetContext {
             | Language::C
             | Language::Cpp
             | Language::Go
+            | Language::Scss
+            | Language::Less
+            | Language::Sass
             | Language::Css => Some(("/*", "*/")),
             Language::Html | Language::Markdown => Some(("<!--", "-->")),
             _ => None,

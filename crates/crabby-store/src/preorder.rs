@@ -321,6 +321,22 @@ impl PreorderBook {
             }
             seen.push(key);
         }
+        // One live reservation per app, as reserve()
+        // enforces: a decoded book with two live rows makes
+        // cancel/release ambiguous (first-match wins).
+        for (i, reservation) in self.reservations.iter().enumerate() {
+            if reservation.state == ReservationState::Reserved
+                && self.reservations[..i].iter().any(|r| {
+                    r.state == ReservationState::Reserved
+                        && r.app_id.eq_ignore_ascii_case(&reservation.app_id)
+                })
+            {
+                return Err(format!(
+                    "preorder {:?} has duplicate live reservations; refusing",
+                    reservation.app_id
+                ));
+            }
+        }
         for reservation in &self.reservations {
             reservation.validate()?;
             if !self
@@ -338,7 +354,18 @@ impl PreorderBook {
     }
 
     pub fn record_offer(&mut self, offer: Offer) -> Result<String, String> {
+        self.record_offer_inner(offer, false)
+    }
+
+    fn record_offer_inner(&mut self, offer: Offer, historical: bool) -> Result<String, String> {
         offer.validate()?;
+        if !historical && !matches!(offer.state, OfferState::Announced | OfferState::Open) {
+            return Err(format!(
+                "preorder offer {:?} is new; record it announced/open first (refusing born-{})",
+                offer.app_id,
+                offer.state.key()
+            ));
+        }
         if self
             .offers
             .iter()
@@ -592,15 +619,26 @@ impl PreorderBook {
                     crate::parse_canonical_u64(parts[i])
                         .ok_or_else(|| "preorder amount is malformed".to_string())
                 };
-                book.record_offer(Offer {
-                    app_id: unesc(parts[0])?,
-                    title: unesc(parts[1])?,
-                    release_date: parts[2].to_string(),
-                    price_cents: num(3)?,
-                    deposit_cents: num(4)?,
-                    currency: parts[5].to_string(),
-                    state: OfferState::parse(parts[6])?,
-                })?;
+                // Writer grammar only: state tokens are the
+                // exact canonical keys encode() emits.
+                if OfferState::parse(parts[6])
+                    .map(|s| s.key() != parts[6])
+                    .unwrap_or(true)
+                {
+                    return Err(format!("preorder record {line:?} has a noncanonical state"));
+                }
+                book.record_offer_inner(
+                    Offer {
+                        app_id: unesc(parts[0])?,
+                        title: unesc(parts[1])?,
+                        release_date: parts[2].to_string(),
+                        price_cents: num(3)?,
+                        deposit_cents: num(4)?,
+                        currency: parts[5].to_string(),
+                        state: OfferState::parse(parts[6])?,
+                    },
+                    true,
+                )?;
             } else if let Some(rest) = line.strip_prefix("reservation: ") {
                 let parts: Vec<&str> = rest.split('|').collect();
                 if parts.len() != 4 {
@@ -618,7 +656,15 @@ impl PreorderBook {
                             ))
                         }
                     },
-                    state: ReservationState::parse(parts[3])?,
+                    state: {
+                        let parsed = ReservationState::parse(parts[3])?;
+                        if parsed.key() != parts[3] {
+                            return Err(format!(
+                                "preorder record {line:?} has a noncanonical state"
+                            ));
+                        }
+                        parsed
+                    },
                 });
             } else {
                 return Err(format!("preorder file has an unknown record {line:?}"));

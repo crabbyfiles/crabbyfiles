@@ -314,7 +314,11 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
         }
     }
     let mut out: Vec<Suggestion> = Vec::new();
-    for term in &explanation.terms {
+    let mut seen_terms: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for term in explanation.terms.iter().take(32) {
+        if !seen_terms.insert(term.to_ascii_lowercase()) {
+            continue;
+        }
         let term_len = term.chars().count();
         if term_len < 4 || term_len > MAX_SUGGESTION_WORD_CHARS {
             continue;

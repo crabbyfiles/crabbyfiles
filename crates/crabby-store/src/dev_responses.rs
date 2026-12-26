@@ -197,14 +197,24 @@ impl DevResponsesBook {
         let mut book = DevResponsesBook::default();
         if !entries.is_empty() {
             for part in entries.split(';') {
-                book.record(DevResponse::parse_spec(part)?)?;
+                book.record_inner(DevResponse::parse_spec(part)?, true)?;
             }
         }
         book.validate()?;
         Ok(book)
     }
     pub fn record(&mut self, entry: DevResponse) -> Result<String, String> {
+        self.record_inner(entry, false)
+    }
+
+    fn record_inner(&mut self, entry: DevResponse, historical: bool) -> Result<String, String> {
         entry.validate()?;
+        if !historical && entry.state != "unanswered" {
+            return Err(format!(
+                "review {:?} is new; record it unanswered first (refusing born-{})",
+                entry.review_id, entry.state
+            ));
+        }
         if self.entries.len() >= MAX_ENTRIES {
             return Err(format!(
                 "already {MAX_ENTRIES} developer responses; refusing"
@@ -416,19 +426,22 @@ impl DevResponsesBook {
             if p.len() != 6 {
                 return Err(format!("developer responses record {line:?} is malformed"));
             }
-            book.record(DevResponse {
-                review_id: unesc(p[0])?,
-                app_id: unesc(p[1])?,
-                rating: crate::parse_canonical_u64(p[2])
-                    .ok_or_else(|| "review rating is malformed".to_string())?,
-                state: p[3].into(),
-                template: p[4].into(),
-                text: if p[5] == "-" {
-                    String::new()
-                } else {
-                    unesc(p[5])?
+            book.record_inner(
+                DevResponse {
+                    review_id: unesc(p[0])?,
+                    app_id: unesc(p[1])?,
+                    rating: crate::parse_canonical_u64(p[2])
+                        .ok_or_else(|| "review rating is malformed".to_string())?,
+                    state: p[3].into(),
+                    template: p[4].into(),
+                    text: if p[5] == "-" {
+                        String::new()
+                    } else {
+                        unesc(p[5])?
+                    },
                 },
-            })?;
+                true,
+            )?;
         }
         book.validate()?;
         Ok(book)

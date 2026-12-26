@@ -1016,7 +1016,8 @@ fn effective_uid() -> Option<u32> {
 #[cfg(unix)]
 fn parent_mode_trusted(mode: u32, uid: u32, euid: Option<u32>) -> bool {
     let owner_ok = euid.map(|e| uid == e || uid == 0).unwrap_or(true);
-    let writable_by_others = mode & 0o002 != 0;
+    // wm6: group-writable counts too (0o022), sticky excepted.
+    let writable_by_others = mode & 0o022 != 0;
     let sticky = mode & 0o1000 != 0;
     owner_ok && (!writable_by_others || sticky)
 }
@@ -1799,6 +1800,10 @@ mod proof7_tests {
         let dir = std::env::temp_dir().join(format!("crabby-proof7-wm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let victim = dir.join("victim.txt");
         std::fs::write(&victim, "victim\n").unwrap();
         let path = dir.join("session.txt");
@@ -1866,6 +1871,11 @@ mod proof9_tests {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         dir
     }
     #[test]
@@ -1913,6 +1923,12 @@ mod proof9_tests {
         let real = dir.join("real");
         let config = real.join("crabby-shell");
         std::fs::create_dir_all(&config).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for d in [&real, &config] {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
         let link = dir.join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let wm = crate::model::demo_wm();
@@ -2215,6 +2231,11 @@ mod wm3_tests {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         dir
     }
     #[test]
@@ -2318,6 +2339,11 @@ mod wm4_tests {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         dir
     }
     #[test]
@@ -2328,7 +2354,7 @@ mod wm4_tests {
         // Foreign owner: untrusted however tight the mode.
         assert!(!parent_mode_trusted(0o40755, 1001, Some(1000)));
         // Group/world-writable non-sticky: untrusted.
-        assert!(parent_mode_trusted(0o40775, 1000, Some(1000))); // group-writable tolerated (umask 002)
+        assert!(!parent_mode_trusted(0o40775, 1000, Some(1000))); // wm6 group-writable refused
         assert!(!parent_mode_trusted(0o40777, 1000, Some(1000)));
         // Sticky shared directory (/tmp shape): trusted.
         assert!(parent_mode_trusted(0o41777, 0, Some(1000)));

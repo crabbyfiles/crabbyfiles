@@ -1156,15 +1156,118 @@ fn integrate_tanh_sinh(
                     models.push(m);
                 }
             }
-            if models.is_empty() {
-                return Err(None);
+            if !models.is_empty() {
+                let model_integral = models
+                    .iter()
+                    .fold(ScaledFloat::zero(), |acc, m| acc.add(m.integral(lo, hi)));
+                match tanh_sinh_rule(expr, lo, hi, &models, model_integral) {
+                    Ok(v) => return Ok(v),
+                    Err(Some(x)) => return Err(Some(x)),
+                    Err(None) => {}
+                }
             }
-            let model_integral = models
-                .iter()
-                .fold(ScaledFloat::zero(), |acc, m| acc.add(m.integral(lo, hi)));
-            tanh_sinh_rule(expr, lo, hi, &models, model_integral)
+            // Still not converged: a second singularity in
+            // the interior is invisible to the endpoint
+            // route (1/sqrt(abs(x-0.3))+1/sqrt(abs(x-0.7))
+            // refused whole, as did two log singularities,
+            // which fit no power model at all; proof35).
+            // Scan the model-subtracted remainder for a
+            // sharp interior spike and let the caller split
+            // there, so each half carries one singularity
+            // at an endpoint. No sharp spike (a divergent
+            // endpoint pole, an oscillatory singularity
+            // like sin(1/x)) stays refused.
+            Err(scan_interior_singularity(expr, lo, hi, &models))
         }
     }
+}
+
+/// Locate a sharp interior singularity of the remainder
+/// `f - endpoint models` on a grid, by second-difference
+/// spike: beside a singularity the second difference at
+/// grid scale dwarfs both the median second difference
+/// and the second differences a few cells away, while an
+/// oscillatory singularity (sin(1/x)) spikes everywhere
+/// near the endpoint and a smooth integrand spikes
+/// nowhere. Returns the refined location, or `None`
+/// when no single sharp spike stands out — the caller
+/// then refuses rather than guessing a split point.
+/// Splitting is exact whatever the point: each half must
+/// still pass its own acceptance, so a pole found this
+/// way refuses in the endpoint route (alpha >= 1).
+fn scan_interior_singularity(expr: &str, lo: f64, hi: f64, models: &[SingModel]) -> Option<f64> {
+    const GRID: usize = 2048;
+    let remainder = |x: f64| -> Option<f64> {
+        let mut v = f(expr, x)?;
+        for model in models {
+            v -= model.value(lo, hi, x)?;
+        }
+        v.is_finite().then_some(v)
+    };
+    let values: Vec<Option<f64>> = (0..=GRID)
+        .map(|i| remainder(grid_x(lo, hi, i, GRID)))
+        .collect();
+    // An undefined interior grid point is a singularity
+    // (or domain gap) to split on directly; the split
+    // itself refuses a gap with no defined side.
+    for i in 1..GRID {
+        if values[i].is_none() {
+            return Some(grid_x(lo, hi, i, GRID));
+        }
+    }
+    let mut scores: Vec<f64> = vec![0.0; GRID + 1];
+    for i in 1..GRID {
+        if let (Some(a), Some(b), Some(c)) = (values[i - 1], values[i], values[i + 1]) {
+            scores[i] = (a - 2.0 * b + c).abs();
+        }
+    }
+    let mut sorted: Vec<f64> = scores[1..GRID].to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = sorted[sorted.len() / 2];
+    // Exclude cells beside the endpoints: the endpoint
+    // singularities are already modelled, and their
+    // residual second differences would win the scan.
+    let (best_i, best) = (4..GRID - 3)
+        .map(|i| (i, scores[i]))
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
+    if !(best > 64.0 * median) || best == 0.0 {
+        return None;
+    }
+    let neighbour = scores[best_i.saturating_sub(8)].max(scores[(best_i + 8).min(GRID - 1)]);
+    if !(best > 16.0 * neighbour) {
+        return None;
+    }
+    // Refine by maximising log|remainder| over the
+    // winning cell span (undefined counts as infinite).
+    let score = |x: f64| match remainder(x) {
+        Some(v) => v.abs().ln(),
+        None => f64::INFINITY,
+    };
+    let (mut a, mut b) = (
+        grid_x(lo, hi, best_i - 1, GRID),
+        grid_x(lo, hi, best_i + 1, GRID),
+    );
+    for _ in 0..160 {
+        let m1 = a * (2.0 / 3.0) + b / 3.0;
+        let m2 = a / 3.0 + b * (2.0 / 3.0);
+        if m1 <= a || m2 >= b || m1 >= m2 {
+            break;
+        }
+        if score(m1) < score(m2) {
+            a = m1;
+        } else {
+            b = m2;
+        }
+    }
+    let mid = a / 2.0 + b / 2.0;
+    [a, mid, b]
+        .into_iter()
+        .max_by(|x, y| {
+            score(*x)
+                .partial_cmp(&score(*y))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .filter(|c| lo < *c && *c < hi)
 }
 
 fn tanh_sinh_rule(
@@ -1943,8 +2046,50 @@ fn arc_rec(
     // kink/jump the extrapolation overshoots by at most
     // a third of the accepted gap, still density-bounded.
     let chord = (b - a).hypot(fb - fa);
-    if depth == 0 || (depth <= 34 && refined - chord <= tol * (b - a)) {
+    // Midpoint deviation from the chord, relative to the
+    // chord itself. The gap test alone cannot see a cusp
+    // dip inside the segment: when the midpoint sits on
+    // one side of the dip, the half-chords step over it
+    // just as the whole chord does, so refined - chord
+    // stays tiny while the missed dip is as tall as the
+    // cusp (sqrt(abs(x-0.3)) read 4.8e-7 relative low,
+    // and 8% low scaled by 1e6, where the tolerance
+    // scales with the coarse chord but the dip with the
+    // cusp height; proof35). A resolved smooth segment
+    // has deviation a small fraction of its chord; a
+    // segment still hiding a dip or peak does not, at
+    // any scale, so it keeps splitting however small
+    // the gap looks.
+    let deviation = (fm - (fa / 2.0 + fb / 2.0)).abs();
+    if depth == 0 || (depth <= 34 && refined - chord <= tol * (b - a) && deviation <= 0.02 * chord)
+    {
         return Some(refined + (refined - chord) / 3.0);
+    }
+    // A midpoint beyond both endpoints is a dip or peak
+    // inside the segment: split at the extremum itself,
+    // not the midpoint, so each half is monotone and the
+    // cusp lands on a segment endpoint where the polyline
+    // prices it exactly. Bisection alone would need a
+    // segment narrower than f64 resolution around the
+    // cusp before the missed dip shrank enough.
+    let dip = fm < fa.min(fb);
+    let peak = fm > fa.max(fb);
+    if (dip || peak) && deviation > 0.02 * chord && depth > 0 {
+        let x_star = ternary(expr, a, b, dip);
+        let x_star = best_neighbour(x_star, |cand| {
+            f(expr, cand).map(|y| if dip { y } else { -y })
+        });
+        if a < x_star && x_star < b {
+            if let Some(f_star) = f(expr, x_star) {
+                let more_extreme = if dip { f_star < fm } else { f_star > fm };
+                if more_extreme {
+                    return Some(
+                        arc_rec(expr, a, fa, x_star, f_star, depth - 1, tol, budget)?
+                            + arc_rec(expr, x_star, f_star, b, fb, depth - 1, tol, budget)?,
+                    );
+                }
+            }
+        }
     }
     Some(
         arc_rec(expr, a, fa, m, fm, depth - 1, tol, budget)?
@@ -1989,14 +2134,32 @@ pub fn find_inflections(expr: &str, lo: f64, hi: f64) -> Vec<(f64, f64)> {
             out.push((x, y));
         }
     }
-    for i in 0..GRID {
-        let (Some(sa), Some(sb)) = (seconds[i], seconds[i + 1]) else {
-            continue;
-        };
-        if sa == 0.0 || sb == 0.0 || (sa < 0.0) == (sb < 0.0) {
+    // Sign changes between consecutive evaluable grid
+    // points, allowing a short gap of None/zero values
+    // between them: where concavity flips at a point
+    // whose second derivative does not exist (cbrt(x) at
+    // 0, x*abs(x) with f'' jumping -2 to +2), the grid
+    // value exactly at the flip is None (proof34), and
+    // an adjacent-pairs scan steps over the flip and
+    // reports no inflection (proof35). The bracket is
+    // the gap span; bisection and the verification below
+    // still decide, so a pole in the gap (1/x) is
+    // rejected there, not here.
+    let evaluable: Vec<(usize, f64)> = seconds
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| match v {
+            Some(s) if *s != 0.0 => Some((i, *s)),
+            _ => None,
+        })
+        .collect();
+    for pair in evaluable.windows(2) {
+        let (i, sa) = pair[0];
+        let (j, sb) = pair[1];
+        if j - i > 3 || (sa < 0.0) == (sb < 0.0) {
             continue;
         }
-        let (mut a, mut b) = (grid_x(lo, hi, i, GRID), grid_x(lo, hi, i + 1, GRID));
+        let (mut a, mut b) = (grid_x(lo, hi, i, GRID), grid_x(lo, hi, j, GRID));
         let mut fa = sa;
         let mut ok = true;
         for _ in 0..80 {
@@ -2023,13 +2186,45 @@ pub fn find_inflections(expr: &str, lo: f64, hi: f64) -> Vec<(f64, f64)> {
                 }
                 None => {
                     // Undefined second derivative at the
-                    // midpoint (noise floor beside the
-                    // inflection itself): probe the quarter
-                    // points and keep whichever sub-bracket
-                    // still brackets a sign change, instead
-                    // of discarding the candidate whole —
-                    // that emptied sin(10x)'s inflections
-                    // (proof33).
+                    // midpoint: at a cusp inflection the
+                    // midpoint is the flip point itself, and
+                    // the second difference across the whole
+                    // bracket still carries the concavity
+                    // sign there (it is odd around the flip
+                    // for cbrt and x*abs(x), and zero exactly
+                    // on it), so bisect on that sign first.
+                    // Not when the midpoint value dwarfs the
+                    // bracket ends: that is a pole, whose
+                    // second difference is dominated by
+                    // -2*f(m) and points the wrong way; the
+                    // quarter probes and pole guard below
+                    // handle it. At a cusp flip f(m) sits
+                    // between the end values.
+                    if let (Some(ya), Some(ym), Some(yb)) = (f(expr, a), f(expr, m), f(expr, b)) {
+                        let range = (yb - ya).abs();
+                        if ym >= ya.min(yb) - 0.5 * range - 1.0
+                            && ym <= ya.max(yb) + 0.5 * range + 1.0
+                        {
+                            let second_diff = yb - 2.0 * ym + ya;
+                            if second_diff == 0.0 {
+                                a = m;
+                                b = m;
+                                break;
+                            }
+                            if (second_diff < 0.0) == (fa < 0.0) {
+                                a = m;
+                            } else {
+                                b = m;
+                            }
+                            continue;
+                        }
+                    }
+                    // Noise floor beside a smooth inflection:
+                    // probe the quarter points and keep
+                    // whichever sub-bracket still brackets a
+                    // sign change, instead of discarding the
+                    // candidate whole — that emptied
+                    // sin(10x)'s inflections (proof33).
                     let mut narrowed = false;
                     for t in [0.25, 0.75] {
                         let q = lerp(a, b, t);
@@ -2062,13 +2257,34 @@ pub fn find_inflections(expr: &str, lo: f64, hi: f64) -> Vec<(f64, f64)> {
             continue;
         }
         let x = lerp(a, b, 0.5);
-        // Verify: defined here, opposite concavity either side.
-        let delta = step * 0.25;
-        let (Some(y), Some(sl), Some(sr)) = (
-            f(expr, x),
-            second_derivative_impl(expr, x - delta, 0.1),
-            second_derivative_impl(expr, x + delta, 0.1),
-        ) else {
+        // Verify: defined here, opposite concavity either
+        // side. Beside a cusp flip the second derivative
+        // may be unevaluable at the closest probe distance
+        // (its step ladder straddles the cusp), so widen
+        // the probe until both sides evaluate; the grid
+        // already resolved structure at the step scale.
+        let mut verified = None;
+        for scale in [0.25, 0.5, 1.0, 2.0] {
+            let delta = step * scale;
+            // A widened probe must not step over a pole:
+            // the half-distance points have to be defined
+            // too (1/x bisected to x = 0.0005 verified
+            // across its pole at the widened distance).
+            if scale > 0.25
+                && (f(expr, x - delta / 2.0).is_none() || f(expr, x + delta / 2.0).is_none())
+            {
+                continue;
+            }
+            if let (Some(y), Some(sl), Some(sr)) = (
+                f(expr, x),
+                second_derivative_impl(expr, x - delta, 0.1),
+                second_derivative_impl(expr, x + delta, 0.1),
+            ) {
+                verified = Some((y, sl, sr, delta));
+                break;
+            }
+        }
+        let Some((y, sl, sr, delta)) = verified else {
             continue;
         };
         if sl == 0.0 || sr == 0.0 || (sl < 0.0) == (sr < 0.0) {

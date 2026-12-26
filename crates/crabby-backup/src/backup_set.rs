@@ -57,6 +57,11 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
     if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("backup set {what} holds control characters"));
     }
+    if crate::looks_like_secret_material(text) {
+        return Err(format!(
+            "backup set {what} carries credential-shaped material; refusing to store secrets"
+        ));
+    }
     if let Some(marker) = secret_marker(text) {
         if text.to_ascii_lowercase().contains(&format!("{marker}="))
             || text.to_ascii_lowercase().contains(&format!("{marker}:"))

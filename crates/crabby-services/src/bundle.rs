@@ -207,6 +207,9 @@ pub(crate) fn is_format_char(c: char) -> bool {
         || matches!(
             c,
             '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                            | '\u{0600}'..='\u{0605}' | '\u{06dd}' | '\u{070f}'
+                            | '\u{0890}'..='\u{0891}' | '\u{08e2}'
+                            | '\u{110bd}' | '\u{110cd}'
                             | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
                             | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
                             | '\u{2060}'..='\u{206f}'
@@ -656,15 +659,19 @@ pub fn export_csv(services: &[Service]) -> String {
         let domain = s.launchd_domain.map(|d| d.label()).unwrap_or_default();
         let name = crate::unitfiles::redact_free_text(&s.name);
         let description = crate::unitfiles::redact_free_text(&s.description);
+        let id = crate::unitfiles::redact_free_text(&s.id);
+        let load_state = crate::unitfiles::redact_free_text(&s.load_state);
+        let active_state = crate::unitfiles::redact_free_text(&s.active_state);
+        let sub_state = crate::unitfiles::redact_free_text(&s.sub_state);
         let row: [&str; 11] = [
-            &s.id,
+            &id,
             &name,
             &description,
             &state,
             &startup,
-            &s.load_state,
-            &s.active_state,
-            &s.sub_state,
+            &load_state,
+            &active_state,
+            &sub_state,
             &pid,
             s.backend.label(),
             &domain,

@@ -218,7 +218,7 @@ fn bounded_label(v: &str) -> String {
     // pass: a hostile value must not make the label (or an
     // error carrying it) unbounded.
     let mut out: String = v.chars().take(80).collect();
-    if v.chars().count() > 80 {
+    if v.chars().take(81).count() > 80 {
         out.push_str("...");
     }
     out
@@ -413,9 +413,11 @@ impl SmartFolderResult {
 // ------------------------------------------------------------------ validation
 
 fn bad_text(v: &str, max: usize) -> bool {
+    // Length first, bounded: a hostile megabyte value is
+    // rejected without scanning it whole for control chars.
     v.trim().is_empty()
         || v.trim() != v
-        || v.chars().count() > max
+        || v.chars().take(max + 1).count() > max
         || v.chars()
             .any(|c| c.is_control() || crate::model::is_format_char(c))
 }
@@ -423,12 +425,39 @@ fn bad_text(v: &str, max: usize) -> bool {
 fn valid_extension(ext: &str) -> bool {
     // One optional leading dot, no padding: '..pdf' and
     // ' pdf' are not extensions however they normalise.
+    // Bounded length check first so the alphanumeric scan
+    // only ever runs on a short string.
     let e = ext.strip_prefix('.').unwrap_or(ext);
-    !e.is_empty() && e.chars().count() <= 16 && e.chars().all(|c| c.is_ascii_alphanumeric())
+    !e.is_empty()
+        && e.chars().take(17).count() <= 16
+        && e.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// Duplicate-detection key text for an already-trimmed value:
+/// the ASCII-lowercased value when it is within `max_chars`,
+/// otherwise a bounded fingerprint (byte length + FNV-1a of
+/// the lowercased bytes, streamed with no allocation).
+/// Identical oversized values still collide as duplicates,
+/// but validation never materialises, sorts, retains, or
+/// echoes a hostile megabyte string to say so.
+fn bounded_key_text(trimmed: &str, max_chars: usize) -> String {
+    if trimmed.chars().take(max_chars + 1).count() <= max_chars {
+        return trimmed.to_ascii_lowercase();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in trimmed.bytes() {
+        hash ^= u64::from(b.to_ascii_lowercase());
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("oversized:{}:{hash:016x}", trimmed.len())
 }
 
 fn criterion_key(c: &Criterion) -> String {
-    let text = |v: &String| v.trim().to_ascii_lowercase();
+    // Bounded: an oversized value is already invalid;
+    // copying it whole into a retained duplicate key (and
+    // comparing it in full) is the amplification validation
+    // exists to prevent.
+    let text = |v: &String| bounded_key_text(v.trim(), MAX_VALUE_CHARS);
     match c {
         Criterion::NameContains(v) => format!("name-contains:{}", text(v)),
         Criterion::NameStartsWith(v) => format!("name-starts-with:{}", text(v)),
@@ -437,13 +466,15 @@ fn criterion_key(c: &Criterion) -> String {
         Criterion::Tag(v) => format!("tag:{}", text(v)),
         Criterion::ContentContains(v) => format!("content-contains:{}", text(v)),
         Criterion::ExtensionIn(v) => {
-            // Bounded: an oversized list is already invalid;
-            // sorting a million hostile strings to say so is
-            // the DoS validation exists to prevent.
+            // Bounded in count and per-string length: an
+            // oversized list (or one huge extension) is
+            // already invalid; sorting hostile megabyte
+            // strings to say so is the DoS validation exists
+            // to prevent.
             let mut exts: Vec<String> = v
                 .iter()
                 .take(MAX_EXTENSIONS)
-                .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                .map(|e| bounded_key_text(e.trim().trim_start_matches('.'), 16))
                 .collect();
             exts.sort();
             format!("extension-in:{}:{}", v.len(), exts.join(","))
@@ -471,7 +502,12 @@ pub fn validate_smart_folder(folder: &SmartFolder) -> Vec<String> {
         ));
     }
     if folder.description.trim() != folder.description
-        || folder.description.chars().count() > MAX_DESCRIPTION_CHARS
+        || folder
+            .description
+            .chars()
+            .take(MAX_DESCRIPTION_CHARS + 1)
+            .count()
+            > MAX_DESCRIPTION_CHARS
         || folder
             .description
             .chars()
@@ -545,9 +581,9 @@ pub fn validate_smart_folder(folder: &SmartFolder) -> Vec<String> {
                     if !valid_extension(e) {
                         errors.push(format!("invalid extension {:?}", bounded_label(e)));
                     }
-                    let key = e.trim().trim_start_matches('.').to_ascii_lowercase();
+                    let key = bounded_key_text(e.trim().trim_start_matches('.'), 16);
                     if seen_ext.contains(&key) {
-                        errors.push(format!("duplicate extension {key:?}"));
+                        errors.push(format!("duplicate extension {:?}", bounded_label(&key)));
                     } else {
                         seen_ext.push(key);
                     }
@@ -1393,6 +1429,38 @@ mod tests {
         assert_eq!(SmartSort::from_id("size-desc"), Some(SmartSort::SizeDesc));
         assert_eq!(Criterion::SizeAtLeast(5).label(), "size at least 5 bytes");
         assert_eq!(Criterion::Hidden(true).label(), "hidden");
+    }
+
+    #[test]
+    #[test]
+    fn oversized_criterion_values_stay_bounded_in_validation() {
+        // Duplicate detection must not materialise, retain,
+        // or echo hostile oversized values: keys and error
+        // text stay bounded while duplicates are still
+        // reported.
+        let folder = SmartFolder::new(
+            "x",
+            vec![
+                Criterion::ExtensionIn(vec!["y".repeat(100_000); 2]),
+                Criterion::NameContains("z".repeat(100_000)),
+                Criterion::NameContains("z".repeat(100_000)),
+            ],
+        );
+        let errors = validate_smart_folder(&folder);
+        assert!(
+            errors.iter().any(|e| e.contains("duplicate extension")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("duplicate criterion")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().map(|e| e.len()).sum::<usize>() < 4_096,
+            "error text unbounded: {errors:?}"
+        );
+        assert!(criterion_key(&folder.criteria[0]).len() < 512);
+        assert!(criterion_key(&folder.criteria[1]).len() < 512);
     }
 
     #[test]

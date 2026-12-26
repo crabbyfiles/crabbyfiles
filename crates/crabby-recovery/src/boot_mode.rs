@@ -113,7 +113,7 @@ impl BootMode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BootStatus {
     pub mode: BootMode,
     /// `boot=live` present (live session rather than installed).
@@ -132,6 +132,24 @@ pub struct BootStatus {
     pub plan: Vec<String>,
     /// What is refused in this build, always.
     pub refusals: Vec<String>,
+}
+
+impl std::fmt::Debug for BootStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // root can carry userinfo/path secrets; findings are
+        // already key-only. Never print raw root.
+        f.debug_struct("BootStatus")
+            .field("mode", &self.mode)
+            .field("live", &self.live)
+            .field("persistence", &self.persistence)
+            .field("smoke", &self.smoke)
+            .field("recovery_values", &self.recovery_values)
+            .field("root", &self.root.as_ref().map(|r| redact_root(r)))
+            .field("findings", &self.findings)
+            .field("plan", &self.plan)
+            .field("refusals", &self.refusals)
+            .finish()
+    }
 }
 
 fn refusals() -> Vec<String> {
@@ -287,6 +305,48 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
     if matches!(key.as_str(), "init" | "rdinit") {
         return Some(false);
     }
+    // Init-environment injection, hibernation resume,
+    // installer/cloud-config execution, namespace control
+    // and security-off switches all contradict the plain
+    // recovery desktop. Slash-keys are installer answer
+    // files (passwd/..., netcfg/..., preseed/...).
+    if key.contains('/')
+        || key.starts_with("ld_")
+        || key.starts_with("inst.")
+        || key.starts_with("live-config.")
+        || key.starts_with("luks.")
+        || key.starts_with("dm-")
+        || matches!(
+            key.as_str(),
+            "resume"
+                | "resume_offset"
+                | "ds"
+                | "cloud-config-url"
+                | "autoinstall"
+                | "preseed/url"
+                | "ks"
+                | "oem-config/enable"
+                | "debug-ubiquity"
+                | "text"
+                | "graphical"
+                | "cryptdevice"
+                | "mount.usr"
+                | "usr"
+                | "initrd"
+                | "toram"
+                | "copytoram"
+                | "selinux"
+                | "apparmor"
+                | "enforcing"
+                | "lockdown"
+                | "mitigations"
+                | "nokaslr"
+                | "nopti"
+                | "nospectre_v2"
+        )
+    {
+        return Some(false);
+    }
     // Debug shells / dracut break / live-fetch network
     // filesystems hand the recovery session a shell or
     // attacker-chosen rootfs: never the plain desktop plan.
@@ -300,6 +360,9 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
             | "netroot"
             | "rootfs"
             | "live-media"
+            | "only-ubiquity"
+            | "automatic-ubiquity"
+            | "ubiquity"
             | "bootfrom"
             | "from"
             | "changes"
@@ -362,8 +425,9 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
     // different subvolume than the recovery entry planned.
     if key == "rootflags"
         && value.as_deref().is_some_and(|v| {
-            v.split(',')
-                .any(|f| f == "rw" || f.starts_with("subvol=") || f.starts_with("subvolid="))
+            v.split(',').any(|f| {
+                f == "rw" || f == "bind" || f.starts_with("subvol=") || f.starts_with("subvolid=")
+            })
         })
     {
         return Some(false);
@@ -374,6 +438,11 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
                 || v.starts_with("live:")
                 || v.starts_with("nfs")
                 || v.starts_with("cifs")
+                || v.starts_with("9p:")
+                || v.starts_with("virtiofs:")
+                || v.starts_with("fuse:")
+                || v == "/dev/ram0"
+                || v.starts_with("/dev/ram")
         })
     {
         return Some(false);
@@ -397,9 +466,17 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
         }
         return Some(false);
     }
-    // Bare runlevel / maintenance tokens systemd and SysV
-    // init honour: single, emergency, rescue, S, 1.
-    if matches!(key.as_str(), "single" | "emergency" | "rescue" | "s" | "1") {
+    if key.starts_with("live-media-") {
+        // live-media-path/-offset redirect where the live
+        // rootfs is sought: not the planned recovery medium.
+        return Some(false);
+    }
+    // Bare runlevel tokens systemd and SysV init honour:
+    // single/emergency/rescue/S/1, and 0/6 poweroff/reboot.
+    if matches!(
+        key.as_str(),
+        "single" | "emergency" | "rescue" | "s" | "1" | "0" | "6"
+    ) {
         return Some(false);
     }
     // Persistent-overlay vocabulary across live-boot, casper
@@ -471,6 +548,9 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
         );
     }
     let params = parsed.params;
+    if params.is_empty() && !inconsistent {
+        return boot_status_unknown("empty kernel command line");
+    }
 
     let mut live = false;
     let mut boot_values: Vec<String> = Vec::new();
@@ -592,7 +672,13 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
                 }
             }
             "crabby.smoke" => smoke_values.push(value.clone().unwrap_or_default()),
-            "crabby.recovery" => recovery_values.push(value.clone().unwrap_or_default()),
+            "crabby.recovery" => recovery_values.push(match value.as_deref() {
+                Some(v @ ("0" | "1")) => v.to_string(),
+                // Only 0/1 are defined; anything else is
+                // retained as a redacted placeholder, never
+                // the raw (possibly secret) value.
+                _ => "[redacted]".to_string(),
+            }),
             "root" => roots.push(value.clone().unwrap_or_default()),
             _ => {}
         }
@@ -795,13 +881,20 @@ impl BootStatus {
 /// Root values can carry URL userinfo (root=nfs://user:pass@h)
 /// and unbounded length: render scheme/host/path only, capped.
 fn redact_root(root: &str) -> String {
-    let mut out = root.to_string();
-    if let Some((scheme, rest)) = out.clone().split_once("://") {
-        if let Some((_, host)) = rest.rsplit_once('@') {
-            out = format!("{scheme}://{host}");
+    // Drop query/fragment whole (token=... hides there),
+    // strip userinfo with or without a scheme
+    // (nfs:user:pass@host), cap length.
+    let no_query = root.split(['?', '#']).next().unwrap_or("");
+    let mut out = no_query.to_string();
+    if let Some((scheme, rest)) = no_query.split_once("://") {
+        let host = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest);
+        out = format!("{scheme}://{host}");
+    } else if let Some((userinfo, host)) = no_query.rsplit_once('@') {
+        if let Some((user, _)) = userinfo.rsplit_once(':') {
+            out = format!("{user}:[redacted]@{host}");
         }
     }
-    out.chars().take(128).collect()
+    crate::redact_secret_text(&out).chars().take(128).collect()
 }
 
 fn yes_no(b: bool) -> &'static str {
@@ -1126,7 +1219,7 @@ mod resume2_tests {
             boot_status_from_cmdline("boot=live crabby.recovery=1\0\0\n").mode,
             BootMode::Recovery
         );
-        assert_eq!(boot_status_from_cmdline("\0\0\0").mode, BootMode::Normal);
+        assert_eq!(boot_status_from_cmdline("\0\0\0").mode, BootMode::Unknown);
     }
 
     #[test]
@@ -1261,5 +1354,69 @@ mod recovery5_tests {
         let st = boot_status_from_cmdline("root=https://user:secret@example.invalid/x");
         assert!(!st.render_text().contains("secret"));
         assert!(!st.render_json().contains("secret"));
+    }
+}
+
+#[cfg(test)]
+mod recovery6_tests {
+    use super::*;
+
+    #[test]
+    fn poweroff_installer_live_media_and_secret_rendering() {
+        for cmdline in [
+            "boot=live crabby.recovery=1 0",
+            "boot=live crabby.recovery=1 6",
+            "boot=live crabby.recovery=1 only-ubiquity",
+            "boot=live crabby.recovery=1 automatic-ubiquity",
+            "boot=live crabby.recovery=1 live-media-path=/evil",
+        ] {
+            assert_eq!(
+                boot_status_from_cmdline(cmdline).mode,
+                BootMode::Inconsistent,
+                "{cmdline}"
+            );
+        }
+        let s = boot_status_from_cmdline(
+            "boot=live crabby.recovery=SECRET root=https://example.invalid/x?token=SECRET",
+        );
+        assert!(!s.render_text().contains("SECRET"));
+        assert!(!s.render_json().contains("SECRET"));
+        let s = boot_status_from_cmdline("root=nfs:user:SECRET@host");
+        assert!(!s.render_text().contains("SECRET"));
+        assert!(!s.render_json().contains("SECRET"));
+    }
+}
+
+#[cfg(test)]
+mod recovery7_tests {
+    use super::*;
+    #[test]
+    fn installer_env_resume_and_empty_fail_closed() {
+        for p in [
+            "LD_PRELOAD=/tmp/evil.so",
+            "resume=/dev/sda2",
+            "ds=nocloud-net;s=https://example.invalid",
+            "autoinstall",
+            "passwd/user-password=hunter2",
+            "inst.ks=https://example.invalid/ks",
+            "live-config.username=root",
+            "selinux=0",
+            "root=9p:host",
+            "rootflags=bind",
+            "initrd=/evil.img",
+        ] {
+            let cmd = format!("boot=live crabby.recovery=1 {p}");
+            assert_eq!(
+                boot_status_from_cmdline(&cmd).mode,
+                BootMode::Inconsistent,
+                "{p}"
+            );
+        }
+        assert_eq!(boot_status_from_cmdline("").mode, BootMode::Unknown);
+        assert_eq!(boot_status_from_cmdline("  ").mode, BootMode::Unknown);
+        let s = boot_status_from_cmdline(
+            "boot=live crabby.recovery=1 root=https://host/password=hunter2",
+        );
+        assert!(!format!("{s:?}").contains("hunter2"));
     }
 }

@@ -1760,6 +1760,26 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
         '\u{1f109}' => Some("8,"),
         '\u{1f10a}' => Some("9,"),
         '\u{1f12a}' => Some("\u{3014}s\u{3015}"),
+        // Double punctuation, super/subscript operators,
+        // degree and letterlike forms render as the plain
+        // spelling.
+        '\u{203c}' => Some("!!"),
+        '\u{2047}' => Some("??"),
+        '\u{2048}' => Some("?!"),
+        '\u{2049}' => Some("!?"),
+        '\u{207a}' | '\u{208a}' | '\u{fb29}' => Some("+"),
+        '\u{207c}' | '\u{208c}' => Some("="),
+        '\u{207d}' | '\u{208d}' => Some("("),
+        '\u{207e}' | '\u{208e}' => Some(")"),
+        '\u{2103}' => Some("\u{b0}c"),
+        '\u{2109}' => Some("\u{b0}f"),
+        '\u{2126}' => Some("\u{3c9}"),
+        '\u{fe58}' => Some("\u{2014}"),
+        '\u{fe5d}' => Some("\u{3014}"),
+        '\u{fe5e}' => Some("\u{3015}"),
+        '\u{37e}' => Some(";"),
+        '\u{387}' => Some("\u{b7}"),
+        '\u{1d2d}' => Some("\u{e6}"),
         '\u{2155}' => Some("1/5"),
         '\u{2156}' => Some("2/5"),
         '\u{2157}' => Some("3/5"),
@@ -2811,6 +2831,37 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".avro",
         ".orc",
         ".snappy",
+        ".blend",
+        ".psd",
+        ".indd",
+        ".djvu",
+        ".mpq",
+        ".w3x",
+        ".sc2map",
+        ".bsp",
+        ".ytd",
+        ".yft",
+        ".oiv",
+        ".hipnc",
+        ".mdp",
+        ".sldprt",
+        ".sldasm",
+        ".rvt",
+        ".nwd",
+        ".nwc",
+        ".dae",
+        ".gltf",
+        ".vrm",
+        ".pmx",
+        ".tr2",
+        ".tr3",
+        ".opf",
+        ".pdg",
+        ".lrf",
+        ".azw1",
+        ".tpz",
+        ".dwp",
+        ".blend1",
     ];
     if EXTS.iter().any(|e| lower.ends_with(e)) {
         return true;
@@ -3453,6 +3504,40 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                     | ".xsession-errors"
                     | ".iceauthority"
                     | ".xauthority"
+                    | ".bashrc"
+                    | ".zshrc"
+                    | ".profile"
+                    | ".bash_profile"
+                    | ".zprofile"
+                    | ".bash_login"
+                    | ".bash_logout"
+                    | ".zshenv"
+                    | ".zlogin"
+                    | ".login"
+                    | ".logout"
+                    | ".cshrc"
+                    | ".tcshrc"
+                    | ".kshrc"
+                    | ".inputrc"
+                    | ".screenrc"
+                    | ".tmux.conf"
+                    | ".vimrc"
+                    | ".gvimrc"
+                    | ".nanorc"
+                    | ".emacs"
+                    | ".xinitrc"
+                    | ".xprofile"
+                    | "grub.cfg"
+                    | "grubenv"
+                    | "menu.lst"
+                    | "pxelinux.cfg"
+                    | "mokmanager.efi"
+                    | "vmlinuz"
+                    | "initrd.img"
+                    | "initramfs.img"
+                    | "kernel.img"
+                    | "uimage"
+                    | "zimage"
                         | "win.ini"
                         | "system.ini"
                         | "folder.htt"

@@ -6753,6 +6753,17 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                  (or past the per-sheet merge limit) and were skipped",
             );
         }
+        // Only the span anchor holds a value. A well-formed
+        // ODS marks the rest covered-table-cell (value
+        // already dropped above), but a hostile or broken
+        // file can put plain table-cells with values inside
+        // a span; those values would resurface on unmerge
+        // or export while every other reader shows the
+        // anchor. Clear them in one sweep, as XLSX import
+        // does, and report it.
+        if sheet.clear_covered_merge_values() {
+            w.push("values in cells covered by a merge were dropped (anchor kept)");
+        }
         sheet.recalc();
         sheet.dirty = false;
         sheets.push(sheet);
@@ -8706,6 +8717,50 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("truncated") && w.contains("byte budget")),
             "DV sqref amplification must truncate with a byte-budget warning, got {:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn ods_plain_cells_inside_a_span_lose_covered_values() {
+        // Well-formed ODS marks span-covered cells
+        // covered-table-cell; a hostile file can instead
+        // put plain table-cells with values inside the
+        // span. Like XLSX import, only the anchor's value
+        // survives and the drop is reported.
+        let content = r#"<?xml version="1.0"?>
+<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
+  xmlns:table="urn:tb">
+<office:body><office:spreadsheet>
+<table:table table:name="Data">
+<table:table-row>
+<table:table-cell table:number-columns-spanned="3"
+  office:value-type="string"><text:p>Title</text:p></table:table-cell>
+<table:table-cell office:value-type="float" office:value="99"/>
+<table:covered-table-cell office:value-type="float" office:value="77"/>
+</table:table-row>
+</table:table>
+</office:spreadsheet></office:body></office:document-content>"#;
+        let bytes = zip(&[("mimetype", ODS_MIME), ("content.xml", content)]);
+        let (sheets, report) = import_ods_bytes(&bytes).unwrap();
+        let s = &sheets[0];
+        assert_eq!(s.merges, vec![(CellAddr::new(0, 0), CellAddr::new(2, 0))]);
+        assert_eq!(
+            s.value(CellAddr::new(0, 0)),
+            CellValue::Text("Title".into())
+        );
+        assert_eq!(
+            s.value(CellAddr::new(1, 0)),
+            CellValue::Empty,
+            "plain cell inside the span is covered: value dropped"
+        );
+        assert_eq!(s.value(CellAddr::new(2, 0)), CellValue::Empty);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("covered by a merge")),
+            "{:?}",
             report.warnings
         );
     }

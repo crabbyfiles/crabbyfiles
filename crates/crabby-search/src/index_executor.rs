@@ -1326,6 +1326,7 @@ pub fn query_manifests(
         mtime_unix: i64,
         rel_path: String,
         root_label: String,
+        sensitive: bool,
         size: u64,
         seq: u64,
     }
@@ -1399,6 +1400,12 @@ pub fn query_manifests(
                 mtime_unix: e.mtime_unix,
                 rel_path: e.rel_path.clone(),
                 root_label: root.label.clone(),
+                sensitive: crabby_agent_types::is_sensitive_file_name(
+                    &root.root.join(&e.rel_path).to_string_lossy(),
+                ) || crabby_agent_types::is_sensitive_file_name(&format!(
+                    "{}/{}",
+                    root.label, e.rel_path
+                )),
                 size: e.size,
                 seq,
             }));
@@ -1408,7 +1415,7 @@ pub fn query_manifests(
     hits.sort_by(|a, b| b.cmp(a));
     hits.into_iter()
         .map(|h| IndexHit {
-            sensitive: crabby_agent_types::is_sensitive_file_name(&h.rel_path),
+            sensitive: h.sensitive,
             root_label: h.root_label,
             rel_path: h.rel_path,
             size: h.size,

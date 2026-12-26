@@ -341,10 +341,18 @@ impl DependencyGraph {
         let affected_refs: Vec<&str> = affected_sorted.iter().map(String::as_str).collect();
         let mut order = sub.start_order(&affected_refs)?;
         order.reverse();
+        // Known non-stoppable states are excluded; missing
+        // evidence keeps the node planned (partial map).
         order.retain(|id| {
             !matches!(
                 states.get(id),
-                Some(ServiceState::Stopped | ServiceState::Exited)
+                Some(
+                    ServiceState::Stopped
+                        | ServiceState::Exited
+                        | ServiceState::Unknown
+                        | ServiceState::Starting
+                        | ServiceState::Stopping
+                )
             )
         });
         Ok(order)
@@ -636,25 +644,41 @@ pub fn parse_restart_policy_checked(show_text: &str) -> (RestartPolicy, bool) {
     let mut lines = show_text.split('\n');
     for line in lines.by_ref().take(4096) {
         let Some((key, value)) = line.split_once('=') else {
+            if matches!(line.trim(), "Restart" | "RestartSec") {
+                unparseable_restart_sec = true;
+            }
             continue;
         };
-        // Exact key claims even with a malformed/padded value;
-        // a padded key does not claim ahead of the real line.
-        if !matches!(key, "Restart" | "RestartSec") || !seen.insert(key) {
+        if !matches!(key, "Restart" | "RestartSec") {
+            if matches!(key.trim(), "Restart" | "RestartSec") {
+                unparseable_restart_sec = true;
+            }
+            continue;
+        }
+        if !seen.insert(key) {
+            unparseable_restart_sec = true;
             continue;
         }
         match key {
             "Restart" => {
                 if let Some(mode) = RestartMode::parse_systemd(value) {
                     policy.mode = mode;
+                } else {
+                    unparseable_restart_sec = true;
                 }
             }
             "RestartSec" => {
-                if parse_systemd_span_secs_clamped(value).is_none() && !value.is_empty() {
-                    // Present but unparseable: signal incomplete
-                    // (the checked bool) instead of silently
+                if parse_systemd_span_secs_inner(value).is_none()
+                    || parse_systemd_span_secs_inner(value).is_some_and(|(_, clamped)| clamped)
+                {
+                    // Present but unparseable/empty/clamped:
+                    // signal incomplete instead of silently
                     // keeping the 1s default restart loop.
                     unparseable_restart_sec = true;
+                    if parse_systemd_span_secs_inner(value).is_none() {
+                        policy.base_delay_secs = 3600;
+                        policy.max_delay_secs = policy.max_delay_secs.max(3600);
+                    }
                 }
                 // Clamped variant: a syntactically valid huge span
                 // must not collapse to the 1s default (rapid loop).
@@ -1025,7 +1049,7 @@ mod tests {
             RestartMode::Never,
             "systemd default (no restart) kept, spoof ignored"
         );
-        assert_eq!(p.base_delay_secs, 1);
+        assert_eq!(p.base_delay_secs, 3600);
         // An overflowing span must not collapse to the 1s default
         // (rapid restart loop); it clamps to a large delay.
         let p = parse_restart_policy("RestartSec=999999999999999999h\n");
@@ -1119,7 +1143,7 @@ mod proof147_tests {
         let p =
             parse_restart_policy("Restart= always\nRestart=no\nRestartSec= 30s\nRestartSec=5s\n");
         assert_eq!(p.mode, RestartMode::Never);
-        assert_eq!(p.base_delay_secs, 1);
+        assert_eq!(p.base_delay_secs, 3600);
         let p = parse_restart_policy(" Restart=no\nRestart=always\n");
         assert_eq!(p.mode, RestartMode::Always);
         assert_eq!(RestartMode::parse_systemd(" always"), None);

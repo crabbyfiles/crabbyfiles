@@ -294,8 +294,10 @@ impl App {
     }
     pub(crate) fn content_right(&self, w: f32) -> f32 {
         if i18n::is_rtl() {
-            // Sidebar occupies the right edge; preview is on the left.
-            return w - SIDEBAR_W;
+            // Sidebar occupies the right edge (when not
+            // collapsed at narrow widths, #1333); preview is
+            // on the left.
+            return w - sidebar_w(w);
         }
         if matches!(self.view, ViewMode::Columns | ViewMode::Gallery) && !self.dual {
             return w;

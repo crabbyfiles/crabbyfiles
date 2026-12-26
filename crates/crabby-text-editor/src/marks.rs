@@ -141,11 +141,13 @@ impl Bookmarks {
     }
 
     /// Next bookmark strictly after `line`, wrapping to the
-    /// first when `wrap` is set.
+    /// first when `wrap` is set. Wrapping onto the bookmark
+    /// the caret is already on (the sole bookmark) is not
+    /// a move and returns `None` (proof35).
     pub fn next(&self, line: usize, wrap: bool) -> Option<&Bookmark> {
         self.marks.iter().find(|m| m.line > line).or_else(|| {
             if wrap {
-                self.marks.first()
+                self.marks.first().filter(|m| m.line != line)
             } else {
                 None
             }
@@ -153,11 +155,12 @@ impl Bookmarks {
     }
 
     /// Previous bookmark strictly before `line`, wrapping to
-    /// the last when `wrap` is set.
+    /// the last when `wrap` is set; wrapping onto the sole
+    /// bookmark under the caret returns `None` (proof35).
     pub fn prev(&self, line: usize, wrap: bool) -> Option<&Bookmark> {
         self.marks.iter().rev().find(|m| m.line < line).or_else(|| {
             if wrap {
-                self.marks.last()
+                self.marks.last().filter(|m| m.line != line)
             } else {
                 None
             }

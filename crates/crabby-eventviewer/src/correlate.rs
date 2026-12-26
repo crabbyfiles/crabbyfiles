@@ -32,44 +32,79 @@ use crate::{Event, Level};
 /// anonymous events to each other. One canonical form means
 /// `SSHD`, ` sshd ` and `sshd` are the same provider in bursts,
 /// pairing, escalation and health alike.
-fn provider_key(provider: &str) -> Option<String> {
-    let cleaned = crate::sanitize_log_text(provider, 1024);
+pub(crate) fn provider_key(provider: &str) -> Option<String> {
+    // Bounded: collapse/sanitize only a prefix; hash the full
+    // raw bytes streaming so providers differing past the cap
+    // (or only by invisible format chars) do not merge, without
+    // collecting/joining a multi-MiB provider per event.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut invisible_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut has_invisible = false;
+    for c in provider.chars() {
+        if crate::is_format_spoof_char(c) || (c.is_control() && !c.is_whitespace()) {
+            has_invisible = true;
+            for b in c.to_string().bytes() {
+                invisible_hash ^= b as u64;
+                invisible_hash = invisible_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    for b in provider.trim().bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let prefix: String = provider.chars().take(2048).collect();
+    let joined_raw = prefix.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = crate::sanitize_log_text(&joined_raw, 1024);
     let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if joined.is_empty() {
         None
-    } else if provider.chars().count() > 1024 {
-        // Providers differing only past the cap must not merge.
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in provider.bytes() {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        Some(format!("{}#{hash:016x}", joined.to_lowercase()))
     } else {
-        Some(joined.to_lowercase())
+        let mut key = joined.to_lowercase();
+        if provider.trim().chars().count() > 1024 {
+            key.push_str(&format!("#{hash:016x}"));
+        }
+        if has_invisible {
+            key.push_str(&format!("~{invisible_hash:016x}"));
+        }
+        Some(key)
     }
 }
 
-/// Grouping key that also covers the anonymous bucket, so health
-/// and burst provider counts dedupe on exactly the same identity
-/// as pairing (anonymous events group under `(unknown)` there).
-fn provider_group_key(provider: &str) -> String {
-    // Internal sentinel distinct from a real provider literally
-    // named "(unknown)"; display labelling is separate.
+/// Grouping key that also covers the anonymous bucket.
+pub(crate) fn provider_group_key(provider: &str) -> String {
     provider_key(provider).unwrap_or_else(|| "\u{0}unknown".to_string())
 }
 
 /// Display name for a provider: sanitized, whitespace-collapsed,
-/// capped, honestly labelling the anonymous. Raw provider text
-/// (ESC/newline/bidi) never reaches a summary verbatim.
-fn provider_display(provider: &str) -> String {
-    let cleaned = crate::sanitize_log_text(provider, 256);
+/// credential-redacted, capped.
+pub(crate) fn provider_display(provider: &str) -> String {
+    let prefix: String = provider.chars().take(1024).collect();
+    let joined_raw = prefix.split_whitespace().collect::<Vec<_>>().join(" ");
+    let redacted = crate::correlation::redact_display(&joined_raw);
+    let cleaned = crate::sanitize_log_text(&redacted, 256);
     let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if joined.is_empty() {
         "(unknown)".to_string()
+    } else if provider.trim().chars().count() > 256 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in provider.trim().bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("{joined}#{hash:016x}")
+    } else if joined == "(unknown)" {
+        "(unknown) (named provider)".to_string()
     } else {
         joined
     }
+}
+
+/// Cap slice helper: last 200k in input order, same policy
+/// everywhere; returns (slice, dropped).
+fn capped(events: &[Event]) -> (&[Event], usize) {
+    let dropped = events.len().saturating_sub(200_000);
+    (&events[dropped..], dropped)
 }
 
 /// Plausible-epoch check for `sort_key`: positive and before
@@ -171,12 +206,22 @@ impl BurstIncident {
             self.event_count,
             self.critical_count,
             self.peak_rate_per_min,
-            self.providers()
-                .iter()
-                .take(10)
-                .copied()
-                .collect::<Vec<_>>()
-                .join(", ")
+            {
+                let shown: Vec<String> = self
+                    .providers()
+                    .iter()
+                    .take(10)
+                    .map(|p| crate::sanitize_log_text(p, 256))
+                    .collect();
+                let mut text = shown.join(", ");
+                if self.provider_counts.len() > 10 {
+                    text.push_str(&format!(
+                        ", \u{2026}(+{} more providers)",
+                        self.provider_counts.len() - 10
+                    ));
+                }
+                text
+            }
         )
     }
 }
@@ -193,6 +238,7 @@ pub struct BurstReport {
     pub excluded_below_level: usize,
     /// Set when the config was invalid and nothing ran.
     pub config_error: Option<String>,
+    pub dropped_events: usize,
 }
 
 /// Detect burst incidents with a sliding window over `sort_key`.
@@ -205,7 +251,11 @@ pub struct BurstReport {
 /// window. Two hot windows separated by even one non-hot gap (no
 /// shared event) stay separate incidents.
 pub fn detect_incidents(events: &[Event], config: &BurstConfig) -> BurstReport {
-    let mut report = BurstReport::default();
+    let (events, dropped_events) = capped(events);
+    let mut report = BurstReport {
+        dropped_events,
+        ..Default::default()
+    };
     if let Some(err) = config.validate() {
         report.config_error = Some(err);
         return report;
@@ -242,7 +292,7 @@ fn incidents_from_points(points: &[&Event], config: &BurstConfig) -> Vec<BurstIn
 fn incidents_from_points_keyed(
     points: &[&Event],
     config: &BurstConfig,
-) -> Vec<(BurstIncident, Vec<String>)> {
+) -> Vec<(BurstIncident, Vec<(String, usize)>)> {
     // Hot windows as (first index, last index, count).
     let mut hot: Vec<(usize, usize)> = Vec::new();
     let mut j = 0usize;
@@ -287,7 +337,10 @@ fn incidents_from_points_keyed(
                 }
                 entry.1 += 1;
             }
-            let keys: Vec<String> = providers.keys().cloned().collect();
+            let keys: Vec<(String, usize)> = providers
+                .iter()
+                .map(|(k, (_, n))| (k.clone(), *n))
+                .collect();
             let mut provider_counts: Vec<(String, usize)> = providers.into_values().collect();
             provider_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             (
@@ -353,6 +406,7 @@ pub struct RecoveryReport {
     /// could recover, and the report says why instead of looking
     /// like a genuine no-recovery result.
     pub config_error: Option<String>,
+    pub dropped_events: usize,
 }
 
 impl RecoveryReport {
@@ -385,7 +439,9 @@ impl RecoveryReport {
 /// recover anything. A non-positive horizon recovers nothing
 /// (every considered error is unrecovered) rather than guessing.
 pub fn pair_recoveries(events: &[Event], horizon_secs: i64) -> RecoveryReport {
+    let (events, dropped_events) = capped(events);
     let mut report = RecoveryReport {
+        dropped_events,
         config_error: (horizon_secs <= 0)
             .then(|| format!("recovery horizon must be positive, got {horizon_secs}s")),
         ..Default::default()
@@ -437,7 +493,9 @@ pub fn pair_recoveries(events: &[Event], horizon_secs: i64) -> RecoveryReport {
                     break;
                 }
             }
-            if let Some(error) = queue.pop_front() {
+            if queue.front().is_some_and(|e0| e0.sort_key >= e.sort_key) {
+                // Same-timestamp order is ambiguous: do not pair.
+            } else if let Some(error) = queue.pop_front() {
                 report.recovered.push(RecoveryPair {
                     provider: provider_display(&error.provider),
                     error_id: error.id,
@@ -492,6 +550,7 @@ pub struct EscalationReport {
     pub excluded_no_provider: usize,
     /// Set when the window was invalid (non-positive).
     pub config_error: Option<String>,
+    pub dropped_events: usize,
 }
 
 /// Find warn-escalation chains. Each Error/Critical pairs with the
@@ -500,7 +559,9 @@ pub struct EscalationReport {
 /// warns remain available for later errors. A warn after the error
 /// never pairs backwards. Non-positive window finds nothing.
 pub fn find_escalations(events: &[Event], window_secs: i64) -> EscalationReport {
+    let (events, dropped_events) = capped(events);
     let mut report = EscalationReport {
+        dropped_events,
         config_error: (window_secs <= 0)
             .then(|| format!("escalation window must be positive, got {window_secs}s")),
         ..Default::default()
@@ -541,7 +602,9 @@ pub fn find_escalations(events: &[Event], window_secs: i64) -> EscalationReport 
                     break;
                 }
             }
-            if let Some(warn) = list.pop_back() {
+            if list.back().is_some_and(|w| w.sort_key >= e.sort_key) {
+                // Same-timestamp: ambiguous, no escalation.
+            } else if let Some(warn) = list.pop_back() {
                 report.escalations.push(Escalation {
                     provider: provider_display(&e.provider),
                     warn_id: warn.id,
@@ -652,7 +715,7 @@ impl ProviderHealth {
     pub fn summary(&self) -> String {
         format!(
             "{}: {} ({:.0}/100), {}/{} errors ({:.0}%), {} bursts, last error {}",
-            self.provider,
+            crate::sanitize_log_text(&self.provider, 256),
             self.grade.label(),
             self.score,
             self.errors,
@@ -683,6 +746,7 @@ pub struct ProviderHealthReport {
     /// Burst counts are zero in the burst-config case and the
     /// scores must be read with that caveat, stated here.
     pub config_error: Option<String>,
+    pub dropped_events: usize,
 }
 
 /// Score every provider over `(now_key - window_secs, now_key]`.
@@ -705,9 +769,11 @@ pub fn provider_health(
     now_key: i64,
     config: &HealthConfig,
 ) -> ProviderHealthReport {
+    let (events, dropped_events) = capped(events);
     let mut report = ProviderHealthReport {
         now_key,
         window_secs: config.window_secs,
+        dropped_events,
         ..Default::default()
     };
     if config.window_secs <= 0 || !known_time(now_key) {
@@ -754,8 +820,13 @@ pub fn provider_health(
         // Keys are canonical and deduped per incident: one
         // incident counts once per provider however its events
         // spelled the provider name.
-        for key in keys {
-            *bursts_by_provider.entry(key.clone()).or_default() += 1;
+        for (key, count) in keys {
+            // Attribution: only providers contributing at least
+            // half the threshold are burst-penalised; mere
+            // participation in another provider's burst is not.
+            if count * 2 >= config.burst.threshold {
+                *bursts_by_provider.entry(key.clone()).or_default() += 1;
+            }
         }
     }
 
@@ -861,6 +932,9 @@ pub const MAX_QUERY_DEPTH: usize = 64;
 /// matching/explaining/dropping a parsed query cannot recurse
 /// without limit.
 pub const MAX_QUERY_TERMS: usize = 128;
+/// Evaluation recursion bound: flat AND/OR chains of
+/// MAX_QUERY_TERMS leaves nest that deep, plus NOT/paren nesting.
+const MAX_EVAL_DEPTH: usize = MAX_QUERY_TERMS + MAX_QUERY_DEPTH + 8;
 
 /// Comparison operators for ordered fields (`level`, `pid`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -931,9 +1005,15 @@ impl TextOp {
 
     fn matches(self, haystack: &str, needle: &str) -> bool {
         match self {
-            TextOp::Eq => haystack.eq_ignore_ascii_case(needle),
-            TextOp::Ne => !haystack.eq_ignore_ascii_case(needle),
-            TextOp::Contains => ascii_ci_contains(haystack, needle),
+            // Canonical identity: padded / whitespace-collapsed /
+            // Unicode-folded spellings match the grouped provider.
+            TextOp::Eq => provider_key(haystack) == provider_key(needle),
+            TextOp::Ne => provider_key(haystack) != provider_key(needle),
+            TextOp::Contains => {
+                let h = provider_display(haystack).to_lowercase();
+                let n = needle.trim().to_lowercase();
+                h.contains(&n)
+            }
         }
     }
 }
@@ -942,7 +1022,48 @@ impl TextOp {
 /// the haystack is compared in place, never lowercased per event.
 /// (Non-ASCII bytes compare exactly; needles are pre-lowercased
 /// once per bulk evaluation, see `CompiledView::evaluate`.)
-fn ascii_ci_contains(haystack: &str, needle: &str) -> bool {
+pub(crate) fn kmp_table(needle: &str) -> Vec<usize> {
+    let n = needle.as_bytes();
+    let lower = |b: u8| b.to_ascii_lowercase();
+    let mut lps = vec![0usize; n.len()];
+    let mut len = 0usize;
+    for i in 1..n.len() {
+        while len > 0 && lower(n[i]) != lower(n[len]) {
+            len = lps[len - 1];
+        }
+        if lower(n[i]) == lower(n[len]) {
+            len += 1;
+        }
+        lps[i] = len;
+    }
+    lps
+}
+
+pub(crate) fn ascii_ci_contains_lps(haystack: &str, needle: &str, lps: &[usize]) -> bool {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let lower = |b: u8| b.to_ascii_lowercase();
+    let mut j = 0usize;
+    for &b in h {
+        while j > 0 && lower(b) != lower(n[j]) {
+            j = lps[j - 1];
+        }
+        if lower(b) == lower(n[j]) {
+            j += 1;
+            if j == n.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn ascii_ci_contains(haystack: &str, needle: &str) -> bool {
     // KMP: windows().any(eq) was O(haystack x needle) per term
     // on adversarial aaaa...b needles.
     let (h, n) = (haystack.as_bytes(), needle.as_bytes());
@@ -1113,25 +1234,30 @@ pub enum ViewExpr {
 
 impl ViewExpr {
     pub fn matches(&self, event: &Event, now_key: i64) -> bool {
-        fn go(e: &ViewExpr, event: &Event, now: i64, depth: usize) -> bool {
-            if depth > MAX_QUERY_DEPTH {
-                return false;
+        fn go(e: &ViewExpr, event: &Event, now: i64, depth: usize) -> Option<bool> {
+            if depth > MAX_EVAL_DEPTH {
+                return None;
             }
             match e {
-                ViewExpr::Term(t) => t.matches(event, now),
-                ViewExpr::And(a, b) => go(a, event, now, depth + 1) && go(b, event, now, depth + 1),
-                ViewExpr::Or(a, b) => go(a, event, now, depth + 1) || go(b, event, now, depth + 1),
-                ViewExpr::Not(i) => !go(i, event, now, depth + 1),
+                ViewExpr::Term(t) => Some(t.matches(event, now)),
+                ViewExpr::And(a, b) => {
+                    Some(go(a, event, now, depth + 1)? && go(b, event, now, depth + 1)?)
+                }
+                ViewExpr::Or(a, b) => {
+                    Some(go(a, event, now, depth + 1)? || go(b, event, now, depth + 1)?)
+                }
+                ViewExpr::Not(i) => Some(!go(i, event, now, depth + 1)?),
             }
         }
-        go(self, event, now_key, 0)
+        // Too-deep is false at the root, never negated into true.
+        go(self, event, now_key, 0).unwrap_or(false)
     }
 
     /// Fully parenthesised rendering, so precedence is visible
     /// rather than implied.
     pub fn explain(&self, now_key: i64) -> String {
         fn go(e: &ViewExpr, now: i64, depth: usize) -> String {
-            if depth > MAX_QUERY_DEPTH {
+            if depth > MAX_EVAL_DEPTH {
                 return "<too deep>".into();
             }
             match e {
@@ -1272,7 +1398,7 @@ fn lex(input: &str) -> Result<Vec<Lexed>, QueryParseError> {
                                 other => {
                                     return Err(parse_err(
                                         esc_pos,
-                                        format!("unknown escape \\{other} in quoted value"),
+                                        format!("unknown escape \\{other:?} in quoted value"),
                                     ))
                                 }
                             }
@@ -1528,11 +1654,18 @@ impl Parser {
                 let Some(cmp) = CmpOp::parse(&op) else {
                     return Err(bad_op("=, !=, >, >=, <, <="));
                 };
-                let Some(level) = Level::parse(&value) else {
-                    return Err(parse_err(
-                        value_pos,
-                        format!("unknown level {value:?} (use debug, info, warn, error, critical)"),
-                    ));
+                let level = match value.to_ascii_lowercase().as_str() {
+                    "debug" => Level::Debug,
+                    "info" => Level::Info,
+                    "warn" => Level::Warn,
+                    "error" => Level::Error,
+                    "critical" => Level::Critical,
+                    _ => {
+                        return Err(parse_err(
+                            value_pos,
+                            "unknown level (use debug, info, warn, error, critical)",
+                        ))
+                    }
                 };
                 Ok(ViewTerm::Level { op: cmp, level })
             }
@@ -1540,10 +1673,10 @@ impl Parser {
                 let Some(cmp) = CmpOp::parse(&op) else {
                     return Err(bad_op("=, !=, >, >=, <, <="));
                 };
-                let Ok(pid) = value.parse::<u32>() else {
+                let Some(pid) = crate::canonical_pid(&value) else {
                     return Err(parse_err(
                         value_pos,
-                        format!("pid value {value:?} is not a non-negative integer"),
+                        "pid value is not a canonical non-negative integer",
                     ));
                 };
                 Ok(ViewTerm::Pid {
@@ -1580,20 +1713,20 @@ fn parse_duration(value: &str, pos: usize) -> Result<i64, QueryParseError> {
         "" => {
             return Err(parse_err(
                 pos,
-                format!("duration {value:?} needs a unit: s, m, h, d or w (for example 24h)"),
+                "duration needs a unit: s, m, h, d or w (for example 24h)".to_string(),
             ))
         }
-        other => {
+        _other => {
             return Err(parse_err(
                 pos,
-                format!("unknown duration unit {other:?} in {value:?} (use s, m, h, d or w)"),
+                "unknown duration unit (use s, m, h, d or w)".to_string(),
             ))
         }
     };
     let Ok(n) = number.parse::<i64>() else {
         return Err(parse_err(
             pos,
-            format!("duration {value:?} does not start with a number"),
+            "duration does not start with a number".to_string(),
         ));
     };
     if n <= 0 {
@@ -1601,13 +1734,13 @@ fn parse_duration(value: &str, pos: usize) -> Result<i64, QueryParseError> {
     }
     let secs = n
         .checked_mul(unit_secs)
-        .ok_or_else(|| parse_err(pos, format!("duration {value:?} is too large")))?;
+        .ok_or_else(|| parse_err(pos, "duration is too large".to_string()))?;
     // Ten years is beyond any log retention this viewer plans for;
     // larger values are typos, not views.
     if secs > 315_576_000 {
         return Err(parse_err(
             pos,
-            format!("duration {value:?} exceeds the 10-year maximum"),
+            "duration exceeds the 10-year maximum".to_string(),
         ));
     }
     Ok(secs)
@@ -1633,6 +1766,7 @@ impl CompiledView {
     /// search is allocation-free ASCII case-insensitive compare.
     pub fn evaluate<'a>(&self, events: &'a [Event]) -> Vec<&'a Event> {
         let compiled = CompiledExpr::compile(&self.expr);
+        let (events, _) = capped(events);
         events
             .iter()
             .filter(|e| compiled.matches(e, self.now_key))
@@ -1641,6 +1775,39 @@ impl CompiledView {
 
     pub fn explain(&self) -> String {
         self.expr.explain(self.now_key)
+    }
+
+    /// Explain with text term values redacted, safe to log/share.
+    /// `explain()`/`source_text` retain exact user query text.
+    pub fn explain_redacted(&self) -> String {
+        fn go(e: &ViewExpr, now: i64, depth: usize) -> String {
+            if depth > MAX_EVAL_DEPTH {
+                return "<too deep>".into();
+            }
+            match e {
+                ViewExpr::Term(t) => match t {
+                    ViewTerm::Provider { op, .. } => {
+                        format!("provider {} \"<redacted>\"", op.label())
+                    }
+                    ViewTerm::Source { op, .. } => {
+                        format!("source {} \"<redacted>\"", op.label())
+                    }
+                    ViewTerm::Contains { negated, .. } => format!(
+                        "contains {} \"<redacted>\"",
+                        if *negated { "!=" } else { "=" }
+                    ),
+                    other => other.explain(now),
+                },
+                ViewExpr::And(a, b) => {
+                    format!("({} AND {})", go(a, now, depth + 1), go(b, now, depth + 1))
+                }
+                ViewExpr::Or(a, b) => {
+                    format!("({} OR {})", go(a, now, depth + 1), go(b, now, depth + 1))
+                }
+                ViewExpr::Not(i) => format!("(NOT {})", go(i, now, depth + 1)),
+            }
+        }
+        go(&self.expr, self.now_key, 0)
     }
 }
 
@@ -1654,12 +1821,31 @@ enum CompiledExpr {
 }
 
 enum CompiledTerm {
-    Provider { op: TextOp, needle: String },
-    Source { op: TextOp, needle: String },
-    Contains { needle: String, negated: bool },
-    Level { op: CmpOp, level: Level },
-    Pid { op: CmpOp, value: u32 },
-    Last { secs: i64 },
+    Provider {
+        op: TextOp,
+        needle: String,
+    },
+    Source {
+        op: TextOp,
+        needle: String,
+    },
+    Contains {
+        needle: String,
+        lps: Vec<usize>,
+        negated: bool,
+    },
+    TooDeep,
+    Level {
+        op: CmpOp,
+        level: Level,
+    },
+    Pid {
+        op: CmpOp,
+        value: u32,
+    },
+    Last {
+        secs: i64,
+    },
 }
 
 impl CompiledExpr {
@@ -1667,11 +1853,8 @@ impl CompiledExpr {
         Self::compile_depth(expr, 0)
     }
     fn compile_depth(expr: &ViewExpr, depth: usize) -> CompiledExpr {
-        if depth > MAX_QUERY_DEPTH {
-            return CompiledExpr::Term(CompiledTerm::Pid {
-                op: CmpOp::Eq,
-                value: u32::MAX,
-            });
+        if depth > MAX_EVAL_DEPTH {
+            return CompiledExpr::Term(CompiledTerm::TooDeep);
         }
         match expr {
             ViewExpr::Term(term) => CompiledExpr::Term(match term {
@@ -1683,10 +1866,15 @@ impl CompiledExpr {
                     op: *op,
                     needle: value.to_ascii_lowercase(),
                 },
-                ViewTerm::Contains { value, negated } => CompiledTerm::Contains {
-                    needle: value.to_ascii_lowercase(),
-                    negated: *negated,
-                },
+                ViewTerm::Contains { value, negated } => {
+                    let needle = value.to_ascii_lowercase();
+                    let lps = kmp_table(&needle);
+                    CompiledTerm::Contains {
+                        needle,
+                        lps,
+                        negated: *negated,
+                    }
+                }
                 ViewTerm::Level { op, level } => CompiledTerm::Level {
                     op: *op,
                     level: *level,
@@ -1702,8 +1890,8 @@ impl CompiledExpr {
                 Box::new(CompiledExpr::compile_depth(b, depth + 1)),
             ),
             ViewExpr::Or(a, b) => CompiledExpr::Or(
-                Box::new(CompiledExpr::compile(a)),
-                Box::new(CompiledExpr::compile(b)),
+                Box::new(CompiledExpr::compile_depth(a, depth + 1)),
+                Box::new(CompiledExpr::compile_depth(b, depth + 1)),
             ),
             ViewExpr::Not(inner) => {
                 CompiledExpr::Not(Box::new(CompiledExpr::compile_depth(inner, depth + 1)))
@@ -1712,16 +1900,25 @@ impl CompiledExpr {
     }
 
     fn matches(&self, event: &Event, now_key: i64) -> bool {
+        self.matches_opt(event, now_key).unwrap_or(false)
+    }
+
+    fn matches_opt(&self, event: &Event, now_key: i64) -> Option<bool> {
         match self {
-            CompiledExpr::Term(term) => match term {
+            CompiledExpr::Term(term) => Some(match term {
                 CompiledTerm::Provider { op, needle } => op.matches(&event.provider, needle),
                 CompiledTerm::Source { op, needle } => op.matches(&event.source, needle),
-                CompiledTerm::Contains { needle, negated } => {
-                    let hit = ascii_ci_contains(&event.message, needle)
-                        || ascii_ci_contains(&event.provider, needle)
-                        || ascii_ci_contains(&event.source, needle);
+                CompiledTerm::Contains {
+                    needle,
+                    lps,
+                    negated,
+                } => {
+                    let hit = ascii_ci_contains_lps(&event.message, needle, lps)
+                        || ascii_ci_contains_lps(&event.provider, needle, lps)
+                        || ascii_ci_contains_lps(&event.source, needle, lps);
                     hit != *negated
                 }
+                CompiledTerm::TooDeep => return None,
                 CompiledTerm::Level { op, level } => op.apply(event.level, *level),
                 CompiledTerm::Pid { op, value } => {
                     event.pid.is_some_and(|pid| op.apply(pid, *value))
@@ -1731,10 +1928,14 @@ impl CompiledExpr {
                         && event.sort_key > now_key.saturating_sub(*secs)
                         && event.sort_key <= now_key
                 }
-            },
-            CompiledExpr::And(a, b) => a.matches(event, now_key) && b.matches(event, now_key),
-            CompiledExpr::Or(a, b) => a.matches(event, now_key) || b.matches(event, now_key),
-            CompiledExpr::Not(inner) => !inner.matches(event, now_key),
+            }),
+            CompiledExpr::And(a, b) => {
+                Some(a.matches_opt(event, now_key)? && b.matches_opt(event, now_key)?)
+            }
+            CompiledExpr::Or(a, b) => {
+                Some(a.matches_opt(event, now_key)? || b.matches_opt(event, now_key)?)
+            }
+            CompiledExpr::Not(inner) => Some(!inner.matches_opt(event, now_key)?),
         }
     }
 }
@@ -1786,6 +1987,25 @@ pub fn parse_view_query(text: &str, now_key: i64) -> Result<CompiledView, QueryP
         return Err(parse_err(
             extra.pos,
             "unexpected trailing input after a complete query",
+        ));
+    }
+    fn has_last(e: &ViewExpr, depth: usize) -> bool {
+        if depth > MAX_EVAL_DEPTH {
+            return false;
+        }
+        match e {
+            ViewExpr::Term(ViewTerm::Last { .. }) => true,
+            ViewExpr::Term(_) => false,
+            ViewExpr::And(a, b) | ViewExpr::Or(a, b) => {
+                has_last(a, depth + 1) || has_last(b, depth + 1)
+            }
+            ViewExpr::Not(i) => has_last(i, depth + 1),
+        }
+    }
+    if has_last(&expr, 0) && !known_time(now_key) {
+        return Err(parse_err(
+            0,
+            "now_key must be a plausible epoch for last= terms",
         ));
     }
     Ok(CompiledView {
@@ -1852,6 +2072,8 @@ impl CorrelationConfig {
 /// bundle for a triage pane or agent summary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CorrelationPlan {
+    pub considered: usize,
+    pub dropped_events: usize,
     pub bursts: BurstReport,
     pub recoveries: RecoveryReport,
     pub escalations: EscalationReport,
@@ -1889,8 +2111,20 @@ impl CorrelationPlan {
                 self.bursts.incidents.len() - 100
             ));
         }
+        if self.dropped_events > 0 {
+            out.push_str(&format!(
+                "note: analysis capped at {} events; {} event(s) dropped by the cap (last-in-input-order selection)\n",
+                self.considered, self.dropped_events
+            ));
+        }
         for provider in self.health.providers.iter().take(5) {
             out.push_str(&format!("- {}\n", provider.summary()));
+        }
+        if self.health.providers.len() > 5 {
+            out.push_str(&format!(
+                "\u{2026} {} more provider(s) not shown\n",
+                self.health.providers.len() - 5
+            ));
         }
         out
     }
@@ -1907,8 +2141,11 @@ pub fn plan_correlation(
     // Shared analysis cap (see correlation::MAX_ANALYSED_EVENTS):
     // threshold-1 configs otherwise mint an incident per event
     // over unbounded input.
-    let events = &events[events.len().saturating_sub(200_000)..];
+    let dropped_events = events.len().saturating_sub(200_000);
+    let events = &events[dropped_events..];
     CorrelationPlan {
+        considered: events.len(),
+        dropped_events,
         bursts: detect_incidents(events, &config.burst),
         recoveries: pair_recoveries(events, config.recovery_horizon_secs),
         escalations: find_escalations(events, config.escalation_window_secs),

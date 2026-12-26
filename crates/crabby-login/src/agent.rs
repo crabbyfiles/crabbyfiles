@@ -71,6 +71,11 @@ pub struct LoginSnapshot {
     pub selected_session_kind: Option<&'static str>,
     pub locale_code: &'static str,
     pub keyboard_code: &'static str,
+    /// False when the picker index was forged/out of range
+    /// and the code above is the fallback default, not a
+    /// selection (login7).
+    pub locale_index_valid: bool,
+    pub keyboard_index_valid: bool,
     pub lockout_remaining_secs: i64,
     pub failed_attempts: u32,
     pub accessibility_active: u32,
@@ -169,17 +174,61 @@ impl AgentApi {
             session_count: controller.sessions.len(),
             // Empty-after-sanitising is `None`, not `Some("")`:
             // the latter reads as a selected identity.
+            // Duplicate labels get the tree's index suffix
+            // (login7): bare identical names are
+            // indistinguishable targets. Scan is capped;
+            // an oversized readout is already refused for
+            // sign-in and counts say so.
             selected_user: controller.current_user().and_then(|u| {
                 let label = shell::sanitize_display_text(&u.display_name, shell::MAX_LABEL_CHARS);
-                (!label.is_empty()).then_some(label)
+                if label.is_empty() {
+                    return None;
+                }
+                let dup = controller
+                    .users
+                    .iter()
+                    .take(513)
+                    .filter(|o| {
+                        shell::sanitize_display_text(&o.display_name, shell::MAX_LABEL_CHARS)
+                            == label
+                    })
+                    .take(2)
+                    .count()
+                    > 1;
+                Some(if dup {
+                    format!("{label} ({})", controller.selected_user + 1)
+                } else {
+                    label
+                })
             }),
             selected_session: controller.current_session().and_then(|s| {
                 let label = shell::sanitize_display_text(&s.name, shell::MAX_LABEL_CHARS);
-                (!label.is_empty()).then_some(label)
+                if label.is_empty() {
+                    return None;
+                }
+                let dup = controller
+                    .sessions
+                    .iter()
+                    .take(129)
+                    .filter(|o| {
+                        o.kind == s.kind
+                            && shell::sanitize_display_text(&o.name, shell::MAX_LABEL_CHARS)
+                                == label
+                    })
+                    .take(2)
+                    .count()
+                    > 1;
+                Some(if dup {
+                    format!("{label} ({})", controller.selected_session + 1)
+                } else {
+                    label
+                })
             }),
             selected_session_kind: controller.current_session().map(|s| s.kind.label()),
             locale_code: locale.locale().code,
             keyboard_code: locale.keyboard().code,
+            locale_index_valid: locale.locale < crate::model::LOCALES.len(),
+            keyboard_index_valid: locale.keyboard < crate::model::KEYBOARDS.len(),
             lockout_remaining_secs: lockout.remaining_secs(now_unix),
             failed_attempts: lockout.consecutive_failures(),
             accessibility_active: a11y.active_count(),
@@ -776,5 +825,35 @@ mod login5_tests {
             )
             .unwrap();
         assert!(!snap.preview_only);
+    }
+}
+
+#[cfg(test)]
+mod login7_tests {
+    use super::*;
+    use crate::model::{sample_sessions, LoginUser};
+    #[test]
+    fn login7_snapshot_duplicates_and_forged_locale() {
+        let users = vec![
+            LoginUser::new("alice2", "Alice", 1000, "/bin/bash", "", false),
+            LoginUser::new("alice3", "Alice", 1001, "/bin/bash", "", false),
+        ];
+        let c = GreeterController::new(users, sample_sessions(), "s".into(), "s".into());
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
+        let snap = api
+            .snapshot(
+                &c,
+                &LocalePicker {
+                    locale: 99,
+                    keyboard: 99,
+                },
+                &AccessibilitySettings::default(),
+                &PowerMenu::default(),
+                100,
+            )
+            .unwrap();
+        assert_eq!(snap.selected_user.as_deref(), Some("Alice (1)"));
+        assert!(!snap.locale_index_valid);
+        assert!(!snap.keyboard_index_valid);
     }
 }

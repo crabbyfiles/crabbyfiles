@@ -1262,6 +1262,11 @@ fn is_windows_reserved(component: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "COM0"
+            | "LPT0"
+            | "CONIN$"
+            | "CONOUT$"
+            | "CLOCK$"
             | "COM\u{00b9}"
             | "COM\u{00b2}"
             | "COM\u{00b3}"
@@ -3529,6 +3534,11 @@ mod tests {
             "dir/CON",
             "nul.txt",
             "COM1",
+            "COM0",
+            "lpt0.log",
+            "CONIN$",
+            "dir/CONOUT$.txt",
+            "CLOCK$",
             "lpt9.log",
             "trailingdot.",
             "trailingspace ",

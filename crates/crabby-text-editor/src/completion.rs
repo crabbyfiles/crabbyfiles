@@ -118,11 +118,14 @@ impl CompletionReport {
     }
 }
 
+// `$` starts/continues JS/TS identifiers (`$foo`); the
+// prefix/harvest helpers are language-agnostic, and
+// dropping it targeted the distinct name `foo` (proof35).
 fn is_ident_start(c: char) -> bool {
-    c.is_alphabetic() || c == '_'
+    c.is_alphabetic() || c == '_' || c == '$'
 }
 fn is_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    c.is_alphanumeric() || c == '_' || c == '$'
 }
 
 /// Snap `offset` down to a char boundary within `text`.
@@ -146,13 +149,14 @@ pub fn word_prefix_at(text: &str, caret: usize) -> (usize, &str) {
             break;
         }
     }
-    // A prefix starting with a digit is a number, not an ident.
-    if text[start..caret]
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_numeric())
-    {
-        return (caret, "");
+    // A prefix starting with a digit is a number, not an
+    // ident; `$1` is a positional parameter, likewise.
+    let prefix = &text[start..caret];
+    let mut chars = prefix.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), _) if c.is_numeric() => return (caret, ""),
+        (Some('$'), Some(c)) if c.is_numeric() => return (caret, ""),
+        _ => {}
     }
     (start, &text[start..caret])
 }
@@ -180,6 +184,14 @@ pub fn harvest(text: &str) -> Vec<Candidate> {
         }
         if end - start < 2 {
             continue; // single letters are noise
+        }
+        if scan[start..end].starts_with('$')
+            && scan[start + 1..end]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_numeric())
+        {
+            continue; // `$1` is a positional parameter
         }
         let label = &scan[start..end];
         if label.chars().count() > MAX_LABEL_CHARS {
@@ -238,6 +250,14 @@ fn harvest_weights(text: &str) -> HashMap<String, (usize, usize)> {
             }
         }
         if end - start < 2 || end - start > MAX_LABEL_CHARS * 4 {
+            continue;
+        }
+        if scan[start..end].starts_with('$')
+            && scan[start + 1..end]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_numeric())
+        {
             continue;
         }
         let label = &scan[start..end];

@@ -530,6 +530,10 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
     Ok(toks)
 }
 
+/// Deepest formula AST the parser will build (see the depth
+/// budget on `Parser::parse_expr`).
+const MAX_EXPR_DEPTH: usize = 256;
+
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
@@ -553,11 +557,30 @@ impl Parser {
             Err("#VALUE!".into())
         }
     }
-    fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_cmp()
+    // Every parse function takes the AST depth already spent
+    // above it. Recursive entries (parentheses, call arguments,
+    // unary, power) spend four levels each -- each nesting level
+    // is about nine parser frames, so the budget allows 64
+    // nested levels (Excel's own function-nesting cap) without
+    // overflowing a small thread stack in debug builds; the
+    // left-associative and postfix loops spend one per wrap, so
+    // a flat chain may run to the full 256-deep spine.
+    // Without this, a hostile XLSX/ODS formula such as 100,000
+    // nested parentheses -- or `1` followed by 100,000 `%` --
+    // overflowed the stack in the parser, in eval, or in Expr
+    // drop merely by opening the file. Excel caps function
+    // nesting at 64; 256 is generous. Exceeding it is the
+    // ordinary parse error, so the cell shows #VALUE! and the
+    // import succeeds.
+    fn parse_expr(&mut self, depth: usize) -> Result<Expr, String> {
+        if depth > MAX_EXPR_DEPTH {
+            return Err("#VALUE!".into());
+        }
+        self.parse_cmp(depth)
     }
-    fn parse_cmp(&mut self) -> Result<Expr, String> {
-        let mut lhs = self.parse_concat()?;
+    fn parse_cmp(&mut self, depth: usize) -> Result<Expr, String> {
+        let mut lhs = self.parse_concat(depth)?;
+        let mut spine = 0usize;
         loop {
             let op = match self.peek() {
                 Some(Tok::Op("=")) => BinOp::Eq,
@@ -569,22 +592,26 @@ impl Parser {
                 _ => break,
             };
             self.next();
-            let rhs = self.parse_concat()?;
+            spine += 1;
+            let rhs = self.parse_concat(depth + spine)?;
             lhs = Expr::Bin(Box::new(lhs), op, Box::new(rhs));
         }
         Ok(lhs)
     }
-    fn parse_concat(&mut self) -> Result<Expr, String> {
-        let mut lhs = self.parse_add()?;
+    fn parse_concat(&mut self, depth: usize) -> Result<Expr, String> {
+        let mut lhs = self.parse_add(depth)?;
+        let mut spine = 0usize;
         while self.peek() == Some(&Tok::Op("&")) {
             self.next();
-            let rhs = self.parse_add()?;
+            spine += 1;
+            let rhs = self.parse_add(depth + spine)?;
             lhs = Expr::Bin(Box::new(lhs), BinOp::Concat, Box::new(rhs));
         }
         Ok(lhs)
     }
-    fn parse_add(&mut self) -> Result<Expr, String> {
-        let mut lhs = self.parse_mul()?;
+    fn parse_add(&mut self, depth: usize) -> Result<Expr, String> {
+        let mut lhs = self.parse_mul(depth)?;
+        let mut spine = 0usize;
         loop {
             let op = match self.peek() {
                 Some(Tok::Op("+")) => BinOp::Add,
@@ -592,13 +619,15 @@ impl Parser {
                 _ => break,
             };
             self.next();
-            let rhs = self.parse_mul()?;
+            spine += 1;
+            let rhs = self.parse_mul(depth + spine)?;
             lhs = Expr::Bin(Box::new(lhs), op, Box::new(rhs));
         }
         Ok(lhs)
     }
-    fn parse_mul(&mut self) -> Result<Expr, String> {
-        let mut lhs = self.parse_pow()?;
+    fn parse_mul(&mut self, depth: usize) -> Result<Expr, String> {
+        let mut lhs = self.parse_pow(depth)?;
+        let mut spine = 0usize;
         loop {
             let op = match self.peek() {
                 Some(Tok::Op("*")) => BinOp::Mul,
@@ -606,45 +635,57 @@ impl Parser {
                 _ => break,
             };
             self.next();
-            let rhs = self.parse_pow()?;
+            spine += 1;
+            let rhs = self.parse_pow(depth + spine)?;
             lhs = Expr::Bin(Box::new(lhs), op, Box::new(rhs));
         }
         Ok(lhs)
     }
-    fn parse_pow(&mut self) -> Result<Expr, String> {
-        let lhs = self.parse_unary()?;
+    fn parse_pow(&mut self, depth: usize) -> Result<Expr, String> {
+        if depth > MAX_EXPR_DEPTH {
+            return Err("#VALUE!".into());
+        }
+        let lhs = self.parse_unary(depth)?;
         if self.peek() == Some(&Tok::Op("^")) {
             self.next();
-            let rhs = self.parse_pow()?;
+            let rhs = self.parse_pow(depth + 4)?;
             return Ok(Expr::Bin(Box::new(lhs), BinOp::Pow, Box::new(rhs)));
         }
         Ok(lhs)
     }
-    fn parse_unary(&mut self) -> Result<Expr, String> {
+    fn parse_unary(&mut self, depth: usize) -> Result<Expr, String> {
+        if depth > MAX_EXPR_DEPTH {
+            return Err("#VALUE!".into());
+        }
         match self.peek() {
             Some(Tok::Op("-")) => {
                 self.next();
-                Ok(Expr::Neg(Box::new(self.parse_unary()?)))
+                Ok(Expr::Neg(Box::new(self.parse_unary(depth + 4)?)))
             }
             Some(Tok::Op("+")) => {
                 self.next();
-                self.parse_unary()
+                self.parse_unary(depth + 4)
             }
             // `@` binds to the following ref/range/call:
             // `@A1:A9`, `@SORT(A1:A9)`, `@Sheet2!A1#`.
             Some(Tok::At) => {
                 self.next();
-                Ok(Expr::Implicit(Box::new(self.parse_unary()?)))
+                Ok(Expr::Implicit(Box::new(self.parse_unary(depth + 4)?)))
             }
-            _ => self.parse_postfix(),
+            _ => self.parse_postfix(depth),
         }
     }
-    fn parse_postfix(&mut self) -> Result<Expr, String> {
-        let mut e = self.parse_atom()?;
+    fn parse_postfix(&mut self, depth: usize) -> Result<Expr, String> {
+        let mut e = self.parse_atom(depth)?;
+        let mut spine = 0usize;
         loop {
             match self.peek() {
                 Some(Tok::Percent) => {
                     self.next();
+                    spine += 1;
+                    if depth + spine > MAX_EXPR_DEPTH {
+                        return Err("#VALUE!".into());
+                    }
                     e = Expr::Percent(Box::new(e));
                 }
                 // Immediately-invoked callable (Leap-50):
@@ -653,7 +694,11 @@ impl Parser {
                 // argument rules as a function call.
                 Some(Tok::LParen) => {
                     self.next();
-                    let args = self.parse_call_args()?;
+                    spine += 1;
+                    if depth + spine > MAX_EXPR_DEPTH {
+                        return Err("#VALUE!".into());
+                    }
+                    let args = self.parse_call_args(depth + spine)?;
                     e = Expr::Invoke(Box::new(e), args);
                 }
                 _ => break,
@@ -665,14 +710,14 @@ impl Parser {
     /// Argument list after an opening `(` already consumed,
     /// through the closing `)`: omitted arguments (`,,`,
     /// `(,`, trailing `,)`) are `Expr::Missing`.
-    fn parse_call_args(&mut self) -> Result<Vec<Expr>, String> {
+    fn parse_call_args(&mut self, depth: usize) -> Result<Vec<Expr>, String> {
         let mut args = Vec::new();
         if self.peek() != Some(&Tok::RParen) {
             loop {
                 if matches!(self.peek(), Some(Tok::Comma) | Some(Tok::RParen)) {
                     args.push(Expr::Missing);
                 } else {
-                    args.push(self.parse_expr()?);
+                    args.push(self.parse_expr(depth + 4)?);
                 }
                 if matches!(self.peek(), Some(Tok::Comma | Tok::Semi)) {
                     self.next();
@@ -688,7 +733,7 @@ impl Parser {
         self.expect(&Tok::RParen)?;
         Ok(args)
     }
-    fn parse_atom(&mut self) -> Result<Expr, String> {
+    fn parse_atom(&mut self, depth: usize) -> Result<Expr, String> {
         match self.next() {
             Some(Tok::Err(e)) => Ok(Expr::Err(e)),
             // Optional LAMBDA parameter `[x]` (Leap-50).
@@ -702,7 +747,7 @@ impl Parser {
             Some(Tok::Num(n)) => Ok(Expr::Num(n)),
             Some(Tok::Str(s)) => Ok(Expr::Str(s)),
             Some(Tok::LParen) => {
-                let e = self.parse_expr()?;
+                let e = self.parse_expr(depth + 4)?;
                 self.expect(&Tok::RParen)?;
                 Ok(e)
             }
@@ -716,7 +761,7 @@ impl Parser {
             Some(Tok::Ident(name)) => {
                 if self.peek() == Some(&Tok::LParen) {
                     self.next();
-                    let args = self.parse_call_args()?;
+                    let args = self.parse_call_args(depth)?;
                     return Ok(Expr::Call(name.to_ascii_uppercase(), args));
                 }
                 // Sheet-qualified: Sheet2!A1 (sheet name may
@@ -916,7 +961,7 @@ fn parse_formula(src: &str) -> Result<Expr, String> {
         toks: lex(src)?,
         pos: 0,
     };
-    let e = p.parse_expr()?;
+    let e = p.parse_expr(0)?;
     if p.pos != p.toks.len() {
         return Err("#VALUE!".into());
     }
@@ -16437,6 +16482,41 @@ mod tests {
         assert_eq!(num(&s, "A2"), 9.0);
         assert_eq!(num(&s, "A3"), 512.0);
         assert!((num(&s, "A4") - -3.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hostile_formula_depth_is_value_error_not_stack_overflow() {
+        // A hostile XLSX/ODS formula reaches recalc on import:
+        // unbounded nesting (parser recursion) and unbounded
+        // flat chains (eval/drop recursion over the left spine)
+        // must both be the ordinary #VALUE! parse error.
+        let mut s = Sheet::new("t");
+        let cases = [
+            format!("={}1{}", "(".repeat(100_000), ")".repeat(100_000)),
+            format!("={}1", "-".repeat(100_000)),
+            format!("=1{}", "%".repeat(100_000)),
+            format!("=1{}", "+1".repeat(100_000)),
+            format!("=1{}", "^1".repeat(100_000)),
+            format!("={}1{}", "SUM(".repeat(100_000), ")".repeat(100_000)),
+        ];
+        for (i, formula) in cases.iter().enumerate() {
+            s.set(CellAddr::new(0, i as u32), formula.clone());
+            assert_eq!(
+                s.value(CellAddr::new(0, i as u32)),
+                CellValue::Error("#VALUE!".into()),
+                "case {i}"
+            );
+        }
+        // Moderate nesting and chains still evaluate normally.
+        s.set(
+            CellAddr::new(1, 0),
+            format!("={}1+2{}", "(".repeat(32), ")".repeat(32)),
+        );
+        assert_eq!(num(&s, "B1"), 3.0);
+        s.set(CellAddr::new(1, 1), "=SUM(SUM(1,2),3)");
+        assert_eq!(num(&s, "B2"), 6.0);
+        s.set(CellAddr::new(1, 2), format!("=1{}", "+1".repeat(100)));
+        assert_eq!(num(&s, "B3"), 101.0);
     }
 
     #[test]
