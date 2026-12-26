@@ -26,6 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crabby_mail::*;
 
+mod design;
 mod leap29_gui;
 mod leap30_gui;
 mod leap31_gui;
@@ -5799,23 +5800,26 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     p.set_scale(scale);
     let now = now_unix();
 
-    // Background: glass gets the deep-sea gradient; content panes
-    // stay opaque in every theme (glass is chrome-only).
+    // Unified Crabby canvas (cream Light / navy Dark / sea Glass),
+    // whole frame clipped to window radius: no square corners.
+    let d = design::MailDesign::from_theme(t);
+    p.push_rounded_clip(
+        Rect::new(0.0, 0.0, w, h),
+        render::CornerRadii::uniform(design::WINDOW_RADIUS),
+    );
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, h),
+        design::WINDOW_RADIUS,
+        d.canvas,
+        d.canvas_bottom,
+    );
     if t.is_glass() {
-        p.rounded_rect_gradient(
-            Rect::new(0.0, 0.0, w, h),
-            0.0,
-            Color::rgb(0x1e, 0x3a, 0x5f),
-            Color::rgb(0x10, 0x1e, 0x33),
-        );
         p.circle(Point::new(w * 0.92, h * 0.06), 160.0, BRAND.with_alpha(28));
         p.circle(
             Point::new(w * 0.04, h * 0.96),
             130.0,
             Color::rgb(0x4c, 0xc2, 0xff).with_alpha(22),
         );
-    } else {
-        p.clear(t.background);
     }
 
     draw_header(app, text, &mut p, &l);
@@ -5884,21 +5888,32 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     // Keyboard focus ring from the shared a11y wiring (only
     // visible for keyboard modality / always-visible setting).
     app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
+    p.pop_clip();
 }
 
 fn draw_header(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
+    let d = design::MailDesign::from_theme(t);
+    let bar = Rect::new(
+        10.0,
+        6.0,
+        (l.header.width() - 20.0).max(0.0),
+        (l.header.height() - 10.0).max(0.0),
+    );
+    p.shadow(
+        bar,
+        18.0,
+        Point::new(0.0, 4.0),
+        14.0,
+        Color::BLACK.with_alpha(70),
+    );
     if t.is_glass() {
-        p.glass_panel(
-            l.header,
-            0.0,
-            Color::rgb(0x16, 0x2c, 0x47).with_alpha(190),
-            6.0,
-        );
+        p.glass_panel(bar, 18.0, d.command, 6.0);
     } else {
-        p.fill_rect(l.header, NAVY);
+        p.rounded_rect_gradient(bar, 18.0, d.sidebar_top, d.command);
     }
-    crab_mark(p, 34.0, 30.0, 13.0);
+    p.border(bar, 18.0, 1.0, d.command_border);
+    crab_mark(p, 34.0, 30.0, design::LOGO_PX / 2.0);
     text.draw_bold(p, "Crabby Mail", 58.0, 37.0, 20.0, NAVY_TEXT);
     let demo = app
         .account()
@@ -5920,11 +5935,11 @@ fn draw_header(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // Search.
     let s = l.search;
     let search_bg = Color::WHITE.with_alpha(if app.search_focused { 255 } else { 28 });
-    p.rounded_rect(s, 10.0, search_bg);
+    p.rounded_rect(s, 18.0, search_bg);
     if app.search_focused {
-        p.border(s, 10.0, 1.6, BRAND);
+        p.border(s, 18.0, 1.6, BRAND);
     } else {
-        p.border(s, 10.0, 1.0, Color::WHITE.with_alpha(48));
+        p.border(s, 18.0, 1.0, Color::WHITE.with_alpha(48));
     }
     let icon_col = if app.search_focused {
         Color::rgb(0x5d, 0x5d, 0x5d)
@@ -6033,16 +6048,26 @@ fn draw_header(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
 fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
+    let d = design::MailDesign::from_theme(t);
+    let card = Rect::new(
+        l.sidebar.x() + 8.0,
+        l.sidebar.y() + 6.0,
+        (l.sidebar.width() - 14.0).max(0.0),
+        (l.sidebar.height() - 12.0).max(0.0),
+    );
+    p.shadow(
+        card,
+        d.radius_card,
+        Point::new(0.0, 5.0),
+        16.0,
+        Color::BLACK.with_alpha(60),
+    );
     if t.is_glass() {
-        p.glass_panel(
-            l.sidebar,
-            0.0,
-            Color::rgb(0x12, 0x22, 0x38).with_alpha(205),
-            6.0,
-        );
+        p.glass_panel(card, d.radius_card, d.command, 6.0);
     } else {
-        p.fill_rect(l.sidebar, NAVY);
+        p.rounded_rect_gradient(card, d.radius_card, d.sidebar_top, d.sidebar_bottom);
     }
+    p.border(card, d.radius_card, 1.0, d.command_border);
 
     // Account card (click opens account setup).
     let card = account_card_rect(app, l);
@@ -6123,16 +6148,11 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             continue;
         };
         let selected = folder_id == app.folder_id;
+        let d = design::MailDesign::from_theme(t);
         if selected {
-            p.rounded_rect(r, 9.0, Color::WHITE.with_alpha(30));
-            let inset = (r.height() * 0.2).min(7.0);
-            p.rounded_rect(
-                Rect::new(r.x(), r.y() + inset, 3.5, r.height() - inset * 2.0),
-                1.75,
-                BRAND,
-            );
+            p.rounded_rect(r, d.radius_row, d.sidebar_active);
         } else if r.contains(app.hover) {
-            p.rounded_rect(r, 9.0, Color::WHITE.with_alpha(14));
+            p.rounded_rect(r, d.radius_row, d.sidebar_hover);
         }
         let icon_col = if selected { Color::WHITE } else { NAVY_MUTED };
         folder_icon(p, folder.kind, r.x() + 24.0, r.center().y, icon_col);
@@ -6176,8 +6196,8 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 &label,
                 r.right() - 12.0 - w,
                 r.center().y,
-                BRAND,
-                Color::WHITE,
+                if selected { Color::WHITE } else { BRAND },
+                if selected { NAVY } else { Color::WHITE },
             );
         } else {
             let total = server
@@ -6500,18 +6520,22 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, now: i64) {
     let t = &app.theme;
     // Opaque paper pane in every theme.
-    let bg = if t.is_glass() {
-        Color::rgb(0x1c, 0x2f, 0x4a)
-    } else {
-        t.content
-    };
-    p.fill_rect(l.list, bg);
-    p.line(
-        Point::new(l.list.right(), l.list.y()),
-        Point::new(l.list.right(), l.list.bottom()),
-        1.0,
-        t.border,
+    let d = design::MailDesign::from_theme(t);
+    let card = Rect::new(
+        l.list.x() + 4.0,
+        l.list.y() + 6.0,
+        (l.list.width() - 10.0).max(0.0),
+        (l.list.height() - 12.0).max(0.0),
     );
+    p.shadow(
+        card,
+        d.radius_card,
+        Point::new(0.0, 4.0),
+        14.0,
+        Color::BLACK.with_alpha(45),
+    );
+    p.rounded_rect(card, d.radius_card, d.card);
+    p.border(card, d.radius_card, 1.0, d.card_border);
 
     let folder_name = match &app.smart_filter {
         Some(search) => search.name.clone(),
@@ -6586,8 +6610,8 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, now: i64) {
             ),
         };
         let on = app.filter == filter;
-        p.rounded_rect(r, 15.0, if on { NAVY } else { t.control });
-        p.border(r, 15.0, 1.0, if on { NAVY } else { t.border });
+        p.rounded_rect(r, 15.0, if on { d.sidebar_active } else { t.control });
+        p.border(r, 15.0, 1.0, if on { d.sidebar_active } else { t.border });
         let label = format!("{label} {count}");
         text.draw_center(
             p,
@@ -6603,8 +6627,8 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, now: i64) {
     {
         let r = thread_toggle_rect(l);
         let on = app.store.conversation_view.enabled;
-        p.rounded_rect(r, 15.0, if on { NAVY } else { t.control });
-        p.border(r, 15.0, 1.0, if on { NAVY } else { t.border });
+        p.rounded_rect(r, 15.0, if on { d.sidebar_active } else { t.control });
+        p.border(r, 15.0, 1.0, if on { d.sidebar_active } else { t.border });
         text.draw_center(
             p,
             &text.fit(app.t("threads"), 12.5, r.width() - 8.0),
@@ -6667,6 +6691,15 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, now: i64) {
             r.contains(app.hover),
             selected,
         );
+        if selected {
+            let d = design::MailDesign::from_theme(t);
+            p.border(*r, d.radius_row, 1.2, d.accent.with_alpha(160));
+            p.rounded_rect(
+                Rect::new(r.x() + 1.0, r.y() + 8.0, 3.5, (r.height() - 16.0).max(0.0)),
+                1.75,
+                d.accent,
+            );
+        }
         avatar(text, p, &msg.from, r.x() + 36.0, r.y() + 26.0, 16.0);
         if msg.is_unread() {
             p.circle(Point::new(r.x() + 12.0, r.y() + 26.0), 4.0, BRAND);
@@ -6750,19 +6783,27 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, now: i64) {
 fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) {
     let t = &app.theme;
     // Reading pane is always opaque paper (glass = chrome only).
-    let bg = if t.is_glass() {
-        t.dialog_surface()
-    } else if t.kind == ThemeKind::Dark {
-        t.surface
-    } else {
-        t.content
-    };
-    p.fill_rect(l.reading, bg);
+    let d = design::MailDesign::from_theme(t);
+    let card = Rect::new(
+        l.reading.x() + 2.0,
+        l.reading.y() + 6.0,
+        (l.reading.width() - 12.0).max(0.0),
+        (l.reading.height() - 12.0).max(0.0),
+    );
+    p.shadow(
+        card,
+        d.radius_card,
+        Point::new(0.0, 4.0),
+        14.0,
+        Color::BLACK.with_alpha(45),
+    );
+    p.rounded_rect(card, d.radius_card, d.card);
+    p.border(card, d.radius_card, 1.0, d.card_border);
 
     let Some(msg) = app.selected_message().cloned() else {
         let cx = l.reading.center().x;
         let cy = l.reading.y() + 240.0;
-        crab_mark(p, cx, cy, 22.0);
+        crab_mark(p, cx, cy, design::LOGO_PX / 2.0);
         text.draw_center(p, app.t("select_message"), cx, cy + 58.0, 16.0, t.text);
         text.draw_center(
             p,
@@ -7420,7 +7461,15 @@ fn sync_cancel_rect(l: &Layout) -> Rect {
 }
 
 fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    p.fill_rect(l.footer, NAVY_DEEP);
+    let d = design::MailDesign::from_theme(&app.theme);
+    let bar = Rect::new(
+        10.0,
+        l.footer.y() + 2.0,
+        (l.footer.width() - 20.0).max(0.0),
+        (l.footer.height() - 6.0).max(0.0),
+    );
+    p.rounded_rect(bar, 12.0, d.sidebar_bottom);
+    p.border(bar, 12.0, 1.0, d.command_border);
     let now = now_unix();
     let left = if app.status.is_empty() {
         if account_is_configured(app.account()) || app.session.phase != SyncPhase::NotConfigured {
@@ -14570,7 +14619,7 @@ fn print_once() {
 }
 
 fn render_png(app: &mut App, text: &Text, path: &str) {
-    let (w, h) = (1280u32, 800u32);
+    let (w, h) = render_size();
     app.sync_a11y(w as f32, h as f32);
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
@@ -14594,6 +14643,22 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
 /// without reporting it through the background polls. Idle
 /// iterations with no event and no background change skip the
 /// repaint. Mirrors Crabby Calendar's `first_frame` loop.
+fn render_size() -> (u32, u32) {
+    // Bounded QA size CRABBY_MAIL_RENDER_SIZE=WxH, strict digits.
+    if let Ok(v) = std::env::var("CRABBY_MAIL_RENDER_SIZE") {
+        let mut it = v.split('x');
+        let parse = |s: Option<&str>| {
+            s.filter(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|x| x.parse::<u32>().ok())
+        };
+        if let (Some(w), Some(h), None) = (parse(it.next()), parse(it.next()), it.next()) {
+            return (w.clamp(640, 5120), h.clamp(480, 2880));
+        }
+        eprintln!("invalid CRABBY_MAIL_RENDER_SIZE");
+        std::process::exit(2);
+    }
+    (1280, 800)
+}
 fn should_paint(first_frame: bool, background_changed: bool, had_event: bool) -> bool {
     first_frame || background_changed || had_event
 }
