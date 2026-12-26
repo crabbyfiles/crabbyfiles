@@ -9222,11 +9222,11 @@ fn draw_crab(p: &mut Painter, cx: f32, cy: f32, s: f32, bg: Color) {
 const NAV_W: f32 = 204.0;
 /// Density-scaled (was const 54.0 at 100%).
 fn top_h() -> f32 {
-    54.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
+    suite::density_scaled(54.0, 56.0, crabby_suite_ui::density_metrics().title_h)
 }
 /// Density-scaled (was const 30.0 at 100%).
 fn status_h() -> f32 {
-    30.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
+    suite::density_scaled(30.0, 32.0, crabby_suite_ui::density_metrics().status_h)
 }
 
 struct Layout {
