@@ -101,7 +101,7 @@ mod design;
 
 /// Density-scaled (was const 30.0 at 100%).
 fn row_h() -> f32 {
-    30.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    suite::density_scaled(30.0, 40.0, crabby_suite_ui::density_metrics().row_h)
 }
 /// Density-scaled (was const 34.0 at 100%).
 fn header_h() -> f32 {
