@@ -1440,7 +1440,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// stated InterColorProfile in the same IFD
 /// states neither GRAY nor CMYK, while the
 /// 256-entry one-table form states no profile
-/// space here), ColorMap
+/// space here; TransferRange's three
+/// black/white pairs likewise state the three
+/// colour components, so beside it a stated
+/// InterColorProfile in the same IFD states
+/// neither GRAY nor CMYK), ColorMap
 /// states a palette image, the YCbCr tags a YCbCr
 /// image (YCbCrCoefficients positive luma weights
 /// summing to exactly one; the three YCbCr
@@ -5160,6 +5164,25 @@ fn png_exif_exact(data: &[u8]) -> bool {
         // states as before, and tables in another
         // IFD state that image's components.
         if transfer_count == Some(768)
+            && icc_space.is_some_and(|space| &space == b"GRAY" || &space == b"CMYK")
+        {
+            return false;
+        }
+        // TransferRange likewise states the
+        // black/white pair expanding the
+        // TransferFunction range for each of the
+        // three colour components stated above,
+        // and InterColorProfile in this IFD states
+        // that image's ICC profile, whose data
+        // colour space states its samples' colour
+        // model, so beside three stated pairs the
+        // profile states neither GRAY, whose one
+        // component states one pair, nor CMYK,
+        // whose four separations state four.
+        // Either tag alone states as before, and
+        // pairs in another IFD state that image's
+        // components.
+        if transfer_range_stated
             && icc_space.is_some_and(|space| &space == b"GRAY" || &space == b"CMYK")
         {
             return false;
@@ -74566,7 +74589,11 @@ mod proof223b_tests {
         };
         let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
             (pair(full, &rgb), true, "pin: three pairs RGB profile"),
-            (pair(video, &rgb), true, "pin: video-range pairs RGB profile"),
+            (
+                pair(video, &rgb),
+                true,
+                "pin: video-range pairs RGB profile",
+            ),
             (
                 proof355_case(
                     0,
