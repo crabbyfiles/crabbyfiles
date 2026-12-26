@@ -729,6 +729,17 @@ what is real today; this file is the owed list.
   layout, unproven glyph shaping).
 - Screen-reader bridge owed: semantic labels/roles exist
   (SuiteA11y), but no Orca/UIA/VoiceOver proof yet.
+- Chrome UI overhaul (vertical rail / floating pill) limits:
+  damage regions bound the present (exact changed-pixel region,
+  identical frames skipped, cached background layer, 60 Hz hover
+  coalescing) but chrome/content still repaint fully into the
+  framebuffer on each dirty frame -- per-region partial repaint
+  is owed. Rail overflow is a "+N more tabs" row that activates
+  the first hidden tab (no scrollable rail yet); accent
+  customization is env-only (`CRABBY_BROWSER_ACCENT`), no
+  settings picker yet; density is not user-selectable in the
+  rail. Arabic glyph shaping remains unproven (see RTL above),
+  and no real-Windows/Mac retest of the new chrome yet.
 
 ## Platform / release
 - Not yet released as a standalone download; suite member

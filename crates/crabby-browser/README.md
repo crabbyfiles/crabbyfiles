@@ -2,18 +2,24 @@
 
 A browser on Crabby's own pure-Rust UI engine (own
 platform/render/text/theme crates, no frameworks, no webview, no
-emojis -- every icon is drawn vector geometry). Windows-familiar
-layout (tab strip, toolbar, bookmarks bar, status bar) with
-Crabby's navy/crab/paper identity and Light/Dark/Glass themes.
-Glass applies to chrome only; menus, find bar, reader, dialogs
-and the engine-limits banner are opaque overlays.
+emojis -- every icon is drawn vector geometry). Distinct Crabby
+layout: a vertical tab rail with a floating command/address
+pill, bookmarks chips, a rounded content card and a status pill
+in Crabby's navy/teal/coral identity, in Light/Dark/Glass themes.
+Narrow windows degrade rail -> slim icon rail -> classic top tab
+strip. Glass applies to chrome only; menus, find bar, reader,
+dialogs and the engine-limits banner are opaque overlays.
 
 ## Honest scope (P2 engine slice)
 
 Real today:
 
 - Tabs: open/close/pin/duplicate/move, close-others (pinned
-  survive)/close-to-right, tab search model, per-tab back/forward
+  survive)/close-to-right, vertical rail cards (host subtitle,
+  group chips/color bars, pinned row, overflow row) with live
+  tab search (Ctrl+K, Enter activates the first match), rail
+  drag reorder/group/tear-off on the same tested drop rules as
+  the strip, per-tab back/forward
   stacks + scroll, standard zoom ladder with per-site zoom
   memory, restore-closed (any of the last 25), session format v2
   (stacks, scroll and recently-closed tabs survive relaunch;
@@ -768,6 +774,20 @@ Real today:
   `LANG` detection.
 - Internal pages: start, history, bookmarks, downloads,
   settings, about; menu, find bar, clear-data dialog, reader.
+- **Chrome UI system** (`src/ui/`: `theme` tokens, `chrome`
+  layout, `sidebar`, `command_bar`, `damage`): one token set
+  (space/radius/motion, 18px crab mark, navy sidebar in every
+  theme, customizable accent via `CRABBY_BROWSER_ACCENT=#RRGGBB`
+  with a contrast guard) and region damage -- the static
+  background is a cached layer, hover repaints coalesce to
+  60 Hz (drags bypass), two framebuffers swap instead of
+  reallocating/copying, and only the exact changed-pixel region
+  is presented (identical frames present nothing). Honest
+  limit: chrome/content still repaint into the framebuffer each
+  dirty frame; damage currently bounds the present, not the
+  paint. Screenshot seeds: `--page rail|rail-search|rail-overflow`
+  plus the usual pages; `CRABBY_BROWSER_PERF=1` with `--render`
+  prints draw ms/frame and hover-damage fraction.
 
 **Engine limits, labeled in an in-page banner:** JavaScript is a
 subset, not a full engine (no generators/proxies/private

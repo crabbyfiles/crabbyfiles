@@ -277,18 +277,21 @@ pub struct StartLayout {
 }
 pub fn start_layout(col: MRect, hero: MRect, cards_y: f32, rtl: bool) -> StartLayout {
     let pill_w = (hero.w - 200.0).min(620.0).max(120.0);
-    let pill = leading(hero, 168.0, hero.y + 112.0, pill_w, 40.0, rtl);
+    let pill = leading(hero, 128.0, hero.y + 112.0, pill_w, 40.0, rtl);
     let card_w = (col.w - 14.0) / 2.0;
+    // Narrower columns wrap the status copy to more lines;
+    // the card grows instead of letting text spill out.
+    let card_h = if col.w < 900.0 { 156.0 } else { 132.0 };
     StartLayout {
-        hero_mark_cx: leading_icon_cx(hero, 84.0, rtl),
-        hero_title: text_start(hero, 168.0, rtl),
-        hero_subtitle: text_start(hero, 170.0, rtl),
+        hero_mark_cx: leading_icon_cx(hero, 64.0, rtl),
+        hero_title: text_start(hero, 128.0, rtl),
+        hero_subtitle: text_start(hero, 130.0, rtl),
         search_pill: pill,
         search_icon_cx: leading_icon_cx(pill, 24.0, rtl),
         search_hint: text_start(pill, 44.0, rtl),
         shortcuts_title: text_start(col, 0.0, rtl),
-        engine_card: leading(col, 0.0, cards_y, card_w, 132.0, rtl),
-        privacy_card: trailing(col, 0.0, cards_y, card_w, 132.0, rtl),
+        engine_card: leading(col, 0.0, cards_y, card_w, card_h, rtl),
+        privacy_card: trailing(col, 0.0, cards_y, card_w, card_h, rtl),
     }
 }
 /// Shortcut tile `index` of `count` in the start-page row.
@@ -546,13 +549,13 @@ mod tests {
         let col = MRect::new(150.0, 100.0, 980.0, 700.0);
         let hero = MRect::new(150.0, 128.0, 980.0, 168.0);
         let ltr = start_layout(col, hero, 600.0, false);
-        assert_eq!(ltr.hero_mark_cx, 234.0);
-        assert_eq!(ltr.search_pill.x, 318.0);
+        assert_eq!(ltr.hero_mark_cx, 214.0);
+        assert_eq!(ltr.search_pill.x, 278.0);
         assert_eq!(ltr.engine_card.x, 150.0);
         assert!(ltr.privacy_card.x > ltr.engine_card.x);
         let rtl = start_layout(col, hero, 600.0, true);
-        assert_eq!(rtl.hero_mark_cx, hero.right() - 84.0);
-        assert_eq!(rtl.search_pill.right(), hero.right() - 168.0);
+        assert_eq!(rtl.hero_mark_cx, hero.right() - 64.0);
+        assert_eq!(rtl.search_pill.right(), hero.right() - 128.0);
         assert!(rtl.hero_title.align_right && rtl.shortcuts_title.align_right);
         assert!(rtl.engine_card.x > rtl.privacy_card.x);
         assert_eq!(rtl.engine_card.right(), col.right());
