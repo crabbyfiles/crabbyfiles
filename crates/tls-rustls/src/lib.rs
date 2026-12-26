@@ -24,7 +24,10 @@
 //! it nor the provider glue has had an outside security audit.
 //! Do not route real traffic through this crate until the gates in
 //! `docs/RUSTLS_PROTOTYPE.md` are met and the default is flipped
-//! deliberately.
+//! deliberately. No revocation (CRL/OCSP) or CT checking is
+//! performed; a revoked-but-unexpired leaf is accepted. That
+//! is a prototype limit to close before any step-2 switch,
+//! not a property to inherit silently.
 
 /// Whether the real rustls prototype is compiled in. `false` in
 /// every default build; the shipped app never enables it.
