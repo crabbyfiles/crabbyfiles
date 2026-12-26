@@ -248,7 +248,13 @@ pub fn parse_imap_date_time(s: &str) -> Option<i64> {
         return None;
     }
     let zb = zone.as_bytes();
-    if zb.len() != 5 || (zb[0] != b'+' && zb[0] != b'-') {
+    // ASCII digits required before fixed-offset slicing: a
+    // multi-byte zone of byte-length 5 would otherwise panic
+    // on a non-char-boundary (hostile SAVEDATE, panic=abort).
+    if zb.len() != 5
+        || (zb[0] != b'+' && zb[0] != b'-')
+        || !zb[1..].iter().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let zh: i64 = zone[1..3].parse().ok()?;
@@ -302,7 +308,7 @@ fn parse_nstring_value(
         let (value, _) = parse_nstring_value(r, literals, item)?;
         return Ok((value, fuzzy));
     }
-    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("NIL") {
+    if rest.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("NIL")) {
         return Ok((None, false));
     }
     if let Some(r) = rest.strip_prefix('"') {
@@ -531,7 +537,7 @@ pub fn parse_binary_section(
         rest = &r[close + 1..];
     }
     let rest = rest.trim_start();
-    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("NIL") {
+    if rest.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("NIL")) {
         out.data = None;
         return Ok(out);
     }
@@ -662,6 +668,16 @@ mod tests {
 
     fn caps(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn hostile_multibyte_fetch_values_do_not_panic() {
+        // Byte 3 falls inside the second multi-byte char:
+        // fixed-offset slicing used to panic (panic=abort).
+        assert!(parse_message_meta("* 1 FETCH (PREVIEW \u{e9}\u{e9})", &[]).is_err());
+        assert!(parse_message_meta("* 1 FETCH (PREVIEW NIL)", &[]).is_ok());
+        assert_eq!(parse_imap_date_time("01-Jan-2026 00:00:00 +a\u{e9}x"), None);
+        assert!(parse_imap_date_time("01-Jan-2026 00:00:00 +0530").is_some());
     }
 
     #[test]
