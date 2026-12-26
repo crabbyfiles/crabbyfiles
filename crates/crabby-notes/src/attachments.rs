@@ -84,9 +84,64 @@ pub fn safe_file_name(raw: &str) -> String {
         .collect();
     let cleaned = cleaned.trim().trim_matches('.').trim().to_string();
     if cleaned.is_empty() {
-        "attachment".to_string()
+        return "attachment".to_string();
+    }
+    // Windows reserved device names, with or without extension:
+    // `CON.txt` names the console, not a file, and ENEX import
+    // writing it fails (or targets the device) mid-import.
+    // Windows strips trailing spaces/dots from the stem and
+    // treats superscript digits as digits for device names.
+    // Same treatment as Mail's attachment sanitizer.
+    let stem: String = cleaned
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .chars()
+        .map(|c| match c {
+            '\u{b9}' => '1',
+            '\u{b2}' => '2',
+            '\u{b3}' => '3',
+            c => c.to_ascii_uppercase(),
+        })
+        .collect();
+    let cleaned = if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.as_bytes()[3].is_ascii_digit()
+        && stem.as_bytes()[3] != b'0')
+    {
+        format!("_{cleaned}")
     } else {
         cleaned
+    };
+    // Bound the component in bytes (not chars: multibyte names
+    // hit the 255-byte filesystem limit far sooner), leaving
+    // headroom for `dedupe_file_name`'s ` (n)` suffix. A hostile
+    // ENEX `<file-name>` must import under a truncated name,
+    // not abort the import part-way with ENAMETOOLONG.
+    const MAX_SAFE_NAME_BYTES: usize = 200;
+    if cleaned.len() <= MAX_SAFE_NAME_BYTES {
+        return cleaned;
+    }
+    let (stem, ext) = match cleaned.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && ext.len() <= 16 => {
+            (stem.to_string(), format!(".{ext}"))
+        }
+        _ => (cleaned, String::new()),
+    };
+    let budget = MAX_SAFE_NAME_BYTES.saturating_sub(ext.len());
+    let mut keep = budget.min(stem.len());
+    while keep > 0 && !stem.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    let stem = stem[..keep].trim_end_matches(['.', ' ']);
+    if stem.is_empty() {
+        "attachment".to_string()
+    } else {
+        format!("{stem}{ext}")
     }
 }
 
@@ -336,6 +391,18 @@ mod tests {
         assert_eq!(safe_file_name("C:\\Users\\x\\a b?.png"), "a b-.png");
         assert_eq!(safe_file_name("..."), "attachment");
         assert_eq!(safe_file_name(".hidden"), "hidden");
+        // Windows device names are neutralized, extension or not.
+        assert_eq!(safe_file_name("CON.txt"), "_CON.txt");
+        assert_eq!(safe_file_name("nul"), "_nul");
+        assert_eq!(safe_file_name("Com1.png"), "_Com1.png");
+        assert_eq!(safe_file_name("CON .txt"), "_CON .txt");
+        assert_eq!(safe_file_name("COM\u{b9}.txt"), "_COM\u{b9}.txt");
+        assert_eq!(safe_file_name("console.txt"), "console.txt");
+        // Over-long names truncate in bytes, keeping the extension.
+        let long = safe_file_name(&format!("{}.png", "a".repeat(300)));
+        assert!(long.len() <= 200 && long.ends_with(".png"), "{long}");
+        let wide = safe_file_name(&format!("{}.png", "\u{e9}".repeat(200)));
+        assert!(wide.len() <= 200 && wide.ends_with(".png"), "{wide}");
         let taken = vec!["a.png".to_string(), "a (2).png".to_string()];
         assert_eq!(dedupe_file_name("a.png", &taken), "a (3).png");
         assert_eq!(dedupe_file_name("b.png", &taken), "b.png");
