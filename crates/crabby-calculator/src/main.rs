@@ -32,7 +32,11 @@
 //! verified with a real screen reader.
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y};
+
+mod theme;
+
+use theme::CalculatorDesign;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -173,6 +177,8 @@ fn validate_stats_text(text: &str) -> Result<String, String> {
 
 struct App {
     kind: ThemeKind,
+    /// User accent family (shared appearance.accent loader).
+    accent: AccentChoice,
     lang: Lang,
     calc: Calculator,
     tab: usize,
@@ -241,6 +247,7 @@ impl App {
     ) -> Self {
         let mut app = Self {
             kind,
+            accent: theme::load_accent(),
             lang,
             calc: if demo {
                 Calculator::demo()
@@ -318,6 +325,19 @@ impl App {
             }
         }
         app
+    }
+
+    fn design(&self) -> CalculatorDesign {
+        let settings = self.a11y.settings();
+        CalculatorDesign::derive(
+            self.kind,
+            self.accent,
+            settings.reduced_transparency == ui::Preference::On,
+            settings.reduced_motion == ui::Preference::On,
+        )
+    }
+    fn high_contrast(&self) -> bool {
+        matches!(self.a11y.settings().contrast, ui::ContrastMode::Theme(_))
     }
 
     /// Restore persisted GUI session state. Explicit
@@ -1347,7 +1367,8 @@ fn announcement_for(status: &str) -> LiveRegion {
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     // Accessibility settings (high contrast, reduced
     // transparency) resolve through the shared surface.
-    let pal = app.a11y.palette(app.kind);
+    let design = app.design();
+    let pal = design.pal(&app.a11y, app.high_contrast());
     let glass = app.kind == ThemeKind::Glass;
     app.hits.clear();
     let mut p = Painter::new(fb);
