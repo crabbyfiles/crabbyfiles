@@ -389,14 +389,15 @@ impl App {
             None => TimeSource::real(),
         };
         let now_ms = time.now_ms();
+        let a11y = SuiteA11y::load();
         let mut app = Self {
             kind,
             accent: theme::load_accent(),
             tab: 0,
             hover: Point::new(-10.0, -10.0),
-            hover_fades: HoverFades::new(SuiteA11y::load().reduced_motion()),
+            hover_fades: HoverFades::new(a11y.reduced_motion()),
             hits: Hits::default(),
-            a11y: SuiteA11y::load(),
+            a11y,
             a11y_shared: ui::A11yShared::new(),
             status: String::new(),
             demo,
