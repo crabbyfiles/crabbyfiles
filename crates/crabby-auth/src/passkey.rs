@@ -585,6 +585,21 @@ fn validate_challenge(challenge: &[u8]) -> PasskeyResult<()> {
             "challenge is sequential; it must come from a CSPRNG".into(),
         ));
     }
+    // Sparse challenges (timestamp/counter padded with
+    // zeros, one nonzero byte) carry a handful of entropy
+    // bits however long they are: a CSPRNG output has many
+    // distinct byte values and no dominant byte.
+    let mut counts = [0usize; 256];
+    for b in challenge {
+        counts[usize::from(*b)] += 1;
+    }
+    let distinct = counts.iter().filter(|c| **c > 0).count();
+    let dominant = counts.iter().copied().max().unwrap_or(0);
+    if distinct < 8 || dominant * 2 > challenge.len() {
+        return Err(PasskeyError::Validation(
+            "challenge is sparse; it must come from a CSPRNG".into(),
+        ));
+    }
     for period in 1..=8usize {
         if challenge.len() >= period * 4
             && challenge
@@ -681,7 +696,7 @@ fn validate_descriptors(list: &[CredentialDescriptor], what: &str) -> PasskeyRes
 fn validate_timeout(timeout_ms: u64) -> PasskeyResult<()> {
     // Whole-second ceremony clock: sub-second timeouts are
     // unenforceable and would silently gain <1s grace.
-    if timeout_ms < 1000 || timeout_ms > MAX_TIMEOUT_MS {
+    if timeout_ms < 1000 || timeout_ms > MAX_TIMEOUT_MS || timeout_ms % 1000 != 0 {
         return Err(PasskeyError::Validation(format!(
             "timeout must be 1000..={MAX_TIMEOUT_MS} ms"
         )));
@@ -1008,6 +1023,146 @@ impl<'a> CborReader<'a> {
     }
 }
 
+/// Ed25519 public-key validity: canonical y, a decompressable
+/// on-curve point, and not small-order (`[8]P` is not the
+/// identity — the full torsion set, not a listed subset).
+/// Small-order keys are forgeable under a lax verifier and
+/// off-curve keys can never authenticate; both squat the
+/// credential id if registered. Public-key arithmetic over
+/// foundation's BigUint, mirroring the TLS SPKI policy.
+fn ed25519_point_valid(bytes: &[u8; 32]) -> bool {
+    use foundation::verify::BigUint;
+    let p = BigUint::one().shl_bits(255).sub(&BigUint::from_u64(19));
+    let sign = bytes[31] >> 7;
+    let mut y_bytes = *bytes;
+    y_bytes[31] &= 0x7f;
+    let y = BigUint::from_le_bytes(&y_bytes);
+    if y >= p {
+        return false;
+    }
+    let d = p
+        .sub(&BigUint::from_u64(121665))
+        .modmul(&BigUint::from_u64(121666).modinv_prime(&p), &p);
+    let mod_add = |a: &BigUint, b: &BigUint| a.add(b).rem(&p);
+    let mod_sub = |a: &BigUint, b: &BigUint| a.add(&p).sub(&b.rem(&p)).rem(&p);
+    // x² = (y² − 1) / (d·y² + 1)
+    let y2 = y.modmul(&y, &p);
+    let num = mod_sub(&y2, &BigUint::one());
+    let den = mod_add(&d.modmul(&y2, &p), &BigUint::one());
+    if den.is_zero() {
+        return false;
+    }
+    let x2 = num.modmul(&den.modinv_prime(&p), &p);
+    let exp = p.add(&BigUint::from_u64(3)).shr_bits(3);
+    let mut x = x2.modpow(&exp, &p);
+    if x.modmul(&x, &p) != x2 {
+        let i = BigUint::from_u64(2).modpow(&p.sub(&BigUint::one()).shr_bits(2), &p);
+        x = x.modmul(&i, &p);
+        if x.modmul(&x, &p) != x2 {
+            return false;
+        }
+    }
+    if x.is_zero() && sign == 1 {
+        return false;
+    }
+    if (x.bit(0) as u8) != sign {
+        x = p.sub(&x);
+    }
+    // [8]P via three doublings in extended coordinates.
+    #[derive(Clone)]
+    struct Point {
+        x: BigUint,
+        y: BigUint,
+        z: BigUint,
+        t: BigUint,
+    }
+    let add = |a: &Point, b: &Point| -> Point {
+        let aa = mod_sub(&a.y, &a.x).modmul(&mod_sub(&b.y, &b.x), &p);
+        let bb = mod_add(&a.y, &a.x).modmul(&mod_add(&b.y, &b.x), &p);
+        let c = BigUint::from_u64(2)
+            .modmul(&d, &p)
+            .modmul(&a.t, &p)
+            .modmul(&b.t, &p);
+        let dd = BigUint::from_u64(2).modmul(&a.z, &p).modmul(&b.z, &p);
+        let e = mod_sub(&bb, &aa);
+        let f = mod_sub(&dd, &c);
+        let g = mod_add(&dd, &c);
+        let h = mod_add(&bb, &aa);
+        Point {
+            x: e.modmul(&f, &p),
+            y: g.modmul(&h, &p),
+            t: e.modmul(&h, &p),
+            z: f.modmul(&g, &p),
+        }
+    };
+    let point = Point {
+        t: x.modmul(&y, &p),
+        x,
+        y,
+        z: BigUint::one(),
+    };
+    let doubled = add(&point, &point);
+    let quadrupled = add(&doubled, &doubled);
+    let octupled = add(&quadrupled, &quadrupled);
+    !(octupled.x.rem(&p).is_zero() && octupled.y.rem(&p) == octupled.z.rem(&p))
+}
+
+/// RSA modulus shape beyond small factors: a prime modulus
+/// (φ(n) = n−1 is public, so d is computable from the
+/// public key alone) or a perfect square (√n factors it)
+/// is forgeable however large. Miller–Rabin with fixed
+/// bases: a prime passes every base, a genuine semiprime
+/// passes only with negligible probability.
+fn rsa_modulus_implausible(n: &[u8]) -> bool {
+    use foundation::verify::BigUint;
+    let modulus = BigUint::from_be_bytes(n);
+    // Perfect square via Newton iteration from 2^ceil(bits/2).
+    let mut root = BigUint::one().shl_bits(modulus.bit_len().div_ceil(2));
+    loop {
+        let next = root.add(&modulus.divmod(&root).0).shr_bits(1);
+        if next >= root {
+            break;
+        }
+        root = next;
+    }
+    if root.mul(&root) == modulus {
+        return true;
+    }
+    // n − 1 = d · 2^s, d odd.
+    let n_minus_1 = modulus.sub(&BigUint::one());
+    let mut d = n_minus_1.clone();
+    let mut s = 0usize;
+    while d.is_even() {
+        d = d.shr_bits(1);
+        s += 1;
+    }
+    let probably_prime = [2u64, 3, 5].iter().all(|base| {
+        let mut x = BigUint::from_u64(*base).modpow(&d, &modulus);
+        if x == BigUint::one() || x == n_minus_1 {
+            return true;
+        }
+        for _ in 1..s {
+            x = x.modmul(&x, &modulus);
+            if x == n_minus_1 {
+                return true;
+            }
+        }
+        false
+    });
+    probably_prime
+}
+
+fn bigint_gcd(a: &[u8], b: &[u8]) -> foundation::verify::BigUint {
+    use foundation::verify::BigUint;
+    let (mut x, mut y) = (BigUint::from_be_bytes(a), BigUint::from_be_bytes(b));
+    while !y.is_zero() {
+        let r = x.rem(&y);
+        x = y;
+        y = r;
+    }
+    x
+}
+
 /// Parse a COSE_Key, returning the key and bytes consumed (so
 /// attested credential data can split key from extensions).
 /// Unknown map entries are skipped strictly; required entries
@@ -1122,53 +1277,12 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
                 ));
             }
             let x = fixed32(neg2, "OKP x")?;
-            // Reject small-order and non-canonical (y >= p)
-            // encodings at registration: assertions under a
-            // small-order key are forgeable with a lax
-            // verifier, and non-canonical forms are not
-            // authenticator output.
-            const SMALL_ORDER: [[u8; 32]; 7] = [
-                [0; 32],
-                [
-                    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0, 0,
-                ],
-                [
-                    0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-                    0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-                ],
-                [
-                    0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-                    0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-                ],
-                [
-                    0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-                    0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-                ],
-                [
-                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                    0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
-                ],
-                [
-                    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                    0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
-                ],
-            ];
-            let mut y = x;
-            y[31] &= 0x7f;
-            // p = 2^255 - 19, little-endian.
-            let mut p = [0xffu8; 32];
-            p[0] = 0xed;
-            p[31] = 0x7f;
-            let non_canonical = y.iter().rev().cmp(p.iter().rev()) != std::cmp::Ordering::Less;
-            if SMALL_ORDER.contains(&x) || non_canonical {
+            // Reject small-order, off-curve and non-canonical
+            // encodings at registration (full point check,
+            // not a listed subset of the torsion set).
+            if !ed25519_point_valid(&x) {
                 return Err(PasskeyError::Malformed(
-                    "COSE OKP key is small-order or non-canonical".into(),
+                    "COSE OKP key is small-order, off-curve or non-canonical".into(),
                 ));
             }
             CosePublicKey::Okp { x }
@@ -1195,6 +1309,7 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
                 || n[0] & 0x80 == 0
                 || n[n.len() - 1] & 1 == 0
                 || small_factor
+                || rsa_modulus_implausible(&n)
             {
                 return Err(PasskeyError::Malformed(
                     "COSE RSA modulus implausible".into(),
@@ -1981,6 +2096,26 @@ fn fold_user_name(name: &str) -> String {
             'ñ' | 'ń' | 'ņ' | 'ň' => out.push('n'),
             'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => out.push('c'),
             'ß' => out.push_str("ss"),
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            'ſ' => out.push('s'),
+            'ﬀ' => out.push_str("ff"),
+            'ﬁ' => out.push_str("fi"),
+            'ﬂ' => out.push_str("fl"),
+            'ﬃ' => out.push_str("ffi"),
+            'ﬄ' => out.push_str("ffl"),
+            'ḃ' | 'ḅ' | 'ḇ' => out.push('b'),
+            'ḋ' | 'ḍ' | 'ḏ' | 'ḑ' | 'ḓ' => out.push('d'),
+            'ḣ' | 'ḥ' | 'ḧ' | 'ḩ' | 'ḫ' => out.push('h'),
+            'ḷ' | 'ḹ' | 'ḻ' | 'ḽ' => out.push('l'),
+            'ḿ' | 'ṁ' | 'ṃ' => out.push('m'),
+            'ṅ' | 'ṇ' | 'ṉ' | 'ṋ' => out.push('n'),
+            'ṙ' | 'ṛ' | 'ṝ' | 'ṟ' => out.push('r'),
+            'ṡ' | 'ṣ' | 'ṥ' | 'ṧ' | 'ṩ' => out.push('s'),
+            'ṫ' | 'ṭ' | 'ṯ' | 'ṱ' => out.push('t'),
+            'ẑ' | 'ẓ' | 'ẕ' => out.push('z'),
+            // Fullwidth ASCII renders as ASCII.
+            '\u{ff01}'..='\u{ff5e}' => out.push(char::from_u32(c as u32 - 0xfee0).unwrap_or(c)),
             _ => out.push(c),
         }
     }
@@ -2094,6 +2229,19 @@ impl PasskeyRegistry {
                 return Err(PasskeyError::Validation(
                     "public key already registered under another credential".into(),
                 ));
+            }
+            // Two RSA moduli sharing a prime factor each
+            // other from the public keys alone (batch gcd):
+            // one weak-RNG authenticator must not compromise
+            // another credential in the same registry.
+            if let (CosePublicKey::Rsa { n: existing_n, .. }, CosePublicKey::Rsa { n: new_n, .. }) =
+                (&existing_key, &key)
+            {
+                if bigint_gcd(existing_n, new_n) > foundation::verify::BigUint::one() {
+                    return Err(PasskeyError::Validation(
+                        "RSA modulus shares a factor with a registered credential".into(),
+                    ));
+                }
             }
             if existing.rp_id == credential.rp_id
                 && ((existing.user_id == credential.user_id
@@ -2252,7 +2400,12 @@ impl std::fmt::Debug for Assertion {
 impl std::fmt::Debug for RegistrationResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RegistrationResponse")
-            .field("attestation_format", &self.attestation_format)
+            // Attacker-controlled and uncapped at this layer:
+            // never print it whole into a log line.
+            .field(
+                "attestation_format",
+                &self.attestation_format.chars().take(32).collect::<String>(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -4321,5 +4474,87 @@ mod auth5_tests {
             ],
         );
         assert!(opts.is_err(), "email user id refused");
+    }
+}
+
+#[cfg(test)]
+mod auth6_tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn auth6_ed25519_torsion_and_off_curve_refused() {
+        // Order-8 torsion points (not in the old listed
+        // subset) and y=2, which has no curve point at all.
+        for hex in [
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ] {
+            let bytes: [u8; 32] = unhex(hex).try_into().unwrap();
+            assert!(!ed25519_point_valid(&bytes), "{hex}");
+        }
+        let mut y2 = [0u8; 32];
+        y2[0] = 2;
+        assert!(!ed25519_point_valid(&y2), "off-curve y=2");
+        // A real key (base point encoding) passes.
+        let base: [u8; 32] =
+            unhex("5866666666666666666666666666666666666666666666666666666666666666")
+                .try_into()
+                .unwrap();
+        assert!(ed25519_point_valid(&base));
+    }
+
+    #[test]
+    fn auth6_rsa_prime_and_square_moduli_refused() {
+        // 2048-bit prime (2^2048 − 0x615): φ(n) is public.
+        let mut prime = vec![0xffu8; 256];
+        prime[254] = 0xf9;
+        prime[255] = 0xeb;
+        assert!(rsa_modulus_implausible(&prime), "prime modulus");
+        // Perfect square: √n factors it.
+        use foundation::verify::BigUint;
+        let p = BigUint::one()
+            .shl_bits(1023)
+            .add(&BigUint::from_u64(1_234_567_891_011));
+        let square = p.mul(&p).to_be_bytes();
+        assert_eq!(square.len(), 256);
+        assert!(rsa_modulus_implausible(&square), "square modulus");
+        // Genuine semiprime shape (product of two distinct
+        // large odd numbers with no small factor) passes the
+        // shape check; primality of factors is the
+        // authenticator's job.
+        let q = BigUint::one()
+            .shl_bits(1023)
+            .add(&BigUint::from_u64(9_876_543_210_123));
+        let semiprime = p.mul(&q).to_be_bytes();
+        assert!(!rsa_modulus_implausible(&semiprime));
+    }
+
+    #[test]
+    fn auth6_sparse_challenge_and_subsecond_timeout_refused() {
+        let mut sparse = vec![0u8; 31];
+        sparse.push(42);
+        assert!(validate_challenge(&sparse).is_err());
+        let mut timestamp = vec![0u8; 32];
+        timestamp[..4].copy_from_slice(&1_700_000_000u32.to_be_bytes());
+        assert!(validate_challenge(&timestamp).is_err());
+        assert!(validate_timeout(1500).is_err());
+        assert!(validate_timeout(2000).is_ok());
+    }
+
+    #[test]
+    fn auth6_fold_user_name_fullwidth_and_ligature() {
+        assert_eq!(fold_user_name("Ａｌｉｃｅ"), "alice");
+        assert_eq!(fold_user_name("ﬁona"), "fiona");
+        assert_eq!(fold_user_name("Ṣita"), "sita");
     }
 }

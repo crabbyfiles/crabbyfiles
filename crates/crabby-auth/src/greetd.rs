@@ -47,6 +47,12 @@ const MAX_ENV: usize = 64;
 /// prompting is looping or hostile; cap prompts (and secret
 /// prompts) so the user is not milked for credentials forever.
 const MAX_PROMPTS: usize = 32;
+/// Secret prompts per attempt: password + OTP + PIN is a
+/// generous PAM stack. A stack that re-prompts secret
+/// within one create_session is milking guesses inside a
+/// single faillock attempt; cap it separately from the
+/// total prompt cap.
+const MAX_SECRET_PROMPTS: usize = 4;
 const MAX_MESSAGE_LEN: usize = 4096;
 const MAX_FIELDS: usize = 16;
 
@@ -397,7 +403,11 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
             || key.starts_with("OPENSSL_")
             || key.starts_with("KRB5")
             || key.starts_with("SUDO_")
-            || key.starts_with("LUA_INIT")
+            || key.starts_with("LUA_")
+            || key.starts_with("MAGICK_")
+            || key.starts_with("ANSIBLE_")
+            || key.starts_with("FZF_")
+            || key.starts_with("SDL_")
             || key.starts_with("PYTHON")
             || key.starts_with("NODE_")
             || key.starts_with("PERL")
@@ -596,6 +606,36 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
                     | "MESON_PACKAGE_CACHE_DIR"
                     | "VCPKG_ROOT"
                     | "CONAN_HOME"
+                    | "OCL_ICD_VENDORS"
+                    | "CPATH"
+                    | "C_INCLUDE_PATH"
+                    | "CPLUS_INCLUDE_PATH"
+                    | "LIBRARY_PATH"
+                    | "CC"
+                    | "CXX"
+                    | "RIPGREP_CONFIG_PATH"
+                    | "CURL_HOME"
+                    | "WGETRC"
+                    | "DOCKER_CONFIG"
+                    | "GOPROXY"
+                    | "GOTOOLCHAIN"
+                    | "GNUTLS_SYSTEM_PRIORITY_FILE"
+                    | "PULSE_CLIENTCONFIG"
+                    | "LESS"
+                    | "TZ"
+                    | "PWD"
+                    | "OLDPWD"
+                    | "USERNAME"
+                    | "HOSTNAME"
+                    | "CREDENTIALS_DIRECTORY"
+                    | "INVOCATION_ID"
+                    | "JOURNAL_STREAM"
+                    | "MANPATH"
+                    | "INFOPATH"
+                    | "GPG_TTY"
+                    | "SSH_TTY"
+                    | "WINDOWID"
+                    | "COLORTERM"
             );
         if !key_ok
             || (loader_var && key != "XDG_SESSION_TYPE")
@@ -1019,6 +1059,12 @@ pub enum ConversationEvent {
 pub struct GreetdConversation {
     state: ConversationState,
     prompts: usize,
+    secret_prompts: usize,
+    /// Username this conversation authenticated (bound at
+    /// `begin`, cleared on cancel/failure): the UI can
+    /// verify the session it starts is for the user PAM
+    /// actually checked, not a mid-conversation switch.
+    username: Option<String>,
     /// Cumulative PAM auth failures on this connection.
     /// PAM faillock owns real lockout, but the client must
     /// not offer unbounded guessing cycles if faillock is
@@ -1042,6 +1088,8 @@ impl GreetdConversation {
         GreetdConversation {
             state: ConversationState::Idle,
             prompts: 0,
+            secret_prompts: 0,
+            username: None,
             failed_attempts: 0,
         }
     }
@@ -1050,6 +1098,10 @@ impl GreetdConversation {
     }
     pub fn failed_attempts(&self) -> usize {
         self.failed_attempts
+    }
+    /// Username bound to the current/last conversation.
+    pub fn username(&self) -> Option<&str> {
+        self.username.as_deref()
     }
 
     pub fn begin(&mut self, username: &str) -> Result<()> {
@@ -1071,6 +1123,8 @@ impl GreetdConversation {
             | ConversationState::Cancelled => {
                 self.state = ConversationState::Authenticating { pending: None };
                 self.prompts = 0;
+                self.secret_prompts = 0;
+                self.username = Some(username.to_string());
                 Ok(())
             }
             other => Err(GreetdError::Invalid(format!(
@@ -1160,6 +1214,7 @@ impl GreetdConversation {
     }
 
     pub fn cancel(&mut self) -> Result<()> {
+        self.username = None;
         match self.state {
             ConversationState::Authenticating { .. } | ConversationState::Authenticated => {
                 self.state = ConversationState::Cancelled;
@@ -1174,6 +1229,7 @@ impl GreetdConversation {
 
     /// Transport died mid-conversation: fail closed.
     pub fn mark_transport_failed(&mut self) {
+        self.username = None;
         if !matches!(
             self.state,
             ConversationState::Started | ConversationState::Cancelled
@@ -1189,8 +1245,12 @@ impl GreetdConversation {
                 GreetdResponse::AuthMessage { kind, message },
             ) => {
                 self.prompts += 1;
-                if self.prompts > MAX_PROMPTS {
+                if kind == AuthMessageKind::Secret {
+                    self.secret_prompts += 1;
+                }
+                if self.prompts > MAX_PROMPTS || self.secret_prompts > MAX_SECRET_PROMPTS {
                     self.state = ConversationState::Failed;
+                    self.username = None;
                     return Err(GreetdError::Protocol(
                         "PAM conversation exceeded the prompt cap".into(),
                     ));
@@ -1275,6 +1335,12 @@ impl<S: Read + Write> GreetdClient<S> {
                         "greetd stream closed on write",
                     ));
                 }
+                Ok(n) if n > buf.len() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "greetd stream wrote more than offered",
+                    ));
+                }
                 Ok(n) => buf = &buf[n..],
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
@@ -1321,6 +1387,12 @@ impl<S: Read + Write> GreetdClient<S> {
                         "greetd stream closed mid-frame",
                     ));
                 }
+                Ok(n) if n > buf.len() - filled => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "greetd stream read more than offered",
+                    ));
+                }
                 Ok(n) => filled += n,
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
@@ -1348,6 +1420,10 @@ impl<S: Read + Write> GreetdClient<S> {
     }
     pub fn state(&self) -> ConversationState {
         self.conversation.state()
+    }
+    /// Username bound to the current conversation.
+    pub fn username(&self) -> Option<&str> {
+        self.conversation.username()
     }
 
     fn roundtrip(&mut self, req: GreetdRequest) -> Result<ConversationEvent> {
@@ -1546,7 +1622,24 @@ impl GreetdClient<std::os::unix::net::UnixStream> {
                     .chars()
                     .any(|c| c.is_control() || c.is_whitespace() || crate::is_format_spoof(c))
         });
-        if !clean_spelling {
+        // Basename must be greetd's own spelling
+        // (`greetd-<pid>.sock`): any other root/euid socket
+        // (another service, a planted $HOME socket) is not
+        // greetd, however clean its path.
+        let basename_ok = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                name.strip_prefix("greetd-")
+                    .and_then(|rest| rest.strip_suffix(".sock"))
+                    .is_some_and(|pid| {
+                        !pid.is_empty()
+                            && pid.len() <= 10
+                            && pid.bytes().all(|b| b.is_ascii_digit())
+                            && !pid.starts_with('0')
+                    })
+            });
+        if !clean_spelling || !basename_ok {
             return Err(GreetdError::Invalid(
                 "GREETD_SOCK path is not a clean absolute path".into(),
             ));
@@ -2325,5 +2418,89 @@ mod auth4_tests {
         }
         assert_eq!(conv.failed_attempts(), MAX_FAILED_ATTEMPTS);
         assert!(conv.begin("user").is_err());
+    }
+}
+
+#[cfg(test)]
+mod auth6_tests {
+    use super::*;
+
+    #[test]
+    fn auth6_env_loader_and_identity_vars_refused() {
+        let cmd = vec!["/usr/bin/true".to_string()];
+        for entry in [
+            "LUA_PATH_5_4=/tmp/x",
+            "LUA_CPATH_5_4=/tmp/x",
+            "OCL_ICD_VENDORS=/tmp/x",
+            "SDL_DYNAMIC_API=/tmp/x.so",
+            "MAGICK_CODER_MODULE_PATH=/tmp",
+            "CPATH=/tmp",
+            "LIBRARY_PATH=/tmp",
+            "CC=/tmp/cc",
+            "RIPGREP_CONFIG_PATH=/tmp/rg",
+            "FZF_DEFAULT_OPTS=--preview=/tmp/x",
+            "CURL_HOME=/tmp",
+            "WGETRC=/tmp/wgetrc",
+            "DOCKER_CONFIG=/tmp",
+            "GOTOOLCHAIN=local",
+            "ANSIBLE_CONFIG=/tmp/a.cfg",
+            "LESS=--open",
+            "TZ=UTC",
+            "PWD=/tmp",
+            "USERNAME=root",
+            "HOSTNAME=evil",
+            "CREDENTIALS_DIRECTORY=/tmp",
+            "INVOCATION_ID=abc",
+        ] {
+            assert!(
+                validate_start(&cmd, &[entry.to_string()]).is_err(),
+                "{entry} must be refused"
+            );
+        }
+        assert!(validate_start(&cmd, &["LANG=en_US.UTF-8".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn auth6_secret_prompt_cap_and_username_binding() {
+        let mut conv = GreetdConversation::new();
+        conv.begin("alice").unwrap();
+        assert_eq!(conv.username(), Some("alice"));
+        for _ in 0..MAX_SECRET_PROMPTS {
+            conv.on_response(GreetdResponse::AuthMessage {
+                kind: AuthMessageKind::Secret,
+                message: "Password:".into(),
+            })
+            .unwrap();
+            conv.mark_answer_sent();
+        }
+        // Fifth secret prompt in one attempt: milking guesses
+        // inside a single faillock attempt.
+        assert!(conv
+            .on_response(GreetdResponse::AuthMessage {
+                kind: AuthMessageKind::Secret,
+                message: "Password:".into(),
+            })
+            .is_err());
+        assert_eq!(conv.state(), ConversationState::Failed);
+        assert_eq!(conv.username(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auth6_connect_path_requires_greetd_socket_name() {
+        for path in [
+            "/run/other.sock",
+            "/run/greetd.sock",
+            "/run/greetd-0.sock",
+            "/run/greetd-01.sock",
+            "/home/alice/greetd-123.sock.bak",
+            "/run/greetd-12345678901.sock",
+        ] {
+            let err = match GreetdClient::connect_path(std::path::Path::new(path)) {
+                Ok(_) => panic!("{path} must be refused"),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("clean absolute"), "{path}: {err}");
+        }
     }
 }

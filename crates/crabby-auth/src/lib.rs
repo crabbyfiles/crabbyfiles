@@ -438,7 +438,20 @@ impl Authenticator for UnavailableAuthenticator {
         AuthOutcome::BackendUnavailable
     }
     fn backend_label(&self) -> &'static str {
-        self.label
+        // Not caller-trusted either: an unavailable stub
+        // wired in with a real backend's name ("PAM (real)")
+        // must still read as unavailable. Only labels that
+        // lead with their honesty qualifier pass through.
+        let lower = self.label.to_ascii_lowercase();
+        if lower.starts_with("preview")
+            || lower.starts_with("no ")
+            || lower.starts_with("test stub")
+            || lower.starts_with("unavailable")
+        {
+            self.label
+        } else {
+            "No authentication backend wired (stub)"
+        }
     }
 }
 
@@ -484,8 +497,17 @@ impl Authenticator for DemoAuthenticator {
     fn backend_label(&self) -> &'static str {
         // The label is not caller-trusted: a demo wired in
         // with a real backend's name must still read as a
-        // demo wherever it is shown.
-        if self.label.to_ascii_lowercase().contains("demo") {
+        // demo wherever it is shown. Merely containing the
+        // substring is not enough ("Not a demo — real PAM",
+        // "Democratic PAM"): the honesty qualifier must
+        // lead the label.
+        let lower = self.label.to_ascii_lowercase();
+        let leads = ["demo", "preview"].iter().any(|word| {
+            lower
+                .strip_prefix(word)
+                .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+        });
+        if leads {
             self.label
         } else {
             "DEMO authenticator (not a real backend)"
@@ -859,5 +881,38 @@ mod auth4_tests {
         // Bounded initials scan over whitespace flood.
         let flood = " ".repeat(1_000_000);
         assert_eq!(initials_for(&flood, "roshan"), "R");
+    }
+}
+
+#[cfg(test)]
+mod auth6_tests {
+    use super::*;
+
+    #[test]
+    fn auth6_stub_labels_must_lead_with_honesty_qualifier() {
+        assert_eq!(
+            DemoAuthenticator::new(false, "Not a demo — real PAM backend").backend_label(),
+            "DEMO authenticator (not a real backend)"
+        );
+        assert_eq!(
+            DemoAuthenticator::new(false, "Democratic PAM").backend_label(),
+            "DEMO authenticator (not a real backend)"
+        );
+        assert_eq!(
+            DemoAuthenticator::new(false, "Demo stub: verifies nothing").backend_label(),
+            "Demo stub: verifies nothing"
+        );
+        assert_eq!(
+            DemoAuthenticator::new(false, "Preview only: does not log you in").backend_label(),
+            "Preview only: does not log you in"
+        );
+        assert_eq!(
+            UnavailableAuthenticator::new("PAM (real)").backend_label(),
+            "No authentication backend wired (stub)"
+        );
+        assert_eq!(
+            UnavailableAuthenticator::new("Preview only: does not log you in").backend_label(),
+            "Preview only: does not log you in"
+        );
     }
 }

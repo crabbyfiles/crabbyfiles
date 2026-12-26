@@ -490,6 +490,16 @@ impl SessionLockMachine {
     /// greeter cannot turn an old success into a fresh
     /// unlock. Prefer this over the untimed path.
     pub fn begin_verify_at(&mut self, now_unix: i64, ttl_secs: i64) -> Option<VerifyToken> {
+        // Rejections recorded on the untimed path carry no
+        // timestamp, so no backoff was armed: arm it now
+        // instead of granting one free extra attempt before
+        // the exponential delay engages.
+        if self.verify_failures >= 3 && self.verify_not_before.is_none() {
+            let shift = self.verify_failures.saturating_sub(3).min(6);
+            let delay = (5i64 << shift).min(300);
+            self.verify_not_before = Some(now_unix.saturating_add(delay));
+            return None;
+        }
         if self
             .verify_not_before
             .is_some_and(|not_before| now_unix < not_before)
@@ -523,6 +533,20 @@ impl SessionLockMachine {
                 {
                     self.state = LockState::Locked;
                     self.verify_window = None;
+                    // A rejection delivered after the window
+                    // (or under a backwards clock) is still a
+                    // wrong guess: counting only in-window
+                    // rejections let an attacker reset the
+                    // throttle forever by answering late.
+                    if outcome == super::AuthOutcome::Rejected {
+                        self.verify_failures = self.verify_failures.saturating_add(1);
+                        if self.verify_failures >= 3 {
+                            let shift = self.verify_failures.saturating_sub(3).min(6);
+                            let delay = (5i64 << shift).min(300);
+                            self.verify_not_before =
+                                Some(now_unix.max(issued).saturating_add(delay));
+                        }
+                    }
                 }
                 return false;
             }
@@ -991,5 +1015,50 @@ mod auth5_tests {
         assert!(m.begin_verify().is_none(), "untimed path closes");
         assert!(m.begin_verify_at(302, 60).is_none(), "backoff");
         assert!(m.begin_verify_at(400, 60).is_some());
+    }
+}
+
+#[cfg(test)]
+mod auth6_tests {
+    use super::*;
+    use crate::AuthOutcome;
+
+    fn locked() -> SessionLockMachine {
+        let mut m = SessionLockMachine::new(LockBackend::ExtSessionLock);
+        assert!(m.request_lock([1]));
+        assert!(m.on_compositor_locked());
+        assert!(m.mark_output_covered(1));
+        m
+    }
+
+    #[test]
+    fn auth6_expired_rejection_still_counts() {
+        let mut m = locked();
+        for round in 0..3 {
+            let now = 1_000 + round * 1_000;
+            let token = m.begin_verify_at(now, 10).unwrap();
+            // Answer after the window: still a wrong guess.
+            assert!(!m.on_verify_result_at(token, AuthOutcome::Rejected, now + 11));
+            assert_eq!(m.verify_failures(), round as u32 + 1);
+        }
+        // Backoff armed from the third late rejection.
+        assert!(m.begin_verify_at(3_011, 10).is_none());
+        assert!(m.begin_verify_at(3_100, 10).is_some());
+    }
+
+    #[test]
+    fn auth6_untimed_failures_arm_backoff_on_first_timed_attempt() {
+        let mut m = locked();
+        for _ in 0..3 {
+            let token = m.begin_verify().unwrap();
+            assert!(!m.on_verify_result(token, AuthOutcome::Rejected));
+        }
+        assert!(m.begin_verify().is_none(), "untimed path closed");
+        assert!(
+            m.begin_verify_at(5_000, 10).is_none(),
+            "no free extra attempt: backoff arms first"
+        );
+        assert!(m.begin_verify_at(5_004, 10).is_none());
+        assert!(m.begin_verify_at(5_005, 10).is_some());
     }
 }

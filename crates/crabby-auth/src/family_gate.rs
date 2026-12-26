@@ -400,6 +400,55 @@ fn near_match_name(a: &str, b: &str) -> bool {
                 'ŵ' => out.push('w'),
                 'ŷ' | 'ỵ' | 'ỷ' | 'ỹ' => out.push('y'),
                 'ź' | 'ż' | 'ž' => out.push('z'),
+                // Latin Extended Additional (dot-below Indic
+                // transliteration etc.): NFC Ṣ vs NFD S+U+0323
+                // must fold alike or the bedtime block misses.
+                'ḁ' | 'ȧ' => out.push('a'),
+                'ḃ' | 'ḅ' | 'ḇ' => out.push('b'),
+                'ḉ' => out.push('c'),
+                'ḋ' | 'ḍ' | 'ḏ' | 'ḑ' | 'ḓ' => out.push('d'),
+                'ḕ' | 'ḗ' | 'ḙ' | 'ḛ' | 'ḝ' => out.push('e'),
+                'ḟ' => out.push('f'),
+                'ḡ' | 'ǧ' => out.push('g'),
+                'ḣ' | 'ḥ' | 'ḧ' | 'ḩ' | 'ḫ' | 'ẖ' => out.push('h'),
+                'ḭ' | 'ḯ' => out.push('i'),
+                'ǰ' => out.push('j'),
+                'ḱ' | 'ḳ' | 'ḵ' => out.push('k'),
+                'ḷ' | 'ḹ' | 'ḻ' | 'ḽ' => out.push('l'),
+                'ḿ' | 'ṁ' | 'ṃ' => out.push('m'),
+                'ṅ' | 'ṇ' | 'ṉ' | 'ṋ' => out.push('n'),
+                'ṍ' | 'ṏ' | 'ṑ' | 'ṓ' | 'ȯ' => out.push('o'),
+                'ṕ' | 'ṗ' => out.push('p'),
+                'ṙ' | 'ṛ' | 'ṝ' | 'ṟ' => out.push('r'),
+                'ṡ' | 'ṣ' | 'ṥ' | 'ṧ' | 'ṩ' => out.push('s'),
+                'ṫ' | 'ṭ' | 'ṯ' | 'ṱ' | 'ẗ' => out.push('t'),
+                'ṳ' | 'ṵ' | 'ṷ' | 'ṹ' | 'ṻ' => out.push('u'),
+                'ṽ' | 'ṿ' => out.push('v'),
+                'ẁ' | 'ẃ' | 'ẅ' | 'ẇ' | 'ẉ' | 'ẘ' => out.push('w'),
+                'ẋ' | 'ẍ' => out.push('x'),
+                'ẏ' | 'ẙ' | 'ȳ' => out.push('y'),
+                'ẑ' | 'ẓ' | 'ẕ' => out.push('z'),
+                // Greek Extended precomposed (breathings/
+                // iota subscript) fold to the base vowel.
+                'ἀ' | 'ἁ' | 'ἂ' | 'ἃ' | 'ἄ' | 'ἅ' | 'ἆ' | 'ἇ' | 'ὰ' | 'ά' | 'ᾀ' | 'ᾁ' | 'ᾂ'
+                | 'ᾃ' | 'ᾄ' | 'ᾅ' | 'ᾆ' | 'ᾇ' | 'ᾰ' | 'ᾱ' | 'ᾲ' | 'ᾳ' | 'ᾴ' | 'ᾶ' | 'ᾷ' => {
+                    out.push('α')
+                }
+                'ἐ' | 'ἑ' | 'ἒ' | 'ἓ' | 'ἔ' | 'ἕ' | 'ὲ' | 'έ' => out.push('ε'),
+                'ἠ' | 'ἡ' | 'ἢ' | 'ἣ' | 'ἤ' | 'ἥ' | 'ἦ' | 'ἧ' | 'ὴ' | 'ή' | 'ᾐ' | 'ᾑ' | 'ᾒ'
+                | 'ᾓ' | 'ᾔ' | 'ᾕ' | 'ᾖ' | 'ᾗ' | 'ῂ' | 'ῃ' | 'ῄ' | 'ῆ' | 'ῇ' => {
+                    out.push('η')
+                }
+                'ἰ' | 'ἱ' | 'ἲ' | 'ἳ' | 'ἴ' | 'ἵ' | 'ἶ' | 'ἷ' | 'ὶ' | 'ί' | 'ῐ' | 'ῑ' | 'ῒ'
+                | 'ΐ' | 'ῖ' | 'ῗ' => out.push('ι'),
+                'ὀ' | 'ὁ' | 'ὂ' | 'ὃ' | 'ὄ' | 'ὅ' | 'ὸ' | 'ό' => out.push('ο'),
+                'ῤ' | 'ῥ' => out.push('ρ'),
+                'ὐ' | 'ὑ' | 'ὒ' | 'ὓ' | 'ὔ' | 'ὕ' | 'ὖ' | 'ὗ' | 'ὺ' | 'ύ' | 'ῠ' | 'ῡ' | 'ῢ'
+                | 'ΰ' | 'ῦ' | 'ῧ' => out.push('υ'),
+                'ὠ' | 'ὡ' | 'ὢ' | 'ὣ' | 'ὤ' | 'ὥ' | 'ὦ' | 'ὧ' | 'ὼ' | 'ώ' | 'ᾠ' | 'ᾡ' | 'ᾢ'
+                | 'ᾣ' | 'ᾤ' | 'ᾥ' | 'ᾦ' | 'ᾧ' | 'ῲ' | 'ῳ' | 'ῴ' | 'ῶ' | 'ῷ' => {
+                    out.push('ω')
+                }
                 // Greek tonos/dialytika precomposed.
                 'ά' => out.push('α'),
                 'έ' => out.push('ε'),
@@ -667,10 +716,12 @@ impl FamilyGate {
                     .min(MAX_FAMILY_GATE_AGE_SECS),
             ),
         );
-        // Legacy (unstamped) and writer-gone snapshots cannot
-        // lift limits: a downgraded v1 `allowed` or a killed
-        // writer must not freeze permission. Blocking
-        // verdicts keep their verdict either way.
+        // Legacy (unstamped) snapshots cannot lift limits:
+        // a downgraded v1 `allowed` must not freeze
+        // permission. A writer-gone-but-young stamp keeps
+        // its verdict until the age cap (the writer may be
+        // a short-lived updater); blocking verdicts keep
+        // their verdict either way.
         if freshness.unrefreshed()
             || (matches!(freshness, GateFreshness::Legacy)
                 && matches!(
@@ -707,10 +758,12 @@ impl FamilyGate {
                     .min(MAX_FAMILY_GATE_AGE_SECS),
             ),
         );
-        // Legacy (unstamped) and writer-gone snapshots cannot
-        // lift limits: a downgraded v1 `allowed` or a killed
-        // writer must not freeze permission. Blocking
-        // verdicts keep their verdict either way.
+        // Legacy (unstamped) snapshots cannot lift limits:
+        // a downgraded v1 `allowed` must not freeze
+        // permission. A writer-gone-but-young stamp keeps
+        // its verdict until the age cap (the writer may be
+        // a short-lived updater); blocking verdicts keep
+        // their verdict either way.
         if freshness.unrefreshed()
             || (matches!(freshness, GateFreshness::Legacy)
                 && matches!(
@@ -1117,9 +1170,21 @@ pub fn load_family_gate(path: &Path) -> std::io::Result<FamilyGate> {
         // other-writable ancestors (/tmp) are the one
         // exception: entries there cannot be replaced by
         // non-owners.
+        // A relative path's cwd is an ancestor too:
+        // `subdir/gate` must not skip a writable/foreign cwd
+        // that can swap `subdir` whole.
         let mut prefix = std::path::PathBuf::new();
         let mut parent_uid = None;
-        for component in parent.components() {
+        let cwd;
+        let components: Vec<std::path::Component<'_>> = if parent.is_absolute() {
+            parent.components().collect()
+        } else {
+            cwd = std::path::PathBuf::from(".");
+            let mut v: Vec<_> = cwd.components().collect();
+            v.extend(parent.components());
+            v
+        };
+        for component in components {
             prefix.push(component.as_os_str());
             let md = std::fs::symlink_metadata(&prefix).map_err(|_| {
                 std::io::Error::new(
@@ -2226,5 +2291,21 @@ mod auth5_tests {
             GateVerdict::UnknownApp
         );
         assert!(!format!("{stamped:?}").contains("roshan"));
+    }
+}
+
+#[cfg(test)]
+mod auth6_tests {
+    use super::*;
+
+    #[test]
+    fn auth6_near_match_indic_and_greek_extended() {
+        // NFC Ṣ (U+1E62) vs NFD S + combining dot below.
+        assert!(near_match_name("\u{1e62}ita", "S\u{323}ita"));
+        assert!(near_match_name("\u{1e6c}ara", "T\u{323}ara"));
+        assert!(near_match_name("\u{1e24}ana", "H\u{323}ana"));
+        // Greek Extended breathing vs plain vowel.
+        assert!(near_match_name("\u{1f00}lex", "\u{3b1}lex"));
+        assert!(!near_match_name("Sita", "Rita"));
     }
 }
