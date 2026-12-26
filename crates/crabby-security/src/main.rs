@@ -30,10 +30,10 @@ use crabby_security::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::chrome::Hits;
 use crabby_suite_ui::{
-    app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
-    wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y,
+    app_palette, app_palette_with_accent, load_shared_accent, shadow_alpha, A11yKey,
+    A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y,
 };
-use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{hover_fill, radius_token, space_token, type_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -1424,18 +1424,18 @@ struct Layout {
 fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar = Rect::new(0.0, 0.0, 248.0, h);
     let nav = [
-        Rect::new(16.0, 132.0, 216.0, 46.0),
-        Rect::new(16.0, 184.0, 216.0, 46.0),
-        Rect::new(16.0, 236.0, 216.0, 46.0),
-        Rect::new(16.0, 288.0, 216.0, 46.0),
-        Rect::new(16.0, 340.0, 216.0, 46.0),
+        Rect::new(space_token(16.0), 132.0, 248.0 - space_token(32.0), 46.0),
+        Rect::new(space_token(16.0), 184.0, 248.0 - space_token(32.0), 46.0),
+        Rect::new(space_token(16.0), 236.0, 248.0 - space_token(32.0), 46.0),
+        Rect::new(space_token(16.0), 288.0, 248.0 - space_token(32.0), 46.0),
+        Rect::new(space_token(16.0), 340.0, 248.0 - space_token(32.0), 46.0),
     ];
-    let avail = (w - 248.0 - 48.0).max(320.0);
+    let avail = (w - 248.0 - space_token(48.0)).max(320.0);
     let cw = avail.min(1720.0);
-    let cx = 248.0 + 24.0 + (avail - cw) / 2.0;
+    let cx = 248.0 + space_token(24.0) + (avail - cw) / 2.0;
     let content = Rect::new(cx, 0.0, cw, h);
     let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
-    let tx = refresh_btn.x() - 12.0 - 192.0;
+    let tx = refresh_btn.x() - space_token(12.0) - 192.0;
     let theme_btns = [
         Rect::new(tx, 20.0, 64.0, 36.0),
         Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
@@ -1445,10 +1445,15 @@ fn layout_content(w: f32, h: f32) -> Layout {
         sidebar,
         nav,
         content,
-        accent_btn: Rect::new(tx - 48.0, 20.0, 36.0, 36.0),
+        accent_btn: Rect::new(tx - 36.0 - space_token(12.0), 20.0, 36.0, 36.0),
         theme_btns,
         refresh_btn,
-        about_btn: Rect::new(16.0, h - 116.0, 216.0, 40.0),
+        about_btn: Rect::new(
+            space_token(16.0),
+            h - 116.0,
+            248.0 - space_token(32.0),
+            40.0,
+        ),
         status_bar: Rect::new(content.x(), h - 40.0, content.width(), 28.0),
     }
 }
@@ -1712,12 +1717,19 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
 }
 
 fn pill(text: &Text, p: &mut Painter, label: &str, right: f32, cy: f32, color: Color) -> Rect {
-    let w = text.width(label, 12.0) + 38.0;
+    let w = text.width(label, type_token(12.0)) + space_token(38.0);
     let r = Rect::new(right - w, cy - 13.0, w, 26.0);
-    p.rounded_rect(r, radius_token(13.0), color.with_alpha(wash_alpha::PILL));
+    p.rounded_rect(r, radius_token(13.0), color.with_alpha(34));
     p.border(r, radius_token(13.0), 1.0, color.with_alpha(160));
     p.circle(Point::new(r.x() + 13.0, cy), 4.0, color);
-    text.draw(p, label, r.x() + 22.0, cy + 4.5, 12.0, color);
+    text.draw(
+        p,
+        label,
+        r.x() + space_token(22.0),
+        cy + 4.5,
+        type_token(12.0),
+        color,
+    );
     r
 }
 
@@ -1750,7 +1762,14 @@ fn button(
             ..Default::default()
         },
     );
-    text.draw_center(p, label, r.center().x, r.center().y + 5.0, 13.5, ink);
+    text.draw_center(
+        p,
+        label,
+        r.center().x,
+        r.center().y + 5.0,
+        type_token(13.5),
+        ink,
+    );
 }
 
 fn toggle_switch(
@@ -1767,7 +1786,7 @@ fn toggle_switch(
     p.rounded_rect(
         r,
         radius_token(15.0),
-        track.with_alpha(if locked { wash_alpha::LOCKED } else { 255 }),
+        track.with_alpha(if locked { 140 } else { 255 }),
     );
     let knob_x = if on { r.right() - 15.0 } else { r.x() + 15.0 };
     p.circle(Point::new(knob_x, cy), 11.0, Color::WHITE);
@@ -2129,7 +2148,7 @@ fn draw_clipped(
             "Window too small — enlarge it to use Crabby Security Center safely.",
             w / 2.0,
             h / 2.0,
-            15.0,
+            type_token(15.0),
             pal.ink,
         );
         return;
@@ -2154,7 +2173,7 @@ fn draw_clipped(
         tr(app.locale, "title"),
         54.0,
         42.0,
-        17.0,
+        type_token(17.0),
         Color::WHITE,
     );
     text.draw(
@@ -2162,7 +2181,7 @@ fn draw_clipped(
         tr(app.locale, "not_antivirus"),
         28.0,
         78.0,
-        12.5,
+        type_token(12.5),
         Color::WHITE.with_alpha(225),
     );
     text.draw(
@@ -2170,7 +2189,7 @@ fn draw_clipped(
         tr(app.locale, "verified_note"),
         28.0,
         96.0,
-        12.5,
+        type_token(12.5),
         Color::WHITE.with_alpha(225),
     );
     for (i, page) in Page::ALL.into_iter().enumerate() {
@@ -2196,7 +2215,7 @@ fn draw_clipped(
             page.label_in(app.locale),
             r.x() + 50.0,
             r.center().y + 5.0,
-            14.0,
+            type_token(14.0),
             if active { pal.on_accent } else { Color::WHITE },
         );
         if page == Page::Overview {
@@ -2205,7 +2224,7 @@ fn draw_clipped(
                 text,
                 &mut p,
                 &format!("{}", sc.value),
-                r.right() - 10.0,
+                r.right() - space_token(10.0),
                 r.center().y,
                 status_color(
                     t.kind,
@@ -2223,26 +2242,31 @@ fn draw_clipped(
         }
     }
     // Rail foot: host card + About.
-    let foot = Rect::new(16.0, h - 168.0, 216.0, 44.0);
+    let foot = Rect::new(
+        space_token(16.0),
+        h - 168.0,
+        248.0 - space_token(32.0),
+        44.0,
+    );
     p.rounded_rect(foot, radius_token(12.0), pal.teal_soft);
     text.draw(
         &mut p,
-        &text.fit(&app.report.hostname, 12.5, 188.0),
+        &text.fit(&app.report.hostname, type_token(12.5), 188.0),
         28.0,
         foot.y() + 20.0,
-        12.5,
+        type_token(12.5),
         Color::WHITE,
     );
     text.draw(
         &mut p,
         &text.fit(
             &format!("{} · {}", app.report.os, tr(app.locale, "read_only_probes")),
-            11.5,
+            type_token(11.5),
             188.0,
         ),
         28.0,
         foot.y() + 37.0,
-        11.5,
+        type_token(11.5),
         Color::WHITE.with_alpha(225),
     );
     button(
@@ -2261,19 +2285,19 @@ fn draw_clipped(
         app.page.label_in(app.locale),
         l.content.x(),
         44.0,
-        26.0,
+        type_token(26.0),
         pal.ink,
     );
     text.draw(
         &mut p,
         &text.fit(
             tr(app.locale, app.page.subtitle_key()),
-            13.0,
-            (l.accent_btn.x() - l.content.x() - 24.0).max(80.0),
+            type_token(13.0),
+            (l.accent_btn.x() - l.content.x() - space_token(24.0)).max(80.0),
         ),
         l.content.x(),
         66.0,
-        13.0,
+        type_token(13.0),
         pal.muted,
     );
     draw_command_bar(app, text, &mut p, &l);
@@ -2305,10 +2329,14 @@ fn draw_clipped(
     p.circle(Point::new(fr.x() + 18.0, fr.center().y), 4.0, accent_fill);
     text.draw(
         &mut p,
-        &text.fit(&sanitize_display(&app.status, 512), 12.5, fr.width() - 44.0),
+        &text.fit(
+            &sanitize_display(&app.status, 512),
+            type_token(12.5),
+            fr.width() - space_token(44.0),
+        ),
         fr.x() + 30.0,
         fr.center().y + 4.0,
-        12.5,
+        type_token(12.5),
         pal.muted,
     );
     if app.dialog.is_some() {
@@ -2331,9 +2359,9 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette_with_accent(app.theme.kind, app.accent);
     let accent_fill = pal.accent;
     let pill_r = Rect::new(
-        l.accent_btn.x() - 8.0,
+        l.accent_btn.x() - space_token(8.0),
         16.0,
-        l.refresh_btn.right() - l.accent_btn.x() + 16.0,
+        l.refresh_btn.right() - l.accent_btn.x() + space_token(16.0),
         44.0,
     );
     p.rounded_rect(pill_r, radius_token(22.0), pal.card);
@@ -2357,7 +2385,7 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             name,
             r.center().x,
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if active { pal.on_accent } else { pal.ink },
         );
     }
@@ -2373,7 +2401,7 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         tr(app.locale, "refresh"),
         r.center().x,
         r.center().y + 5.0,
-        13.0,
+        type_token(13.0),
         pal.ink,
     );
 }
@@ -2401,14 +2429,25 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ),
         UiState::Normal => return,
     };
-    text.draw_center(p, title, card.center().x, card.y() + 112.0, 19.0, pal.ink);
-    for (i, line) in text.wrap(body, 13.0, 500.0, 2).iter().enumerate() {
+    text.draw_center(
+        p,
+        title,
+        card.center().x,
+        card.y() + 112.0,
+        type_token(19.0),
+        pal.ink,
+    );
+    for (i, line) in text
+        .wrap(body, type_token(13.0), 500.0, 2)
+        .iter()
+        .enumerate()
+    {
         text.draw_center(
             p,
             line,
             card.center().x,
             card.y() + 140.0 + i as f32 * 19.0,
-            13.0,
+            type_token(13.0),
             pal.muted,
         );
     }
@@ -2476,7 +2515,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         &score.value.to_string(),
         top.x() + 86.0,
         top.center().y + 8.0,
-        34.0,
+        type_token(34.0),
         t.text,
     );
     text.draw_center(
@@ -2484,7 +2523,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "/ 100 verified",
         top.x() + 86.0,
         top.center().y + 28.0,
-        11.0,
+        type_token(11.0),
         t.text_faint,
     );
 
@@ -2494,11 +2533,11 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         &format!("Protection: {}", score.grade()),
         tx,
         top.y() + 42.0,
-        21.0,
+        type_token(21.0),
         t.text,
     );
     for (i, line) in text
-        .wrap(&score.summary(), 13.5, 430.0, 2)
+        .wrap(&score.summary(), type_token(13.5), 430.0, 2)
         .iter()
         .enumerate()
     {
@@ -2507,7 +2546,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             line,
             tx,
             top.y() + 66.0 + i as f32 * 19.0,
-            13.5,
+            type_token(13.5),
             t.text_muted,
         );
     }
@@ -2516,13 +2555,20 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "Unverified checks neither help nor hurt the score.",
         tx,
         top.bottom() - 18.0,
-        12.0,
+        type_token(12.0),
         t.text_faint,
     );
 
     // Top recommendations on the right of the score panel.
     let rx = top.right() - 300.0;
-    text.draw(p, "DO FIRST", rx, top.y() + 34.0, 11.5, t.text_faint);
+    text.draw(
+        p,
+        "DO FIRST",
+        rx,
+        top.y() + 34.0,
+        type_token(11.5),
+        t.text_faint,
+    );
     let recs = app.recommendations_cached();
     if recs.is_empty() {
         text.draw(
@@ -2530,7 +2576,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             "Nothing outstanding from verified checks.",
             rx,
             top.y() + 58.0,
-            13.0,
+            type_token(13.0),
             t.text_muted,
         );
     }
@@ -2552,20 +2598,20 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                     category_label(app.locale, rec.category),
                     rec.action
                 ),
-                12.5,
+                type_token(12.5),
                 268.0,
             ),
             rx + 18.0,
             y,
-            12.5,
+            type_token(12.5),
             t.text,
         );
     }
 
     // Check rows. Row height compacts as checks are added so the
     // full list always fits above the status_bar (14 checks on Linux).
-    let list_y = top.bottom() + 16.0;
-    let available = (l.status_bar.y() - 12.0 - list_y - 8.0).max(120.0);
+    let list_y = top.bottom() + space_token(16.0);
+    let available = (l.status_bar.y() - space_token(12.0) - list_y - 8.0).max(120.0);
     let row_h = (available / app.report.checks.len().max(1) as f32).clamp(30.0, 88.0);
     let compact = row_h < 52.0;
     let list = Rect::new(
@@ -2579,8 +2625,8 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let ry = list.y() + 4.0 + i as f32 * row_h;
         if i > 0 {
             p.line(
-                Point::new(list.x() + 18.0, ry),
-                Point::new(list.right() - 18.0, ry),
+                Point::new(list.x() + space_token(18.0), ry),
+                Point::new(list.right() - space_token(18.0), ry),
                 1.0,
                 t.border.with_alpha(140),
             );
@@ -2589,7 +2635,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p.circle(
             Point::new(list.x() + 40.0, cy),
             if compact { 15.0 } else { 21.0 },
-            status_color(t.kind, check.status).with_alpha(wash_alpha::STATUS),
+            status_color(t.kind, check.status).with_alpha(30),
         );
         icon_category(
             p,
@@ -2600,11 +2646,11 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         let tx = list.x() + 76.0;
         let (title_size, detail_size, title_dy, detail_dy) = if row_h < 38.0 {
-            (12.5, 10.5, -3.0, 9.5)
+            (type_token(12.5), type_token(10.5), -3.0, 9.5)
         } else if compact {
-            (13.5, 11.5, -4.0, 11.0)
+            (type_token(13.5), type_token(11.5), -4.0, 11.0)
         } else {
-            (15.0, 12.5, -6.0, 14.0)
+            (type_token(15.0), type_token(12.5), -6.0, 14.0)
         };
         text.draw(
             p,
@@ -2632,7 +2678,7 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             text,
             p,
             status_label(app.locale, check.status),
-            list.right() - 18.0,
+            list.right() - space_token(18.0),
             cy,
             status_color(t.kind, check.status),
         );
@@ -2647,11 +2693,21 @@ struct ScanLayout {
 }
 fn scan_layout(l: &Layout) -> ScanLayout {
     let c = l.content;
-    let y = 84.0 + 132.0 + 16.0;
+    let y = 84.0 + 132.0 + space_token(16.0);
     ScanLayout {
-        hash_btn: Rect::new(c.x() + 20.0, y + 118.0, 196.0, 40.0),
-        scan_btn: Rect::new(c.x() + 228.0, y + 118.0, 216.0, 40.0),
-        quarantine_btn: Rect::new(c.x() + 456.0, y + 118.0, 216.0, 40.0),
+        hash_btn: Rect::new(c.x() + space_token(20.0), y + 118.0, 196.0, 40.0),
+        scan_btn: Rect::new(
+            c.x() + space_token(20.0) + 196.0 + space_token(12.0),
+            y + 118.0,
+            216.0,
+            40.0,
+        ),
+        quarantine_btn: Rect::new(
+            c.x() + space_token(20.0) + 196.0 + space_token(12.0) + 216.0 + space_token(12.0),
+            y + 118.0,
+            216.0,
+            40.0,
+        ),
     }
 }
 
@@ -2678,7 +2734,7 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         &app.engine.label(),
         engine_card.x() + 84.0,
         engine_card.y() + 44.0,
-        19.0,
+        type_token(19.0),
         t.text,
     );
     let body = if app.engine.is_available() {
@@ -2687,7 +2743,7 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "Crabby Security Center is not an antivirus and will not pretend otherwise. Without an engine it can identify files by SHA-256 and quarantine them, but it cannot declare anything clean. Install ClamAV for real scanning."
     };
     for (i, line) in text
-        .wrap(body, 13.0, engine_card.width() - 120.0, 3)
+        .wrap(body, type_token(13.0), engine_card.width() - 120.0, 3)
         .iter()
         .enumerate()
     {
@@ -2696,27 +2752,32 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             line,
             engine_card.x() + 84.0,
             engine_card.y() + 70.0 + i as f32 * 19.0,
-            13.0,
+            type_token(13.0),
             t.text_muted,
         );
     }
 
-    let actions = Rect::new(c.x(), engine_card.bottom() + 16.0, c.width(), 186.0);
+    let actions = Rect::new(
+        c.x(),
+        engine_card.bottom() + space_token(16.0),
+        c.width(),
+        186.0,
+    );
     panel(app, p, actions, t.radius_lg);
     text.draw(
         p,
         "Check a file",
-        actions.x() + 20.0,
+        actions.x() + space_token(20.0),
         actions.y() + 34.0,
-        16.0,
+        type_token(16.0),
         t.text,
     );
     text.draw(
         p,
         "Drop a file anywhere in this window, or try it on this app binary:",
-        actions.x() + 20.0,
+        actions.x() + space_token(20.0),
         actions.y() + 58.0,
-        13.0,
+        type_token(13.0),
         t.text_muted,
     );
     match &app.last_scan {
@@ -2725,12 +2786,12 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 p,
                 &text.fit(
                     &sanitize_display(&r.hash.path.to_string_lossy(), 512),
-                    13.0,
-                    actions.width() - 40.0,
+                    type_token(13.0),
+                    actions.width() - space_token(40.0),
                 ),
-                actions.x() + 20.0,
+                actions.x() + space_token(20.0),
                 actions.y() + 86.0,
-                13.0,
+                type_token(13.0),
                 t.text,
             );
             text.draw(
@@ -2740,9 +2801,9 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                     short_hash(&r.hash.sha256),
                     human_bytes(r.hash.size)
                 ),
-                actions.x() + 20.0,
+                actions.x() + space_token(20.0),
                 actions.y() + 106.0,
-                12.5,
+                type_token(12.5),
                 t.text_muted,
             );
         }
@@ -2750,9 +2811,9 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             text.draw(
                 p,
                 "No file checked yet this session.",
-                actions.x() + 20.0,
+                actions.x() + space_token(20.0),
                 actions.y() + 92.0,
-                13.0,
+                type_token(13.0),
                 t.text_faint,
             );
         }
@@ -2785,14 +2846,26 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         app.last_scan.is_some(),
     );
 
-    let q = Rect::new(c.x(), actions.bottom() + 16.0, c.width(), 252.0);
+    let q = Rect::new(
+        c.x(),
+        actions.bottom() + space_token(16.0),
+        c.width(),
+        252.0,
+    );
     panel(app, p, q, t.radius_lg);
-    text.draw(p, "Quarantine", q.x() + 20.0, q.y() + 34.0, 16.0, t.text);
+    text.draw(
+        p,
+        "Quarantine",
+        q.x() + space_token(20.0),
+        q.y() + 34.0,
+        type_token(16.0),
+        t.text,
+    );
     pill(
         text,
         p,
         &format!("{} held", app.held_count),
-        q.right() - 20.0,
+        q.right() - space_token(20.0),
         q.y() + 28.0,
         if app.held_count == 0 {
             sem(t.kind).3
@@ -2804,33 +2877,33 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw(
             p,
             "Nothing quarantined. Held files are moved out of reach, stripped of",
-            q.x() + 20.0,
+            q.x() + space_token(20.0),
             q.y() + 66.0,
-            13.0,
+            type_token(13.0),
             t.text_muted,
         );
         text.draw(
             p,
             "execute permission, and recorded by hash so restore is exact.",
-            q.x() + 20.0,
+            q.x() + space_token(20.0),
             q.y() + 86.0,
-            13.0,
+            type_token(13.0),
             t.text_muted,
         );
         text.draw(
             p,
             "System paths are refused: quarantining OS binaries breaks the machine.",
-            q.x() + 20.0,
+            q.x() + space_token(20.0),
             q.y() + 116.0,
-            12.5,
+            type_token(12.5),
             t.text_faint,
         );
         text.draw(
             p,
             "HOW IT WORKS",
-            q.x() + 20.0,
+            q.x() + space_token(20.0),
             q.y() + 156.0,
-            11.5,
+            type_token(11.5),
             t.text_faint,
         );
         for (i, line) in [
@@ -2841,7 +2914,7 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         .iter()
         .enumerate()
         {
-            text.draw(p, &text.fit(line, 12.5, q.width() - 40.0), q.x() + 20.0, q.y() + 182.0 + i as f32 * 22.0, 12.5, t.text_muted);
+            text.draw(p, &text.fit(line, type_token(12.5), q.width() - space_token(40.0)), q.x() + space_token(20.0), q.y() + 182.0 + i as f32 * 22.0, type_token(12.5), t.text_muted);
         }
     } else {
         for (i, e) in app.quarantine.entries.iter().take(4).enumerate() {
@@ -2859,12 +2932,12 @@ fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                         ),
                         512,
                     ),
-                    13.0,
-                    q.width() - 80.0,
+                    type_token(13.0),
+                    q.width() - space_token(80.0),
                 ),
                 q.x() + 56.0,
                 y,
-                13.0,
+                type_token(13.0),
                 t.text,
             );
         }
@@ -2885,13 +2958,20 @@ fn draw_privacy(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     for (i, tog) in app.privacy.toggles().iter().enumerate() {
         let r = privacy_row(l, i);
         panel(app, p, r, t.radius_md);
-        text.draw(p, tog.label, r.x() + 20.0, r.y() + 28.0, 15.0, t.text);
+        text.draw(
+            p,
+            tog.label,
+            r.x() + space_token(20.0),
+            r.y() + 28.0,
+            type_token(15.0),
+            t.text,
+        );
         if tog.locked {
             pill(
                 text,
                 p,
                 "Locked promise",
-                r.x() + 20.0 + text.width(tog.label, 15.0) + 150.0,
+                r.x() + space_token(20.0) + text.width(tog.label, type_token(15.0)) + 150.0,
                 r.y() + 22.0,
                 sem(t.kind).4,
             );
@@ -2900,22 +2980,22 @@ fn draw_privacy(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 text,
                 p,
                 "System model only",
-                r.x() + 20.0 + text.width(tog.label, 15.0) + 168.0,
+                r.x() + space_token(20.0) + text.width(tog.label, type_token(15.0)) + 168.0,
                 r.y() + 22.0,
                 sem(t.kind).3,
             );
         }
         text.draw(
             p,
-            &text.fit(tog.description, 12.5, r.width() - 110.0),
-            r.x() + 20.0,
+            &text.fit(tog.description, type_token(12.5), r.width() - 110.0),
+            r.x() + space_token(20.0),
             r.y() + 50.0,
-            12.5,
+            type_token(12.5),
             t.text_muted,
         );
         toggle_switch(
             p,
-            r.right() - 20.0,
+            r.right() - space_token(20.0),
             r.center().y,
             tog.enabled,
             tog.locked,
@@ -2962,7 +3042,7 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         },
         head.x() + 80.0,
         head.y() + 40.0,
-        18.0,
+        type_token(18.0),
         t.text,
     );
     let body = if app.agent_api_enabled() {
@@ -2971,7 +3051,7 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "Turn it on in Privacy to let agents use granted scopes. Until then every agent request is denied, whatever is granted below."
     };
     for (i, line) in text
-        .wrap(body, 13.0, head.width() - 116.0, 2)
+        .wrap(body, type_token(13.0), head.width() - 116.0, 2)
         .iter()
         .enumerate()
     {
@@ -2980,7 +3060,7 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             line,
             head.x() + 80.0,
             head.y() + 64.0 + i as f32 * 19.0,
-            13.0,
+            type_token(13.0),
             t.text_muted,
         );
     }
@@ -2989,7 +3069,14 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     for (i, scope) in AgentScope::ALL.into_iter().enumerate() {
         let r = agent_scope_row(l, i);
         panel(app, p, r, t.radius_md);
-        text.draw(p, scope.label(), r.x() + 16.0, r.y() + 24.0, 14.0, t.text);
+        text.draw(
+            p,
+            scope.label(),
+            r.x() + space_token(16.0),
+            r.y() + 24.0,
+            type_token(14.0),
+            t.text,
+        );
         let perm = app.policy.permission(scope);
         let expired = perm.map(|p| p.is_expired_at(now)).unwrap_or(false);
         let meta = format!(
@@ -3005,10 +3092,17 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 " · read-only"
             }
         );
-        text.draw(p, &meta, r.x() + 16.0, r.y() + 43.0, 11.5, t.text_faint);
+        text.draw(
+            p,
+            &meta,
+            r.x() + space_token(16.0),
+            r.y() + 43.0,
+            type_token(11.5),
+            t.text_faint,
+        );
         toggle_switch(
             p,
-            r.right() - 16.0,
+            r.right() - space_token(16.0),
             r.center().y,
             app.policy.is_granted_at(scope, now),
             !scope.delegable() || expired,
@@ -3034,16 +3128,16 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text,
         p,
         if valid { "Chain valid" } else { "Chain broken" },
-        audit.right() - 14.0,
+        audit.right() - space_token(14.0),
         audit.y() + 24.0,
         if valid { sem(t.kind).0 } else { sem(t.kind).2 },
     );
     text.draw(
         p,
         &format!("{} entries", app.audit.entries().len()),
-        audit.x() + 16.0,
+        audit.x() + space_token(16.0),
         audit.y() + 29.0,
-        13.0,
+        type_token(13.0),
         t.text_muted,
     );
     let entries: Vec<&AuditEntry> = app.audit.tail(7).iter().rev().collect();
@@ -3051,9 +3145,9 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw(
             p,
             "No agent actions recorded yet.",
-            audit.x() + 16.0,
+            audit.x() + space_token(16.0),
             audit.y() + 64.0,
-            13.0,
+            type_token(13.0),
             t.text_faint,
         );
     }
@@ -3061,8 +3155,8 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let y = audit.y() + 66.0 + i as f32 * 50.0;
         if i > 0 {
             p.line(
-                Point::new(audit.x() + 16.0, y - 18.0),
-                Point::new(audit.right() - 16.0, y - 18.0),
+                Point::new(audit.x() + space_token(16.0), y - 18.0),
+                Point::new(audit.right() - space_token(16.0), y - 18.0),
                 1.0,
                 t.border.with_alpha(130),
             );
@@ -3077,24 +3171,24 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             &text.fit(
                 &sanitize_display(&format!("#{} {} · {}", e.seq, e.actor, e.action), 256),
-                12.5,
+                type_token(12.5),
                 audit.width() - 60.0,
             ),
-            audit.x() + 36.0,
+            audit.x() + space_token(36.0),
             y,
-            12.5,
+            type_token(12.5),
             t.text,
         );
         text.draw(
             p,
             &text.fit(
                 &sanitize_display(&format!("{} · {}", e.decision, e.detail), 512),
-                11.5,
+                type_token(11.5),
                 audit.width() - 60.0,
             ),
-            audit.x() + 36.0,
+            audit.x() + space_token(36.0),
             y + 17.0,
-            11.5,
+            type_token(11.5),
             t.text_faint,
         );
     }
@@ -3104,7 +3198,7 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "SCOPES (click to grant / revoke)",
         c.x() + 2.0,
         202.0,
-        11.5,
+        type_token(11.5),
         t.text_faint,
     );
     text.draw(
@@ -3112,7 +3206,7 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "AUDIT LOG (hash-chained)",
         ax + 2.0,
         202.0,
-        11.5,
+        type_token(11.5),
         t.text_faint,
     );
 }
@@ -3125,8 +3219,18 @@ fn dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
 }
 fn buttons_for(d: Rect) -> (Rect, Rect) {
     (
-        Rect::new(d.right() - 292.0, d.bottom() - 64.0, 132.0, 42.0),
-        Rect::new(d.right() - 148.0, d.bottom() - 64.0, 132.0, 42.0),
+        Rect::new(
+            d.right() - space_token(16.0) - 132.0 - space_token(12.0) - 132.0,
+            d.bottom() - space_token(22.0) - 42.0,
+            132.0,
+            42.0,
+        ),
+        Rect::new(
+            d.right() - space_token(16.0) - 132.0,
+            d.bottom() - space_token(22.0) - 42.0,
+            132.0,
+            42.0,
+        ),
     )
 }
 
@@ -3154,9 +3258,9 @@ fn totp_field_rects(mode: totp_gui::TotpFormMode, d: Rect) -> Vec<(totp_gui::Tot
             (
                 *field,
                 Rect::new(
-                    d.x() + 28.0,
+                    d.x() + space_token(28.0),
                     d.y() + 144.0 + i as f32 * 78.0,
-                    d.width() - 56.0,
+                    d.width() - space_token(56.0),
                     42.0,
                 ),
             )
@@ -3195,9 +3299,9 @@ fn vault_field_rects(
                 (
                     *field,
                     Rect::new(
-                        d.x() + 28.0,
+                        d.x() + space_token(28.0),
                         d.y() + 348.0 + i as f32 * 66.0,
-                        d.width() - 56.0,
+                        d.width() - space_token(56.0),
                         42.0,
                     ),
                 )
@@ -3215,9 +3319,9 @@ fn vault_field_rects(
             (
                 *field,
                 Rect::new(
-                    d.x() + 28.0,
+                    d.x() + space_token(28.0),
                     d.y() + 144.0 + i as f32 * 78.0,
-                    d.width() - 56.0,
+                    d.width() - space_token(56.0),
                     42.0,
                 ),
             )
@@ -3228,7 +3332,12 @@ fn vault_field_rects(
 /// Third button slot on the unlocked panel (Close), opposite
 /// the Lock / Add entry pair from `buttons_for`.
 fn vault_close_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 28.0, d.bottom() - 64.0, 132.0, 42.0)
+    Rect::new(
+        d.x() + space_token(28.0),
+        d.bottom() - space_token(22.0) - 42.0,
+        132.0,
+        42.0,
+    )
 }
 
 /// Visible entry rows on the unlocked panel: at most five,
@@ -3244,9 +3353,9 @@ fn vault_entry_row_rects(form: &vault_gui::VaultForm, d: Rect) -> Vec<(u64, Rect
             (
                 entry.id,
                 Rect::new(
-                    d.x() + 20.0,
+                    d.x() + space_token(20.0),
                     d.y() + 140.0 + i as f32 * 26.0,
-                    d.width() - 40.0,
+                    d.width() - space_token(40.0),
                     24.0,
                 ),
             )
@@ -3257,12 +3366,17 @@ fn vault_entry_row_rects(form: &vault_gui::VaultForm, d: Rect) -> Vec<(u64, Rect
 /// Reveal/Hide, Edit and Delete buttons for the selected
 /// entry, under the entry rows.
 fn vault_action_rects(d: Rect) -> (Rect, Rect, Rect) {
-    let w = (d.width() - 56.0 - 16.0) / 3.0;
+    let w = (d.width() - space_token(56.0) - space_token(16.0)) / 3.0;
     let y = d.y() + 294.0;
     (
-        Rect::new(d.x() + 28.0, y, w, 34.0),
-        Rect::new(d.x() + 36.0 + w, y, w, 34.0),
-        Rect::new(d.x() + 44.0 + 2.0 * w, y, w, 34.0),
+        Rect::new(d.x() + space_token(28.0), y, w, 34.0),
+        Rect::new(d.x() + space_token(28.0) + w + space_token(8.0), y, w, 34.0),
+        Rect::new(
+            d.x() + space_token(28.0) + 2.0 * w + space_token(16.0),
+            y,
+            w,
+            34.0,
+        ),
     )
 }
 
@@ -3270,14 +3384,29 @@ fn vault_action_rects(d: Rect) -> (Rect, Rect, Rect) {
 /// Keep / Delete entry buttons. Shown instead of the
 /// message line while a deletion is armed.
 fn vault_delete_bar_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 28.0, d.bottom() - 116.0, d.width() - 56.0, 40.0)
+    Rect::new(
+        d.x() + space_token(28.0),
+        d.bottom() - space_token(22.0) - 42.0 - space_token(12.0) - 40.0,
+        d.width() - space_token(56.0),
+        40.0,
+    )
 }
 
 fn vault_delete_confirm_rects(d: Rect) -> (Rect, Rect) {
     let bar = vault_delete_bar_rect(d);
     (
-        Rect::new(bar.right() - 236.0, bar.y() + 5.0, 110.0, 30.0),
-        Rect::new(bar.right() - 118.0, bar.y() + 5.0, 110.0, 30.0),
+        Rect::new(
+            bar.right() - space_token(8.0) - 110.0 - space_token(8.0) - 110.0,
+            bar.y() + 5.0,
+            110.0,
+            30.0,
+        ),
+        Rect::new(
+            bar.right() - space_token(8.0) - 110.0,
+            bar.y() + 5.0,
+            110.0,
+            30.0,
+        ),
     )
 }
 
@@ -3312,45 +3441,48 @@ struct VaultLayout {
 fn vault_layout(l: &Layout) -> VaultLayout {
     let c = l.content;
     let vault_card = Rect::new(c.x(), 84.0, c.width(), 196.0);
-    let half = (c.width() - 16.0) / 2.0;
+    let half = (c.width() - space_token(16.0)) / 2.0;
     let totp_card = Rect::new(c.x(), 296.0, half, 232.0);
-    let passkey_card = Rect::new(c.x() + half + 16.0, 296.0, half, 232.0);
+    let passkey_card = Rect::new(c.x() + half + space_token(16.0), 296.0, half, 232.0);
     let generator_card = Rect::new(c.x(), 544.0, c.width(), 168.0);
     VaultLayout {
         create_btn: Rect::new(
-            vault_card.x() + 24.0,
-            vault_card.bottom() - 64.0,
+            vault_card.x() + space_token(24.0),
+            vault_card.bottom() - space_token(20.0) - 44.0,
             196.0,
             44.0,
         ),
         unlock_btn: Rect::new(
             vault_card.x() + 236.0,
-            vault_card.bottom() - 64.0,
+            vault_card.bottom() - space_token(20.0) - 44.0,
             196.0,
             44.0,
         ),
         passkey_btn: Rect::new(
-            passkey_card.x() + 24.0,
-            passkey_card.bottom() - 64.0,
+            passkey_card.x() + space_token(24.0),
+            passkey_card.bottom() - space_token(20.0) - 44.0,
             196.0,
             44.0,
         ),
         generate_btn: Rect::new(
-            generator_card.right() - 24.0 - 220.0,
-            generator_card.bottom() - 64.0,
+            generator_card.right() - space_token(24.0) - 220.0,
+            generator_card.bottom() - space_token(20.0) - 44.0,
             220.0,
             44.0,
         ),
         totp_enroll_btn: Rect::new(
-            totp_card.x() + 24.0,
-            totp_card.bottom() - 64.0,
-            (half - 48.0 - 12.0) / 2.0,
+            totp_card.x() + space_token(24.0),
+            totp_card.bottom() - space_token(20.0) - 44.0,
+            (half - space_token(48.0) - space_token(12.0)) / 2.0,
             44.0,
         ),
         totp_verify_btn: Rect::new(
-            totp_card.x() + 24.0 + (half - 48.0 - 12.0) / 2.0 + 12.0,
-            totp_card.bottom() - 64.0,
-            (half - 48.0 - 12.0) / 2.0,
+            totp_card.x()
+                + space_token(24.0)
+                + (half - space_token(48.0) - space_token(12.0)) / 2.0
+                + space_token(12.0),
+            totp_card.bottom() - space_token(20.0) - 44.0,
+            (half - space_token(48.0) - space_token(12.0)) / 2.0,
             44.0,
         ),
         vault_card,
@@ -3375,7 +3507,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     icon_category(
         p,
         Category::DiskEncryption,
-        card.x() + 40.0,
+        card.x() + space_token(40.0),
         card.y() + 40.0,
         accent,
     );
@@ -3384,7 +3516,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "Password vault",
         card.x() + 72.0,
         card.y() + 36.0,
-        18.0,
+        type_token(18.0),
         t.text,
     );
     let vault_open = matches!(&app.dialog, Some(Dialog::Vault(form)) if form.is_unlocked());
@@ -3407,7 +3539,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text,
         p,
         pill_label,
-        card.right() - 24.0,
+        card.right() - space_token(24.0),
         card.y() + 32.0,
         pill_color,
     );
@@ -3432,7 +3564,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
     };
     for (i, line) in text
-        .wrap(&body, 13.0, card.width() - 96.0, 3)
+        .wrap(&body, type_token(13.0), card.width() - 96.0, 3)
         .iter()
         .enumerate()
     {
@@ -3441,7 +3573,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             line,
             card.x() + 72.0,
             card.y() + 60.0 + i as f32 * 19.0,
-            13.0,
+            type_token(13.0),
             t.text_muted,
         );
     }
@@ -3449,12 +3581,12 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         &text.fit(
             "ChaCha20-Poly1305 AEAD  ·  Argon2id, 19 MiB / t=2 / p=1  ·  128-bit salt  ·  fresh nonce per save  ·  auto-locks after 5 minutes idle",
-            12.5,
-            card.width() - 48.0,
+            type_token(12.5),
+            card.width() - space_token(48.0),
         ),
-        card.x() + 24.0,
+        card.x() + space_token(24.0),
         card.bottom() - 76.0,
-        12.5,
+        type_token(12.5),
         t.text_faint,
     );
     // Emphasise the action that matches the file on disk; both
@@ -3483,12 +3615,12 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         &text.fit(
             "Masked by default once unlocked; reveal is 15 seconds, no export.",
-            12.5,
-            card.right() - 24.0 - (vl.unlock_btn.right() + 20.0),
+            type_token(12.5),
+            card.right() - space_token(24.0) - (vl.unlock_btn.right() + space_token(20.0)),
         ),
-        vl.unlock_btn.right() + 20.0,
+        vl.unlock_btn.right() + space_token(20.0),
         vl.unlock_btn.center().y + 4.5,
-        12.5,
+        type_token(12.5),
         t.text_faint,
     );
 
@@ -3498,16 +3630,16 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         "Authenticator codes",
-        card.x() + 24.0,
+        card.x() + space_token(24.0),
         card.y() + 36.0,
-        17.0,
+        type_token(17.0),
         t.text,
     );
     pill(
         text,
         p,
         "TOTP · RFC 6238",
-        card.right() - 24.0,
+        card.right() - space_token(24.0),
         card.y() + 32.0,
         sem(t.kind).4,
     );
@@ -3523,9 +3655,21 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     )
     .unwrap_or_else(|_| "--------".into());
     let grouped = format!("{} {}", &code[..4], &code[4..]);
-    text.draw(p, &grouped, card.x() + 24.0, card.y() + 84.0, 38.0, t.text);
+    text.draw(
+        p,
+        &grouped,
+        card.x() + space_token(24.0),
+        card.y() + 84.0,
+        type_token(38.0),
+        t.text,
+    );
     let remaining = totp::seconds_remaining(now, 30);
-    let bar = Rect::new(card.x() + 24.0, card.y() + 98.0, card.width() - 48.0, 8.0);
+    let bar = Rect::new(
+        card.x() + space_token(24.0),
+        card.y() + 98.0,
+        card.width() - space_token(48.0),
+        8.0,
+    );
     p.rounded_rect(bar, radius_token(4.0), t.control);
     let frac = remaining as f32 / 30.0;
     p.rounded_rect(
@@ -3536,22 +3680,22 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         &format!("New code in {remaining}s · SHA-256, 8 digits, 30s period"),
-        card.x() + 24.0,
+        card.x() + space_token(24.0),
         card.y() + 126.0,
-        12.5,
+        type_token(12.5),
         t.text_muted,
     );
     for (i, line) in text
         .wrap(
             "Demo code from the published RFC 6238 test secret. Enroll a real entry once, then verify here or headlessly.",
-            12.5,
-            card.width() - 48.0,
+            type_token(12.5),
+            card.width() - space_token(48.0),
             2,
         )
         .iter()
         .enumerate()
     {
-        text.draw(p, line, card.x() + 24.0, card.y() + 146.0 + i as f32 * 17.0, 12.5, t.text_faint);
+        text.draw(p, line, card.x() + space_token(24.0), card.y() + 146.0 + i as f32 * 17.0, type_token(12.5), t.text_faint);
     }
     button(
         app,
@@ -3578,7 +3722,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     icon_category(
         p,
         Category::Account,
-        card.x() + 40.0,
+        card.x() + space_token(40.0),
         card.y() + 36.0,
         accent,
     );
@@ -3587,39 +3731,39 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "Passkeys",
         card.x() + 72.0,
         card.y() + 36.0,
-        17.0,
+        type_token(17.0),
         t.text,
     );
     pill(
         text,
         p,
         "Not available yet",
-        card.right() - 24.0,
+        card.right() - space_token(24.0),
         card.y() + 32.0,
         sem(t.kind).3,
     );
     for (i, line) in text
         .wrap(
             "WebAuthn ceremony options, credential registry and cloned-authenticator detection are modeled in crabby-auth. Assertion signature verification (ES256/EdDSA/RS256, COSE key parsing) is implemented in crabby-auth, but there is no authenticator backend in this build (no CTAP2, Windows Hello, Touch ID or Android), so passkey sign-in cannot succeed or be faked here.",
-            12.5,
-            card.width() - 48.0,
+            type_token(12.5),
+            card.width() - space_token(48.0),
             5,
         )
         .iter()
         .enumerate()
     {
-        text.draw(p, line, card.x() + 24.0, card.y() + 66.0 + i as f32 * 18.0, 12.5, t.text_muted);
+        text.draw(p, line, card.x() + space_token(24.0), card.y() + 66.0 + i as f32 * 18.0, type_token(12.5), t.text_muted);
     }
     text.draw(
         p,
         &text.fit(
             "Planned: ES256 / EdDSA · discoverable · user verification",
-            12.5,
-            card.width() - 48.0,
+            type_token(12.5),
+            card.width() - space_token(48.0),
         ),
-        card.x() + 24.0,
+        card.x() + space_token(24.0),
         card.bottom() - 76.0,
-        12.5,
+        type_token(12.5),
         t.text_faint,
     );
     button(app, text, p, vl.passkey_btn, "Add a passkey", false, true);
@@ -3630,9 +3774,9 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         "Password generator",
-        card.x() + 24.0,
+        card.x() + space_token(24.0),
         card.y() + 36.0,
-        17.0,
+        type_token(17.0),
         t.text,
     );
     let opts = vault::GeneratorOptions::default();
@@ -3643,21 +3787,30 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             "~{:.0} bits of entropy",
             vault::generator_entropy_bits(&opts)
         ),
-        card.right() - 24.0,
+        card.right() - space_token(24.0),
         card.y() + 32.0,
         sem(t.kind).0,
     );
-    let field = Rect::new(card.x() + 24.0, card.y() + 52.0, card.width() - 48.0, 48.0);
+    let field = Rect::new(
+        card.x() + space_token(24.0),
+        card.y() + 52.0,
+        card.width() - space_token(48.0),
+        48.0,
+    );
     p.rounded_rect(field, radius_token(10.0), t.control);
     p.border(field, radius_token(10.0), 1.0, t.border);
     match &app.generated_password {
         Some(password) => {
             text.draw(
                 p,
-                &text.fit(password, 19.0, field.width() - 32.0),
-                field.x() + 16.0,
+                &text.fit(
+                    password,
+                    type_token(19.0),
+                    field.width() - space_token(32.0),
+                ),
+                field.x() + space_token(16.0),
                 field.center().y + 7.0,
-                19.0,
+                type_token(19.0),
                 t.text,
             );
         }
@@ -3665,9 +3818,9 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             text.draw(
                 p,
                 "Generate a 20-character password (lower, upper, digits, symbols).",
-                field.x() + 16.0,
+                field.x() + space_token(16.0),
                 field.center().y + 5.0,
-                14.0,
+                type_token(14.0),
                 t.text_faint,
             );
         }
@@ -3676,12 +3829,12 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         &text.fit(
             "Drawn from the OS random source with rejection sampling. Generated locally, never stored or sent.",
-            12.5,
-            vl.generate_btn.x() - 20.0 - (card.x() + 24.0),
+            type_token(12.5),
+            vl.generate_btn.x() - space_token(20.0) - (card.x() + space_token(24.0)),
         ),
-        card.x() + 24.0,
+        card.x() + space_token(24.0),
         vl.generate_btn.center().y + 4.5,
-        12.5,
+        type_token(12.5),
         t.text_faint,
     );
     button(
@@ -3708,10 +3861,7 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     } else {
         t.accent
     };
-    p.fill_rect(
-        Rect::new(0.0, 0.0, w, h),
-        Color::BLACK.with_alpha(scrim_alpha::MEDIUM),
-    );
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
     let d = totp_dialog_rect(form.mode(), w, h);
     p.shadow(
         d,
@@ -3724,7 +3874,7 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.border(d, radius_token(16.0), 1.0, t.border);
     icon_shield(
         p,
-        d.x() + 44.0,
+        d.x() + space_token(44.0),
         d.y() + 44.0,
         17.0,
         app_palette_with_accent(t.kind, app.accent).accent,
@@ -3737,7 +3887,14 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             totp_gui::TotpFormMode::Verify => "totp.verify",
         },
     );
-    text.draw(p, title, d.x() + 76.0, d.y() + 51.0, 19.0, t.text);
+    text.draw(
+        p,
+        title,
+        d.x() + 76.0,
+        d.y() + 51.0,
+        type_token(19.0),
+        t.text,
+    );
     let intro = match form.mode() {
         totp_gui::TotpFormMode::Enroll => {
             "Create replay and throttle protection for a vault entry that already stores a TOTP secret. The vault is unlocked only to read that entry; nothing is re-sealed."
@@ -3747,16 +3904,16 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         }
     };
     for (i, line) in text
-        .wrap(intro, 13.0, d.width() - 56.0, 2)
+        .wrap(intro, type_token(13.0), d.width() - space_token(56.0), 2)
         .iter()
         .enumerate()
     {
         text.draw(
             p,
             line,
-            d.x() + 28.0,
+            d.x() + space_token(28.0),
             d.y() + 88.0 + i as f32 * 19.0,
-            13.0,
+            type_token(13.0),
             t.text_muted,
         );
     }
@@ -3774,7 +3931,14 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             ),
             totp_gui::TotpFormField::Code => (tr(app.locale, "totp.code"), form.masked_code(), ""),
         };
-        text.draw(p, label, rect.x(), rect.y() - 8.0, 12.5, t.text_muted);
+        text.draw(
+            p,
+            label,
+            rect.x(),
+            rect.y() - 8.0,
+            type_token(12.5),
+            t.text_muted,
+        );
         p.rounded_rect(rect, radius_token(10.0), t.control);
         let focused = form.focus() == field;
         p.border(
@@ -3790,10 +3954,10 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         };
         text.draw(
             p,
-            &text.fit(&shown, 15.0, rect.width() - 32.0),
-            rect.x() + 16.0,
+            &text.fit(&shown, type_token(15.0), rect.width() - space_token(32.0)),
+            rect.x() + space_token(16.0),
             rect.center().y + 5.5,
-            15.0,
+            type_token(15.0),
             color,
         );
     }
@@ -3804,16 +3968,21 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             sem(t.kind).2
         };
         for (i, line) in text
-            .wrap(&totp_message_text(message), 12.5, d.width() - 56.0, 2)
+            .wrap(
+                &totp_message_text(message),
+                type_token(12.5),
+                d.width() - space_token(56.0),
+                2,
+            )
             .iter()
             .enumerate()
         {
             text.draw(
                 p,
                 line,
-                d.x() + 28.0,
+                d.x() + space_token(28.0),
                 d.bottom() - 92.0 + i as f32 * 18.0,
-                12.5,
+                type_token(12.5),
                 color,
             );
         }
@@ -3847,10 +4016,7 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     } else {
         t.accent
     };
-    p.fill_rect(
-        Rect::new(0.0, 0.0, w, h),
-        Color::BLACK.with_alpha(scrim_alpha::MEDIUM),
-    );
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
     let d = vault_dialog_rect(form, w, h);
     p.shadow(
         d,
@@ -3863,7 +4029,7 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.border(d, radius_token(16.0), 1.0, t.border);
     icon_shield(
         p,
-        d.x() + 44.0,
+        d.x() + space_token(44.0),
         d.y() + 44.0,
         17.0,
         app_palette_with_accent(t.kind, app.accent).accent,
@@ -3878,7 +4044,14 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             vault_gui::VaultFormMode::Unlock => tr(app.locale, "vault.unlock"),
         }
     };
-    text.draw(p, title, d.x() + 76.0, d.y() + 51.0, 19.0, t.text);
+    text.draw(
+        p,
+        title,
+        d.x() + 76.0,
+        d.y() + 51.0,
+        type_token(19.0),
+        t.text,
+    );
     let intro = if unlocked {
         "Select an entry to reveal its secret for 15 seconds, edit it, or delete it. Secrets are masked by default and never exported. Auto-locks after 5 minutes idle."
     } else {
@@ -3892,16 +4065,16 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         }
     };
     for (i, line) in text
-        .wrap(intro, 13.0, d.width() - 56.0, 2)
+        .wrap(intro, type_token(13.0), d.width() - space_token(56.0), 2)
         .iter()
         .enumerate()
     {
         text.draw(
             p,
             line,
-            d.x() + 28.0,
+            d.x() + space_token(28.0),
             d.y() + 88.0 + i as f32 * 19.0,
-            13.0,
+            type_token(13.0),
             t.text_muted,
         );
     }
@@ -3909,9 +4082,9 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         text.draw(
             p,
             "ENTRIES",
-            d.x() + 28.0,
+            d.x() + space_token(28.0),
             d.y() + 132.0,
-            11.5,
+            type_token(11.5),
             t.text_faint,
         );
         let entries = form.entries();
@@ -3920,9 +4093,9 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             text.draw(
                 p,
                 "No entries yet. Add the first one below.",
-                d.x() + 28.0,
+                d.x() + space_token(28.0),
                 d.y() + 160.0,
-                13.0,
+                type_token(13.0),
                 t.text_muted,
             );
         } else {
@@ -3957,10 +4130,10 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 };
                 text.draw(
                     p,
-                    &text.fit(&row, 13.0, rect.width() - 190.0),
-                    rect.x() + 8.0,
+                    &text.fit(&row, type_token(13.0), rect.width() - 190.0),
+                    rect.x() + space_token(8.0),
                     rect.center().y + 4.5,
-                    13.0,
+                    type_token(13.0),
                     t.text,
                 );
                 // Masked by default; the revealed secret is
@@ -3972,7 +4145,7 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     .filter(|_| form.is_revealed(entry.id, now))
                 {
                     Some(secret) => (
-                        text.fit(&sanitize_display(secret, 256), 13.0, 170.0),
+                        text.fit(&sanitize_display(secret, 256), type_token(13.0), 170.0),
                         t.text,
                     ),
                     None => ("********".to_string(), t.text_faint),
@@ -3980,9 +4153,9 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 text.draw(
                     p,
                     &secret_shown,
-                    rect.right() - 8.0 - text.width(&secret_shown, 13.0),
+                    rect.right() - space_token(8.0) - text.width(&secret_shown, type_token(13.0)),
                     rect.center().y + 4.5,
-                    13.0,
+                    type_token(13.0),
                     secret_color,
                 );
             }
@@ -4005,10 +4178,10 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         };
         text.draw(
             p,
-            &text.fit(&hint, 12.0, d.width() - 56.0),
-            d.x() + 28.0,
+            &text.fit(&hint, type_token(12.0), d.width() - space_token(56.0)),
+            d.x() + space_token(28.0),
             d.y() + 286.0,
-            12.0,
+            type_token(12.0),
             t.text_faint,
         );
         let (reveal, edit, delete) = vault_action_rects(d);
@@ -4071,7 +4244,7 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             vault_field_label(app.locale, field),
             rect.x(),
             rect.y() - 8.0,
-            12.5,
+            type_token(12.5),
             t.text_muted,
         );
         p.rounded_rect(rect, radius_token(10.0), t.control);
@@ -4089,10 +4262,10 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         };
         text.draw(
             p,
-            &text.fit(&shown, 15.0, rect.width() - 32.0),
-            rect.x() + 16.0,
+            &text.fit(&shown, type_token(15.0), rect.width() - space_token(32.0)),
+            rect.x() + space_token(16.0),
             rect.center().y + 5.5,
-            15.0,
+            type_token(15.0),
             color,
         );
     }
@@ -4105,12 +4278,12 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             p,
             &text.fit(
                 &format!("Delete entry #{id}? This cannot be undone."),
-                13.0,
+                type_token(13.0),
                 bar.width() - 260.0,
             ),
-            bar.x() + 14.0,
+            bar.x() + space_token(14.0),
             bar.center().y + 4.5,
-            13.0,
+            type_token(13.0),
             t.text,
         );
         let (keep, confirm_delete) = vault_delete_confirm_rects(d);
@@ -4139,16 +4312,21 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             sem(t.kind).2
         };
         for (i, line) in text
-            .wrap(&vault_message_text(message), 12.5, d.width() - 56.0, 2)
+            .wrap(
+                &vault_message_text(message),
+                type_token(12.5),
+                d.width() - space_token(56.0),
+                2,
+            )
             .iter()
             .enumerate()
         {
             text.draw(
                 p,
                 line,
-                d.x() + 28.0,
+                d.x() + space_token(28.0),
                 d.bottom() - 92.0 + i as f32 * 18.0,
-                12.5,
+                type_token(12.5),
                 color,
             );
         }
@@ -4215,10 +4393,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let t = &app.theme;
     // Scrim + fully opaque dialog (never glass-translucent: text
     // over a busy page must stay readable).
-    p.fill_rect(
-        Rect::new(0.0, 0.0, w, h),
-        Color::BLACK.with_alpha(scrim_alpha::MEDIUM),
-    );
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
     let d = dialog_rect(w, h);
     p.shadow(
         d,
@@ -4245,7 +4420,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     };
     icon_shield(
         p,
-        d.x() + 44.0,
+        d.x() + space_token(44.0),
         d.y() + 44.0,
         17.0,
         app_palette_with_accent(t.kind, app.accent).accent,
@@ -4253,23 +4428,23 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
     text.draw(
         p,
-        &text.fit(&title, 19.0, d.width() - 110.0),
+        &text.fit(&title, type_token(19.0), d.width() - 110.0),
         d.x() + 76.0,
         d.y() + 51.0,
-        19.0,
+        type_token(19.0),
         t.text,
     );
     for (i, line) in text
-        .wrap(&body, 14.0, d.width() - 56.0, 7)
+        .wrap(&body, type_token(14.0), d.width() - space_token(56.0), 7)
         .iter()
         .enumerate()
     {
         text.draw(
             p,
             line,
-            d.x() + 28.0,
+            d.x() + space_token(28.0),
             d.y() + 96.0 + i as f32 * 21.0,
-            14.0,
+            type_token(14.0),
             t.text_muted,
         );
     }
@@ -5696,12 +5871,19 @@ mod security5_tests {
     #[test]
     fn wrap_fits_long_words_and_marks_truncation() {
         let text = Text::load();
-        let lines = text.wrap(&"x".repeat(200), 13.0, 100.0, 2);
+        let lines = text.wrap(&"x".repeat(200), type_token(13.0), 100.0, 2);
         assert!(
-            lines.iter().all(|l| text.width(l, 13.0) <= 100.0),
+            lines
+                .iter()
+                .all(|l| text.width(l, type_token(13.0)) <= 100.0),
             "{lines:?}"
         );
-        let lines = text.wrap("one two three four five six seven eight", 13.0, 60.0, 1);
+        let lines = text.wrap(
+            "one two three four five six seven eight",
+            type_token(13.0),
+            60.0,
+            1,
+        );
         assert_eq!(lines.len(), 1);
         assert!(lines[0].ends_with('\u{2026}'), "{lines:?}");
     }
@@ -5834,14 +6016,6 @@ mod security_ui_tests {
     }
 
     #[test]
-    fn scrim_wash_alpha_levels_pinned() {
-        assert_eq!(wash_alpha::PILL, 34);
-        assert_eq!(wash_alpha::LOCKED, 140);
-        assert_eq!(wash_alpha::STATUS, 30);
-        assert_eq!(scrim_alpha::MEDIUM, 120);
-    }
-
-    #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
@@ -5862,5 +6036,57 @@ mod security_ui_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+    #[test]
+    fn space_token_offset_preserves_nominal_and_scales() {
+        // Padding slider clamps at 60..=160, so build the
+        // 200%/50% equivalents by scaling the space tokens
+        // of the default metrics directly.
+        let at = |factor: f32| {
+            let mut m = crabby_suite_ui::UiDensity::default().metrics();
+            m.space_xs *= factor;
+            m.space_sm *= factor;
+            m.space_md *= factor;
+            m.space_lg *= factor;
+            m.space_xl *= factor;
+            m
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [8.0, 12.0, 16.0, 18.0, 24.0, 28.0, 48.0] {
+            assert_eq!(crabby_suite_ui::space_token_with(at(1.0), nominal), nominal);
+        }
+        // Padding-200 equivalent doubles, 50 halves, token
+        // and offset together.
+        assert_eq!(crabby_suite_ui::space_token_with(at(2.0), 18.0), 36.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(2.0), 48.0), 96.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(0.5), 18.0), 9.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(0.5), 48.0), 24.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), 0.0), 0.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), -8.0), 0.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), f32::NAN), 0.0);
+    }
+    #[test]
+    fn type_token_offset_preserves_nominal() {
+        use crabby_suite_ui::type_scale as ts;
+        // Pixel-identical to the literals at every density:
+        // type_token returns the nominal size (density scaling
+        // happens inside Text::width/draw).
+        for nominal in [
+            11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 17.0, 26.0, 32.0, 40.0,
+        ] {
+            assert_eq!(type_token(nominal), nominal);
+        }
+        // Exact token sizes resolve to the shared tokens.
+        assert_eq!(type_token(11.0), ts::MICRO);
+        assert_eq!(type_token(12.0), ts::CAPTION);
+        assert_eq!(type_token(13.5), ts::BODY_SM);
+        assert_eq!(type_token(14.0), ts::BODY);
+        assert_eq!(type_token(16.0), ts::TITLE);
+        assert_eq!(type_token(32.0), ts::DISPLAY);
+        // Invalid sizes fail closed to zero.
+        assert_eq!(type_token(f32::NAN), 0.0);
+        assert_eq!(type_token(f32::INFINITY), 0.0);
+        assert_eq!(type_token(0.0), 0.0);
+        assert_eq!(type_token(-13.0), 0.0);
     }
 }
