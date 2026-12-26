@@ -206,7 +206,7 @@ fn redact_sensitive(input: &str) -> String {
         let c = bytes[i];
         // Quoted multi-word path: "C:\\Program Files\\app" or
         // "/home/user/my file" must not leak word by word.
-        if matches!(c, b'"' | b'\'') {
+        if matches!(c, b'"' | b'\'') && !(i > 0 && bytes[i - 1] == b'\\') {
             let end = quoted_value_end(input, i);
             if end > i + 1 && bytes[end - 1] == c {
                 let content = &input[i + 1..end - 1];
@@ -238,11 +238,17 @@ fn redact_sensitive(input: &str) -> String {
             };
             let key_start = j;
             while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-' | b'.'))
+                && (bytes[j].is_ascii_alphanumeric()
+                    || matches!(bytes[j], b'_' | b'-' | b'.')
+                    // "api key" / "pass word": space inside key
+                    // when another key word follows.
+                    || (bytes[j] == b' '
+                        && j + 1 < bytes.len()
+                        && bytes[j + 1].is_ascii_alphabetic()))
             {
                 j += 1;
             }
-            let key = &input[key_start..j];
+            let key = input[key_start..j].trim_end();
             let mut k = j;
             if let Some(q) = quote {
                 if k < bytes.len() && bytes[k] == q {
@@ -270,7 +276,39 @@ fn redact_sensitive(input: &str) -> String {
                 {
                     out.push_str(&input[i..value_at]);
                     out.push_str("<redacted>");
-                    if matches!(bytes[value_at], b'"' | b'\'') {
+                    if key.eq_ignore_ascii_case("authorization") {
+                        // Whole header value, quoted or not, plus
+                        // a credential wrapped onto the next line
+                        // (Authorization: Bearer\n<cred>).
+                        let mut end = input[value_at..]
+                            .find('\n')
+                            .map(|at| value_at + at)
+                            .unwrap_or(input.len());
+                        let segment = &input[value_at..end];
+                        if segment.to_ascii_lowercase().contains("bearer")
+                            || segment.to_ascii_lowercase().contains("basic")
+                            || segment.contains('"')
+                        {
+                            let mut cred_at = end;
+                            while cred_at < bytes.len()
+                                && matches!(bytes[cred_at], b' ' | b'\t' | b'\n' | b'\r')
+                            {
+                                cred_at += 1;
+                            }
+                            if cred_at > end && cred_at < bytes.len() {
+                                end = bare_value_end(input, cred_at);
+                            }
+                        }
+                        i = end;
+                    } else if key.eq_ignore_ascii_case("cookie")
+                        || key.eq_ignore_ascii_case("set-cookie")
+                        || key.eq_ignore_ascii_case("setcookie")
+                    {
+                        i = input[value_at..]
+                            .find('\n')
+                            .map(|at| value_at + at)
+                            .unwrap_or(input.len());
+                    } else if matches!(bytes[value_at], b'"' | b'\'') {
                         i = quoted_value_end(input, value_at);
                     } else if key.eq_ignore_ascii_case("cookie")
                         || key.eq_ignore_ascii_case("set-cookie")
@@ -318,7 +356,9 @@ fn redact_sensitive(input: &str) -> String {
             let lower_key = key.to_ascii_lowercase();
             if quote.is_none() && (lower_key == "bearer" || lower_key == "basic") {
                 let mut value_at = j;
-                while value_at < bytes.len() && matches!(bytes[value_at], b' ' | b'\t') {
+                while value_at < bytes.len()
+                    && matches!(bytes[value_at], b' ' | b'\t' | b'\n' | b'\r')
+                {
                     value_at += 1;
                 }
                 if value_at > j && value_at < bytes.len() {
@@ -370,7 +410,13 @@ pub fn fingerprint(message: &str) -> String {
     // Bound the scan: a multi-MiB message must not be copied or
     // walked whole to produce a 512-byte fingerprint.
     let bounded = truncate_to(message, 16_384);
-    let redacted = redact_sensitive(bounded);
+    // Format chars inside a key (pass<ZWSP>word=) must not
+    // defeat sensitive-key matching.
+    let stripped: String = bounded
+        .chars()
+        .filter(|c| !crate::is_format_spoof_char(*c))
+        .collect();
+    let redacted = redact_sensitive(&stripped);
     let mut pieces: Vec<String> = Vec::new();
     // Scan-bound omission is truncation even when the retained
     // fingerprint is short ("ok" + 16KiB spaces + more).
@@ -523,6 +569,11 @@ fn value_placeholder(v: &str) -> Option<&'static str> {
         || core.starts_with("~/")
         || core.starts_with("./")
         || core.starts_with("../")
+        // Relative path with structure: users/bob/.ssh/id_rsa
+        || (core.matches('/').count() >= 2
+            && core
+                .split('/')
+                .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '~'))))
     {
         return Some("<path>");
     }
@@ -671,7 +722,8 @@ pub struct GroupReport {
 /// control-bearing provider strings are never retained/cloned
 /// into group keys, counts or CSV.
 fn provider_identity(raw: &str) -> String {
-    let cleaned = crate::sanitize_log_text(raw.trim(), 256);
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = crate::sanitize_log_text(&collapsed, 256);
     let folded = cleaned.to_ascii_lowercase();
     if raw.trim().chars().count() > 256 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -686,7 +738,18 @@ fn provider_identity(raw: &str) -> String {
 }
 
 fn provider_display(raw: &str) -> String {
-    crate::sanitize_log_text(raw.trim(), 256)
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = crate::sanitize_log_text(&collapsed, 256);
+    if collapsed.chars().count() > 256 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in collapsed.bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("{cleaned}#{hash:016x}")
+    } else {
+        cleaned
+    }
 }
 
 /// Group events by (provider, fingerprint), most frequent first

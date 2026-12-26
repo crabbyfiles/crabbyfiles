@@ -342,7 +342,15 @@ impl App {
                 .cloned()
             {
                 Some(v) => {
-                    if let Some(src) = &v.source {
+                    if matches!((&v.source, &v.filter.source), (Some(a), Some(b)) if a != b) {
+                        startup_error =
+                            Some("saved view source and filter_source disagree; refusing".into());
+                    } else if let Some(src) = v
+                        .source
+                        .clone()
+                        .or_else(|| v.filter.source.clone())
+                        .as_ref()
+                    {
                         if app.sources.iter().any(|x| &x.id == src) {
                             app.current = src.clone();
                             app.filter = v.filter.clone();
@@ -693,8 +701,17 @@ impl App {
                 return;
             }
         }
+        if matches!((&v.source, &v.filter.source), (Some(a), Some(b)) if a != b) {
+            self.status = "Saved view source and filter_source disagree; not applied".into();
+            return;
+        }
         self.view_idx = Some(next);
-        if let Some(src) = &v.source {
+        if let Some(src) = v
+            .source
+            .clone()
+            .or_else(|| v.filter.source.clone())
+            .as_ref()
+        {
             if *src != self.current {
                 self.current = src.clone();
                 self.follow = None;
@@ -723,10 +740,22 @@ impl App {
         let Some(src) = self.current_source().cloned() else {
             return;
         };
+        // Follow must meet the load path's guards: validated,
+        // available, absolute file/crabby source only. Place-
+        // holders (crabby:none, file:discovery-truncated) and
+        // unavailable sources previously tailed ./none etc.
+        if !src.available || validate_source(&src).is_err() {
+            self.status = format!(
+                "Follow unavailable for {} (source not a validated available log file)",
+                sanitize_terminal_text(&src.label, 128)
+            );
+            return;
+        }
         let path = src
             .id
             .strip_prefix("file:")
-            .or_else(|| src.id.strip_prefix("crabby:"));
+            .or_else(|| src.id.strip_prefix("crabby:"))
+            .filter(|p| std::path::Path::new(p).is_absolute());
         match path {
             Some(path) => match TailWatcher::open(std::path::Path::new(path), &src.id, false) {
                 Ok(w) => {
@@ -2186,10 +2215,26 @@ fn print_once(args: &Args) -> Result<Option<String>, String> {
         }
         None => None,
     };
+    if let Some(v) = &view {
+        if let (Some(a), Some(b)) = (&v.source, &v.filter.source) {
+            if a != b {
+                return Err("saved view source and filter_source disagree; refusing".into());
+            }
+        }
+    }
     let source_id = args
         .source
         .clone()
-        .or_else(|| view.as_ref().and_then(|v| v.source.clone()))
+        .or_else(|| {
+            view.as_ref().and_then(|v| {
+                if let (Some(a), Some(b)) = (&v.source, &v.filter.source) {
+                    if a != b {
+                        return None; // handled as error below via marker
+                    }
+                }
+                v.source.clone().or_else(|| v.filter.source.clone())
+            })
+        })
         .or_else(|| args.sample.then(|| "sample".to_string()))
         .or_else(|| {
             sources

@@ -92,8 +92,18 @@ pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut scan_capped = false;
     let mut unreadable_dirs = 0usize;
-    for dir in dirs {
+    // Bound caller-supplied dirs and collected paths: the
+    // advertised 20-file cap must bound work, not just output.
+    if dirs.len() > 64 {
+        scan_capped = true;
+    }
+    for dir in dirs.iter().take(64) {
+        if files.len() >= 4096 {
+            scan_capped = true;
+            break;
+        }
         match std::fs::read_dir(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => unreadable_dirs += 1,
             Ok(rd) => {
                 let mut examined = 0usize;
@@ -152,6 +162,11 @@ pub fn discover_crabby_logs_in(dirs: &[PathBuf]) -> Vec<Source> {
     if scan_capped {
         notes.push(format!(
             "directory scan capped at {MAX_ENTRIES_PER_DIR} entries per directory; some logs may be omitted"
+        ));
+    }
+    if unreadable_dirs > 0 {
+        notes.push(format!(
+            "{unreadable_dirs} directorie(s) unreadable; some logs may be omitted"
         ));
     }
     let cap_note = notes.join("; ");
@@ -233,7 +248,8 @@ pub fn provider_rollup(events: &[Event]) -> Vec<ProviderStat> {
         let (key, display) = if e.provider.trim().is_empty() {
             ("\u{0}no-provider".to_string(), "(no provider)".to_string())
         } else {
-            let cleaned = crate::sanitize_log_text(e.provider.trim(), 256);
+            let collapsed = e.provider.split_whitespace().collect::<Vec<_>>().join(" ");
+            let cleaned = crate::sanitize_log_text(&collapsed, 256);
             if e.provider.trim().chars().count() > 256 {
                 let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
                 for b in e.provider.trim().bytes() {
@@ -464,9 +480,9 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].kind, SourceKind::CrabbyLog);
         assert!(found[0].id.starts_with("crabby:"));
+        // Missing dirs are "none found", not unreadable.
         let missing = discover_crabby_logs_in(&[dir.join("missing")]);
-        assert_eq!(missing.len(), 1);
-        assert!(!missing[0].available && missing[0].note.contains("unreadable"));
+        assert!(missing.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

@@ -17,7 +17,12 @@ impl Locale {
         if s.len() > 64 {
             return None;
         }
-        match s.trim().to_ascii_lowercase().split(['-', '_']).next()? {
+        match s
+            .trim()
+            .to_ascii_lowercase()
+            .split(['-', '_', '.', '@'])
+            .next()?
+        {
             "en" => Some(Locale::En),
             "fr" => Some(Locale::Fr),
             "de" => Some(Locale::De),
@@ -45,7 +50,7 @@ impl Locale {
         // through to a lower-precedence locale.
         for var in ["CRABBY_EV_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Some(v) = std::env::var_os(var) {
-                if v.is_empty() {
+                if v.to_str().is_some_and(|t| t.trim().is_empty()) {
                     continue;
                 }
                 return v.to_str().and_then(Locale::parse).unwrap_or(Locale::En);

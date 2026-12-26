@@ -96,7 +96,12 @@ fn counts_by<'a>(events: &'a [Event], key: impl Fn(&'a Event) -> &'a str) -> Vec
     let mut map: HashMap<String, usize> = HashMap::new();
     for e in &events[events.len().saturating_sub(200_000)..] {
         let raw = key(e);
-        let cleaned = crate::sanitize_log_text(raw, 256);
+        if raw == "\u{0}no-provider" {
+            *map.entry("(no provider)".to_string()).or_default() += 1;
+            continue;
+        }
+        let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cleaned = crate::sanitize_log_text(&collapsed, 256);
         let identity = if raw.chars().count() > 256 {
             let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
             for b in raw.bytes() {
@@ -109,19 +114,7 @@ fn counts_by<'a>(events: &'a [Event], key: impl Fn(&'a Event) -> &'a str) -> Vec
         };
         *map.entry(identity).or_default() += 1;
     }
-    let mut out: Vec<(String, usize)> = map
-        .into_iter()
-        .map(|(k, v)| {
-            (
-                if k.ends_with("no-provider") && !k.starts_with("(no") {
-                    "(no provider)".into()
-                } else {
-                    k
-                },
-                v,
-            )
-        })
-        .collect();
+    let mut out: Vec<(String, usize)> = map.into_iter().collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     out
 }
