@@ -5110,7 +5110,7 @@ impl TiffAudit<'_> {
             if tag < prev_tag {
                 report.error(
                     "tiff-tags-out-of-order",
-                    "IFD entries are not in ascending tag order (spec requires it)",
+                    format!("tag {tag} is out of ascending tag order (spec requires it)"),
                 );
             }
             prev_tag = tag;
@@ -6152,6 +6152,108 @@ pub fn audit_tiff(data: &[u8]) -> AuditReport {
             }
         }
     }
+    report
+}
+
+/// The TIFF structural audit as the still-decoder
+/// gate judges it (proof36): TIFF is the last
+/// metadata-payload format to join PNG/JPEG/WebP
+/// under the audit, so metadata-payload errors are
+/// exempt -- bad ASCII/datetime/Exif-version/GPS/
+/// resolution values, a bad embedded thumbnail, an
+/// out-of-range or mistyped orientation (the
+/// orientation reader drops it, at EXIF-carrier
+/// parity), and per-tag shape errors (duplicate,
+/// zero-count, unknown or BigTIFF-only type, nonzero
+/// inline padding, overrunning or misaligned value
+/// extent, out-of-order placement, a degenerate
+/// Exif/GPS/Interop pointer) when the tag is a
+/// metadata/ICC carrier -- the whole ICC family
+/// included (bad, zero-count, overrunning or late
+/// tag 34675: shapes real encoders produce, whose
+/// verdict the colour reader owns; a duplicated
+/// 34675 in the image directory stays refused by
+/// the decoder's own duplicate check, which the gate
+/// does not relax). Everything else the audit errors
+/// on refuses: directory structure (cycles, nesting,
+/// truncation, overlap, entry caps), geometry-tag
+/// discipline, a malformed SubIFDs pointer, pixel
+/// segment overlap, and extent confusion (a value
+/// laid over the header, a directory or pixel data,
+/// or two values partially sharing bytes) for every
+/// tag, metadata included -- that is parser geometry
+/// read as field data, not payload. Suppressed
+/// errors past the findings cap stay errors: which
+/// findings they were is unknown.
+///
+/// The gate judges the structural walk only, not
+/// [`audit_tiff`]'s decode agreement: whether the
+/// requested page decodes is the decoder's verdict
+/// (it already refuses duplicate/mistyped/zero-count
+/// geometry in the image directory), and running the
+/// agreement here would decode every page on every
+/// page view and refuse large or many-page files at
+/// the audit's pixel/page budgets. Structural errors
+/// in any directory (second page, SubIFD, Exif/GPS)
+/// still refuse the file.
+pub(crate) fn audit_tiff_still(data: &[u8]) -> AuditReport {
+    // Per-tag findings name their tag ("tag 34675
+    // appears twice ..."); the tag decides metadata
+    // vs structure, as the chunk does for PNG.
+    fn finding_tag(message: &str) -> Option<u16> {
+        let rest = message.strip_prefix("tag ")?;
+        let digits: usize = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        rest[..digits].parse().ok()
+    }
+    fn metadata_tag(tag: u16) -> bool {
+        // Tags below 254 live only in GPS/Interop
+        // directories (no image-geometry tag is there);
+        // the rest are descriptive/EXIF/XMP/IPTC/IRB/
+        // ICC carriers and their pointers. Colour
+        // claims (40961 ColorSpace) and EXIF pixel
+        // dimensions (40962/40963) are not payload.
+        tag < 254
+            || matches!(
+                tag,
+                269 | 270 | 271 | 272 | 274 | 282 | 283 | 285 | 286 | 287 | 296 | 305 | 306
+                    | 315 | 316 | 513 | 514 | 700 | 18246 | 18249 | 33432 | 33434 | 33437
+                    | 33723 | 34377 | 34665 | 34675 | 34850 | 34853 | 34855 | 36864 | 36867
+                    | 36868 | 37377..=37383 | 37500 | 37510 | 37724 | 40092..=40096 | 40960
+                    | 40965 | 50341
+            )
+    }
+    fn exempt(finding: &Finding) -> bool {
+        match finding.code {
+            "tiff-bad-ascii-value"
+            | "tiff-bad-datetime"
+            | "tiff-bad-exif-version"
+            | "exif-bad-gps-tag"
+            | "tiff-bad-resolution"
+            | "tiff-bad-resolution-unit"
+            | "tiff-bad-thumbnail-extent"
+            | "tiff-thumbnail-subaudit"
+            | "tiff-bad-orientation-type"
+            | "exif-orientation-out-of-range" => true,
+            // The tag decides: metadata/ICC carriers
+            // are payload, geometry and private tags
+            // are structure. A malformed SubIFDs
+            // pointer names no metadata tag and refuses.
+            "tiff-duplicate-tag"
+            | "tiff-zero-count-tag"
+            | "tiff-unknown-field-type"
+            | "tiff-bigtiff-type-in-classic"
+            | "tiff-inline-padding-nonzero"
+            | "tiff-value-overruns-file"
+            | "tiff-value-misaligned"
+            | "tiff-tags-out-of-order"
+            | "tiff-bad-pointer-tag" => finding_tag(&finding.message).is_some_and(metadata_tag),
+            _ => false,
+        }
+    }
+    let mut report = audit_tiff_like(data, "TIFF");
+    report
+        .findings
+        .retain(|finding| finding.severity != Severity::Error || !exempt(finding));
     report
 }
 

@@ -285,8 +285,9 @@ pub fn unsupported_bmff_brand(data: &[u8]) -> Option<&'static str> {
 ///
 /// GIF and BMP joined PNM under the full audit in
 /// proof31, SVG in proof32 (pixel-claim exempt), and
-/// PNG in proof33, JPEG in proof34 and WebP in
-/// proof35 (all metadata/ICC exempt):
+/// PNG in proof33, JPEG in proof34, WebP in
+/// proof35 and TIFF in proof36 (all metadata/ICC
+/// exempt):
 /// like PNM they carry no EXIF/XMP payload to
 /// spare (a GIF comment extension audits as info, a BMP
 /// V5 profile is a colour claim the colour reader
@@ -387,6 +388,22 @@ fn still_gate_refusal(data: &[u8]) -> Option<String> {
         }
         return None;
     }
+    if tiff::is_tiff(data) {
+        // TIFF joined the audit in proof36, the last
+        // metadata-payload format to do so: directory
+        // structure, geometry-tag discipline, SubIFDs
+        // shape, segment overlap and extent confusion
+        // refuse, while metadata-payload and ICC-family
+        // errors stay exempt (see
+        // hostile::audit_tiff_still). The gate judges
+        // the structural walk; whether the requested
+        // page decodes stays the decoder's verdict.
+        let report = hostile::audit_tiff_still(data);
+        if report.has_errors() {
+            return Some(format!("TIFF: {}", report.summary()));
+        }
+        return None;
+    }
     if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         // WebP joined the audit in proof35, the third
         // metadata-payload format to do so: VP8X header
@@ -457,6 +474,12 @@ fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
             Err(format!("QOI has no page {}", page.saturating_add(1)))
         }
     } else if tiff::is_tiff(data) {
+        // TIFF bypassed the still gate until proof36:
+        // every page view judges the whole file's
+        // directory structure first.
+        if let Some(refusal) = still_gate_refusal(data) {
+            return Err(refusal);
+        }
         tiff::decode_tiff_page(data, page)
     } else if page == 0 {
         if let Some(refusal) = still_gate_refusal(data) {
