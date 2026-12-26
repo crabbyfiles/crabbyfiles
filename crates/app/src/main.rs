@@ -5842,6 +5842,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // Below 800x500 the tab cluster and toolbar cannot
+    // fit without clipping (#1333); layout geometry tests
+    // cover 800..=1920.
+    window.set_min_size(800, 500);
     let mut app = App::new();
     app.refresh_places_from_known_folders();
     // Folders/files the shell asked us to open (double-click,
