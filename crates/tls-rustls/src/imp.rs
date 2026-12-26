@@ -56,11 +56,11 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Io(e) => Some(e),
-            Error::Rustls(e) => Some(e),
-            Error::Invalid(_) => None,
-        }
+        // Deliberately no source: the inner error's Display is
+        // unsanitized operator/peer text, and chain-printing
+        // callers (anyhow-style `{:?}`) would emit it raw,
+        // bypassing the sanitization above.
+        None
     }
 }
 impl From<io::Error> for Error {
@@ -466,7 +466,7 @@ fn sig_pair_allowed_inner(
 /// overstates the usable trust set. `skipped` counts every PEM
 /// block marker not added (any label, malformed, duplicate,
 /// oversized, over-cap); for inputs past the 8 MiB marker-scan
-/// bound it is a lower bound, and markerless junk is not counted.
+/// bound it is a lower bound; markerless residue counts once as skipped.
 /// At most 8192 blocks are examined; further blocks count as
 /// skipped without being decoded.
 pub fn roots_from_pem_bundle(pem: &[u8]) -> (RootCertStore, usize, usize) {
@@ -486,7 +486,7 @@ pub fn roots_from_pem_bundle(pem: &[u8]) -> (RootCertStore, usize, usize) {
     let mut roots = RootCertStore::empty();
     let mut added = 0;
     if pem.len() > 4 * 1024 * 1024 {
-        return (roots, 0, markers);
+        return (roots, 0, markers.max(1));
     }
     // Bound decoding work before `pem_blocks` collects: slice
     // the input just past the 8192nd END marker so a bundle of
@@ -494,7 +494,7 @@ pub fn roots_from_pem_bundle(pem: &[u8]) -> (RootCertStore, usize, usize) {
     // only to be discarded by a later cap.
     let examine = &pem[..pem_examine_len(pem, 8192)];
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
-    let mut seen_der: HashSet<Vec<u8>> = HashSet::new();
+    let mut seen_der: HashSet<[u8; 32]> = HashSet::new();
     let mut total_anchor_bytes = 0usize;
     for der in pem_blocks(examine, "CERTIFICATE") {
         if der.len() > 64 * 1024 {
@@ -611,13 +611,13 @@ enum RootAdd {
 fn add_root(
     roots: &mut RootCertStore,
     seen: &mut HashSet<Vec<u8>>,
-    seen_der: &mut HashSet<Vec<u8>>,
+    seen_der: &mut HashSet<[u8; 32]>,
     total_anchor_bytes: &mut usize,
     der: Vec<u8>,
 ) -> RootAdd {
     // Exact-DER dedupe before parse/classify: thousands of
     // duplicate anchors must not each pay point validation.
-    if !seen_der.insert(der.clone()) {
+    if !seen_der.insert(foundation::crypto::sha256(&der)) {
         return RootAdd::Duplicate;
     }
     // Foundation parity gate + supported-SPKI policy: a cert
@@ -634,11 +634,16 @@ fn add_root(
     }
     // A v3 non-CA cert (leaf) must not become an unconstrained
     // issuer anchor; anchor conversion drops basicConstraints.
-    // v1/no-BC roots (is_ca None) stay admissible: inclusion in
-    // a trust store is their CA assertion. EKU/KU, when present,
+    // Only v1 certs, or certs with no extensions at all, may
+    // omit basicConstraints (inclusion in a trust store is
+    // their CA assertion); a v3 cert carrying other extensions
+    // but no BC is leaf-shaped, not a root. EKU/KU, when present,
     // must permit server-auth chain signing, since conversion
     // drops those restrictions too.
-    if parsed.is_ca == Some(false) || !anchor_extensions_ok(&parsed) {
+    if parsed.is_ca == Some(false)
+        || (parsed.is_ca.is_none() && parsed.version != 1 && !parsed.extensions.is_empty())
+        || !anchor_extensions_ok(&parsed)
+    {
         return RootAdd::Invalid;
     }
     if roots.add(CertificateDer::from(der)).is_err() {
@@ -695,32 +700,116 @@ fn add_root(
     RootAdd::Added
 }
 
-/// EKU/KU gate for trust anchors (see add_root). Extension
-/// values are DER: EKU is SEQUENCE OF OID, KU is BIT STRING
-/// with keyCertSign at bit 5.
+/// Exact-DER TLV reader: returns (tag, content) only when the
+/// whole input is one TLV with minimal length encoding.
+fn der_tlv_exact(value: &[u8]) -> Option<(u8, &[u8])> {
+    let (&tag, rest) = value.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (len, rest) = if first < 0x80 {
+        (first as usize, rest)
+    } else {
+        let n = (first & 0x7f) as usize;
+        if n == 0 || n > 4 || rest.len() < n || rest[0] == 0 {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in &rest[..n] {
+            len = len.checked_shl(8)?.checked_add(b as usize)?;
+        }
+        if len < 0x80 {
+            return None;
+        }
+        (len, &rest[n..])
+    };
+    if rest.len() != len {
+        return None;
+    }
+    Some((tag, rest))
+}
+
+/// Extension gate for trust anchors (see add_root). Anchor
+/// conversion retains only subject/SPKI/name-constraints, so
+/// every other restriction must be preserved by refusal here:
+/// EKU/KU are parsed as exact DER (substring/offset matching
+/// would let an embedding OID or padding bit mint permission),
+/// policy extensions are refused outright, and any critical
+/// extension outside the understood set is refused per
+/// RFC 5280. basicConstraints pathLen is the one deliberate
+/// elevation: a bundle anchor is a root, and refusing
+/// pathlen:0 would break legitimate roots (documented limit).
 fn anchor_extensions_ok(cert: &foundation::tls::Certificate) -> bool {
-    for (oid, _critical, value) in &cert.extensions {
+    let mut seen_oids: Vec<&str> = Vec::new();
+    for (oid, critical, value) in &cert.extensions {
+        if seen_oids.contains(&oid.as_str()) {
+            return false;
+        }
+        seen_oids.push(oid.as_str());
         match oid.as_str() {
             "2.5.29.37" => {
-                // serverAuth or anyEKU OID encodings must appear.
-                let server_auth: &[u8] =
-                    &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
-                let any_eku: &[u8] = &[0x06, 0x04, 0x2a, 0x03, 0x04, 0x00];
-                let has = |needle: &[u8]| value.windows(needle.len()).any(|w| w == needle);
-                if !has(server_auth) && !has(any_eku) {
+                // EKU: SEQUENCE OF OID, exact DER, must name
+                // serverAuth or anyEKU by exact OID content.
+                let Some((0x30, content)) = der_tlv_exact(value) else {
+                    return false;
+                };
+                let mut rest = content;
+                let mut permitted = false;
+                let mut any = false;
+                while !rest.is_empty() {
+                    // Split one OID TLV off the front.
+                    if rest.len() < 2 {
+                        return false;
+                    }
+                    let oid_len = match rest[1] {
+                        l if l < 0x80 => 2 + l as usize,
+                        _ => return false,
+                    };
+                    if oid_len > rest.len() {
+                        return false;
+                    }
+                    let Some((0x06, oid_content)) = der_tlv_exact(&rest[..oid_len]) else {
+                        return false;
+                    };
+                    any = true;
+                    if oid_content == [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
+                        || oid_content == [0x2a, 0x03, 0x04, 0x00]
+                    {
+                        permitted = true;
+                    }
+                    rest = &rest[oid_len..];
+                }
+                if !any || !permitted {
                     return false;
                 }
             }
             "2.5.29.15" => {
-                // BIT STRING: tag, len, unused-bits, bytes...
-                // keyCertSign is bit 5 of the first content byte.
-                let ok = value.len() >= 4
-                    && value[0] == 0x03
-                    && value.get(3).is_some_and(|b| b & 0x04 != 0);
-                if !ok {
+                // KU: exact BIT STRING; unused-bits and padding
+                // honoured, keyCertSign (bit 5) among data bits.
+                let Some((0x03, content)) = der_tlv_exact(value) else {
+                    return false;
+                };
+                let Some((&unused, data)) = content.split_first() else {
+                    return false;
+                };
+                if unused > 7
+                    || (data.is_empty() && unused != 0)
+                    || data
+                        .last()
+                        .is_some_and(|last| last & ((1u16 << unused) - 1) as u8 != 0)
+                {
+                    return false;
+                }
+                let total_bits = data.len() * 8 - unused as usize;
+                if total_bits <= 5 || data[0] & 0x04 == 0 {
                     return false;
                 }
             }
+            // Policy restrictions conversion would silently drop.
+            "2.5.29.32" | "2.5.29.33" | "2.5.29.36" | "2.5.29.54" => return false,
+            // Understood: BC, name constraints (retained), SKI,
+            // AKI, SAN, issuer alt name (dropped names only
+            // narrow the anchor identity).
+            "2.5.29.19" | "2.5.29.30" | "2.5.29.14" | "2.5.29.35" | "2.5.29.17" | "2.5.29.18" => {}
+            _ if *critical => return false,
             _ => {}
         }
     }
@@ -1237,7 +1326,7 @@ fn roots_from_foundation_inner(store: &RootStore) -> (RootCertStore, usize, usiz
     let examined = total.min(16384);
     let mut truncated = total > examined;
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
-    let mut seen_der: HashSet<Vec<u8>> = HashSet::new();
+    let mut seen_der: HashSet<[u8; 32]> = HashSet::new();
     let mut total_anchor_bytes = 0usize;
     for cert in store.certificates().iter().take(examined) {
         if cert.raw.len() > 64 * 1024 {
@@ -1876,7 +1965,11 @@ impl PrototypeTlsStream {
                                 "tls write deadline exceeded with data still queued",
                             ));
                         }
-                        Some(remaining.min(Duration::from_millis(50)))
+                        Some(
+                            remaining
+                                .min(Duration::from_millis(50))
+                                .max(Duration::from_millis(1)),
+                        )
                     }
                     None => self.write_timeout.get(),
                 };
@@ -1918,8 +2011,8 @@ impl PrototypeTlsStream {
     /// `UnexpectedEof` error, not a clean EOF, so truncation
     /// cannot be mistaken for a complete response.
     ///
-    /// Flushing queued data + the alert is bounded by an
-    /// overall 5s deadline; if data remains queued at the
+    /// Flushing queued data + the alert is bounded by the
+    /// earlier of 5s and the caller's write timeout; if data remains queued at the
     /// deadline this returns an error rather than reporting a
     /// clean close that dropped bytes. Idempotent after
     /// success; a failed shutdown may be retried. The
@@ -1930,8 +2023,12 @@ impl PrototypeTlsStream {
         }
         self.write_closed = true;
         self.inner.conn.send_close_notify();
+        let bound = self
+            .write_timeout
+            .get()
+            .map_or(Duration::from_secs(5), |t| t.min(Duration::from_secs(5)));
         let deadline = Instant::now()
-            .checked_add(Duration::from_secs(5))
+            .checked_add(bound)
             .unwrap_or_else(Instant::now);
         // Half-close only after every queued byte is flushed:
         // FIN first would strand the queue and make the
@@ -1961,6 +2058,9 @@ impl PrototypeTlsStream {
     fn read_inner(&mut self, buf: &mut [u8], deadline: Option<Instant>) -> io::Result<usize> {
         let mut non_plaintext_bytes = 0usize;
         let mut steps = 0usize;
+        // Flush deadline computed once: peer-controlled records
+        // must not mint a fresh write-timeout budget per flush.
+        let flush_deadline = self.flush_deadline(deadline);
         loop {
             // Buffered plaintext first, even if a fatal alert
             // arrived coalesced behind it: the pending error
@@ -1969,6 +2069,7 @@ impl PrototypeTlsStream {
                 Ok(n) if n > 0 => return Ok(n),
                 Ok(_) => {
                     if let Some(err) = self.pending_read_error.take() {
+                        self.flush_alert_best_effort(flush_deadline);
                         return Err(err);
                     }
                     return Ok(0);
@@ -1977,24 +2078,32 @@ impl PrototypeTlsStream {
                 Err(e) => return Err(e),
             }
             if let Some(err) = self.pending_read_error.take() {
+                self.flush_alert_best_effort(flush_deadline);
                 return Err(err);
             }
             if steps > 100_000 || non_plaintext_bytes > 2 * 1024 * 1024 {
                 return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                    io::ErrorKind::ConnectionAborted,
                     "tls peer sent too many non-plaintext records",
                 ));
             }
-            if self.shutdown_done {
-                // Write side already FIN'd: queued protocol
-                // responses cannot be sent; keep reading the
-                // final response instead of failing BrokenPipe.
-            } else {
+            if !self.shutdown_done {
                 self.nudge_queued();
                 if self.inner.conn.wants_write() {
                     steps += 1;
-                    self.flush_queued(self.flush_deadline(deadline))?;
-                    continue;
+                    // Best-effort bounded flush, never a gate on
+                    // reading: a peer waiting for us to consume
+                    // its response while not accepting our queued
+                    // bytes is a full-duplex deadlock if read
+                    // waits for the queue to drain. One short
+                    // attempt, then fall through to read_tls;
+                    // the flush retries on later iterations.
+                    let attempt = Some(
+                        flush_deadline
+                            .unwrap_or_else(|| Instant::now() + Duration::from_millis(50))
+                            .min(Instant::now() + Duration::from_millis(50)),
+                    );
+                    let _ = self.flush_queued(attempt);
                 }
             }
             if !self.inner.conn.wants_read() {
@@ -2009,7 +2118,11 @@ impl PrototypeTlsStream {
                             "tls read deadline exceeded",
                         ));
                     }
-                    Some(remaining.min(Duration::from_millis(25)))
+                    Some(
+                        remaining
+                            .min(Duration::from_millis(25))
+                            .max(Duration::from_millis(1)),
+                    )
                 }
                 None => None,
             };
@@ -2039,12 +2152,46 @@ impl PrototypeTlsStream {
                 }
                 Err(e) => return Err(e),
             }
-            if let Err(e) = self.inner.conn.process_new_packets() {
-                // Best-effort alert flush, then surface the
-                // error after any plaintext it arrived with.
-                let _ = self.flush_queued(self.flush_deadline(deadline));
-                self.pending_read_error = Some(io::Error::new(io::ErrorKind::InvalidData, e));
+            match self.inner.conn.process_new_packets() {
+                Ok(_) => {
+                    // Resumption is disabled, so tickets are
+                    // useless here; rustls derives a PSK and
+                    // clones the peer chain per ticket with no
+                    // upstream temper cap. Bound them for the
+                    // life of the stream, not per read.
+                    if self.inner.conn.tls13_tickets_received() > 16 {
+                        self.pending_read_error = Some(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "tls peer sent too many session tickets",
+                        ));
+                    }
+                }
+                Err(e) => {
+                    // Record first, drain coalesced plaintext,
+                    // flush the alert only as the error
+                    // surfaces (see pending handling above).
+                    self.pending_read_error =
+                        Some(io::Error::new(io::ErrorKind::ConnectionAborted, e));
+                }
             }
+        }
+    }
+
+    /// Single bounded attempt to flush a queued fatal alert
+    /// before surfacing its error; never blocks returning
+    /// already-buffered plaintext (called only once drained).
+    fn flush_alert_best_effort(&mut self, flush_deadline: Option<Instant>) {
+        if self.shutdown_done {
+            return;
+        }
+        self.nudge_queued();
+        if self.inner.conn.wants_write() {
+            let attempt = Some(
+                flush_deadline
+                    .unwrap_or_else(|| Instant::now() + Duration::from_millis(50))
+                    .min(Instant::now() + Duration::from_millis(50)),
+            );
+            let _ = self.flush_queued(attempt);
         }
     }
 }
@@ -2067,13 +2214,31 @@ impl Write for PrototypeTlsStream {
         if self.inner.conn.wants_write() {
             self.flush_queued(deadline)?;
         }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "tls write deadline exceeded before consuming plaintext",
+            ));
+        }
         let len = self.inner.conn.writer().write(buf)?;
+        if len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "tls writer consumed no plaintext",
+            ));
+        }
         // Best-effort flush; the bytes are consumed either
         // way, and `flush` reports any failure that remains.
         let _ = self.flush_queued(deadline);
         Ok(len)
     }
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        if bufs.len() > 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many vectored write slices",
+            ));
+        }
         if bufs.iter().all(|b| b.is_empty()) {
             return Ok(0);
         }
@@ -2087,7 +2252,19 @@ impl Write for PrototypeTlsStream {
         if self.inner.conn.wants_write() {
             self.flush_queued(deadline)?;
         }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "tls write deadline exceeded before consuming plaintext",
+            ));
+        }
         let len = self.inner.conn.writer().write_vectored(bufs)?;
+        if len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "tls writer consumed no plaintext",
+            ));
+        }
         let _ = self.flush_queued(deadline);
         Ok(len)
     }
@@ -2336,7 +2513,9 @@ fn handshake_over(
                 io::Error::new(io::ErrorKind::TimedOut, "tls handshake deadline exceeded").into(),
             );
         }
-        let slice = remaining.min(Duration::from_millis(25));
+        let slice = remaining
+            .min(Duration::from_millis(25))
+            .max(Duration::from_millis(1));
         stream
             .inner
             .sock
@@ -2393,7 +2572,11 @@ fn handshake_over(
         stream
             .inner
             .sock
-            .set_read_timeout(Some(remaining.min(Duration::from_millis(25))))
+            .set_read_timeout(Some(
+                remaining
+                    .min(Duration::from_millis(25))
+                    .max(Duration::from_millis(1)),
+            ))
             .map_err(|e| Error::Invalid(format!("socket setup failed: {e}")))?;
         if stream.inner.conn.wants_read() {
             match stream.inner.conn.read_tls(&mut stream.inner.sock) {
@@ -2651,12 +2834,25 @@ fn validate_roots(roots: &RootCertStore) -> Result<()> {
 /// A zero-filling RNG or always-Ok verifier under allowlisted
 /// labels is refused before any bytes are sent.
 fn provider_identity_ok(candidate: &CryptoProvider) -> bool {
-    fn data_ptr<T: ?Sized>(p: &T) -> *const () {
-        p as *const T as *const ()
+    // Full fat-pointer identity (data + vtable): canonical
+    // trait objects here are ZSTs whose data pointers all
+    // alias (0x1), so data-pointer comparison alone would
+    // accept any evil ZST implementation.
+    fn same_trait<T: ?Sized>(a: &T, b: &T) -> bool {
+        // Fat-pointer bits (data + vtable). `ptr::metadata`
+        // is unstable; the layout of a dyn pointer as two
+        // words is the de-facto stable representation, and
+        // equality of both words is what identity means here.
+        let bits = |p: &T| -> (usize, usize) {
+            // SAFETY: a dyn pointer is two pointer-sized
+            // words; reading them as usize pair is sound.
+            unsafe { std::mem::transmute_copy(&(p as *const T)) }
+        };
+        bits(a) == bits(b)
     }
     let canonical = provider();
-    if data_ptr(candidate.secure_random) != data_ptr(canonical.secure_random)
-        || data_ptr(candidate.key_provider) != data_ptr(canonical.key_provider)
+    if !same_trait(candidate.secure_random, canonical.secure_random)
+        || !same_trait(candidate.key_provider, canonical.key_provider)
     {
         return false;
     }
@@ -2672,37 +2868,32 @@ fn provider_identity_ok(candidate: &CryptoProvider) -> bool {
     {
         return false;
     }
-    let canonical_kx: Vec<*const ()> = canonical.kx_groups.iter().map(|g| data_ptr(*g)).collect();
-    if !candidate
-        .kx_groups
-        .iter()
-        .all(|group| canonical_kx.contains(&data_ptr(*group)))
-    {
+    if !candidate.kx_groups.iter().all(|group| {
+        canonical
+            .kx_groups
+            .iter()
+            .any(|kept| same_trait(*group, *kept))
+    }) {
         return false;
     }
-    let mut canonical_algs: Vec<*const ()> = canonical
-        .signature_verification_algorithms
-        .all
-        .iter()
-        .map(|a| data_ptr(*a))
-        .collect();
+    let mut canonical_algs: Vec<&dyn rustls::pki_types::SignatureVerificationAlgorithm> =
+        canonical.signature_verification_algorithms.all.to_vec();
     for (_, offered) in canonical.signature_verification_algorithms.mapping {
-        canonical_algs.extend(offered.iter().map(|a| data_ptr(*a)));
+        canonical_algs.extend(offered.iter().copied());
     }
+    let alg_ok = |a: &dyn rustls::pki_types::SignatureVerificationAlgorithm| {
+        canonical_algs.iter().any(|kept| same_trait(a, *kept))
+    };
     candidate
         .signature_verification_algorithms
         .all
         .iter()
-        .all(|a| canonical_algs.contains(&data_ptr(*a)))
+        .all(|a| alg_ok(*a))
         && candidate
             .signature_verification_algorithms
             .mapping
             .iter()
-            .all(|(_, offered)| {
-                offered
-                    .iter()
-                    .all(|a| canonical_algs.contains(&data_ptr(*a)))
-            })
+            .all(|(_, offered)| offered.iter().all(|a| alg_ok(*a)))
 }
 
 /// Enforce the [`client_config`] policy on a caller-supplied
@@ -3147,9 +3338,9 @@ fn is_format_char(c: char) -> bool {
         | '\u{fff0}'..='\u{ffff}'
         | '\u{1bca0}'..='\u{1bca3}'
         | '\u{1d173}'..='\u{1d17a}'
-        | '\u{e0001}'
-        | '\u{e0020}'..='\u{e007f}'
-        | '\u{e0100}'..='\u{e01ef}')
+        | '\u{180f}'
+        | '\u{2800}'
+        | '\u{e0000}'..='\u{e0fff}')
 }
 
 #[cfg(test)]
@@ -3561,5 +3752,108 @@ mod tests {
         let mut secret = vec![0xabu8; 64];
         wipe(&mut secret);
         assert!(secret.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn tls7_anchor_extension_exact_der_and_critical_policy() {
+        let ca_pem = include_bytes!("../tests/fixtures/ca.pem");
+        let der = pem_blocks(ca_pem, "CERTIFICATE").remove(0);
+        let base = foundation::tls::parse_certificate(&der).unwrap();
+        assert!(anchor_extensions_ok(&base));
+        let with_ext = |oid: &str, critical: bool, value: Vec<u8>| {
+            let mut cert = base.clone();
+            cert.extensions.retain(|(o, _, _)| o != oid);
+            cert.extensions.push((oid.into(), critical, value));
+            cert
+        };
+        // EKU embedding serverAuth TLV inside a custom OID.
+        let embedded = vec![
+            0x30, 0x17, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02, 0x06, 0x0b,
+            0x2a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
+        ];
+        assert!(!anchor_extensions_ok(&with_ext(
+            "2.5.29.37",
+            false,
+            embedded
+        )));
+        // Genuine serverAuth EKU accepted.
+        let genuine = vec![
+            0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
+        ];
+        assert!(anchor_extensions_ok(&with_ext("2.5.29.37", false, genuine)));
+        // KU keyCertSign only in padding / trailing junk.
+        assert!(!anchor_extensions_ok(&with_ext(
+            "2.5.29.15",
+            true,
+            vec![0x03, 0x02, 0x07, 0x04]
+        )));
+        assert!(!anchor_extensions_ok(&with_ext(
+            "2.5.29.15",
+            true,
+            vec![0x03, 0x01, 0x00, 0x04]
+        )));
+        assert!(anchor_extensions_ok(&with_ext(
+            "2.5.29.15",
+            true,
+            vec![0x03, 0x02, 0x01, 0x86]
+        )));
+        // Unknown critical and policy extensions refused.
+        assert!(!anchor_extensions_ok(&with_ext(
+            "1.2.3.4",
+            true,
+            vec![0x05, 0x00]
+        )));
+        assert!(anchor_extensions_ok(&with_ext(
+            "1.2.3.4",
+            false,
+            vec![0x05, 0x00]
+        )));
+        assert!(!anchor_extensions_ok(&with_ext(
+            "2.5.29.36",
+            false,
+            vec![0x30, 0x03, 0x80, 0x01, 0x00]
+        )));
+        // Duplicate extension OID refused.
+        let mut dup = base.clone();
+        dup.extensions
+            .push(("2.5.29.14".into(), false, vec![0x04, 0x00]));
+        dup.extensions
+            .push(("2.5.29.14".into(), false, vec![0x04, 0x00]));
+        assert!(!anchor_extensions_ok(&dup));
+    }
+
+    #[test]
+    fn tls7_provider_identity_zst_and_error_source() {
+        assert!(provider_identity_ok(&provider()));
+        #[derive(Debug)]
+        struct ZeroRandom;
+        impl rustls::crypto::SecureRandom for ZeroRandom {
+            fn fill(
+                &self,
+                buf: &mut [u8],
+            ) -> std::result::Result<(), rustls::crypto::GetRandomFailed> {
+                buf.fill(0);
+                Ok(())
+            }
+        }
+        static ZERO: ZeroRandom = ZeroRandom;
+        let mut evil = provider();
+        evil.secure_random = &ZERO;
+        assert!(!provider_identity_ok(&evil));
+        // Error chain must not leak unsanitized inner text.
+        let err = Error::Io(io::Error::new(
+            io::ErrorKind::Other,
+            "bad\u{1b}[2J\u{202e}name",
+        ));
+        assert!(std::error::Error::source(&err).is_none());
+        assert!(!format!("{err}").contains('\u{1b}'));
+        assert!(!format!("{err:?}").contains('\u{202e}'));
+        // Oversized markerless bundle is not a clean empty one.
+        let junk = vec![b'x'; 5 * 1024 * 1024];
+        let (_r, added, skipped) = roots_from_pem_bundle(&junk);
+        assert_eq!(added, 0);
+        assert!(skipped >= 1);
+        // Tag-plane format chars escaped.
+        assert!(!sanitize_for_error("\u{e0041}\u{e0080}").contains('\u{e0041}'));
     }
 }
