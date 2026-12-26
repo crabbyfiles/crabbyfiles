@@ -574,6 +574,19 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
         .filter(|(k, _)| sensitive_key(k))
         .map(|(_, v)| v.clone())
         .collect();
+    // One AC redactor for the whole parse: per-candidate x
+    // per-sensitive-value substring scans were quadratic with an
+    // allocation per pair (28k x 28k inside the parse caps).
+    let sensitive_redactor =
+        crate::inventory::FieldRedactor::from_values(global_sensitive.iter().map(|v| v.as_str()));
+    let sensitive_cache: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    let is_sensitive = |k: &str| {
+        *sensitive_cache
+            .borrow_mut()
+            .entry(k.to_string())
+            .or_insert_with(|| sensitive_key(k))
+    };
     let mut devices: Vec<Device> = Vec::new();
     for entry in entries {
         // Container headers with no properties and generic names
@@ -611,22 +624,7 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
         };
         // Sensitive values must not leak back through derived
         // name/location/manufacturer/driver fields.
-        let sensitive_values = &global_sensitive;
-        let leaks = |s: &str| {
-            // Separator-transformed respellings leak too:
-            // compare alphanumeric-normalized forms.
-            let norm = |t: &str| -> String {
-                t.chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .map(|c| c.to_ascii_lowercase())
-                    .collect()
-            };
-            let ns = norm(s);
-            sensitive_values.iter().any(|v| {
-                let nv = norm(v);
-                s.eq_ignore_ascii_case(v) || (nv.len() >= 3 && ns.contains(&nv))
-            })
-        };
+        let leaks = |s: &str| sensitive_redactor.redact(s) != s;
         let status = profiler_status(&entry.props, entry.truncated || truncated);
         let mut name = entry.name.clone();
         let mut location = entry.name.clone();
@@ -728,7 +726,7 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
                 .props
                 .into_iter()
                 .map(|(k, v)| {
-                    if sensitive_key(&k) || leaks(&v) {
+                    if is_sensitive(&k) || leaks(&v) {
                         (k, "[redacted]".into())
                     } else {
                         (k, v)

@@ -541,16 +541,17 @@ fn csv_field(s: &str) -> String {
     }
 }
 pub fn export_csv(devices: &[Device]) -> String {
+    let batch = crate::devices_redactor(devices.iter());
     let mut out =
         String::from("id,name,category,status,manufacturer,driver,bus,location,severity\n");
     for d in devices.iter().take(crate::inventory::EXPORT_MAX_ROWS) {
         let f = |v: &str| {
             csv_field(&crate::inventory::export_field(
-                &crate::redact_device_field(d, &crate::sanitize_untrusted(v, 2048)),
+                &batch.redact(&crate::sanitize_untrusted(v, 2048)),
             ))
         };
         let fields = [
-            f(&d.id),
+            csv_field(&crate::inventory::export_field(&batch.redact_id(&d.id))),
             f(&d.name),
             csv_field(d.category.short_label()),
             csv_field(d.status.short_label()),
@@ -596,10 +597,11 @@ pub fn export_text(devices: &[Device]) -> String {
         out.push_str(&format!("{}: {n}\n", cat.label()));
     }
     out.push('\n');
+    let batch = crate::devices_redactor(devices.iter());
     for d in devices.iter().take(crate::inventory::EXPORT_MAX_ROWS) {
         let raw_summary = d.summary();
         let truncated = raw_summary.chars().count() > 512;
-        let summary = crate::redact_device_field(d, &crate::sanitize_untrusted(&raw_summary, 512));
+        let summary = batch.redact(&crate::sanitize_untrusted(&raw_summary, 512));
         let capped = crate::sanitize_untrusted(&summary, 512);
         out.push_str(&capped);
         if truncated {
@@ -658,6 +660,7 @@ pub fn accessibility_tree(
             level: 1,
         });
     }
+    let batch = crate::devices_redactor(devices.iter());
     let selected_count = selected
         .map(|sel| devices.iter().filter(|x| x.id == sel).count())
         .unwrap_or(0);
@@ -676,12 +679,12 @@ pub fn accessibility_tree(
             role: "listitem",
             label: format!(
                 "{}, {}, driver {}",
-                crate::redact_device_field(d, &crate::sanitize_untrusted(&d.name, 256)),
+                batch.redact(&crate::sanitize_untrusted(&d.name, 256)),
                 locale.status(d.status),
-                crate::redact_device_field(
-                    d,
-                    &crate::sanitize_untrusted(d.driver.as_deref().unwrap_or("none"), 256),
-                )
+                batch.redact(&crate::sanitize_untrusted(
+                    d.driver.as_deref().unwrap_or("none"),
+                    256,
+                ))
             ),
             // Duplicate ids: none is "the" selected device.
             selected: selected == Some(d.id.as_str()) && selected_count == 1,

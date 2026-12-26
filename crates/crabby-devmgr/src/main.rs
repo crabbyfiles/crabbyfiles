@@ -402,9 +402,9 @@ fn export_status(count: usize, dest: &str, dir_sync_error: Option<&str>) -> Stri
 fn once_line(dev: &Device) -> String {
     format!(
         "  {:<52} {:<14} driver: {}",
-        sanitize_terminal(&dev.name, 52),
+        sanitize_terminal(&dev.display_name(), 52),
         dev.status.short_label(),
-        sanitize_terminal(dev.driver.as_deref().unwrap_or("none"), 64)
+        sanitize_terminal(&dev.display_driver(), 64)
     )
 }
 
@@ -1074,8 +1074,8 @@ impl App {
             self.set_status(format!(
                 "Confirm {} for {} ({}) within {} seconds.",
                 action.label(),
-                sanitize_terminal(&dev.name, 80),
-                sanitize_terminal(&dev.id, 80),
+                sanitize_terminal(&dev.display_name(), 80),
+                sanitize_terminal(&dev.display_id(), 80),
                 CONFIRM_TTL.as_secs()
             ));
         } else {
@@ -1184,7 +1184,7 @@ impl App {
             name: device_id
                 .as_deref()
                 .and_then(|id| self.mgr.get_device(id))
-                .map(|d| d.name.clone())
+                .map(|d| d.display_name())
                 .unwrap_or_else(|| "(global)".into()),
         };
         let result = self.mgr.perform_action(
@@ -1225,7 +1225,7 @@ impl App {
             id: self.selected.clone(),
             name: self
                 .selected_device()
-                .map(|d| d.name.clone())
+                .map(|d| d.display_name())
                 .unwrap_or_else(|| "the last changed device".into()),
         });
         let now = Instant::now();

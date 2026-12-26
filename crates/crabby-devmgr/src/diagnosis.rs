@@ -98,22 +98,6 @@ fn clean_field(v: &Option<String>) -> Option<&str> {
     })
 }
 
-/// Bounded exact property lookup (duplicate differing values are
-/// ambiguous evidence, not first-wins).
-fn prop_exact<'a>(d: &'a Device, keys: &[&str]) -> Option<&'a str> {
-    let mut found: Option<&str> = None;
-    for (k, v) in d.properties.iter().take(8192) {
-        if keys.iter().any(|w| k.eq_ignore_ascii_case(w)) {
-            match found {
-                None => found = Some(v.as_str()),
-                Some(prev) if prev == v.as_str() => {}
-                Some(_) => return None,
-            }
-        }
-    }
-    found
-}
-
 fn driver_plan(d: &Device) -> DriverUpdatePlan {
     if driver_not_applicable(d) {
         return DriverUpdatePlan {
@@ -173,19 +157,18 @@ pub fn diagnose(d: &Device) -> Diagnosis {
     if let Some(code) = problem_code {
         evidence.push(format!("problem code: {code}"));
     }
-    let restart_required = prop_exact(d, &["Restart required", "Needs restart", "Reboot required"])
-        .is_some_and(|v| {
-            matches!(
-                v.to_ascii_lowercase().as_str(),
-                "yes" | "true" | "1" | "required"
-            )
-        });
-    let unsigned = prop_exact(d, &["Driver signed", "Signed", "Signature"]).is_some_and(|v| {
-        matches!(
-            v.to_ascii_lowercase().as_str(),
-            "no" | "false" | "0" | "unsigned" | "not signed"
-        )
-    });
+    let ev = crate::problem::evidence(d);
+    let restart_required = ev.restart_required;
+    let unsigned = ev.unsigned;
+    if ev.uncertain {
+        evidence.push("restart/signature evidence: conflicting or unrecognized".into());
+    }
+    if ev.negative_presence {
+        evidence.push("presence evidence: not present/connected/enabled".into());
+    }
+    if ev.garbage_code {
+        evidence.push("problem code: unrecognized value".into());
+    }
     let ambiguous_code = crate::problem::problem_evidence_ambiguous(d);
     if ambiguous_code {
         evidence.push("problem code: conflicting reports".into());
@@ -345,6 +328,27 @@ pub fn diagnose(d: &Device) -> Diagnosis {
             },
             format!("{detail} Its properties say: {}.", flags.join(", ")),
         )
+    } else if ev.negative_presence && d.status == Status::Working {
+        if next_steps == ["No action needed."] {
+            next_steps = vec!["Refresh enumeration and check the OS device properties.".into()];
+        }
+        (
+            severity.max(Severity::Warning),
+            "Working status conflicts with presence evidence".into(),
+            format!(
+                "{detail} Its properties say it is not present/connected/enabled; the contradiction is not resolved in the device's favour."
+            ),
+        )
+    } else if severity == Severity::Ok
+        && (ev.uncertain || ev.garbage_code || d.properties.len() > 8192)
+    {
+        (
+            Severity::Info,
+            "Working, but problem evidence is incomplete".into(),
+            format!(
+                "{detail} Restart/signature/problem-code evidence is conflicting, unrecognized, or past the 8192-row scan bound, so this is not an unqualified working verdict."
+            ),
+        )
     } else if severity == Severity::Ok && !missing.is_empty() {
         (
             Severity::Info,
@@ -419,18 +423,18 @@ pub fn health_summary(devices: &[Device]) -> HealthSummary {
         total: devices.len(),
         ..Default::default()
     };
-    let mut attention: Vec<(Severity, String)> = Vec::new();
+    let mut attention: Vec<(Severity, &Device)> = Vec::new();
     for d in devices {
         match diagnose(d).severity {
             Severity::Ok => s.ok += 1,
             Severity::Info => s.info += 1,
             Severity::Warning => {
                 s.warning += 1;
-                attention.push((Severity::Warning, d.id.clone()));
+                attention.push((Severity::Warning, d));
             }
             Severity::Problem => {
                 s.problem += 1;
-                attention.push((Severity::Problem, d.id.clone()));
+                attention.push((Severity::Problem, d));
             }
         }
     }
@@ -441,8 +445,9 @@ pub fn health_summary(devices: &[Device]) -> HealthSummary {
     // first) and cap the list. Counts above remain exact.
     let mut seen: Vec<String> = Vec::new();
     let mut truncated = false;
-    for (_, id) in attention {
-        let clean = crate::sanitize_untrusted(&crate::inventory::redact_win_field(&id, &id), 256);
+    let batch = crate::devices_redactor(devices.iter());
+    for (_, d) in attention {
+        let clean = crate::sanitize_untrusted(&batch.redact_id(&d.id), 256);
         if clean.is_empty() || seen.contains(&clean) {
             truncated = true;
             continue;
