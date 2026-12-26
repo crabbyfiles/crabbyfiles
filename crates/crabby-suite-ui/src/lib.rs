@@ -91,6 +91,7 @@ pub mod icons;
 pub mod os;
 pub mod palette;
 pub mod png;
+pub mod theme;
 pub mod tokens;
 
 pub use chrome::{

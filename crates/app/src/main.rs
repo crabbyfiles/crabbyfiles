@@ -236,7 +236,7 @@ fn apply_grouping(
 }
 const STATUS_H: f32 = 34.0;
 const SIDEBAR_W: f32 = 232.0;
-const CELL_W: f32 = 118.0;
+const CELL_W: f32 = 156.0;
 
 fn load_font() -> Option<Font> {
     // Recursive scored discovery over the system font dirs
@@ -1312,7 +1312,15 @@ impl App {
         self.theme.row_height
     }
     pub(crate) fn cell_h(&self) -> f32 {
-        self.settings.density_settings().metrics().grid_cell_height
+        // Roomier cards than the shared minimum: thumbnail area
+        // + name + meta line, like native grid views. Density
+        // still drives it (compact tighter, spacious airier).
+        let base = self.settings.density_settings().metrics().grid_cell_height;
+        base + match self.settings.density {
+            ui::Density::Compact => 38.0,
+            ui::Density::Comfortable => 48.0,
+            ui::Density::Spacious => 56.0,
+        }
     }
     /// Push the reduce-motion preference into the hover animator
     /// and any open menu (Settings toggle / palette command).
@@ -1337,9 +1345,20 @@ impl App {
         key: String,
         hovered: bool,
     ) {
-        let alpha = self.hover_alpha(key, hovered);
+        // Motion token paints: motion_ms == 0 (Swiss / reduced
+        // motion / HC) means instant hover, no fade.
+        let alpha = if self.design().resolved.motion_ms == 0 {
+            if hovered {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            self.hover_alpha(key, hovered)
+        };
         if alpha > 0.01 {
-            p.rounded_rect(rect, radius, self.theme.surface_hover.scale_alpha(alpha));
+            let d = self.design();
+            p.rounded_rect(rect, radius, d.selected.with_alpha((alpha * 150.0) as u8));
         }
     }
     /// Advance hover/menu fades by real elapsed time. True while
@@ -2741,7 +2760,16 @@ fn grid_cols(avail_w: f32) -> usize {
 
 impl App {
     pub(crate) fn design(&self) -> design::FilesDesign {
-        design::FilesDesign::from_theme(&self.theme)
+        design::FilesDesign::from_theme_id(
+            &self.theme,
+            &self.settings.theme_id,
+            self.settings.high_contrast,
+            self.settings.reduce_motion,
+            // Default accent is not a user choice: only a
+            // customized accent overrides theme identity.
+            !self.settings.accent_hex.eq_ignore_ascii_case("#EA580C"),
+            self.settings.density == ui::Density::Compact,
+        )
     }
 
     fn draw_field(
@@ -2765,11 +2793,20 @@ impl App {
             rect,
             fr,
             if focused { 2.0 } else { 1.0 },
-            if focused { t.accent } else { t.border },
+            if focused { d.focus } else { d.command_border },
         );
         let size = t.font_size;
-        let inner_x = rect.left() + 12.0;
-        let inner_w = rect.width() - 24.0;
+        let is_search = field.placeholder == i18n::t("field.search_folder");
+        if is_search {
+            icons::glyph(
+                p,
+                Rect::new(rect.left() + 11.0, rect.center().y - 8.0, 16.0, 16.0),
+                icons::Glyph::Search,
+                d.muted,
+            );
+        }
+        let inner_x = rect.left() + if is_search { 34.0 } else { 12.0 };
+        let inner_w = rect.width() - if is_search { 46.0 } else { 24.0 };
         let baseline = rect.center().y + 5.0;
         // IME composition spliced in at the cursor, underlined;
         // the committed text itself is untouched until commit.
@@ -2991,6 +3028,61 @@ impl App {
             d.canvas,
             d.canvas_bottom,
         );
+        // Fill/material primitives paint (not just resolve):
+        // gradient glow for Soft/Coastal/Glass, paper lines for
+        // Editorial, dot/grid patterns when a theme asks.
+        {
+            use crabby_suite_ui::theme::FillKind;
+            match d.resolved.fill {
+                FillKind::Gradient => {
+                    p.circle(
+                        Point::new(w * 0.88, -40.0),
+                        260.0,
+                        d.accent.with_alpha(if d.is_light() { 22 } else { 30 }),
+                    );
+                    p.circle(
+                        Point::new(w * 0.35, h + 60.0),
+                        300.0,
+                        d.selected.with_alpha(90),
+                    );
+                }
+                FillKind::Paper => {
+                    let mut y = 24.0;
+                    while y < h {
+                        p.fill_rect(Rect::new(0.0, y, w, 1.0), d.card_border.with_alpha(70));
+                        y += 28.0;
+                    }
+                }
+                FillKind::PatternDots => {
+                    let mut y = 18.0;
+                    while y < h {
+                        let mut x = 18.0;
+                        while x < w {
+                            p.circle(Point::new(x, y), 1.6, d.muted.with_alpha(60));
+                            x += 26.0;
+                        }
+                        y += 26.0;
+                    }
+                }
+                FillKind::PatternGrid => {
+                    let mut x = 0.0;
+                    while x < w {
+                        p.fill_rect(Rect::new(x, 0.0, 1.0, h), d.card_border.with_alpha(80));
+                        x += 32.0;
+                    }
+                    let mut y = 0.0;
+                    while y < h {
+                        p.fill_rect(Rect::new(0.0, y, w, 1.0), d.card_border.with_alpha(80));
+                        y += 32.0;
+                    }
+                }
+                FillKind::Flat => {}
+            }
+            if d.resolved.layout == crabby_suite_ui::theme::LayoutKind::Command {
+                // Command layout: accent rail down the leading edge.
+                p.fill_rect(Rect::new(0.0, 0.0, 4.0, h), d.accent);
+            }
+        }
         if t.is_glass() {
             // Deep-sea backdrop the glass chrome refracts/blurs.
             // Cool glows only: a warm orange disc over the blue
@@ -3022,7 +3114,9 @@ impl App {
             if active {
                 p.shadow(r, 10.0, Point::new(0.0, 2.0), 8.0, t.shadow);
             }
-            p.rounded_rect(r, 10.0, if active { d.card } else { d.canvas_bottom });
+            if active {
+                p.rounded_rect(r, 10.0, d.card);
+            }
             if !active {
                 self.draw_hover(&mut p, r, 8.0, format!("tab:{id}"), r.contains(self.hover));
             }
@@ -3045,11 +3139,17 @@ impl App {
                 .find(|x| x.id == id)
                 .map(|x| x.title.clone())
                 .unwrap_or_default();
-            let label = text.fit(&title, 13.0, r.width() - 44.0);
+            icons::folder(
+                &mut p,
+                Rect::new(r.left() + 10.0, r.center().y - 8.0, 16.0, 16.0),
+                t,
+            );
+            let label = text.fit(&title, 13.0, r.width() - 58.0);
             text.draw(
                 p,
                 &label,
-                tab_title_x(r, text.width(&label, 13.0), i18n::is_rtl()),
+                tab_title_x(r, text.width(&label, 13.0), i18n::is_rtl())
+                    + if i18n::is_rtl() { -14.0 } else { 14.0 },
                 r.center().y + 5.0,
                 13.0,
                 t.text,
@@ -3069,7 +3169,6 @@ impl App {
         // Drawn last (on top) and hit-tested first (tab_bar_hit);
         // `nt` is the same rect for both.
         let nt = new_tab_rect(self, w);
-        p.rounded_rect(nt, 10.0, d.canvas_bottom);
         self.draw_hover(&mut p, nt, 8.0, "new-tab".into(), nt.contains(self.hover));
         icons::glyph(
             &mut p,
@@ -3089,7 +3188,7 @@ impl App {
         } else {
             p.rounded_rect(pill, d.radius_pill, d.command);
         }
-        p.border(pill, d.radius_pill, 1.0, d.command_border);
+        p.border(pill, d.radius_pill, d.border_width, d.command_border);
         let can_back = tab.hist_idx > 0;
         let can_fwd = tab.hist_idx + 1 < tab.history.len();
         for (i, glyph) in [
@@ -3154,13 +3253,63 @@ impl App {
                 SIDEBAR_W - 16.0,
                 (h - side_top - STATUS_H - self.terminal.height() - 16.0).max(0.0),
             );
-            p.shadow(side_rect, 16.0, Point::new(0.0, 3.0), 12.0, t.shadow);
-            if t.is_glass() {
-                p.glass_panel(side_rect, 16.0, d.sidebar_top, 16.0);
+            // Expressive primitives from the unified theme:
+            // hard shadow (H), wavy edge (G), radius/border tokens.
+            if let crabby_suite_ui::theme::ShadowKind::Hard { dx, dy } = d.resolved.shadow_kind {
+                p.rounded_rect(
+                    Rect::new(
+                        side_rect.left() + dx,
+                        side_rect.top() + dy,
+                        side_rect.width(),
+                        side_rect.height(),
+                    ),
+                    d.radius_card,
+                    d.resolved.ink,
+                );
             } else {
-                p.rounded_rect_gradient(side_rect, 16.0, d.sidebar_top, d.sidebar_bottom);
+                p.shadow(
+                    side_rect,
+                    d.radius_card,
+                    Point::new(0.0, 3.0),
+                    12.0,
+                    t.shadow,
+                );
             }
-            p.border(side_rect, 16.0, 1.0, d.command_border.with_alpha(90));
+            if t.is_glass() {
+                p.glass_panel(side_rect, d.radius_card, d.sidebar_top, 16.0);
+            } else {
+                p.rounded_rect_gradient(side_rect, d.radius_card, d.sidebar_top, d.sidebar_bottom);
+            }
+            if let crabby_suite_ui::theme::ShapeKind::Wave {
+                amplitude,
+                wavelength,
+            } = d.resolved.shape
+            {
+                let edge_x = if rtl {
+                    side_rect.left()
+                } else {
+                    side_rect.right()
+                };
+                let dir = if rtl { -1.0 } else { 1.0 };
+                let mut pts: Vec<Point> = crabby_suite_ui::theme::wave_edge_points(
+                    side_rect.height(),
+                    amplitude,
+                    wavelength,
+                    72,
+                )
+                .into_iter()
+                .map(|(x, y)| Point::new(edge_x + dir * x.max(0.0), side_rect.top() + y))
+                .collect();
+                pts.push(Point::new(edge_x, side_rect.bottom()));
+                pts.push(Point::new(edge_x, side_rect.top()));
+                p.polygon(&pts, d.sidebar_bottom);
+            }
+            p.border(
+                side_rect,
+                d.radius_card,
+                d.border_width,
+                d.command_border.with_alpha(160),
+            );
             // Small crab mark + section label (never a big tile).
             let logo_x = if rtl {
                 sx + SIDEBAR_W - 18.0 - design::LOGO_PX
@@ -3170,19 +3319,44 @@ impl App {
             design::draw_crab_mark(
                 &mut p,
                 Rect::new(logo_x, side_top + 14.0, design::LOGO_PX, design::LOGO_PX),
-                d.accent,
+                d.sidebar_ink,
             );
-            let qa = text.fit(&i18n::t("sidebar.quick_access"), 11.0, SIDEBAR_W - 70.0);
+            // App title next to the small mark, section label
+            // under it — hierarchy, not a lone grey caption.
+            let title_size = match d.resolved.typography {
+                crabby_suite_ui::theme::TypeKind::SerifDisplay => 19.0,
+                crabby_suite_ui::theme::TypeKind::BoldGrotesque => 17.0,
+                _ => 16.0,
+            };
+            text.draw(
+                p,
+                "Files",
+                if rtl {
+                    sx + SIDEBAR_W - 46.0 - text.width("Files", title_size)
+                } else {
+                    sx + 46.0
+                },
+                side_top + 29.0,
+                title_size,
+                d.sidebar_ink,
+            );
+            let qa_raw = i18n::t("sidebar.quick_access");
+            let qa_text = if d.resolved.uppercase_labels {
+                qa_raw.to_uppercase()
+            } else {
+                qa_raw
+            };
+            let qa = text.fit(&qa_text, 10.5, SIDEBAR_W - 40.0);
             text.draw(
                 p,
                 &qa,
                 if rtl {
-                    sx + SIDEBAR_W - 46.0 - text.width(&qa, 11.0)
+                    sx + SIDEBAR_W - 20.0 - text.width(&qa, 10.5)
                 } else {
-                    sx + 46.0
+                    sx + 20.0
                 },
-                side_top + 28.0,
-                11.0,
+                side_top + 46.0,
+                10.5,
                 d.sidebar_muted,
             );
             for (i, place) in self.places.iter().enumerate() {
@@ -3190,7 +3364,24 @@ impl App {
                 let row = Rect::new(sx + 10.0, y, SIDEBAR_W - 20.0, 36.0);
                 let active_place = place.path == tab.current;
                 if active_place {
-                    p.rounded_rect(row, 12.0, d.sidebar_active);
+                    // White card + accent bar (reference B),
+                    // not a full saturated pill.
+                    p.rounded_rect(row, 8.0, d.selected);
+                    p.border(row, 8.0, 1.0, d.card_border);
+                    p.rounded_rect(
+                        Rect::new(
+                            if rtl {
+                                row.right() - 7.0
+                            } else {
+                                row.left() + 4.0
+                            },
+                            row.center().y - 9.0,
+                            3.0,
+                            18.0,
+                        ),
+                        1.5,
+                        d.accent,
+                    );
                 }
                 if self.drop_highlight_dest().as_ref() == Some(&place.path) {
                     p.rounded_rect(row, 12.0, d.accent.with_alpha(60));
@@ -3214,13 +3405,15 @@ impl App {
                     "drive" => Some(icons::Glyph::Drive),
                     _ => None,
                 };
+                // No icon tiles: glyphs sit directly on the
+                // sidebar, native Explorer/Finder style.
                 match place_glyph {
                     Some(g) => icons::glyph(
                         &mut p,
                         Rect::new(icon_x, y + 8.0, 20.0, 20.0),
                         g,
                         if active_place {
-                            d.sidebar_active_ink
+                            d.accent_text
                         } else {
                             d.sidebar_ink
                         },
@@ -3243,82 +3436,13 @@ impl App {
                     lx,
                     y + 24.0,
                     t.font_size,
-                    if active_place {
-                        d.sidebar_active_ink
-                    } else {
-                        d.sidebar_ink
-                    },
+                    if active_place { d.ink } else { d.sidebar_ink },
                 );
             }
             self.draw_pinned_sidebar(&mut p, text, h);
             self.draw_network_sidebar(&mut p, text, h);
             self.draw_collections_sidebar(&mut p, text, h);
             self.draw_tags_sidebar(&mut p, text, h);
-            // Identity card in the reserved sidebar footer: small
-            // mark, app name, current folder + item count. Real
-            // state only, no invented storage numbers.
-            let card_y = h - STATUS_H - self.terminal.height() - 96.0;
-            if card_y > side_top + 220.0 {
-                let card = Rect::new(sx + 18.0, card_y, SIDEBAR_W - 36.0, 80.0);
-                p.rounded_rect(card, 14.0, Color::WHITE.with_alpha(18));
-                p.border(card, 14.0, 1.0, Color::WHITE.with_alpha(36));
-                design::draw_crab_mark(
-                    &mut p,
-                    Rect::new(
-                        card.left() + 14.0,
-                        card.top() + 12.0,
-                        design::LOGO_PX,
-                        design::LOGO_PX,
-                    ),
-                    d.accent,
-                );
-                text.draw(
-                    p,
-                    "Crabby Files",
-                    card.left() + 42.0,
-                    card.top() + 27.0,
-                    13.5,
-                    d.sidebar_ink,
-                );
-                let folder = tab
-                    .current
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| tab.current.display().to_string());
-                let sub = text.fit(
-                    &format!("{folder} · {}", i18n::tn("status.shown", tab.visible.len())),
-                    11.5,
-                    card.width() - 28.0,
-                );
-                text.draw(
-                    p,
-                    &sub,
-                    card.left() + 14.0,
-                    card.top() + 52.0,
-                    11.5,
-                    d.sidebar_muted,
-                );
-                p.rounded_rect(
-                    Rect::new(
-                        card.left() + 14.0,
-                        card.top() + 62.0,
-                        card.width() - 28.0,
-                        4.0,
-                    ),
-                    2.0,
-                    Color::WHITE.with_alpha(36),
-                );
-                p.rounded_rect(
-                    Rect::new(
-                        card.left() + 14.0,
-                        card.top() + 62.0,
-                        (card.width() - 28.0) * 0.35,
-                        4.0,
-                    ),
-                    2.0,
-                    d.accent,
-                );
-            }
         }
         // Header / view toggles
         let list_x = self.content_left(w);
@@ -3445,7 +3569,7 @@ impl App {
                     header_y + 25.0,
                     13.0,
                     match level {
-                        Some(0) => t.accent,
+                        Some(0) => d.accent_text,
                         Some(_) => t.text,
                         None => t.text_muted,
                     },
@@ -3465,18 +3589,33 @@ impl App {
                 }
             }
         } else {
-            let label = match self.view {
-                ViewMode::Grid => i18n::t("view.grid_hint"),
-                ViewMode::Columns => i18n::t("view.columns_hint"),
-                ViewMode::Gallery => i18n::t("view.gallery_hint"),
-                ViewMode::List => String::new(),
+            // Folder heading + item count: typography hierarchy
+            // (serif/bold themes scale it), not a grey hint.
+            let folder = tab
+                .current
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| tab.current.display().to_string());
+            let heading = match d.resolved.typography {
+                crabby_suite_ui::theme::TypeKind::SerifDisplay => 21.0,
+                crabby_suite_ui::theme::TypeKind::BoldGrotesque => 19.0,
+                _ => 18.0,
             };
+            let title = text.fit(&folder, heading, (list_w - 260.0).max(80.0));
             let lx = if rtl {
-                right - 18.0 - text.width(&label, 13.0)
+                right - 18.0 - text.width(&title, heading)
             } else {
                 list_x + 18.0
             };
-            text.draw(p, &label, lx, header_y + 25.0, 13.0, t.text_muted);
+            text.draw(p, &title, lx, header_y + 27.0, heading, d.ink);
+            text.draw(p, &title, lx + 0.45, header_y + 27.0, heading, d.ink);
+            let count = i18n::tn("status.shown", tab.visible.len());
+            let cx = if rtl {
+                lx - 14.0 - text.width(&count, 12.5)
+            } else {
+                lx + text.width(&title, heading) + 14.0
+            };
+            text.draw(p, &count, cx, header_y + 26.0, 12.5, d.muted);
         }
         // Hidden-files toggle at header right (view switcher is in the
         // top bar: List / Grid / Columns / Gallery). In dual pane
@@ -3827,11 +3966,15 @@ impl App {
             };
             let row = Rect::new(list_x + 6.0, y + 2.0, list_w - 12.0, self.row_h() - 4.0);
             let d = self.design();
+            if vi % 2 == 1 && !tab.selected.contains(&entry.path) {
+                p.rounded_rect(row, d.radius_row, d.canvas.with_alpha(110));
+            }
             if self.drop_highlight_dest().as_ref() == Some(&entry.path) {
                 p.rounded_rect(row, d.radius_row, t.accent.with_alpha(40));
                 p.border(row, d.radius_row, 2.0, t.accent);
             } else if tab.selected.contains(&entry.path) {
-                p.rounded_rect(row, d.radius_row, t.surface_selected);
+                p.rounded_rect(row, d.radius_row, d.selected);
+                p.border(row, d.radius_row, 1.0, d.selected_edge.with_alpha(140));
                 p.rounded_rect(
                     Rect::new(row.left() + 4.0, row.center().y - 9.0, 3.0, 18.0),
                     1.5,
@@ -3847,9 +3990,19 @@ impl App {
                 );
             }
             let icon_x = if rtl { w - 40.0 } else { list_x + 16.0 };
+            // Icon tile: soft tinted square behind every icon.
+            p.rounded_rect(
+                Rect::new(icon_x - 4.0, y + (self.row_h() - 32.0) / 2.0, 32.0, 32.0),
+                9.0,
+                if tab.selected.contains(&entry.path) {
+                    d.card.with_alpha(200)
+                } else {
+                    d.canvas_bottom.with_alpha(170)
+                },
+            );
             self.draw_entry_icon(
                 p,
-                Rect::new(icon_x, y + (self.row_h() - 24.0) / 2.0, 24.0, 24.0),
+                Rect::new(icon_x - 2.0, y + (self.row_h() - 28.0) / 2.0, 28.0, 28.0),
                 entry,
             );
             self.draw_custom_icon_badge(
@@ -3940,7 +4093,13 @@ impl App {
                 } else {
                     span.x + 8.0
                 };
-                text.draw(p, &fitted, x, y + 24.0, 13.0, t.text_muted);
+                if self.design().resolved.typography
+                    == crabby_suite_ui::theme::TypeKind::MonoDetails
+                {
+                    text.draw_mono(p, &fitted, x, y + 24.0, 12.0, d.muted);
+                } else {
+                    text.draw(p, &fitted, x, y + 24.0, 13.0, d.muted);
+                }
             }
             p.fill_rect(
                 Rect::new(list_x, y + self.row_h() - 1.0, list_w, 1.0),
@@ -4075,14 +4234,15 @@ impl App {
                 }
                 let cell = Rect::new(x, y, CELL_W - 10.0, self.cell_h() - 10.0);
                 let d = self.design();
+                p.shadow(cell, d.radius_card, Point::new(0.0, 1.0), 4.0, t.shadow);
                 p.rounded_rect(cell, d.radius_card, d.card);
-                p.border(cell, d.radius_card, 1.0, d.card_border);
+                p.border(cell, d.radius_card, d.border_width, d.card_border);
                 if self.drop_highlight_dest().as_ref() == Some(&entry.path) {
                     p.rounded_rect(cell, d.radius_card, t.accent.with_alpha(40));
                     p.border(cell, d.radius_card, 2.0, t.accent);
                 } else if tab.selected.contains(&entry.path) {
-                    p.rounded_rect(cell, d.radius_card, t.surface_selected);
-                    p.border(cell, d.radius_card, 1.5, d.accent);
+                    p.rounded_rect(cell, d.radius_card, d.selected.with_alpha(120));
+                    p.border(cell, d.radius_card, 1.5, d.selected_edge);
                 } else {
                     self.draw_hover(
                         p,
@@ -4101,6 +4261,17 @@ impl App {
                 // else keeps the kind icon, centered in the same area
                 // so rows do not jump as thumbnails land.
                 let thumb_rect = views::grid_thumb_rect(cell, self.cell_h());
+                // Neutral thumbnail stage: one quiet surface
+                // for every kind (no pastel color coding).
+                {
+                    let stage = Rect::new(
+                        cell.left() + 8.0,
+                        cell.top() + 8.0,
+                        cell.width() - 16.0,
+                        thumb_rect.height() + 8.0,
+                    );
+                    p.rounded_rect(stage, (d.radius_card - 4.0).max(4.0), d.field);
+                }
                 let drew_thumb = {
                     self.with_thumb(entry, |img| {
                         let Some(img) = img else { return false };
@@ -4123,7 +4294,7 @@ impl App {
                     })
                 };
                 if !drew_thumb {
-                    let icon = thumb_rect.height().min(52.0);
+                    let icon = thumb_rect.height().min(68.0);
                     self.draw_entry_icon(
                         p,
                         Rect::new(
@@ -4152,21 +4323,22 @@ impl App {
                         true,
                     );
                 } else {
-                    let name = text.fit(
-                        &self.entry_display_name(entry),
-                        t.font_size - 1.5,
-                        CELL_W - 18.0,
-                    );
-                    let tw = text.width(&name, t.font_size - 1.5);
-                    text.draw(p, &name, cell.center().x - tw / 2.0, name_y, 12.5, t.text);
-                    if name_y + 12.0 <= cell.bottom() + 4.0 {
-                        self.draw_entry_marks(
-                            p,
-                            text,
-                            entry,
-                            cell.center().x - 24.0,
-                            name_y + 12.0,
-                        );
+                    let name = text.fit(&self.entry_display_name(entry), 13.5, CELL_W - 30.0);
+                    text.draw(p, &name, cell.left() + 12.0, name_y + 4.0, 13.5, d.ink);
+                    // Meta line: kind · size (real entry data).
+                    let meta = if entry.is_dir {
+                        i18n::t("kind.folder")
+                    } else {
+                        format!(
+                            "{} · {}",
+                            i18n::fmt_size(entry.size),
+                            i18n::kind_label(entry.kind)
+                        )
+                    };
+                    let meta = text.fit(&meta, 11.5, CELL_W - 30.0);
+                    text.draw(p, &meta, cell.left() + 12.0, name_y + 22.0, 11.5, d.muted);
+                    if name_y + 30.0 <= cell.bottom() + 4.0 {
+                        self.draw_entry_marks(p, text, entry, cell.right() - 44.0, name_y + 18.0);
                     }
                     self.draw_git_badge(p, text, entry, cell.right() - 22.0, y + 14.0);
                 }

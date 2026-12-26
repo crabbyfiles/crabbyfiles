@@ -106,11 +106,11 @@ fn draw_term_image(
 /// picture (not an icon), short enough that name + marks still fit
 /// at compact density. Pure so the layout is unit-testable.
 pub(crate) fn grid_thumb_rect(cell: Rect, cell_h: f32) -> Rect {
-    let thumb_h = (cell_h - 44.0).clamp(44.0, 68.0);
-    let thumb_w = (cell.width() - 16.0).clamp(48.0, 92.0);
+    let thumb_h = (cell_h - 58.0).clamp(52.0, 92.0);
+    let thumb_w = (cell.width() - 20.0).clamp(64.0, 136.0);
     Rect::new(
         cell.center().x - thumb_w / 2.0,
-        cell.top() + 6.0,
+        cell.top() + 10.0,
         thumb_w,
         thumb_h,
     )
@@ -1293,8 +1293,8 @@ mod tests {
 
     #[test]
     fn grid_thumb_rect_fits_every_density() {
-        for cell_h in [92.0, 108.0, 124.0] {
-            let cell = Rect::new(10.0, 20.0, 108.0, cell_h - 10.0);
+        for cell_h in [122.0, 148.0, 172.0] {
+            let cell = Rect::new(10.0, 20.0, 146.0, cell_h - 10.0);
             let thumb = grid_thumb_rect(cell, cell_h);
             assert!(thumb.left() >= cell.left() && thumb.right() <= cell.right());
             // Name baseline (thumb bottom + 16) and marks (+28) fit.

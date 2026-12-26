@@ -3937,15 +3937,7 @@ impl App {
                 }
             };
             if active || r.contains(self.hover) {
-                p.rounded_rect(
-                    r,
-                    12.0,
-                    if active {
-                        d.sidebar_active
-                    } else {
-                        d.sidebar_hover
-                    },
-                );
+                p.rounded_rect(r, 12.0, if active { d.card } else { d.sidebar_hover });
             }
             let rtl = i18n::is_rtl();
             crate::icons::glyph(
@@ -3961,11 +3953,7 @@ impl App {
                     20.0,
                 ),
                 crate::icons::Glyph::Globe,
-                if active {
-                    d.sidebar_active_ink
-                } else {
-                    d.sidebar_ink
-                },
+                if active { d.ink } else { d.sidebar_ink },
             );
             let fitted = text.fit(&label, t.font_size, r.width() - 48.0);
             text.draw(
@@ -3978,11 +3966,7 @@ impl App {
                 },
                 r.top() + 24.0,
                 t.font_size,
-                if active {
-                    d.sidebar_active_ink
-                } else {
-                    d.sidebar_ink
-                },
+                if active { d.ink } else { d.sidebar_ink },
             );
         }
     }

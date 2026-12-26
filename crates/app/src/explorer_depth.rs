@@ -2919,6 +2919,20 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
         "glass" => crate::settings::ThemePref::Glass,
         _ => crate::settings::ThemePref::Light,
     };
+    // Unified theme proof: CRABBY_THEME_ID / CRABBY_DENSITY env
+    // select A-I + density for screenshots (design resolves it).
+    if let Ok(id) = std::env::var("CRABBY_THEME_ID") {
+        if crabby_suite_ui::theme::ThemeId::from_id(&id).is_some() {
+            app.settings.theme_id = id;
+        }
+    }
+    // Density must reach the app theme (row height), not only the
+    // design resolve, or compact screenshots render comfortable.
+    app.settings.density = match std::env::var("CRABBY_DENSITY").as_deref() {
+        Ok("compact") => crate::settings::Density::Compact,
+        Ok("spacious") => crate::settings::Density::Spacious,
+        _ => crate::settings::Density::Comfortable,
+    };
     // Accessibility screenshot variants: deterministic settings
     // regardless of the persisted record.
     app.settings.high_contrast = theme_name == "high-contrast";
@@ -2969,6 +2983,15 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
         dim("CRABBY_RENDER_H", 820.0),
     );
     app.win_w = w;
+    // Screenshot view selection (grid/list/columns/gallery).
+    if let Ok(view) = std::env::var("CRABBY_RENDER_VIEW") {
+        app.view = match view.as_str() {
+            "grid" => ViewMode::Grid,
+            "columns" => ViewMode::Columns,
+            "gallery" => ViewMode::Gallery,
+            _ => ViewMode::List,
+        };
+    }
     match scene {
         "explorer-home" => {
             // The everyday list view: preview pane open, one file
@@ -4191,6 +4214,21 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
         }
         _ => return false,
     }
+    // Warm-up frame: grid/gallery thumbnails enqueue on first
+    // paint; poll briefly so screenshots show real thumbnails,
+    // not placeholder icons, then paint the settled frame.
+    {
+        let mut warm = Framebuffer::new(w as u32, h as u32);
+        let mut painter = Painter::new(&mut warm);
+        app.draw(&mut painter, w, h, &text);
+    }
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(900) {
+        if !app.poll_thumbs() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    app.poll_thumbs();
     let mut fb = Framebuffer::new(w as u32, h as u32);
     {
         let mut painter = Painter::new(&mut fb);

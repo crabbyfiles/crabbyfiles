@@ -1803,7 +1803,7 @@ impl App {
                 r.center().y + 5.0,
                 13.0,
                 if active {
-                    d.sidebar_active_ink
+                    d.ink
                 } else if path.is_dir() {
                     d.sidebar_ink
                 } else {

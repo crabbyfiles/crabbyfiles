@@ -1,8 +1,10 @@
 //! Vector icons drawn with the painter (no icon font, no emoji).
 //!
-//! File icons follow the Windows Explorer visual language: a yellow
-//! folder with a tab and a lighter front face; documents are white
-//! pages with a folded corner and a colored type band/glyph. UI
+//! File icons follow the Windows Explorer visual language with
+//! restrained, professional color: a muted amber folder with a
+//! crisp outline, neutral pages with a folded corner and a small
+//! muted type glyph (consistent stroke, aligned geometry — no
+//! saturated cartoon shapes). UI
 //! glyphs are simple stroked paths (chevrons, arrows, gear, star)
 //! so chrome never shows crude text characters like `<`, `^`, `R`.
 
@@ -18,9 +20,10 @@ fn pt(x: f32, y: f32) -> Point {
 /// Folder: back plate with tab, front face slightly lower/lighter.
 pub fn folder(p: &mut Painter, r: Rect, _theme: &Theme) {
     let (x, y, w, h) = (r.left(), r.top(), r.width(), r.height());
-    let back = Color::rgb(0xe8, 0xa8, 0x13);
-    let front_top = Color::rgb(0xff, 0xc9, 0x3d);
-    let front_bot = Color::rgb(0xf7, 0xb9, 0x2e);
+    let back = Color::rgb(0xc9, 0x8f, 0x2e);
+    let front_top = Color::rgb(0xe6, 0xb8, 0x55);
+    let front_bot = Color::rgb(0xdb, 0xa8, 0x3f);
+    let edge = Color::rgb(0x9a, 0x6d, 0x1f);
     // Back plate + tab.
     p.polygon(
         &[
@@ -54,10 +57,31 @@ pub fn folder(p: &mut Painter, r: Rect, _theme: &Theme) {
         ],
         front_top,
     );
+    // Crisp outline so the folder reads as a drawn vector icon,
+    // not a flat color blob, at every size.
+    let lw = (w * 0.022).clamp(1.0, 2.0);
+    let outline = [
+        pt(x + w * 0.04, y + h * 0.88),
+        pt(x + w * 0.04, y + h * 0.14),
+        pt(x + w * 0.42, y + h * 0.14),
+        pt(x + w * 0.52, y + h * 0.26),
+        pt(x + w * 0.96, y + h * 0.26),
+        pt(x + w * 0.96, y + h * 0.88),
+        pt(x + w * 0.04, y + h * 0.88),
+    ];
+    for pair in outline.windows(2) {
+        p.line(pair[0], pair[1], lw, edge);
+    }
+    p.line(
+        pt(front.left(), front.top() + h * 0.06),
+        pt(front.right(), front.top()),
+        lw,
+        edge,
+    );
 }
 
 /// Page with folded corner; `band` colors the type stripe/glyph area.
-fn page(p: &mut Painter, r: Rect, theme: &Theme, band: Color) -> Rect {
+fn page(p: &mut Painter, r: Rect, theme: &Theme, _band: Color) -> Rect {
     let (x, y, w, h) = (r.left(), r.top(), r.width(), r.height());
     let doc = Rect::new(x + w * 0.14, y + h * 0.04, w * 0.72, h * 0.92);
     let fold = w * 0.20;
@@ -76,7 +100,7 @@ fn page(p: &mut Painter, r: Rect, theme: &Theme, band: Color) -> Rect {
         ],
         fill,
     );
-    p.border(doc, 1.5, 1.0, theme.border);
+    p.border(doc, 1.5, 1.2, theme.border);
     // Folded corner triangle.
     p.polygon(
         &[
@@ -84,7 +108,7 @@ fn page(p: &mut Painter, r: Rect, theme: &Theme, band: Color) -> Rect {
             pt(doc.right() - fold, doc.top() + fold),
             pt(doc.right(), doc.top() + fold),
         ],
-        band.with_alpha(90).blend_over(fill),
+        Color::rgb(0xd4, 0xd4, 0xd4).blend_over(fill),
     );
     doc
 }
@@ -110,7 +134,7 @@ pub fn entry(p: &mut Painter, r: Rect, kind: Kind, is_dir: bool, theme: &Theme) 
     let s = r.width().min(r.height());
     match kind {
         Kind::Image => {
-            let doc = page(p, r, theme, Color::rgb(0x0e, 0xa5, 0x5a));
+            let doc = page(p, r, theme, Color::rgb(0x3f, 0x7a, 0x5c));
             // Sun + mountains.
             p.circle(
                 pt(
@@ -118,7 +142,7 @@ pub fn entry(p: &mut Painter, r: Rect, kind: Kind, is_dir: bool, theme: &Theme) 
                     doc.top() + doc.height() * 0.34,
                 ),
                 s * 0.09,
-                Color::rgb(0xf7, 0xb9, 0x2e),
+                Color::rgb(0xc9, 0x8f, 0x2e),
             );
             p.polygon(
                 &[
@@ -135,7 +159,7 @@ pub fn entry(p: &mut Painter, r: Rect, kind: Kind, is_dir: bool, theme: &Theme) 
                         doc.bottom() - doc.height() * 0.14,
                     ),
                 ],
-                Color::rgb(0x2f, 0x9e, 0x6e),
+                Color::rgb(0x5b, 0x7a, 0x68),
             );
             p.polygon(
                 &[
@@ -152,13 +176,13 @@ pub fn entry(p: &mut Painter, r: Rect, kind: Kind, is_dir: bool, theme: &Theme) 
                         doc.bottom() - doc.height() * 0.14,
                     ),
                 ],
-                Color::rgb(0x1f, 0x7a, 0x54),
+                Color::rgb(0x44, 0x5e, 0x50),
             );
         }
         Kind::Video => {
-            let doc = page(p, r, theme, Color::rgb(0x7c, 0x3a, 0xed));
+            let doc = page(p, r, theme, Color::rgb(0x3f, 0x3f, 0x46));
             let c = doc.center();
-            p.circle(c, s * 0.20, Color::rgb(0x7c, 0x3a, 0xed));
+            p.circle(c, s * 0.20, Color::rgb(0x3f, 0x3f, 0x46));
             p.polygon(
                 &[
                     pt(c.x - s * 0.06, c.y - s * 0.10),
@@ -169,10 +193,10 @@ pub fn entry(p: &mut Painter, r: Rect, kind: Kind, is_dir: bool, theme: &Theme) 
             );
         }
         Kind::Audio => {
-            let doc = page(p, r, theme, Color::rgb(0xe1, 0x1d, 0x48));
+            let doc = page(p, r, theme, Color::rgb(0xa3, 0x3a, 0x4a));
             let c = doc.center();
             // Eighth note: stem + flag + head.
-            let col = Color::rgb(0xe1, 0x1d, 0x48);
+            let col = Color::rgb(0xa3, 0x3a, 0x4a);
             p.line(
                 pt(c.x + s * 0.10, c.y - s * 0.22),
                 pt(c.x + s * 0.10, c.y + s * 0.14),
@@ -191,8 +215,8 @@ pub fn entry(p: &mut Painter, r: Rect, kind: Kind, is_dir: bool, theme: &Theme) 
             p.circle(pt(c.x - s * 0.01, c.y + s * 0.16), s * 0.11, col);
         }
         Kind::Spreadsheet => {
-            let doc = page(p, r, theme, Color::rgb(0x10, 0x7c, 0x41));
-            let col = Color::rgb(0x10, 0x7c, 0x41);
+            let doc = page(p, r, theme, Color::rgb(0x2e, 0x6b, 0x45));
+            let col = Color::rgb(0x2e, 0x6b, 0x45);
             let gx = doc.left() + doc.width() * 0.16;
             let gy = doc.top() + doc.height() * 0.34;
             let gw = doc.width() * 0.68;
@@ -210,8 +234,8 @@ pub fn entry(p: &mut Painter, r: Rect, kind: Kind, is_dir: bool, theme: &Theme) 
             }
         }
         Kind::Presentation => {
-            let doc = page(p, r, theme, Color::rgb(0xd2, 0x47, 0x26));
-            let col = Color::rgb(0xd2, 0x47, 0x26);
+            let doc = page(p, r, theme, Color::rgb(0xa8, 0x4a, 0x32));
+            let col = Color::rgb(0xa8, 0x4a, 0x32);
             // Pie chart.
             let c = pt(doc.center().x, doc.top() + doc.height() * 0.58);
             p.circle(c, s * 0.17, col.with_alpha(120).blend_over(Color::WHITE));
@@ -225,8 +249,8 @@ pub fn entry(p: &mut Painter, r: Rect, kind: Kind, is_dir: bool, theme: &Theme) 
             );
         }
         Kind::Archive => {
-            let doc = page(p, r, theme, Color::rgb(0xb4, 0x53, 0x09));
-            let col = Color::rgb(0xb4, 0x53, 0x09);
+            let doc = page(p, r, theme, Color::rgb(0x8a, 0x6d, 0x3b));
+            let col = Color::rgb(0x8a, 0x6d, 0x3b);
             // Zipper teeth down the middle.
             for i in 0..5 {
                 let y = doc.top() + doc.height() * (0.16 + i as f32 * 0.15);
@@ -239,8 +263,8 @@ pub fn entry(p: &mut Painter, r: Rect, kind: Kind, is_dir: bool, theme: &Theme) 
             }
         }
         Kind::Code => {
-            let doc = page(p, r, theme, Color::rgb(0x25, 0x63, 0xeb));
-            let col = Color::rgb(0x25, 0x63, 0xeb);
+            let doc = page(p, r, theme, Color::rgb(0x3b, 0x5b, 0x8a));
+            let col = Color::rgb(0x3b, 0x5b, 0x8a);
             let c = pt(doc.center().x, doc.top() + doc.height() * 0.58);
             let wdt = (s * 0.055).max(1.5);
             // < / >
@@ -276,16 +300,16 @@ pub fn entry(p: &mut Painter, r: Rect, kind: Kind, is_dir: bool, theme: &Theme) 
             );
         }
         Kind::Document => {
-            let doc = page(p, r, theme, Color::rgb(0xc0, 0x39, 0x2b));
+            let doc = page(p, r, theme, Color::rgb(0xa3, 0x3a, 0x32));
             // Red type band.
             p.fill_rect(
                 Rect::new(
                     doc.left(),
                     doc.top() + doc.height() * 0.30,
                     doc.width(),
-                    doc.height() * 0.16,
+                    doc.height() * 0.09,
                 ),
-                Color::rgb(0xc0, 0x39, 0x2b),
+                Color::rgb(0xa3, 0x3a, 0x32),
             );
             lines(p, doc, theme.text_faint, 2);
         }
@@ -366,6 +390,7 @@ pub enum Glyph {
     Split,
     Preview,
     Gauge,
+    Search,
 }
 
 pub fn glyph(p: &mut Painter, r: Rect, g: Glyph, color: Color) {
@@ -475,21 +500,27 @@ pub fn glyph(p: &mut Painter, r: Rect, g: Glyph, color: Color) {
                 let rad = if i % 2 == 0 { s * 0.38 } else { s * 0.16 };
                 pts.push(pt(c.x + rad * a.cos(), c.y + rad * a.sin()));
             }
-            p.polygon(&pts, color);
+            for pair in pts.windows(2) {
+                p.line(pair[0], pair[1], w, color);
+            }
+            if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
+                p.line(*last, *first, w, color);
+            }
         }
         Glyph::Home => {
-            p.polygon(
-                &[
-                    pt(c.x - s * 0.34, c.y - s * 0.02),
-                    pt(c.x, c.y - s * 0.34),
-                    pt(c.x + s * 0.34, c.y - s * 0.02),
-                    pt(c.x + s * 0.26, c.y - s * 0.02),
-                    pt(c.x + s * 0.26, c.y + s * 0.32),
-                    pt(c.x - s * 0.26, c.y + s * 0.32),
-                    pt(c.x - s * 0.26, c.y - s * 0.02),
-                ],
-                color,
-            );
+            // Stroked outline, same weight as every other glyph.
+            let pts = [
+                pt(c.x - s * 0.34, c.y - s * 0.02),
+                pt(c.x, c.y - s * 0.34),
+                pt(c.x + s * 0.34, c.y - s * 0.02),
+                pt(c.x + s * 0.26, c.y - s * 0.02),
+                pt(c.x + s * 0.26, c.y + s * 0.32),
+                pt(c.x - s * 0.26, c.y + s * 0.32),
+                pt(c.x - s * 0.26, c.y - s * 0.02),
+            ];
+            for pair in pts.windows(2) {
+                p.line(pair[0], pair[1], w, color);
+            }
         }
         Glyph::Drive => {
             let body = Rect::new(c.x - s * 0.36, c.y - s * 0.24, s * 0.72, s * 0.48);
@@ -557,7 +588,12 @@ pub fn glyph(p: &mut Painter, r: Rect, g: Glyph, color: Color) {
                     c.y - s * 0.06 + s * 0.26 * a.sin(),
                 ));
             }
-            p.polygon(&pts, color);
+            for pair in pts.windows(2) {
+                p.line(pair[0], pair[1], w, color);
+            }
+            if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
+                p.line(*last, *first, w, color);
+            }
         }
         Glyph::Sun => {
             p.circle_border(c, s * 0.18, w, color);
@@ -659,6 +695,15 @@ pub fn glyph(p: &mut Painter, r: Rect, g: Glyph, color: Color) {
                 color,
             );
             p.circle(pt(c.x, c.y + s * 0.12), s * 0.07, color);
+        }
+        Glyph::Search => {
+            p.circle_border(pt(c.x - s * 0.08, c.y - s * 0.08), s * 0.24, w, color);
+            p.line(
+                pt(c.x + s * 0.10, c.y + s * 0.10),
+                pt(c.x + s * 0.34, c.y + s * 0.34),
+                w,
+                color,
+            );
         }
         Glyph::Preview => {
             let body = Rect::new(c.x - s * 0.36, c.y - s * 0.28, s * 0.72, s * 0.56);
