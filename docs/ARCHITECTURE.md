@@ -10,8 +10,8 @@ Written entirely in Rust: **pure Rust, own UI engine, audited pure-Rust
 crypto — no C, no frameworks.** No UI framework, no windowing
 crate, no rendering or text crate; the only third-party crates in
 the shipped workspace are the pinned RustCrypto/dalek crypto
-primitives behind `foundation`'s internal APIs (11 direct there,
-plus `argon2` in `crabby-security` — 12 direct, 62 external crates
+primitives behind `foundation`'s internal APIs (12 direct there,
+plus `argon2` in `crabby-security` — 13 direct, 62 external crates
 with transitive deps in `Cargo.lock`). Everything else is Rust
 `std` plus OS APIs and protocols (Win32/COM on Windows;
 X11/Wayland, D-Bus, POSIX on Linux). The quarantined
@@ -92,7 +92,7 @@ failure learning) — each under `crates/<name>`.
 | Crate | Role |
 |---|---|
 | `crates/crabby-agent-types` | Shared vocabulary: permission levels, action info, plans/confirmation, audit entries, error taxonomy, quotas (zero dependencies) |
-| `crates/crabby-agent` | Semantic action bus: unified registry (761 typed actions), deny-by-default grants, host-owned sessions with single-use confirmation tokens, MCP (stdio JSON-RPC) adapter, permission-gated local IPC, audit/undo |
+| `crates/crabby-agent` | Semantic action bus: unified registry (1295 typed actions), deny-by-default grants, host-owned sessions with single-use confirmation tokens, MCP (stdio JSON-RPC) adapter, permission-gated local IPC, audit/undo |
 | `crates/crabby-agent-host` | GUI approval window + MCP stdio hosting against live suite app state |
 
 Excluded from the workspace (quarantined, own lockfiles):
@@ -112,8 +112,8 @@ acceleration, never a requirement.
 - **Pure-Rust crates only** (ADR 0002): no C/C++ FFI, no native
   build scripts, no UI frameworks/webview. Own engine stays ours.
 - Audited pure-Rust crates allowed where trust matters most:
-  crypto primitives landed 2026-12-14 (11 direct crates in
-  `foundation` plus `argon2` in `crabby-security` = 12 direct,
+  crypto primitives landed 2026-12-14 (12 direct crates in
+  `foundation` plus `argon2` in `crabby-security` = 13 direct,
   exact-pinned, dual-run tested against our labeled
   reference implementations); TLS via rustls is step 2, currently
   a quarantined prototype (`crates/tls-rustls`, excluded from the
@@ -140,7 +140,7 @@ acceleration, never a requirement.
 | Cold start | ≤ 300 ms | window ~6 ms, settle ~27 ms (small folder, Xvfb VM) |
 | Binary size | single file, small | ~3.7 MiB release with full feature set |
 | 100k-file folder | no freeze, 60 fps scroll target | virtualized lists; startup ~351 ms, scroll CPU halved in perf pass |
-| External crates | few, pinned, pure Rust | 12 direct (62 with transitive), all crypto |
+| External crates | few, pinned, pure Rust | 13 direct (62 with transitive), all crypto |
 
 VM numbers are indicative, not real-hardware guarantees, and the
 binary-size row is the explorer binary as measured 2026-12-13
@@ -150,11 +150,11 @@ binary on the shared engine). Details: `docs/PERFORMANCE.md`.
 ## Current status (honest)
 
 Workspace: **51 crates** (50 workspace + quarantined tls-rustls),
-**2,163 screenshots** in `screenshots/`, agent registry at
-**761 typed actions** (measured recount 2026-12-19 integrator
-landing: 739 fold-in measure + 6 office verbs + process_report
-+ write_metadata_copy + 14 facade descriptors auto-counted
-from main/Remy Leap-12/13;
+**3,141 screenshots** in `screenshots/`, agent registry at
+**1295 typed actions** (1292 measured recount 2026-12-19
+integrator landing, +1 `search.explain_query` 2026-12-22,
++1 `files.folder_customization` 2026-12-22;
+catalog pin test in `crates/crabby-agent/src/apps.rs`;
 `packaging/check-release-facts.py` green; latest published
 release is still v0.1.3, v0.2.0 in development). Historical
 2026-12-16 snapshot (superseded, not a current count): ~528k lines
@@ -183,7 +183,7 @@ Silicon. Live detail: `docs/TRACKER.md`.
 | macOS | Cocoa backend runs in CI on Apple Silicon (full tests + GUI smoke); unsigned `.app` via `packaging/macos/make-app.sh`; real-Mac Retina/Gatekeeper/Finder checks pending |
 | Suite apps (18 standalone apps; 19 core apps including Files, see crate map) | In tree on shared engine, screenshot-verified Light/Dark/Glass (`screenshots/apps/`); depth varies by app, not yet a daily-driver suite on real hardware |
 | Shell layer + Settings/Control Panel | In tree (taskbar/launcher/notifications/quick settings/search/widgets/wm, lock/login previews); VM/screenshot-verified, not a replacement session on real hardware yet |
-| Agent semantic API | Registry 761 typed actions, deny-by-default, host sessions + confirmation tokens, MCP/IPC, audit/undo (`docs/AGENT_API_MATRIX.md`); security findings tracked there |
+| Agent semantic API | Registry 1295 typed actions, deny-by-default, host sessions + confirmation tokens, MCP/IPC, audit/undo (`docs/AGENT_API_MATRIX.md`); security findings tracked there |
 | Distro spin + installer | Debian live-ISO prototype, CI-built/QEMU boot-tested; installer prototype is dry-run only, never writes disks (`docs/DISTRO.md`) |
 | Compatibility (Proton/Wine/VM) | Detection + dry-run launch/seamless-VM plans (`crabby-compat`); no real Proton/Wine/VM launch verified yet |
 | Rust kernel | Quarantined research (`research/kernel`, excluded from workspace); long-term, not a shipped OS |

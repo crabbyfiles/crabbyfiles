@@ -36,6 +36,39 @@
 //!   models.
 //! - [`tools`]: duplicate detection with keeper recommendation,
 //!   batch export and contact sheets (Leap-3 library tools).
+//! - [`proof2`]: cross-surface consistency harness (audit vs
+//!   decoder vs metadata readers vs strip/embed vs colour
+//!   claims must agree; disagreement is a viewer bug).
+//! - [`proof3`]: hostile/false-ready depth round 3
+//!   (recursion-as-allocation, duplicate singletons,
+//!   container-flag disagreement, chunk/chain order).
+//! - [`proof5`]: hostile/false-ready depth round 5.
+//! - [`proof6`]: hostile/false-ready depth round 6.
+//! - [`proof7`]: hostile/false-ready depth round 7.
+//! - [`proof10`]: hostile/false-ready depth round 10.
+//! - [`proof11`]: hostile/false-ready depth round 11.
+//! - [`proof12`]: hostile/false-ready depth round 12.
+//! - [`proof13`]: hostile/false-ready depth round 13.
+//! - [`proof14`]: hostile/false-ready depth round 14.
+//! - [`proof15`]: hostile/false-ready depth round 15.
+//! - [`proof16`]: hostile/false-ready depth round 16.
+//! - [`proof17`]: hostile/false-ready depth round 17.
+//! - [`proof18`]: hostile/false-ready depth round 18.
+//! - [`proof19`]: hostile/false-ready depth round 19.
+//! - [`proof20`]: hostile/false-ready depth round 20.
+//! - [`proof21`]: hostile/false-ready depth round 21.
+//! - [`proof22`]: hostile/false-ready depth round 22.
+//! - [`proof23`]: hostile/false-ready depth round 23.
+//! - [`proof24`]: hostile/false-ready depth round 24.
+//! - [`proof25`]: hostile/false-ready depth round 25.
+//! - [`proof26`]: hostile/false-ready depth round 26.
+//! - [`proof27`]: hostile/false-ready depth round 27.
+//! - [`proof28`]: hostile/false-ready depth round 28.
+//! - [`proof29`]: hostile/false-ready depth round 29.
+//! - [`proof31`]: hostile/false-ready depth round 31.
+//! - [`proof32`]: hostile/false-ready depth round 32.
+//! - [`proof33`]: hostile/false-ready depth round 33.
+//! - [`proof34`]: hostile/false-ready depth round 34.
 //! - [`hostile`]: strict structural audit (false-ready /
 //!   hostile-input findings per container) plus the seeded
 //!   mutation/truncation corpus harness over every parser.
@@ -64,6 +97,39 @@ pub mod jpeg_encode;
 pub mod library;
 pub mod metadata;
 pub mod prefs;
+pub mod proof10;
+pub mod proof11;
+pub mod proof12;
+pub mod proof13;
+pub mod proof14;
+pub mod proof15;
+pub mod proof16;
+pub mod proof17;
+pub mod proof18;
+pub mod proof19;
+pub mod proof2;
+pub mod proof20;
+pub mod proof21;
+pub mod proof22;
+pub mod proof23;
+pub mod proof24;
+pub mod proof25;
+pub mod proof26;
+pub mod proof27;
+pub mod proof28;
+pub mod proof29;
+pub mod proof3;
+pub mod proof30;
+pub mod proof31;
+pub mod proof32;
+pub mod proof33;
+pub mod proof34;
+pub mod proof4;
+pub mod proof5;
+pub mod proof6;
+pub mod proof7;
+pub mod proof8;
+pub mod proof9;
 pub mod recents;
 pub mod safeio;
 pub mod slideshow;
@@ -77,7 +143,8 @@ pub use agent::{
     ImageSummary, MetadataReport, StripOutcome, ViewState,
 };
 pub use analysis::{
-    analyze, duplicate_groups, hamming, similarity_label, ImageAnalysis, PaletteColor,
+    analyze, duplicate_groups, duplicate_groups_checked, hamming, similarity_label, ImageAnalysis,
+    PaletteColor,
 };
 pub use anim::{decode_animation, AnimFrame, AnimKind, Animation, Player};
 pub use color::{apply_color_profile, color_info, ColorInfo, Conversion};
@@ -94,9 +161,9 @@ pub use filters::{
     resize_image, Filter, Resample,
 };
 pub use formats::{
-    decode_farbfeld, decode_ico, decode_pam, decode_pcx, decode_pfm, decode_qoi, decode_tga,
-    encode_farbfeld, encode_gif, encode_pam, encode_pcx, encode_qoi, encode_tga, is_farbfeld,
-    is_ico, is_pam, is_pcx, is_pfm, is_qoi, is_tga,
+    decode_farbfeld, decode_ico, decode_pam, decode_pbm, decode_pcx, decode_pfm, decode_qoi,
+    decode_tga, encode_farbfeld, encode_gif, encode_pam, encode_pcx, encode_qoi, encode_tga,
+    is_farbfeld, is_ico, is_pam, is_pbm, is_pcx, is_pfm, is_qoi, is_tga,
 };
 pub use gallery::{is_image_path, scan_gallery, scan_gallery_capped, Gallery, MAX_GALLERY};
 pub use hostile::{
@@ -112,15 +179,16 @@ pub use metadata::{
     EmbedReport, IptcMetadata, StripReport, XmpMetadata,
 };
 pub use prefs::{default_prefs_path, ViewerPrefs};
+pub use proof2::{cross_check_sweep, hard_violations};
 pub use recents::{default_recents_path, Recents, MAX_RECENTS};
 pub use tiff::{
     decode_tiff, decode_tiff_page, encode_tiff, is_tiff, tiff_info, tiff_page_info, TiffInfo,
 };
 pub use tools::{
-    contact_sheet, ensure_export_dir, export_batch, export_batch_paths, facts_for_path,
-    find_duplicate_groups, group_signature, load_for_export, scan_paths, write_contact_sheet,
-    BatchReport, BatchScope, BatchSettings, DismissedGroups, DuplicateGroup, DuplicateKind,
-    DuplicateScan, PhotoFacts,
+    contact_sheet, contact_sheet_capacity, contact_sheet_checked, ensure_export_dir, export_batch,
+    export_batch_paths, facts_for_path, find_duplicate_groups, find_duplicate_groups_checked,
+    group_signature, load_for_export, scan_paths, write_contact_sheet, BatchReport, BatchScope,
+    BatchSettings, DismissedGroups, DuplicateGroup, DuplicateKind, DuplicateScan, PhotoFacts,
 };
 pub use view::{blit_fit, blit_transformed, fit_scale, Rotation, ViewTransform};
 
@@ -147,61 +215,266 @@ pub fn decode_still_page(data: &[u8], page: usize) -> Result<Image, String> {
 /// codecs are a hard wall): an explicit open says so instead of a
 /// generic unknown-format error, and the gallery never lists them.
 pub fn unsupported_bmff_brand(data: &[u8]) -> Option<&'static str> {
+    // JPEG XL container signature box, and the raw
+    // codestream signature: named like AVIF/HEIC instead
+    // of a generic unknown-format error.
+    if data.starts_with(&[0xFF, 0x0A]) || data.starts_with(b"\x00\x00\x00\x0cJXL \r\n\x87\n") {
+        return Some("JPEG XL");
+    }
     if data.len() < 12 || &data[4..8] != b"ftyp" {
         return None;
     }
-    match &data[8..12] {
-        b"avif" | b"avis" => Some("AVIF"),
-        b"heic" | b"heix" | b"hevc" | b"mif1" | b"mif2" | b"msf1" => Some("HEIC/HEIF"),
-        _ => None,
+    // The declared box shape decides where the brands
+    // live: size 1 is the 64-bit largesize form (brands
+    // after it), size 0 extends to EOF, and a box too
+    // small to hold major+minor contains no brand at all,
+    // whatever bytes follow it.
+    let size32 = u32::from_be_bytes(data[0..4].try_into().ok()?);
+    let (brand_at, box_end) = match size32 {
+        0 => (8usize, data.len()),
+        1 => {
+            if data.len() < 24 {
+                return None;
+            }
+            let largesize = u64::from_be_bytes(data[8..16].try_into().ok()?);
+            if largesize < 24 {
+                return None;
+            }
+            (16usize, (largesize as usize).min(data.len()))
+        }
+        size if size < 16 => return None,
+        size => (8usize, (size as usize).min(data.len())),
+    };
+    let brand_name = |brand: &[u8]| -> Option<&'static str> {
+        match brand {
+            b"avif" | b"avis" | b"avci" => Some("AVIF"),
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs"
+            | b"mif1" | b"mif2" | b"msf1" => Some("HEIC/HEIF"),
+            b"jxl " => Some("JPEG XL"),
+            _ => None,
+        }
+    };
+    // Major brand first, then compatible brands: an isom
+    // file declaring avif compatibility is still an AVIF
+    // this viewer cannot decode.
+    let mut at = brand_at;
+    while at + 4 <= box_end {
+        if let Some(kind) = brand_name(&data[at..at + 4]) {
+            return Some(kind);
+        }
+        // Skip the minor version between major and
+        // compatible brands.
+        at += if at == brand_at { 8 } else { 4 };
     }
+    None
+}
+
+/// Structural-completeness gates for the render-decoder
+/// formats (proof30, continuing proof29's GIF/BMP
+/// trailing-byte gates): a container the audit errors on
+/// as truncated or size-lying, and strip/embed refuse,
+/// must not render as a clean still. Each gate judges
+/// only the accounting its format makes exact; bytes
+/// after PNG IEND / JPEG EOI are refused by the render
+/// decoder (audit warning only), and anything a gate
+/// cannot account for is left to the decoder's verdict.
+///
+/// GIF and BMP joined PNM under the full audit in
+/// proof31, SVG in proof32 (pixel-claim exempt), and
+/// PNG in proof33 and JPEG in proof34 (both
+/// metadata/ICC exempt):
+/// like PNM they carry no EXIF/XMP payload to
+/// spare (a GIF comment extension audits as info, a BMP
+/// V5 profile is a colour claim the colour reader
+/// already rejects when inexact), and the animation
+/// preflight already refuses the GIF shapes the audit
+/// errors on. Extension/GCE/loop/header lies, LZW
+/// inexactness, BMP padding/palette/gap/header-claim
+/// lies all rendered as clean stills before.
+fn still_gate_refusal(data: &[u8]) -> Option<String> {
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        let report = hostile::audit_gif(data);
+        if report.has_errors() {
+            return Some(format!("GIF: {}", report.summary()));
+        }
+        return None;
+    }
+    // BMP has no magic beyond "BM", which a TGA header can
+    // also start with: only claim the audit gate for a
+    // known DIB header size, exactly the shapes the old
+    // trailing-byte gate judged. Core-header and other
+    // DIB sizes stay the decoder's verdict (it refuses
+    // them), and a BM-prefixed TGA still reaches the TGA
+    // fallback.
+    if data.len() >= 18
+        && data.starts_with(b"BM")
+        && matches!(
+            u32::from_le_bytes(data[14..18].try_into().unwrap()),
+            40 | 52 | 56 | 108 | 124
+        )
+    {
+        let report = hostile::audit_bmp(data);
+        if report.has_errors() {
+            return Some(format!("BMP: {}", report.summary()));
+        }
+        return None;
+    }
+    // PNM carries no metadata payload, so the audit is
+    // the whole story: trailing samples, samples over
+    // maxval, and a CRLF/comment separator that shifts
+    // every sample all rendered as clean stills.
+    if data.len() >= 2 && data[0] == b'P' && matches!(data[1], b'2' | b'3' | b'5' | b'6') {
+        let report = hostile::audit_pnm(data);
+        if report.has_errors() {
+            return Some(format!("PNM: {}", report.summary()));
+        }
+        return None;
+    }
+    // SVG joined PNM/GIF/BMP under the audit in proof32:
+    // it carries no EXIF/XMP payload to spare, and its
+    // active/external content (script, foreignObject,
+    // event handlers, non-local references, entities,
+    // external DTD, SMIL href animation) rendered inertly
+    // as a clean still while the audit errors on it. The
+    // one exemption is the canvas pixel claim: a huge
+    // declared canvas is a vector claim the rasterizer
+    // scales to its cap, not a pixel allocation, so it
+    // keeps decoding while the audit names the claim.
+    if exif::is_svg(data) {
+        let report = hostile::audit_svg_static(data);
+        let refused = report.suppressed_errors > 0
+            || report.findings.iter().any(|finding| {
+                finding.severity == hostile::Severity::Error
+                    && finding.code != "pixel-claim-over-cap"
+            });
+        if refused {
+            return Some(format!("SVG: {}", report.summary()));
+        }
+        return None;
+    }
+    if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        // PNG joined the audit in proof33, the first
+        // metadata-payload format to do so: critical-
+        // chunk structure, colour description, palette/
+        // transparency shape and placement, IDAT
+        // exactness and APNG structure refuse, while
+        // metadata-payload and ICC-family errors stay
+        // exempt (see hostile::audit_png_still); trailing
+        // bytes after IEND are refused by the render
+        // decoder, at audit-warning parity.
+        let report = hostile::audit_png_still(data);
+        if report.has_errors() {
+            return Some(format!("PNG: {}", report.summary()));
+        }
+        return None;
+    }
+    if data.starts_with(&[0xFF, 0xD8]) {
+        // JPEG joined the audit in proof34, the second
+        // metadata-payload format to do so: coding
+        // structure, table discipline, scan coverage
+        // and the JFIF/JFXX/Adobe header claims refuse,
+        // while metadata-payload and ICC-family errors
+        // stay exempt (see hostile::audit_jpeg_still)
+        // and trailing bytes after EOI stay tolerated
+        // at audit-warning parity.
+        let report = hostile::audit_jpeg_still(data);
+        if report.has_errors() {
+            return Some(format!("JPEG: {}", report.summary()));
+        }
+        return None;
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        // Exact RIFF accounting, as the metadata readers
+        // already require: a nonzero RIFF size ends
+        // exactly at EOF (size 0 is the streaming-writer
+        // placeholder, proof27) and the chunk walk tiles
+        // the file with no partial trailing chunk.
+        let riff_len = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+        let end = if riff_len == 0 {
+            data.len()
+        } else {
+            match 8usize.checked_add(riff_len) {
+                Some(end) if end == data.len() => end,
+                _ => return Some("WebP: RIFF size disagrees with the file".into()),
+            }
+        };
+        let mut pos = 12usize;
+        while pos < end {
+            let Some(header) = data.get(pos..pos + 8) else {
+                return Some("WebP: partial trailing chunk".into());
+            };
+            let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+            let Some(next) = pos
+                .checked_add(8)
+                .and_then(|v| v.checked_add(len))
+                .and_then(|v| v.checked_add(len % 2))
+            else {
+                return Some("WebP: partial trailing chunk".into());
+            };
+            if next > end {
+                return Some("WebP: partial trailing chunk".into());
+            }
+            pos = next;
+        }
+        return None;
+    }
+    None
 }
 
 fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
     if let Some(kind) = unsupported_bmff_brand(data) {
         return Err(format!(
-            "{kind} is not supported yet (no AV1/HEVC decoder); convert to JPEG/PNG to view"
+            "{kind} is not supported yet (no decoder for it); convert to JPEG/PNG to view"
         ));
     }
     if formats::is_ico(data) {
         if page == 0 {
             formats::decode_ico(data)
         } else {
-            Err(format!("ICO has no page {}", page + 1))
+            Err(format!("ICO has no page {}", page.saturating_add(1)))
+        }
+    } else if formats::is_pbm(data) {
+        if page == 0 {
+            formats::decode_pbm(data)
+        } else {
+            Err(format!("PBM has no page {}", page.saturating_add(1)))
         }
     } else if formats::is_pam(data) {
         if page == 0 {
             formats::decode_pam(data)
         } else {
-            Err(format!("PAM has no page {}", page + 1))
+            Err(format!("PAM has no page {}", page.saturating_add(1)))
         }
     } else if formats::is_pfm(data) {
         if page == 0 {
             formats::decode_pfm(data)
         } else {
-            Err(format!("PFM has no page {}", page + 1))
+            Err(format!("PFM has no page {}", page.saturating_add(1)))
         }
     } else if formats::is_farbfeld(data) {
         if page == 0 {
             formats::decode_farbfeld(data)
         } else {
-            Err(format!("farbfeld has no page {}", page + 1))
+            Err(format!("farbfeld has no page {}", page.saturating_add(1)))
         }
     } else if formats::is_pcx(data) {
         if page == 0 {
             formats::decode_pcx(data)
         } else {
-            Err(format!("PCX has no page {}", page + 1))
+            Err(format!("PCX has no page {}", page.saturating_add(1)))
         }
     } else if formats::is_qoi(data) {
         if page == 0 {
             formats::decode_qoi(data)
         } else {
-            Err(format!("QOI has no page {}", page + 1))
+            Err(format!("QOI has no page {}", page.saturating_add(1)))
         }
     } else if tiff::is_tiff(data) {
         tiff::decode_tiff_page(data, page)
     } else if page == 0 {
+        if let Some(refusal) = still_gate_refusal(data) {
+            return Err(refusal);
+        }
         // TGA has no magic: only claim it after every magic
         // format has declined, so nothing else is misread.
         render::decode_image(data)
@@ -217,7 +490,7 @@ fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
         Err(format!(
             "{} has no page {} (only TIFF is multi-page)",
             exif::format_name(data),
-            page + 1
+            page.saturating_add(1)
         ))
     }
 }
@@ -227,6 +500,11 @@ fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
 /// by seed so a demo gallery looks like distinct shots. Also used by
 /// tests that need a non-trivial image without fixture files.
 pub fn synthetic_photo(seed: u32, width: u32, height: u32) -> Image {
+    // Over-cap geometry: width*height overflowed u32 and
+    // the push loop ran billions of iterations.
+    if width as u64 * height as u64 > 100_000_000 {
+        return Image::new(0, 0, Vec::new());
+    }
     let palettes: [((u8, u8, u8), (u8, u8, u8), (u8, u8, u8)); 6] = [
         ((0x2b, 0x5e, 0xa7), (0xf2, 0xa6, 0x5a), (0x1e, 0x3a, 0x5f)), // dusk coast
         ((0x7e, 0xc8, 0xe3), (0xff, 0xf3, 0xb0), (0x2d, 0x6a, 0x4f)), // alpine noon
@@ -240,7 +518,7 @@ pub fn synthetic_photo(seed: u32, width: u32, height: u32) -> Image {
     let sun_y = height as f32 * (0.24 + 0.05 * (seed % 3) as f32);
     let sun_r = height as f32 * 0.11;
     let phase = seed as f32 * 1.7;
-    let mut pixels = Vec::with_capacity((width * height) as usize);
+    let mut pixels = Vec::with_capacity((width as u64 * height as u64) as usize);
     for y in 0..height {
         let t = y as f32 / height.max(1) as f32;
         for x in 0..width {

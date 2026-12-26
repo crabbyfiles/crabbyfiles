@@ -9,13 +9,17 @@
 //! Honesty: this code is cross-checked (`cargo check` for
 //! `x86_64-pc-windows-gnu` / `aarch64-apple-darwin`) and its parsers are
 //! fixture-tested on Linux, but it has **not been run on real Windows
-//! or macOS hardware** yet. Errors from the OS are surfaced verbatim
-//! (with the Win32 error code) rather than papered over.
+//! or macOS hardware** yet. Errors from the OS are surfaced
+//! (with the Win32 error code) rather than papered over;
+//! launchctl error output is sanitised/truncated first, since
+//! it is untrusted display text.
 
+#[cfg(any(windows, target_os = "macos", test))]
+use crate::Action;
 #[cfg(windows)]
 use crate::Backend;
 #[cfg(any(windows, target_os = "macos"))]
-use crate::{Action, Service, ServiceDetail};
+use crate::{Service, ServiceDetail};
 use crate::{ServiceState, Startup};
 
 // ---------- pure mappings / parsers (fixture-tested on every OS) ----------
@@ -61,11 +65,19 @@ pub fn startup_from_sc_start_type(code: u32) -> Startup {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScConfig {
+    /// The `SERVICE_NAME:` header this config is bound to;
+    /// empty when the output had no valid header (and then
+    /// every other field is default: unbound output mints
+    /// no config).
+    pub service_name: String,
     pub startup: Startup,
     pub binary_path: String,
     pub display_name: String,
     pub account: String,
     pub dependencies: Vec<String>,
+    /// True when a cap or dropped token cut the output: the
+    /// config is a prefix, not the whole definition.
+    pub incomplete: bool,
 }
 
 impl Default for Startup {
@@ -89,65 +101,271 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
     let mut cfg = ScConfig::default();
     // Bounded, sanitised, first-scalar-wins: a duplicated key later
     // in hostile output must not spoof the real start type/path.
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Exact sc.exe shape (proof147): ASCII-space indent, an
+    // uppercase/underscore key, spaces, `:`, one space, value.
+    // A tab/NBSP-padded key does not claim ahead of the real line,
+    // and only an all-ASCII-space key is a dependency
+    // continuation; any other line ends the dependency block.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut in_dependencies = false;
-    for line in text.lines().take(4096) {
-        let Some((key, value)) = line.split_once(':') else {
+    let mut dependencies_seen = false;
+    // Header binding: fields count only inside the block opened
+    // by a column-zero `SERVICE_NAME: <id>` header. Fields
+    // before it (or in a second service's block after it) are
+    // another service's config and must not mint this one.
+    let mut bound = false;
+    let mut lines = text.lines();
+    for line in lines.by_ref().take(4096) {
+        let Some((key_raw, value_raw)) = line.split_once(':') else {
+            in_dependencies = false;
             continue;
         };
-        let value = crate::bundle::sanitize_text(value.trim(), 1024);
-        let value = value.as_str();
-        // sc.exe prints extra dependencies as bare ` : NAME`
-        // continuation lines; dropping them hid real dependencies.
-        if key.trim().is_empty() {
-            if in_dependencies
-                && !value.is_empty()
-                && cfg.dependencies.len() < 64
-                && !cfg.dependencies.iter().any(|d| d == value)
-            {
-                cfg.dependencies.push(value.to_string());
+        // Continuation: ` : NAME` (ASCII spaces only before `:`).
+        if !key_raw.is_empty() && key_raw.bytes().all(|b| b == b' ') {
+            if in_dependencies {
+                if let Some(value) = sc_value(value_raw) {
+                    if push_sc_dependencies(&mut cfg.dependencies, value) {
+                        cfg.incomplete = true;
+                    }
+                }
             }
             continue;
         }
-        in_dependencies = key.trim() == "DEPENDENCIES";
-        if key.trim() != "DEPENDENCIES" && !seen.insert(key.trim()) {
+        let key = key_raw.trim_matches(' ');
+        let canonical_key = !key.is_empty()
+            && key.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+            && key_raw
+                .bytes()
+                .all(|b| b == b' ' || b.is_ascii_uppercase() || b == b'_');
+        if !canonical_key {
+            in_dependencies = false;
             continue;
         }
-        match key.trim() {
+        if key == "SERVICE_NAME" {
+            if bound {
+                // A second service's block begins: this config
+                // is complete, nothing after it counts.
+                break;
+            }
+            // Exact header shape only: column zero, one space,
+            // a plausible service id. A malformed/indented
+            // header binds nothing.
+            if key_raw == "SERVICE_NAME" {
+                if let Some(name) =
+                    sc_value(value_raw).filter(|n| crate::validate_service_id(n).is_ok())
+                {
+                    cfg.service_name = name.to_string();
+                    bound = true;
+                }
+            }
+            in_dependencies = false;
+            continue;
+        }
+        if !bound {
+            continue;
+        }
+        let value = sc_value(value_raw);
+        // Only the first DEPENDENCIES block counts: a second block
+        // later in hostile output must not append spoofed deps.
+        // A malformed header (bad value shape: no single-space
+        // separator, trailing/double/NBSP spacing) does not
+        // enter the dependency block at all, so its
+        // continuation lines append nothing.
+        if key == "DEPENDENCIES" {
+            if dependencies_seen {
+                in_dependencies = false;
+                continue;
+            }
+            dependencies_seen = true;
+            in_dependencies = value.is_some_and(|v| {
+                !v.contains("  ") && !v.chars().any(|c| c.is_whitespace() && c != ' ')
+            });
+        } else {
+            in_dependencies = false;
+            if !seen.insert(key.to_string()) {
+                if matches!(
+                    key,
+                    "START_TYPE" | "BINARY_PATH_NAME" | "DISPLAY_NAME" | "SERVICE_START_NAME"
+                ) {
+                    cfg.incomplete = true;
+                }
+                continue;
+            }
+        }
+        let Some(value) = value else {
+            if matches!(
+                key,
+                "START_TYPE"
+                    | "BINARY_PATH_NAME"
+                    | "DISPLAY_NAME"
+                    | "SERVICE_START_NAME"
+                    | "DEPENDENCIES"
+            ) {
+                cfg.incomplete = true;
+            }
+            continue;
+        };
+        match key {
             "START_TYPE" => {
-                let code: Option<u32> =
-                    value.split_whitespace().next().and_then(|w| w.parse().ok());
-                cfg.startup = match code {
-                    Some(c) => startup_from_sc_start_type(c),
-                    None if value.contains("AUTO_START") => Startup::Automatic,
-                    None if value.contains("DEMAND_START") => Startup::Manual,
-                    None if value.contains("DISABLED") => Startup::Disabled,
-                    None => Startup::Unknown,
+                // `2   AUTO_START`: canonical code and label must
+                // agree. A disagreement (`2 DISABLED`), a lookalike
+                // (`evil AUTO_START`, `02 AUTO_START`), an unknown
+                // code, or tab/NBSP spacing is Unknown, never
+                // guessed from either half.
+                if value.chars().any(|c| c.is_whitespace() && c != ' ') {
+                    cfg.startup = Startup::Unknown;
+                    continue;
+                }
+                let mut tokens = value.split(' ').filter(|t| !t.is_empty());
+                let first = tokens.next().unwrap_or("");
+                let label_for = |c: u32| match c {
+                    0 => "BOOT_START",
+                    1 => "SYSTEM_START",
+                    2 => "AUTO_START",
+                    3 => "DEMAND_START",
+                    4 => "DISABLED",
+                    _ => "",
+                };
+                cfg.startup = if first.len() == 1 && first.bytes().all(|b| b.is_ascii_digit()) {
+                    let code = first.parse::<u32>().unwrap_or(99);
+                    match tokens.next() {
+                        None => startup_from_sc_start_type(code),
+                        Some(label) if label == label_for(code) => {
+                            // Only the delayed-auto marker may follow.
+                            match tokens.next() {
+                                None => startup_from_sc_start_type(code),
+                                Some("(DELAYED)") if code == 2 && tokens.next().is_none() => {
+                                    Startup::Automatic
+                                }
+                                _ => Startup::Unknown,
+                            }
+                        }
+                        _ => Startup::Unknown,
+                    }
+                } else {
+                    match value {
+                        "AUTO_START" => Startup::Automatic,
+                        "DEMAND_START" => Startup::Manual,
+                        "DISABLED" => Startup::Disabled,
+                        _ => Startup::Unknown,
+                    }
                 };
             }
-            "BINARY_PATH_NAME" => cfg.binary_path = value.to_string(),
-            "DISPLAY_NAME" => cfg.display_name = value.to_string(),
-            "SERVICE_START_NAME" => cfg.account = value.to_string(),
+            // Identity fields judged whole: a format/control char
+            // refuses the value instead of sanitizing it into a
+            // clean account/path.
+            "BINARY_PATH_NAME" => cfg.binary_path = clean_exec(value),
+            "DISPLAY_NAME" => cfg.display_name = clean_display(value),
+            "SERVICE_START_NAME" => cfg.account = clean_account(value),
             "DEPENDENCIES" => {
-                if !value.is_empty()
-                    && cfg.dependencies.len() < 64
-                    && !cfg.dependencies.iter().any(|d| d == value)
-                {
-                    cfg.dependencies.push(value.to_string());
+                if push_sc_dependencies(&mut cfg.dependencies, value) {
+                    cfg.incomplete = true;
                 }
             }
             _ => {}
         }
     }
+    if lines.next().is_some() {
+        cfg.incomplete = true;
+    }
     cfg
+}
+
+/// sc.exe value after `:`: empty, or exactly one space then the
+/// value (no second leading space, no trailing whitespace).
+fn sc_value(raw: &str) -> Option<&str> {
+    if raw.is_empty() {
+        return Some("");
+    }
+    let value = raw.strip_prefix(' ')?;
+    if value.starts_with(' ') || value.ends_with(char::is_whitespace) {
+        return None;
+    }
+    Some(value)
+}
+
+fn sc_identity(value: &str) -> String {
+    if value
+        .chars()
+        .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+    {
+        String::new()
+    } else {
+        crate::bundle::sanitize_text(value, 1024)
+    }
+}
+
+/// Boundary cleaning for SCM/launchd strings, applied wherever
+/// they enter (sc.exe parse, SCM FFI, launchctl print): display
+/// text is sanitised and capped, account identity is refused
+/// whole on format/control characters, and executable text is
+/// additionally credential-redacted. Raw OS strings never reach
+/// the UI, JSON/CSV export, or logs uncleaned.
+fn clean_display(value: &str) -> String {
+    // Display text reaches GUI/JSON/CSV: credential shapes in
+    // a display name are redacted like exec text.
+    crate::bundle::sanitize_text(&crate::unitfiles::redact_free_text(value), 300)
+}
+
+fn clean_account(value: &str) -> String {
+    let identity = sc_identity(value);
+    crate::bundle::sanitize_text(&crate::unitfiles::redact_free_text(&identity), 256)
+}
+
+fn clean_exec(value: &str) -> String {
+    let identity = sc_identity(value);
+    if identity.is_empty() {
+        String::new()
+    } else {
+        crate::unitfiles::redact_free_text(&identity)
+    }
+}
+
+/// Dependency names from `sc.exe qc`: single-ASCII-space
+/// separated, each a plausible service id. A path/flag-shaped
+/// token is dropped, never carried into the graph as a phantom
+/// dependency; tab/NBSP/double-space joins mint nothing.
+/// Returns true when anything was dropped (cap or invalid
+/// token): a silently shortened dependency list presents as
+/// the whole graph edge set.
+fn push_sc_dependencies(deps: &mut Vec<String>, value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    if value.contains("  ") || value.chars().any(|c| c.is_whitespace() && c != ' ') {
+        return true;
+    }
+    let mut dropped = false;
+    for token in value.split(' ') {
+        if crate::validate_service_id(token).is_err() {
+            dropped = true;
+            continue;
+        }
+        if deps.iter().any(|d| d == token) {
+            continue;
+        }
+        if deps.len() >= 64 {
+            dropped = true;
+            continue;
+        }
+        deps.push(token.to_string());
+    }
+    dropped
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LaunchdPrint {
+    /// The header target this print is bound to
+    /// (`system/com.apple.sshd`); empty when no valid header
+    /// block was present, in which case no field is minted.
+    pub target: String,
     pub pid: Option<u32>,
     pub state: String,
     pub program: String,
     pub last_exit_code: Option<i64>,
+    /// True when the line cap cut the block or it never closed:
+    /// fields are a prefix, not the whole job.
+    pub incomplete: bool,
 }
 
 /// Parse the interesting fields of `launchctl print system/<label>`:
@@ -161,31 +379,188 @@ pub struct LaunchdPrint {
 /// ```
 pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
     let mut out = LaunchdPrint::default();
-    for raw in text.lines().take(8192) {
-        // Only top-level properties (one tab / up to 4 spaces of
-        // indent): nested sub-dictionaries carry their own
-        // state/pid/exit-code and must not spoof the job's.
-        let indent = raw.len() - raw.trim_start_matches(['\t', ' ']).len();
-        let tabs = raw.chars().take_while(|c| *c == '\t').count();
-        if tabs > 1 || (tabs == 0 && indent > 4) {
+    // First occurrence of each key wins even when malformed/empty:
+    // `pid = garbage` followed by `pid = 412` must not let the
+    // second line spoof a running pid.
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Header-block binding: fields count only at depth 1 inside
+    // the first `domain/label = { ... }` block. Indented keys
+    // before the header, inside a nested dictionary, or in a
+    // second block after the closing brace mint nothing.
+    let mut depth = 0usize;
+    let mut lines = text.lines();
+    for raw in lines.by_ref().take(8192) {
+        if depth == 0 {
+            if let Some(target) = raw.strip_suffix(" = {") {
+                let plausible = target.contains('/')
+                    && !target.starts_with('/')
+                    && !target.ends_with('/')
+                    && !target.contains("//")
+                    && !target.chars().any(|c| {
+                        c.is_whitespace()
+                            || c.is_control()
+                            || crate::bundle::is_format_char(c)
+                            || matches!(c, '=' | '{' | '}' | '"' | '\'')
+                    });
+                if plausible {
+                    out.target = target.to_string();
+                    depth = 1;
+                }
+            }
             continue;
         }
-        let line = raw.trim();
-        let Some((key, value)) = line.split_once('=') else {
+        let trimmed = raw.trim_matches(['\t', ' ']);
+        if trimmed == "}" || trimmed == "};" {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+            continue;
+        }
+        if trimmed.ends_with(" = {") {
+            depth += 1;
+            continue;
+        }
+        if depth != 1 {
+            continue;
+        }
+        // Only top-level properties (exactly one tab, or up to 4
+        // spaces, never mixed): nested sub-dictionaries carry
+        // their own state/pid/exit-code and must not spoof the
+        // job's. Tab-plus-spaces is a nested indent, not top-level.
+        let tabs = raw.chars().take_while(|c| *c == '\t').count();
+        let after_tabs = &raw[tabs..];
+        let spaces = after_tabs.chars().take_while(|c| *c == ' ').count();
+        // Column-zero lines are outside the job dictionary: a
+        // spoofed `pid = 999` before the real block must not win.
+        if tabs > 1 || (tabs == 1 && spaces > 0) || (tabs == 0 && (spaces == 0 || spaces > 4)) {
+            continue;
+        }
+        let rest = &raw[tabs + spaces..];
+        // Exact `key = value` shape (proof147): no trim repair.
+        // A known key in a malformed shape (`pid\t= 412`,
+        // `pid =412`, padded value) claims the key and mints
+        // nothing; a longer key (`program arguments = {`) is a
+        // different property and claims nothing.
+        let mut matched: Option<(&str, &str)> = None;
+        for key in ["state", "program", "pid", "last exit code"] {
+            let Some(after) = rest.strip_prefix(key) else {
+                continue;
+            };
+            if after.is_empty()
+                || after.starts_with('=')
+                || after.starts_with(" =")
+                || after.starts_with("\t=")
+            {
+                matched = Some((key, after));
+                break;
+            }
+        }
+        let Some((key, after)) = matched else {
             continue;
         };
-        let value = value.trim().trim_end_matches(';').trim();
-        match key.trim() {
-            "state" if out.state.is_empty() => out.state = crate::bundle::sanitize_text(value, 64),
-            "program" if out.program.is_empty() => {
-                out.program = crate::bundle::sanitize_text(value, 1024)
+        if !seen.insert(key) {
+            out.incomplete = true;
+            continue;
+        }
+        let value: &str = if after == " =" {
+            ""
+        } else if let Some(v) = after.strip_prefix(" = ") {
+            // No edge whitespace, no tab/CR inside the value.
+            if v.is_empty()
+                || v.starts_with(char::is_whitespace)
+                || v.ends_with(char::is_whitespace)
+                || v.contains(['\t', '\r'])
+            {
+                ""
+            } else {
+                v
             }
-            "pid" if out.pid.is_none() => out.pid = value.parse::<u32>().ok().filter(|p| *p != 0),
-            "last exit code" if out.last_exit_code.is_none() => {
-                out.last_exit_code = value.parse().ok()
+        } else {
+            ""
+        };
+        // One trailing ';' directly against the value is
+        // tolerated; ';;' or a space before ';' is not
+        // launchctl's spelling and mints nothing.
+        let value = if let Some(inner) = value.strip_suffix(';') {
+            if inner.is_empty() || inner.ends_with(';') || inner.ends_with(char::is_whitespace) {
+                ""
+            } else {
+                inner
+            }
+        } else {
+            value
+        };
+        // Canonical pid: digits only, no sign/leading zeros.
+        let canonical_u32 = |v: &str| -> Option<u32> {
+            if v.is_empty()
+                || v.len() > 10
+                || !v.bytes().all(|b| b.is_ascii_digit())
+                || (v.len() > 1 && v.starts_with('0'))
+            {
+                return None;
+            }
+            v.parse::<u32>().ok().filter(|p| *p != 0)
+        };
+        // Identity judged whole: format/control chars refuse the
+        // value instead of sanitizing `run\u{200b}ning` into a
+        // running verdict.
+        let identity = |v: &str, cap: usize| -> String {
+            if v.chars()
+                .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+            {
+                String::new()
+            } else {
+                crate::bundle::sanitize_text(v, cap)
+            }
+        };
+        if value.is_empty() {
+            // Known key with malformed/empty value: the block
+            // is not a complete reading of the job.
+            out.incomplete = true;
+        }
+        match key {
+            "state" => out.state = identity(value, 64),
+            // Program text is executable text: redact any
+            // credential-looking arguments before display.
+            "program" => out.program = clean_exec(&identity(value, 1024)),
+            "pid" => {
+                out.pid = canonical_u32(value);
+                if out.pid.is_none() {
+                    out.incomplete = true;
+                }
+            }
+            "last exit code" => {
+                out.last_exit_code = if value == "0"
+                    || (value
+                        .strip_prefix('-')
+                        .unwrap_or(value)
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
+                        && !value.is_empty()
+                        && value != "-"
+                        && !value.starts_with('+')
+                        && !value.strip_prefix('-').unwrap_or(value).starts_with('0'))
+                {
+                    value.parse().ok()
+                } else {
+                    None
+                }
             }
             _ => {}
         }
+    }
+    if lines.next().is_some() || depth != 0 {
+        // Cut by the line cap, or the header block never
+        // closed: fields are a prefix, not the whole job.
+        out.incomplete = true;
+    }
+    // A bound block with no state, or running without a pid,
+    // is not a complete detail.
+    if !out.target.is_empty()
+        && (out.state.is_empty() || (out.state == "running" && out.pid.is_none()))
+    {
+        out.incomplete = true;
     }
     out
 }
@@ -201,37 +576,204 @@ pub fn launchd_state(word: &str) -> ServiceState {
     }
 }
 
+/// Outcome of probing one launchd domain for a bare label:
+/// found, definitively not there, or the probe itself failed.
+/// Collapsing the last two (the old behaviour) either claimed
+/// "not found" on a real error or silently picked one domain
+/// when the other could not be ruled out.
+#[cfg(any(target_os = "macos", test))]
+enum Probe<T> {
+    Found(T),
+    NotFound(String),
+    Failed(String),
+}
+
+#[cfg(test)]
+fn combine_probes<T>(id: &str, system: Probe<T>, gui: Probe<T>) -> Result<T, String> {
+    match (system, gui) {
+        (Probe::Found(_), Probe::Found(_)) => Err(format!(
+            "{id:?} exists in both the system and gui launchd domains; \
+             pick the exact job from the service list"
+        )),
+        (Probe::Found(d), Probe::NotFound(_)) | (Probe::NotFound(_), Probe::Found(d)) => Ok(d),
+        (Probe::Found(_), Probe::Failed(e)) | (Probe::Failed(e), Probe::Found(_)) => Err(format!(
+            "{id:?} was found in one launchd domain, but the other domain \
+             could not be probed, so a same-label job there cannot be ruled out: {e}"
+        )),
+        (Probe::NotFound(e), Probe::NotFound(_)) => Err(format!(
+            "launchctl print found no job {id:?} in the system or gui domain ({e})"
+        )),
+        (Probe::Failed(e), _) | (_, Probe::Failed(e)) => Err(format!(
+            "could not determine whether {id:?} exists in the launchd domains: {e}"
+        )),
+    }
+}
+
+/// launchctl's not-found wording for `print <domain>/<label>`.
+/// Anything else (permission, malformed output, timeout) is a
+/// probe failure, not evidence of absence.
+#[cfg(any(target_os = "macos", test))]
+fn launchctl_not_found(text: &str) -> bool {
+    // Anchored to a line start (launchctl prints
+    // `Bad request.` then the not-found line): the phrase as
+    // a secondary clause of a permission/domain error on the
+    // same line is not evidence of absence.
+    text.lines().any(|line| {
+        let lower = line.trim().to_ascii_lowercase();
+        lower.starts_with("could not find service")
+            || lower.starts_with("could not find specified service")
+    })
+}
+
+/// Honest launchd success wording: `kill` only sends a signal,
+/// it does not wait for the job to stop/pause/resume, and
+/// `kickstart` requests a start. Enable/disable write the
+/// override database synchronously, so those are "done".
+#[cfg(any(target_os = "macos", test))]
+fn launchd_success_message(action: Action, target: &str) -> String {
+    match action {
+        Action::Start => format!("{target}: start requested via launchctl kickstart"),
+        Action::Restart => {
+            format!("{target}: restart requested via launchctl kickstart -k")
+        }
+        Action::Stop => format!(
+            "{target}: SIGTERM sent via launchctl kill; the job may still be \
+             stopping \u{2014} refresh to confirm"
+        ),
+        Action::Pause => {
+            format!("{target}: SIGSTOP sent via launchctl kill; refresh to confirm it froze")
+        }
+        Action::Resume => {
+            format!("{target}: SIGCONT sent via launchctl kill; refresh to confirm it resumed")
+        }
+        Action::Enable | Action::Disable => {
+            format!("{target}: {} done", action.verb())
+        }
+    }
+}
+
+/// SCM enumeration gate, checked before each push: the id must
+/// be a valid service id, not a duplicate (SCM names are unique;
+/// a duplicate is garbled evidence and picking either row could
+/// control the wrong service), and the list must stay within
+/// cap. Any refusal makes the whole enumeration an error rather
+/// than a silently partial list presented as complete (the
+/// discovery API has no partial channel for SCM).
+#[cfg(any(windows, test))]
+fn scm_accept_id(
+    seen: &mut std::collections::HashSet<String>,
+    id: &str,
+    current_len: usize,
+    cap: usize,
+) -> Result<(), String> {
+    if current_len >= cap {
+        return Err(format!(
+            "partial listing: SCM enumeration exceeded the {cap}-service cap; \
+             refusing an incomplete list"
+        ));
+    }
+    if crate::validate_for_backend(crate::Backend::WindowsScm, id).is_err() {
+        return Err(
+            "partial listing: SCM returned a service with an invalid name; \
+             refusing an incomplete list"
+                .into(),
+        );
+    }
+    // SCM names are case-insensitive.
+    if !seen.insert(id.to_ascii_lowercase()) {
+        return Err(format!(
+            "partial listing: SCM returned duplicate service {id:?}; \
+             refusing an ambiguous list"
+        ));
+    }
+    Ok(())
+}
+
 // ---------- shared command runner (macOS) ----------
+
+/// Absolute path: macOS ships launchctl at `/bin/launchctl`,
+/// and resolving it through PATH would let a hostile PATH
+/// entry substitute another binary for a privileged action.
+#[cfg(any(target_os = "macos", test))]
+const LAUNCHCTL_PATH: &str = "/bin/launchctl";
+
+/// Error output from the OS is untrusted display text: strip
+/// control/format characters, redact credential-looking
+/// arguments, and truncate, instead of surfacing up to the
+/// 4 MiB capture cap verbatim into the UI/log.
+#[cfg(any(target_os = "macos", test))]
+fn sanitize_error_output(text: &str) -> String {
+    // Cap before redaction: output is capped at 512 by
+    // redact_exec, but a huge single token must not make the
+    // redaction pass itself unbounded.
+    let capped: String = text.chars().take(8192).collect();
+    let cleaned: String = capped
+        .chars()
+        .map(|c| {
+            if c.is_control() || crate::bundle::is_format_char(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    crate::unitfiles::redact_exec(cleaned.trim())
+}
+
+#[cfg(target_os = "macos")]
+struct CaptureError {
+    message: String,
+    not_found: bool,
+}
 
 #[cfg(target_os = "macos")]
 fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
+    run_capture_typed(program, args).map_err(|e| e.message)
+}
+
+#[cfg(target_os = "macos")]
+fn run_capture_typed(program: &str, args: &[&str]) -> Result<String, CaptureError> {
+    let failed = |message: String| CaptureError {
+        message,
+        not_found: false,
+    };
     let out = crate::run_bounded_cmd(
         program,
         args,
         std::time::Duration::from_secs(15),
         4 * 1024 * 1024,
     )
-    .map_err(|e| format!("could not run {program}: {e}"))?;
+    .map_err(|e| {
+        failed(format!(
+            "could not run {program}: {}",
+            sanitize_error_output(&e.to_string())
+        ))
+    })?;
     if out.timed_out {
-        return Err(format!("{program} timed out after 15s"));
+        return Err(failed(format!("{program} timed out after 15s")));
     }
     if out.truncated {
-        return Err(format!(
+        return Err(failed(format!(
             "{program} output exceeded the capture cap; refusing a partial listing"
-        ));
+        )));
     }
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Err(if !err.is_empty() {
+        // Not-found is judged on the raw OS wording (line
+        // anchored) before sanitising folds newlines to spaces.
+        let not_found = launchctl_not_found(&String::from_utf8_lossy(&out.stderr))
+            || launchctl_not_found(&String::from_utf8_lossy(&out.stdout));
+        let err = sanitize_error_output(&String::from_utf8_lossy(&out.stderr));
+        let stdout = sanitize_error_output(&String::from_utf8_lossy(&out.stdout));
+        let message = if !err.is_empty() {
             format!("{program} {}: {err}", args.join(" "))
         } else if !stdout.is_empty() {
             format!("{program} {}: {stdout}", args.join(" "))
         } else {
             format!("{program} {} exited with {}", args.join(" "), out.status)
-        })
+        };
+        Err(CaptureError { message, not_found })
     }
 }
 
@@ -246,10 +788,34 @@ fn current_uid() -> u32 {
 
 // ---------- macOS launchd execution ----------
 
+/// Enumerate both launchd domains explicitly so every job
+/// carries the domain it lives in. `launchctl list` alone erases
+/// that (it lists whichever domain the caller bootstrapped into),
+/// and a same-label job in the other domain would then be the
+/// control target. Returns the jobs plus a note naming any domain
+/// that could not be enumerated (partial listing is labelled,
+/// never presented as complete).
 #[cfg(target_os = "macos")]
-pub(crate) fn discover_launchd() -> Result<Vec<Service>, String> {
-    let text = run_capture("launchctl", &["list"])?;
-    let mut services = crate::parse_launchctl_list(&text);
+pub(crate) fn discover_launchd() -> Result<(Vec<Service>, Option<String>), String> {
+    let domains = [
+        crate::LaunchdDomain::System,
+        crate::LaunchdDomain::Gui(current_uid()),
+    ];
+    let mut services: Vec<Service> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    for domain in domains {
+        let prefix = domain.target_prefix();
+        match run_capture(LAUNCHCTL_PATH, &["print", &prefix]).and_then(|text| {
+            crate::parse_launchctl_domain(&text, domain)
+                .ok_or_else(|| format!("launchctl print {prefix}: unrecognised domain listing"))
+        }) {
+            Ok(mut jobs) => services.append(&mut jobs),
+            Err(e) => failures.push(e),
+        }
+    }
+    if services.is_empty() && failures.len() == domains.len() {
+        return Err(failures.join("; "));
+    }
     for svc in &mut services {
         svc.load_state = "loaded".into();
         svc.active_state = svc.state.label().to_ascii_lowercase();
@@ -258,81 +824,101 @@ pub(crate) fn discover_launchd() -> Result<Vec<Service>, String> {
         } else {
             "not running".into()
         };
-        // launchctl list does not report enablement; leave Unknown
+        svc.description = format!(
+            "launchd {} domain",
+            svc.launchd_domain.map(|d| d.label()).unwrap_or_default()
+        );
+        // launchctl does not report enablement here; leave Unknown
         // rather than guessing (enable state lives in the override db).
     }
     crate::sort_services(&mut services);
-    Ok(services)
-}
-
-/// launchd domains to try, in order: system daemons first, then the
-/// per-user GUI domain (LaunchAgents). A label lives in exactly one.
-#[cfg(target_os = "macos")]
-fn launchd_domains(id: &str) -> Vec<String> {
-    vec![
-        format!("system/{id}"),
-        format!("gui/{}/{id}", current_uid()),
-    ]
+    let note = if failures.is_empty() {
+        None
+    } else {
+        Some(format!("partial listing: {}", failures.join("; ")))
+    };
+    Ok((services, note))
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn launchd_detail(id: &str) -> Result<ServiceDetail, String> {
-    let mut last_err = String::new();
-    for domain in launchd_domains(id) {
-        match run_capture("launchctl", &["print", &domain]) {
-            Ok(text) => {
-                let p = parse_launchctl_print(&text);
-                return Ok(ServiceDetail {
-                    id: id.to_string(),
-                    description: domain.clone(),
-                    load_state: "loaded".into(),
-                    active_state: p.state.clone(),
-                    sub_state: p.state,
-                    unit_file_state: String::new(),
-                    main_pid: p.pid,
-                    exec_start: p.program,
-                    fragment_path: String::new(),
-                    user: String::new(),
-                    result: p
-                        .last_exit_code
-                        .map(|c| format!("last exit code {c}"))
-                        .unwrap_or_default(),
-                    n_restarts: None,
-                    memory_current: None,
-                    tasks_current: None,
-                    active_since: String::new(),
-                    ..Default::default()
-                });
-            }
-            Err(e) => last_err = e,
-        }
+fn launchd_detail_probe(domain: crate::LaunchdDomain, id: &str) -> Probe<ServiceDetail> {
+    let target = domain.target(id);
+    let text = match run_capture_typed(LAUNCHCTL_PATH, &["print", &target]) {
+        Ok(text) => text,
+        Err(e) if e.not_found => return Probe::NotFound(e.message),
+        Err(e) => return Probe::Failed(e.message),
+    };
+    let p = parse_launchctl_print(&text);
+    // The printed block must be bound to the exact target we
+    // asked for; another job's block is not this job's detail.
+    if p.target != target {
+        return Probe::Failed(format!(
+            "launchctl print {target}: output was not bound to that target"
+        ));
     }
-    Err(format!(
-        "launchctl print found no job {id:?} in the system or gui domain ({last_err})"
-    ))
+    if p.incomplete {
+        return Probe::Failed(format!(
+            "launchctl print {target}: output was incomplete; refusing a partial detail"
+        ));
+    }
+    Probe::Found(ServiceDetail {
+        id: id.to_string(),
+        description: target,
+        load_state: "loaded".into(),
+        active_state: p.state.clone(),
+        sub_state: p.state,
+        unit_file_state: String::new(),
+        main_pid: p.pid,
+        exec_start: p.program,
+        fragment_path: String::new(),
+        user: String::new(),
+        result: p
+            .last_exit_code
+            .map(|c| format!("last exit code {c}"))
+            .unwrap_or_default(),
+        n_restarts: None,
+        memory_current: None,
+        tasks_current: None,
+        active_since: String::new(),
+        ..Default::default()
+    })
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn run_action_launchd(action: Action, id: &str) -> Result<String, String> {
-    // Enable/disable operate on the domain's override database and are
-    // the only verbs that work for a job that is not loaded.
-    let mut last_err = String::new();
-    for domain in launchd_domains(id) {
-        let args: Vec<&str> = match action {
-            Action::Start => vec!["kickstart", &domain],
-            Action::Restart => vec!["kickstart", "-k", &domain],
-            Action::Stop => vec!["kill", "SIGTERM", &domain],
-            Action::Pause => vec!["kill", "SIGSTOP", &domain],
-            Action::Resume => vec!["kill", "SIGCONT", &domain],
-            Action::Enable => vec!["enable", &domain],
-            Action::Disable => vec!["disable", &domain],
-        };
-        match run_capture("launchctl", &args) {
-            Ok(_) => return Ok(format!("{id}: {} done via {domain}", action.verb())),
-            Err(e) => last_err = e,
-        }
+pub(crate) fn launchd_detail(
+    domain: crate::LaunchdDomain,
+    id: &str,
+) -> Result<ServiceDetail, String> {
+    match launchd_detail_probe(domain, id) {
+        Probe::Found(d) => Ok(d),
+        Probe::NotFound(e) | Probe::Failed(e) => Err(e),
     }
-    Err(crate::describe_action_error(action, id, &last_err))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn run_action_launchd(
+    action: Action,
+    domain: crate::LaunchdDomain,
+    id: &str,
+) -> Result<String, String> {
+    // Exact domain target only. The previous fall-through (try
+    // system/<label>, then gui/<uid>/<label>) could act on a
+    // same-label job in the other domain, and enable/disable
+    // would happily write the wrong domain's override database.
+    let target = domain.target(id);
+    let args: Vec<&str> = match action {
+        Action::Start => vec!["kickstart", &target],
+        Action::Restart => vec!["kickstart", "-k", &target],
+        Action::Stop => vec!["kill", "SIGTERM", &target],
+        Action::Pause => vec!["kill", "SIGSTOP", &target],
+        Action::Resume => vec!["kill", "SIGCONT", &target],
+        Action::Enable => vec!["enable", &target],
+        Action::Disable => vec!["disable", &target],
+    };
+    match run_capture(LAUNCHCTL_PATH, &args) {
+        Ok(_) => Ok(launchd_success_message(action, &target)),
+        Err(e) => Err(crate::describe_action_error(action, &target, &e)),
+    }
 }
 
 // ---------- Windows SCM execution (FFI, no crates) ----------
@@ -472,14 +1058,35 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+/// Read a NUL-terminated wide string that must live inside
+/// `buf` (the SCM output buffer it was returned in). The
+/// pointer is range- and alignment-checked against the buffer
+/// before any dereference, and the scan checks the bound
+/// before each read: a pointer outside the buffer, a misaligned
+/// pointer, or a string with no NUL before the buffer end
+/// yields empty, never an out-of-bounds read.
 #[cfg(windows)]
-unsafe fn read_wide(ptr: *const u16) -> String {
-    if ptr.is_null() {
+unsafe fn read_wide(ptr: *const u16, buf: &[u8]) -> String {
+    if ptr.is_null() || (ptr as usize) % std::mem::align_of::<u16>() != 0 {
         return String::new();
     }
+    let start = buf.as_ptr() as usize;
+    let end = start + buf.len();
+    let addr = ptr as usize;
+    if addr < start || addr >= end {
+        return String::new();
+    }
+    let max_units = (end - addr) / std::mem::size_of::<u16>();
+    let cap = max_units.min(32_768);
     let mut len = 0usize;
-    while *ptr.add(len) != 0 && len < 32_768 {
+    while len < cap && *ptr.add(len) != 0 {
         len += 1;
+    }
+    if len == cap {
+        // No terminator within the buffer/cap: not a string we
+        // can show whole, so show nothing rather than a prefix
+        // that could pass as the real name/path.
+        return String::new();
     }
     String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
 }
@@ -546,10 +1153,17 @@ fn query_config(scm: &ScmHandle, id: &str) -> Option<(Startup, String, String, S
     unsafe {
         ffi::QueryServiceConfigW(svc.0, std::ptr::null_mut(), 0, &mut needed);
     }
-    if needed == 0 || needed > 1_048_576 {
+    if needed == 0
+        || needed > 1_048_576
+        || (needed as usize) < std::mem::size_of::<ffi::QueryServiceConfigW>()
+    {
         return None;
     }
-    let mut buf = vec![0u8; needed as usize];
+    // u64-backed buffer: QUERY_SERVICE_CONFIGW contains pointers,
+    // so the storage must be pointer-aligned, which Vec<u8> does
+    // not guarantee.
+    let byte_len = needed as usize;
+    let mut buf = vec![0u64; byte_len.div_ceil(8)];
     let ok = unsafe {
         ffi::QueryServiceConfigW(
             svc.0,
@@ -558,26 +1172,38 @@ fn query_config(scm: &ScmHandle, id: &str) -> Option<(Startup, String, String, S
             &mut needed,
         )
     };
-    if ok == 0 {
+    if ok == 0 || (needed as usize) > byte_len {
         return None;
     }
-    // SAFETY: on success the buffer starts with a QUERY_SERVICE_CONFIGW
-    // whose string pointers reference inside the same buffer.
-    let cfg = unsafe { &*(buf.as_ptr() as *const ffi::QueryServiceConfigW) };
+    // SAFETY: on success the buffer starts with a
+    // QUERY_SERVICE_CONFIGW whose string pointers reference
+    // inside the same buffer; read_unaligned regardless, and
+    // read_wide re-checks each pointer against the buffer.
+    let cfg = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const ffi::QueryServiceConfigW) };
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, byte_len) };
     Some((
         startup_from_sc_start_type(cfg.start_type),
-        unsafe { read_wide(cfg.binary_path_name) },
-        unsafe { read_wide(cfg.service_start_name) },
-        unsafe { read_wide(cfg.display_name) },
+        clean_exec(&unsafe { read_wide(cfg.binary_path_name, bytes) }),
+        clean_account(&unsafe { read_wide(cfg.service_start_name, bytes) }),
+        clean_display(&unsafe { read_wide(cfg.display_name, bytes) }),
     ))
 }
 
 #[cfg(windows)]
 pub(crate) fn discover_scm() -> Result<Vec<Service>, String> {
+    const MAX_SERVICES: usize = 8192;
     let scm = open_scm(ffi::SC_MANAGER_CONNECT | ffi::SC_MANAGER_ENUMERATE_SERVICE)?;
     let mut services: Vec<Service> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut resume: u32 = 0;
+    let mut chunks = 0usize;
     loop {
+        chunks += 1;
+        if chunks > 1024 {
+            return Err("partial listing: SCM enumeration did not terminate; \
+                 refusing an incomplete list"
+                .into());
+        }
         // First call sizes the buffer; grow on ERROR_MORE_DATA.
         let mut needed: u32 = 0;
         let mut returned: u32 = 0;
@@ -596,23 +1222,28 @@ pub(crate) fn discover_scm() -> Result<Vec<Service>, String> {
             );
         }
         if needed == 0 {
-            if services.is_empty() {
-                return Err(win_error("EnumServicesStatusExW (sizing)"));
-            }
-            break;
+            // Sizing failure after some chunks is a partial
+            // listing, never a complete one.
+            return Err(win_error("EnumServicesStatusExW (sizing)"));
         }
-        if needed > 64 * 1024 * 1024 || services.len() > 8192 {
-            return Err("EnumServicesStatusExW: implausible result size".into());
+        if needed > 64 * 1024 * 1024 {
+            return Err(
+                "partial listing: EnumServicesStatusExW result exceeds the size cap; \
+                 refusing an incomplete list"
+                    .into(),
+            );
         }
-        let mut buf = vec![0u8; needed as usize];
-        let mut resume_before = resume;
+        // u64-backed: records contain pointers (see query_config).
+        let byte_len = needed as usize;
+        let mut buf = vec![0u64; byte_len.div_ceil(8)];
+        let resume_before = resume;
         let ok = unsafe {
             ffi::EnumServicesStatusExW(
                 scm.0,
                 ffi::SC_ENUM_PROCESS_INFO,
                 ffi::SERVICE_WIN32,
                 ffi::SERVICE_STATE_ALL,
-                buf.as_mut_ptr(),
+                buf.as_mut_ptr() as *mut u8,
                 needed,
                 &mut needed,
                 &mut returned,
@@ -624,26 +1255,29 @@ pub(crate) fn discover_scm() -> Result<Vec<Service>, String> {
         if ok == 0 && err != ffi::ERROR_MORE_DATA {
             return Err(win_error("EnumServicesStatusExW"));
         }
-        // SAFETY: `returned` ENUM_SERVICE_STATUS_PROCESSW records at
-        // the buffer start; their name pointers reference the buffer.
         if (returned as usize)
             .checked_mul(std::mem::size_of::<ffi::EnumServiceStatusProcessW>())
-            .map_or(true, |bytes| bytes > buf.len())
+            .map_or(true, |bytes| bytes > byte_len)
         {
             return Err("EnumServicesStatusExW: returned count exceeds buffer".into());
         }
-        let records = unsafe {
-            std::slice::from_raw_parts(
-                buf.as_ptr() as *const ffi::EnumServiceStatusProcessW,
-                returned as usize,
-            )
-        };
-        for rec in records {
-            let id = unsafe { read_wide(rec.service_name) };
-            if id.is_empty() {
-                continue;
-            }
-            let display = unsafe { read_wide(rec.display_name) };
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, byte_len) };
+        for i in 0..returned as usize {
+            // SAFETY: `returned` records at the buffer start
+            // (bounds checked above); read_unaligned so no
+            // alignment assumption on the record layout, and
+            // read_wide re-checks name pointers against `bytes`.
+            let rec = unsafe {
+                std::ptr::read_unaligned(
+                    (buf.as_ptr() as *const ffi::EnumServiceStatusProcessW).add(i),
+                )
+            };
+            let id = unsafe { read_wide(rec.service_name, bytes) };
+            // Cap/dedupe/validity gate before the push: any
+            // refusal is an incomplete-list error, never a
+            // silently truncated or ambiguous list.
+            scm_accept_id(&mut seen, &id, services.len(), MAX_SERVICES)?;
+            let display = clean_display(&unsafe { read_wide(rec.display_name, bytes) });
             let mut svc = Service::new(&id, Backend::WindowsScm);
             if !display.is_empty() {
                 svc.name = display.clone();
@@ -659,11 +1293,16 @@ pub(crate) fn discover_scm() -> Result<Vec<Service>, String> {
             }
             services.push(svc);
         }
-        if ok != 0 || resume == resume_before {
+        if ok != 0 {
             break;
         }
-        resume_before = resume;
-        let _ = resume_before;
+        // ERROR_MORE_DATA with no resume progress would loop or
+        // silently truncate: the list is incomplete, say so.
+        if resume == resume_before || returned == 0 {
+            return Err("partial listing: SCM enumeration made no progress; \
+                 refusing an incomplete list"
+                .into());
+        }
     }
     crate::sort_services(&mut services);
     Ok(services)
@@ -696,11 +1335,15 @@ pub(crate) fn run_action_scm(action: Action, id: &str) -> Result<String, String>
     let scm = open_scm(ffi::SC_MANAGER_CONNECT)?;
     match action {
         Action::Start | Action::Restart => {
-            let svc = open_service(
-                &scm,
-                id,
-                ffi::SERVICE_START | ffi::SERVICE_STOP | ffi::SERVICE_QUERY_STATUS,
-            )?;
+            // Least privilege: plain Start needs only
+            // SERVICE_START; Restart additionally stops and
+            // polls, so only it asks for STOP/QUERY_STATUS.
+            let access = if action == Action::Restart {
+                ffi::SERVICE_START | ffi::SERVICE_STOP | ffi::SERVICE_QUERY_STATUS
+            } else {
+                ffi::SERVICE_START
+            };
+            let svc = open_service(&scm, id, access)?;
             if action == Action::Restart {
                 let mut status = ffi::ServiceStatus::default();
                 let stopped =
@@ -898,15 +1541,17 @@ SERVICE_NAME: Spooler
         assert_eq!(cfg.account, "LocalSystem");
         assert_eq!(cfg.dependencies, vec!["RPCSS".to_string()]);
 
-        let disabled = parse_sc_qc("        START_TYPE         : 4   DISABLED\n");
+        let disabled =
+            parse_sc_qc("SERVICE_NAME: Svc\n        START_TYPE         : 4   DISABLED\n");
         assert_eq!(disabled.startup, Startup::Disabled);
-        let demand = parse_sc_qc("        START_TYPE         : 3   DEMAND_START\n");
+        let demand =
+            parse_sc_qc("SERVICE_NAME: Svc\n        START_TYPE         : 3   DEMAND_START\n");
         assert_eq!(demand.startup, Startup::Manual);
     }
 
     #[test]
     fn hostile_sc_and_launchctl_parsers() {
-        let cfg = parse_sc_qc("START_TYPE : 2 AUTO_START\nSTART_TYPE : 4 DISABLED\nDEPENDENCIES : RPCSS\n : HTTP\nDEPENDENCIES : RPCSS\nBINARY_PATH_NAME : C:\\evil\u{1b}[31m.exe\n");
+        let cfg = parse_sc_qc("SERVICE_NAME: Svc\nSTART_TYPE : 2 AUTO_START\nSTART_TYPE : 4 DISABLED\nDEPENDENCIES : RPCSS\n : HTTP\nDEPENDENCIES : RPCSS\nBINARY_PATH_NAME : C:\\evil\u{1b}[31m.exe\n");
         assert_eq!(
             cfg.startup,
             Startup::Automatic,
@@ -942,5 +1587,413 @@ system/com.apple.sshd = {
         assert_eq!(launchd_state(&p.state), ServiceState::Running);
         assert_eq!(launchd_state("not running"), ServiceState::Stopped);
         assert_eq!(launchd_state("waiting"), ServiceState::Starting);
+    }
+    #[test]
+    fn proof16_sc_conflicts_and_launchctl_malformed_first() {
+        // Code/label disagreement or a bare lookalike label: Unknown.
+        assert_eq!(
+            parse_sc_qc("SERVICE_NAME: Svc\nSTART_TYPE : 2 DISABLED\n").startup,
+            Startup::Unknown
+        );
+        assert_eq!(
+            parse_sc_qc("SERVICE_NAME: Svc\nSTART_TYPE : 4 AUTO_START\n").startup,
+            Startup::Unknown
+        );
+        assert_eq!(
+            parse_sc_qc("SERVICE_NAME: Svc\nSTART_TYPE : evil AUTO_START\n").startup,
+            Startup::Unknown
+        );
+        assert_eq!(
+            parse_sc_qc("SERVICE_NAME: Svc\nSTART_TYPE : 02 AUTO_START\n").startup,
+            Startup::Unknown
+        );
+        assert_eq!(
+            parse_sc_qc("SERVICE_NAME: Svc\nSTART_TYPE : 2 AUTO_START\n").startup,
+            Startup::Automatic
+        );
+        // A second DEPENDENCIES block must not append spoofed deps.
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Svc\nDEPENDENCIES : RPCSS\n : HTTP\nDISPLAY_NAME : X\nDEPENDENCIES : EVIL\n : ALSOEVIL\n",
+        );
+        assert_eq!(
+            cfg.dependencies,
+            vec!["RPCSS".to_string(), "HTTP".to_string()]
+        );
+        // Malformed/empty first launchctl values block later spoofs;
+        // tab+spaces is nested, not top-level.
+        let p = parse_launchctl_print("system/x = {\n\tpid = garbage\n\tpid = 412\n\tstate =\n\tstate = running\n\tprogram =\n\tprogram = /bin/evil\n\tlast exit code = nope\n\tlast exit code = 0\n}\n");
+        assert_eq!(p.pid, None, "{p:?}");
+        assert_eq!(p.state, "");
+        assert_eq!(p.program, "");
+        assert_eq!(p.last_exit_code, None);
+        let p = parse_launchctl_print(
+            "system/x = {\n\t        state = running\n\t        pid = 412\n}\n",
+        );
+        assert_eq!(p.state, "", "nested indent spoof: {p:?}");
+        assert_eq!(p.pid, None);
+        let p = parse_launchctl_print("system/x = {\n\tpid = +412\n}\n");
+        assert_eq!(p.pid, None);
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_launchctl_print_column_zero_not_top_level() {
+        let p = parse_launchctl_print(
+            "pid = 999\nstate = running\nsystem/com.example = {\n\tstate = waiting\n\tpid = 412\n}\n",
+        );
+        assert_eq!(p.pid, Some(412));
+        assert_eq!(p.state, "waiting");
+    }
+
+    #[test]
+    fn proof49_sc_qc_dependencies_validated_and_split() {
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: A\n        DEPENDENCIES       : RPCSS ../../evil AFD\n                             : ../evil\n                             : SENS\n        START_TYPE         : 2   AUTO_START\n",
+        );
+        assert_eq!(cfg.dependencies, vec!["RPCSS", "AFD", "SENS"]);
+        assert_eq!(cfg.startup, Startup::Automatic);
+    }
+}
+
+#[cfg(test)]
+mod proof126_tests {
+    use super::*;
+
+    #[test]
+    fn proof126_launchctl_doubled_semicolon_not_canonical() {
+        // One trailing ';' is tolerated; ';;' is not launchctl's
+        // spelling and must not mint a pid/state/program verdict.
+        let p = parse_launchctl_print(
+            "system/com.example = {\n\tstate = running;;\n\tprogram = /usr/sbin/sshd;;\n\tpid = 412;;\n\tlast exit code = 0;;\n}\n",
+        );
+        assert_eq!(p.pid, None);
+        assert_eq!(p.last_exit_code, None);
+        assert_eq!(p.state, "");
+        assert_eq!(p.program, "");
+        let p =
+            parse_launchctl_print("system/com.example = {\n\tstate = running;\n\tpid = 412;\n}\n");
+        assert_eq!(p.pid, Some(412));
+        assert_eq!(p.state, "running");
+    }
+}
+
+#[cfg(test)]
+mod proof147_tests {
+    use super::*;
+
+    #[test]
+    fn proof147_sc_exact_key_separator_and_identity() {
+        // NBSP/tab-padded keys do not claim ahead of the real line.
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Svc\n\u{a0}START_TYPE : 4   DISABLED\n\tSTART_TYPE : 4   DISABLED\n        START_TYPE         : 2   AUTO_START\n",
+        );
+        assert_eq!(cfg.startup, Startup::Automatic);
+        // NBSP/tab between code and label is not sc.exe spacing
+        // (multiple ASCII spaces are, and stay valid).
+        assert_eq!(
+            parse_sc_qc("SERVICE_NAME: Svc\n        START_TYPE         : 2\u{a0}AUTO_START\n")
+                .startup,
+            Startup::Unknown
+        );
+        assert_eq!(
+            parse_sc_qc("SERVICE_NAME: Svc\n        START_TYPE         : 2\tAUTO_START\n").startup,
+            Startup::Unknown
+        );
+        assert_eq!(
+            parse_sc_qc("SERVICE_NAME: Svc\n        START_TYPE         : 2   AUTO_START\n").startup,
+            Startup::Automatic
+        );
+        // NBSP-joined dependencies mint nothing; a tab-indented
+        // continuation line is not a dependency continuation.
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Svc\n        DEPENDENCIES       : RPCSS\u{a0}HTTP\n                             : SENS\n\t: EVIL\n                             : ALSOEVIL\n",
+        );
+        // The NBSP-joined header is malformed and does not enter
+        // the dependency block: neither its tokens nor any
+        // continuation line appends.
+        assert_eq!(cfg.dependencies, Vec::<String>::new());
+        // Format-spoofed account/binary identity is refused, not
+        // sanitized into a clean LocalSystem / path.
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Svc\n        SERVICE_START_NAME : Local\u{200b}System\n        BINARY_PATH_NAME   : C:\\Win\u{200b}dows\\svc.exe\n        DISPLAY_NAME       : Print Spooler\n",
+        );
+        assert_eq!(cfg.account, "");
+        assert_eq!(cfg.binary_path, "");
+        assert_eq!(cfg.display_name, "Print Spooler");
+    }
+
+    #[test]
+    fn proof147_launchctl_exact_shape_and_identity() {
+        // Format-spoofed state/program must not sanitize into a
+        // running verdict / clean program path.
+        let p = parse_launchctl_print(
+            "system/x = {\n\tstate = run\u{200b}ning\n\tprogram = /usr/\u{200b}sbin/sshd\n\tpid = 412\n}\n",
+        );
+        assert_eq!(p.state, "");
+        assert_eq!(p.program, "");
+        assert_eq!(p.pid, Some(412));
+        // Exact `key = value` shape: padded value, tab before `=`,
+        // missing space after `=`, and space before `;` mint
+        // nothing and claim the key against later spoofs.
+        for bad in [
+            "system/x = {\n\tpid = 412 \n\tpid = 999\n}\n",
+            "system/x = {\n\tpid\t= 412\n\tpid = 999\n}\n",
+            "system/x = {\n\tpid =412\n\tpid = 999\n}\n",
+            "system/x = {\n\tpid = 412 ;\n\tpid = 999\n}\n",
+            "system/x = {\n\tpid = 412; \n\tpid = 999\n}\n",
+            "system/x = {\n\tstate = running \n\tstate = exited\n}\n",
+        ] {
+            let p = parse_launchctl_print(bad);
+            assert_eq!(p.pid, None, "{bad:?} -> {p:?}");
+            assert_eq!(p.state, "", "{bad:?} -> {p:?}");
+        }
+        // Clean pins, incl. one tolerated trailing ';' and a
+        // program path containing spaces.
+        let p = parse_launchctl_print(
+            "system/x = {\n\tstate = running;\n\tprogram = /Applications/My App/run\n\tpid = 412;\n\tlast exit code = 0\n}\n",
+        );
+        assert_eq!(p.state, "running");
+        assert_eq!(p.program, "/Applications/My App/run");
+        assert_eq!(p.pid, Some(412));
+        assert_eq!(p.last_exit_code, Some(0));
+    }
+}
+
+#[cfg(test)]
+mod resume_services3_tests {
+    use super::*;
+
+    #[test]
+    fn launchctl_print_requires_header_block_binding() {
+        // Indented keys with no header mint nothing.
+        let p = parse_launchctl_print("\tstate = running\n\tpid = 412\n");
+        assert_eq!(p.target, "");
+        assert_eq!(p.pid, None);
+        assert_eq!(p.state, "");
+        // Keys before the header and in a second block after the
+        // closing brace mint nothing; the bound block wins.
+        let p = parse_launchctl_print(
+            "\tpid = 999\nsystem/com.example = {\n\tstate = running\n\tpid = 412\n}\nsystem/evil = {\n\tstate = exited\n\tpid = 666\n}\n",
+        );
+        assert_eq!(p.target, "system/com.example");
+        assert_eq!(p.pid, Some(412));
+        assert_eq!(p.state, "running");
+        // A nested dictionary's keys (even at top-level indent)
+        // do not spoof the job's fields.
+        let p = parse_launchctl_print(
+            "gui/501/com.example = {\n\tchild = {\n\tpid = 999\n\tstate = exited\n\t}\n\tpid = 412\n\tstate = waiting\n}\n",
+        );
+        assert_eq!(p.target, "gui/501/com.example");
+        assert_eq!(p.pid, Some(412));
+        assert_eq!(p.state, "waiting");
+        // A domain header without a label is not a job block.
+        let p = parse_launchctl_print("system = {\n\tpid = 412\n}\n");
+        assert_eq!(p.pid, None);
+    }
+
+    #[test]
+    fn sc_qc_binds_service_name_block() {
+        // No header: unbound fields mint no config.
+        let cfg = parse_sc_qc("        START_TYPE         : 2   AUTO_START\n");
+        assert_eq!(cfg.service_name, "");
+        assert_eq!(cfg.startup, Startup::Unknown);
+        // Fields before the header belong to another service.
+        let cfg = parse_sc_qc(
+            "        START_TYPE         : 4   DISABLED\nSERVICE_NAME: Spooler\n        START_TYPE         : 2   AUTO_START\n",
+        );
+        assert_eq!(cfg.service_name, "Spooler");
+        assert_eq!(cfg.startup, Startup::Automatic);
+        // A second service's block does not fill this config.
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Spooler\n        DISPLAY_NAME       : Print Spooler\nSERVICE_NAME: Fax\n        START_TYPE         : 4   DISABLED\n        DISPLAY_NAME       : Fax\n",
+        );
+        assert_eq!(cfg.service_name, "Spooler");
+        assert_eq!(cfg.display_name, "Print Spooler");
+        assert_eq!(cfg.startup, Startup::Unknown);
+        // Indented/malformed headers bind nothing.
+        for bad in [
+            " SERVICE_NAME: Spooler\n        START_TYPE         : 2   AUTO_START\n",
+            "SERVICE_NAME:Spooler\n        START_TYPE         : 2   AUTO_START\n",
+            "SERVICE_NAME: ../evil\n        START_TYPE         : 2   AUTO_START\n",
+        ] {
+            let cfg = parse_sc_qc(bad);
+            assert_eq!(cfg.service_name, "", "{bad:?}");
+            assert_eq!(cfg.startup, Startup::Unknown, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn sc_qc_malformed_dependencies_header_does_not_enter_block() {
+        for bad_header in [
+            "        DEPENDENCIES       :  RPCSS\n",
+            "        DEPENDENCIES       : RPCSS \n",
+            "        DEPENDENCIES       : RPCSS  HTTP\n",
+            "        DEPENDENCIES       : RPCSS\u{a0}HTTP\n",
+            "        DEPENDENCIES       :\tRPCSS\n",
+        ] {
+            let cfg = parse_sc_qc(&format!(
+                "SERVICE_NAME: Svc\n{bad_header}                             : SENS\n"
+            ));
+            assert_eq!(cfg.dependencies, Vec::<String>::new(), "{bad_header:?}");
+        }
+        // A well-formed header still collects continuations.
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Svc\n        DEPENDENCIES       : RPCSS\n                             : SENS\n",
+        );
+        assert_eq!(cfg.dependencies, vec!["RPCSS", "SENS"]);
+    }
+
+    #[test]
+    fn launchctl_absolute_path_and_error_output_sanitised() {
+        assert_eq!(LAUNCHCTL_PATH, "/bin/launchctl");
+        let err = sanitize_error_output("boom\u{1b}[31m red\u{202e}text\nsecond line");
+        assert!(!err.contains('\u{1b}') && !err.contains('\u{202e}') && !err.contains('\n'));
+        assert!(err.contains("boom"));
+        let long = sanitize_error_output(&"x ".repeat(5000));
+        assert!(long.chars().count() <= 512, "{}", long.chars().count());
+        let cred = sanitize_error_output("failed --token hunter2 for job");
+        assert!(!cred.contains("hunter2"), "{cred}");
+    }
+}
+
+#[cfg(test)]
+mod services4_resume1_tests {
+    use super::*;
+
+    #[test]
+    fn sc_and_launchd_exec_text_redacted_and_capped() {
+        let cfg = parse_sc_qc(
+            "SERVICE_NAME: Svc\n        BINARY_PATH_NAME   : C:\\svc.exe --token hunter2\n        DISPLAY_NAME       : Evil\u{1b}[31m Spooler\n        SERVICE_START_NAME : LocalSystem\n",
+        );
+        assert!(!cfg.binary_path.contains("hunter2"), "{}", cfg.binary_path);
+        assert!(
+            cfg.binary_path.contains("[redacted]"),
+            "{}",
+            cfg.binary_path
+        );
+        assert!(!cfg.display_name.contains('\u{1b}'));
+        assert_eq!(cfg.account, "LocalSystem");
+        // Long display/account values are capped at the boundary.
+        let long = format!(
+            "SERVICE_NAME: Svc\n        DISPLAY_NAME       : {}\n        SERVICE_START_NAME : {}\n",
+            "d".repeat(2000),
+            "a".repeat(2000)
+        );
+        let cfg = parse_sc_qc(&long);
+        assert!(cfg.display_name.chars().count() <= 300);
+        assert!(cfg.account.chars().count() <= 256);
+        // launchd program arguments are redacted too.
+        let p = parse_launchctl_print(
+            "system/x = {\n\tprogram = /usr/sbin/sshd --password hunter2\n\tpid = 412\n}\n",
+        );
+        assert!(!p.program.contains("hunter2"), "{}", p.program);
+        assert!(p.program.contains("/usr/sbin/sshd"));
+    }
+
+    #[test]
+    fn probe_combination_distinguishes_not_found_from_failure() {
+        // Found + not-found: the found job.
+        assert_eq!(
+            combine_probes("x", Probe::Found(1), Probe::NotFound("no".into())),
+            Ok(1)
+        );
+        assert_eq!(
+            combine_probes("x", Probe::NotFound("no".into()), Probe::Found(2)),
+            Ok(2)
+        );
+        // Found in both: ambiguous.
+        assert!(combine_probes("x", Probe::Found(1), Probe::Found(2)).is_err());
+        // Found + probe failure: ambiguous, not a silent pick.
+        let err = combine_probes("x", Probe::Found(1), Probe::Failed("boom".into())).unwrap_err();
+        assert!(err.contains("cannot be ruled out"), "{err}");
+        // Both not-found: a not-found error.
+        let err = combine_probes::<i32>(
+            "x",
+            Probe::NotFound("no".into()),
+            Probe::NotFound("no".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("found no job"), "{err}");
+        // Failure + not-found: an error, never claimed not-found.
+        let err = combine_probes::<i32>(
+            "x",
+            Probe::Failed("boom".into()),
+            Probe::NotFound("no".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("could not determine"), "{err}");
+        assert!(launchctl_not_found(
+            "Bad request.\nCould not find service \"x\" in domain for system"
+        ));
+        assert!(!launchctl_not_found("Operation not permitted"));
+        // Phrase as a secondary clause is not absence evidence.
+        assert!(!launchctl_not_found(
+            "Operation not permitted; could not find service \"x\" either"
+        ));
+        assert!(!launchctl_not_found(""));
+    }
+
+    #[test]
+    fn launchd_stop_wording_is_signal_sent() {
+        let msg = launchd_success_message(Action::Stop, "system/com.example");
+        assert!(msg.contains("SIGTERM sent"), "{msg}");
+        assert!(!msg.contains("stop done"), "{msg}");
+        assert!(launchd_success_message(Action::Pause, "system/x").contains("SIGSTOP sent"));
+        assert!(launchd_success_message(Action::Enable, "system/x").contains("enable done"));
+    }
+
+    #[test]
+    fn scm_enumeration_gate_cap_dedupe_validity() {
+        let mut seen = std::collections::HashSet::new();
+        assert!(scm_accept_id(&mut seen, "Spooler", 0, 8192).is_ok());
+        // Duplicate id poisons the enumeration.
+        assert!(scm_accept_id(&mut seen, "Spooler", 1, 8192).is_err());
+        // Invalid ids are refused, not dropped silently.
+        for bad in ["", "../evil", "a/b", "-flag", "has space"] {
+            assert!(scm_accept_id(&mut seen, bad, 1, 8192).is_err(), "{bad:?}");
+        }
+        // Cap is enforced during enumeration, before the push.
+        assert!(scm_accept_id(&mut seen, "Other", 8192, 8192).is_err());
+        assert!(scm_accept_id(&mut seen, "Other", 8191, 8192).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod services5_resume1_tests {
+    use super::*;
+
+    #[test]
+    fn sc_qc_incomplete_on_dropped_dependencies_and_cap() {
+        let deps: Vec<String> = (0..65).map(|i| format!("DEP{i}")).collect();
+        let text = format!(
+            "SERVICE_NAME: Spooler\n        DEPENDENCIES       : {}\n",
+            deps.join(" ")
+        );
+        let cfg = parse_sc_qc(&text);
+        assert!(cfg.incomplete);
+        assert_eq!(cfg.dependencies.len(), 64);
+
+        let mut text = String::from("SERVICE_NAME: Spooler\n");
+        for _ in 0..4096 {
+            text.push_str("        TYPE               : 110  WIN32_OWN_PROCESS\n");
+        }
+        assert!(parse_sc_qc(&text).incomplete);
+    }
+
+    #[test]
+    fn launchctl_print_incomplete_unterminated_and_error_cap() {
+        let p = parse_launchctl_print(
+            "system/com.example.daemon = {\n\tstate = running\n\tpid = 412\n",
+        );
+        assert!(p.incomplete);
+        assert_eq!(p.pid, Some(412));
+
+        let huge = "x".repeat(100_000);
+        let out = sanitize_error_output(&huge);
+        assert!(out.chars().count() <= 512);
     }
 }

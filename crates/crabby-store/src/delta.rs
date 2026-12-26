@@ -21,8 +21,13 @@
 //! Creation indexes base blocks by a 64-bit rolling hash and scans
 //! the target at every offset, so insertions that shift everything
 //! after them still match (aligned-block-only diffs do not).
-//! Matches are byte-verified, so a hash collision can only cost
-//! size, never correctness. Pure Rust, no new dependencies.
+//! Indexing is strided so at most [`MAX_INDEXED_WINDOWS`] base
+//! windows are ever stored, however large the base: a match that
+//! starts between indexed offsets is found at the next indexed
+//! offset, with the skipped bytes carried as a literal, so the
+//! stride can only cost delta size, never correctness. Matches
+//! are byte-verified, so a hash collision can only cost size,
+//! never correctness. Pure Rust, no new dependencies.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -40,6 +45,21 @@ const OP_LITERAL: u8 = 1;
 /// extra failure modes; download the full artifact instead.
 pub const DELTA_WORTHWHILE_NUM: u64 = 9;
 pub const DELTA_WORTHWHILE_DEN: u64 = 10;
+/// Cap on indexed base windows during creation. Indexing every
+/// offset of a 512 MiB base would store ~512M hash entries; the
+/// stride below bounds the index to this many entries instead.
+pub const MAX_INDEXED_WINDOWS: usize = 262_144;
+
+/// Stride between indexed base window starts: 1 while every
+/// window fits under [`MAX_INDEXED_WINDOWS`], otherwise the
+/// smallest stride that brings the indexed count under the cap.
+fn index_stride(base_len: usize, block: usize) -> usize {
+    if base_len < block {
+        return 1;
+    }
+    let windows = base_len - block + 1;
+    windows.div_ceil(MAX_INDEXED_WINDOWS).max(1)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeltaError {
@@ -143,10 +163,10 @@ enum Op {
 /// applies cleanly to `base`; callers should still check
 /// [`is_worthwhile`] before publishing it in a manifest.
 pub fn create_delta(base: &[u8], target: &[u8]) -> Vec<u8> {
-    // Adaptive window: indexing every offset of a 512 MiB base at
-    // 4 KiB blocks is a huge index for a marginal size win. Grow
-    // the block so the index stays bounded; small artifacts keep
-    // the fine-grained default.
+    // Adaptive window: for a very large base, grow the block so
+    // matches stay coarse-grained; small artifacts keep the
+    // fine-grained default. The index itself is bounded by the
+    // stride in `create_delta_with_block_size` either way.
     let mut block = DEFAULT_BLOCK_SIZE;
     while base.len() / block > 262_144 && block < (1 << 20) {
         block *= 2;
@@ -160,15 +180,26 @@ pub fn create_delta_with_block_size(base: &[u8], target: &[u8], block_size: usiz
     let mut literal_start = 0usize;
     let mut pos = 0usize;
 
-    // Index every base window start that can begin a full block.
-    // First offset per hash wins; later duplicates add nothing.
+    // Index strided base window starts that can begin a full
+    // block, capped at MAX_INDEXED_WINDOWS entries however large
+    // the base is (every offset of a 512 MiB base would be
+    // ~512M entries). The rolling hash still slides over every
+    // offset; only insertion is strided. A target match starting
+    // between indexed offsets is picked up at the next indexed
+    // offset, the skipped bytes falling back to a literal, so
+    // the delta stays correct. First offset per hash wins; later
+    // duplicates add nothing.
     let mut index: HashMap<u64, usize> = HashMap::new();
     if base.len() >= block && target.len() >= block {
+        let stride = index_stride(base.len(), block);
+        index.reserve((base.len() - block + 1).div_ceil(stride));
         let mut roll = Rolling::new(&base[..block]);
         index.entry(roll.hash).or_insert(0);
         for i in 1..=(base.len() - block) {
             roll.slide(base[i - 1], base[i + block - 1]);
-            index.entry(roll.hash).or_insert(i);
+            if i % stride == 0 {
+                index.entry(roll.hash).or_insert(i);
+            }
         }
     }
 
@@ -304,7 +335,12 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
         });
     }
     let mut at = HEADER_LEN;
-    let mut out: Vec<u8> = Vec::with_capacity(header.target_len as usize);
+    // Cap the up-front allocation: the header is untrusted
+    // until the target hash verifies, so a 92-byte delta
+    // declaring a 512 MiB target must not force a 512 MiB
+    // allocation before a single op is checked. The vec
+    // grows as verified ops actually produce bytes.
+    let mut out: Vec<u8> = Vec::with_capacity((header.target_len as usize).min(1024 * 1024));
     while (out.len() as u64) < header.target_len {
         let Some(&tag) = delta.get(at) else {
             return invalid("delta ends before target is complete");
@@ -479,6 +515,57 @@ mod tests {
         d.push(OP_LITERAL);
         d.extend_from_slice(&11u64.to_le_bytes());
         d.extend_from_slice(b"0123456789X");
+        assert!(apply_delta(&base, &d).is_err());
+    }
+
+    #[test]
+    fn strided_index_bounds_windows_and_stays_correct() {
+        // Stride arithmetic, including the 512 MiB audit case,
+        // without allocating a 512 MiB base.
+        assert_eq!(index_stride(100, 64), 1);
+        assert_eq!(index_stride(MAX_INDEXED_WINDOWS + 63, 64), 1);
+        assert_eq!(index_stride(MAX_INDEXED_WINDOWS + 64, 64), 2);
+        let stride = index_stride(512 * 1024 * 1024, DEFAULT_BLOCK_SIZE);
+        let windows = 512 * 1024 * 1024 - DEFAULT_BLOCK_SIZE + 1;
+        assert!(windows.div_ceil(stride) <= MAX_INDEXED_WINDOWS);
+
+        // >262144 windows at a 64-byte block forces stride 2:
+        // matches starting at odd base offsets are not indexed,
+        // yet reconstruction must stay exact (literal fallback
+        // up to the next indexed offset), for both an in-place
+        // edit and a shift that misaligns the whole body.
+        let base = pseudo_random(11, 400_000);
+        assert!(index_stride(base.len(), 64) > 1);
+        let mut edited = base.clone();
+        edited[123_457..123_497].copy_from_slice(&[0xCD; 40]);
+        let d = create_delta_with_block_size(&base, &edited, 64);
+        assert_eq!(apply_delta(&base, &d).unwrap(), edited);
+        assert!(
+            d.len() < 16 * 1024,
+            "strided edit delta was {} bytes",
+            d.len()
+        );
+
+        let mut shifted = vec![0x5Au8; 7];
+        shifted.extend_from_slice(&base);
+        let d = create_delta_with_block_size(&base, &shifted, 64);
+        assert_eq!(apply_delta(&base, &d).unwrap(), shifted);
+        assert!(
+            d.len() < 16 * 1024,
+            "strided shift delta was {} bytes",
+            d.len()
+        );
+    }
+
+    #[test]
+    fn crafted_huge_target_header_refused_without_preallocating_it() {
+        // Header declares the 512 MiB cap but carries no ops:
+        // apply must refuse on the missing ops, not allocate
+        // the declared target first.
+        let base = b"base".to_vec();
+        let mut d = create_delta(&base, b"target");
+        d[8 + 8 + 32..8 + 8 + 32 + 8].copy_from_slice(&MAX_ARTIFACT_BYTES.to_le_bytes());
+        d.truncate(HEADER_LEN);
         assert!(apply_delta(&base, &d).is_err());
     }
 }

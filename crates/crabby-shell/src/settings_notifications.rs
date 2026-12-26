@@ -986,25 +986,32 @@ impl NotificationsSettings {
     ) -> Option<ActiveFocus> {
         if let Some(until) = self.focus.manual_dnd_until_unix {
             if now_unix < until {
-                let profile = self
+                let named = self
                     .focus
                     .manual_profile_id
                     .as_deref()
-                    .and_then(|id| self.focus.profile(id))
-                    .cloned()
-                    .unwrap_or_else(|| {
+                    .and_then(|id| self.focus.profile(id));
+                // A disabled profile never activates (proof26),
+                // on any path — disabling it must disable it.
+                if named.is_none_or(|p| p.enabled) {
+                    let profile = named.cloned().unwrap_or_else(|| {
                         FocusProfile::implicit_dnd(self.global.allow_critical_in_dnd)
                     });
-                return Some(ActiveFocus {
-                    profile,
-                    source: FocusSource::ManualDnd,
-                    ends_unix: Some(until),
-                });
+                    return Some(ActiveFocus {
+                        profile,
+                        source: FocusSource::ManualDnd,
+                        ends_unix: Some(until),
+                    });
+                }
             }
         }
         if let Some(session) = &self.focus.active_session {
             if session.is_active(now_unix) {
-                if let Some(profile) = self.focus.profile(&session.profile_id) {
+                if let Some(profile) = self
+                    .focus
+                    .profile(&session.profile_id)
+                    .filter(|p| p.enabled)
+                {
                     return Some(ActiveFocus {
                         profile: profile.clone(),
                         source: FocusSource::Session,
@@ -1101,6 +1108,12 @@ impl NotificationsSettings {
                 errors.push(ConfigError::new(
                     "lock_screen.show_app_name",
                     "show app name is on but lock-screen notifications are off",
+                ));
+            }
+            if lock.show_badges {
+                errors.push(ConfigError::new(
+                    "lock_screen.show_badges",
+                    "show badges is on but lock-screen notifications are off",
                 ));
             }
         }
@@ -1392,6 +1405,7 @@ pub enum SuppressionReason {
     FocusSilencedSound,
     FocusSilencedBadge,
     LockScreenHidden,
+    LockBadgesHidden,
 }
 
 impl SuppressionReason {
@@ -1405,6 +1419,7 @@ impl SuppressionReason {
             SuppressionReason::FocusSilencedSound => "focus mode silenced the sound",
             SuppressionReason::FocusSilencedBadge => "focus mode silenced the badge",
             SuppressionReason::LockScreenHidden => "hidden on the lock screen",
+            SuppressionReason::LockBadgesHidden => "badges are hidden on the lock screen",
         }
     }
 }
@@ -1541,6 +1556,15 @@ impl NotificationsSettings {
                     lock_visible = false;
                 }
             }
+        }
+
+        // Lock-screen badge visibility is its own setting:
+        // with show_badges off, a locked request must not
+        // update the badge (the lock notification itself
+        // still shows); unlocked badges are unaffected.
+        if request.locked && !self.lock_screen.show_badges && badge {
+            badge = false;
+            suppressed.push(SuppressionReason::LockBadgesHidden);
         }
 
         let show_banner = banner && !request.locked;
@@ -1881,7 +1905,21 @@ impl NotificationsSettings {
                 ));
                 continue;
             };
-            let key = key.trim().to_string();
+            // Dynamic ids are case-insensitive identities:
+            // canonicalize the whole dynamic key so
+            // `app.Foo.enabled=false` cannot be accepted as
+            // known and then discarded when the lowercase
+            // record is built (and case-alias duplicates are
+            // caught as duplicates).
+            let raw_key = key.trim();
+            let key = if ["app.", "focus.", "schedule."]
+                .iter()
+                .any(|p| raw_key.to_ascii_lowercase().starts_with(p))
+            {
+                raw_key.to_ascii_lowercase()
+            } else {
+                raw_key.to_string()
+            };
             let Some(value) = unescape_value(value.trim()) else {
                 errors.push(ConfigError::new(key, "invalid backslash escape in value"));
                 continue;
@@ -5028,5 +5066,160 @@ mod bridge_tests {
         assert!(
             play_notification_sound_with(&runner, BridgePlatform::MacOs, &decision(true)).applied()
         );
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_app_id_case_variant_restrictive_fields_apply() {
+        let text = "version=1\napp.Foo.enabled=false\napp.Foo.show_on_lock_screen=false\napp.foo.lock_preview=always\n";
+        let s = NotificationsSettings::from_config_text(text).unwrap();
+        assert_eq!(s.apps.len(), 1);
+        assert!(!s.apps[0].enabled, "case-variant enabled=false discarded");
+        assert!(
+            !s.apps[0].show_on_lock_screen,
+            "case-variant lock field discarded"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_disabled_focus_profile_never_activates() {
+        const NOW: i64 = 1_700_000_000;
+        let mut s = NotificationsSettings::default();
+        let mut work = FocusProfile::new("work", "Work", FocusKind::Work);
+        work.enabled = false;
+        s.focus.profiles.push(work);
+        s.focus.manual_dnd_until_unix = Some(NOW + 600);
+        s.focus.manual_profile_id = Some("work".into());
+        let at = |s: &NotificationsSettings| {
+            s.active_focus(NOW, Weekday::Wednesday, TimeOfDay::new(10, 0).unwrap())
+                .map(|f| f.profile.id)
+        };
+        assert_ne!(
+            at(&s).as_deref(),
+            Some("work"),
+            "disabled profile activated via manual DND"
+        );
+        s.focus.manual_dnd_until_unix = None;
+        s.focus.manual_profile_id = None;
+        s.focus.active_session = Some(FocusSession {
+            profile_id: "work".into(),
+            started_unix: NOW - 60,
+            ends_unix: Some(NOW + 3600),
+        });
+        assert_ne!(
+            at(&s).as_deref(),
+            Some("work"),
+            "disabled profile activated via session"
+        );
+    }
+}
+
+#[cfg(test)]
+mod lock_badges_contradiction_tests {
+    use super::*;
+
+    fn lock_off_with_badges() -> NotificationsSettings {
+        let mut s = NotificationsSettings::default();
+        s.lock_screen.show_notifications = false;
+        s.lock_screen.preview = PreviewVisibility::WhenUnlocked;
+        s.lock_screen.wake_screen = false;
+        s.lock_screen.show_app_name = false;
+        // show_badges stays at its default `true`: badges claimed
+        // on a lock screen that shows no notifications at all.
+        assert!(s.lock_screen.show_badges);
+        s
+    }
+
+    #[test]
+    fn lock_badges_without_lock_notifications_refused_on_validate() {
+        let s = lock_off_with_badges();
+        let errors = s.validate();
+        assert!(
+            errors.iter().any(|e| e.field == "lock_screen.show_badges"),
+            "lock badges with lock notifications off accepted: {errors:?}"
+        );
+        // Turning badges off too is the consistent lock-off state.
+        let mut s = lock_off_with_badges();
+        s.lock_screen.show_badges = false;
+        assert!(s.is_valid(), "{:?}", s.validate());
+    }
+
+    #[test]
+    fn lock_badges_without_lock_notifications_refused_on_load() {
+        let text = "version=1\n\
+                    lock.show_notifications=false\n\
+                    lock.preview=when-unlocked\n\
+                    lock.wake_screen=false\n\
+                    lock.show_app_name=false\n\
+                    lock.show_badges=true\n";
+        let errors = NotificationsSettings::from_config_text(text)
+            .expect_err("contradictory lock state loaded");
+        assert!(
+            errors.iter().any(|e| e.field == "lock_screen.show_badges"),
+            "{errors:?}"
+        );
+        // The same file with badges off loads fine.
+        let ok = text.replace("lock.show_badges=true", "lock.show_badges=false");
+        assert!(NotificationsSettings::from_config_text(&ok).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod lock_badges_evaluate_tests {
+    use super::*;
+
+    fn locked_request() -> NotificationRequest {
+        NotificationRequest {
+            app_id: "org.example.mail".into(),
+            priority: Priority::Normal,
+            unread_count: 3,
+            locked: true,
+            now_unix: 1_700_000_000,
+            weekday: Weekday::Wednesday,
+            time: TimeOfDay::new(10, 0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn lock_badges_off_suppresses_badge_while_locked_only() {
+        let mut s = NotificationsSettings::default();
+        s.upsert_app(AppNotificationSettings::new("org.example.mail", "Mail"));
+        // Lock notifications on, badges on the lock screen off: a
+        // consistent state validate() accepts.
+        s.lock_screen.show_badges = false;
+        assert!(s.is_valid(), "{:?}", s.validate());
+
+        let d = s.evaluate(&locked_request());
+        assert!(
+            d.show_on_lock_screen,
+            "lock notification itself still shows"
+        );
+        assert!(
+            !d.update_badge && d.badge_label.is_none(),
+            "badge shown on lock screen despite show_badges=false: {d:?}"
+        );
+
+        // Unlocked, the lock-screen badge setting must not leak:
+        // the ordinary badge still updates.
+        let mut unlocked = locked_request();
+        unlocked.locked = false;
+        let d = s.evaluate(&unlocked);
+        assert!(d.update_badge);
+        assert_eq!(d.badge_label.as_deref(), Some("3"));
+
+        // And with lock badges on (the default), locked badges show.
+        s.lock_screen.show_badges = true;
+        let d = s.evaluate(&locked_request());
+        assert!(d.update_badge);
+        assert_eq!(d.badge_label.as_deref(), Some("3"));
     }
 }

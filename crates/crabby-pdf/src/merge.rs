@@ -25,7 +25,10 @@
 //! - sources whose needed objects live only inside object
 //!   streams (no plain `n g obj` body to copy): named, refused;
 //! - incomplete scans, empty selections, out-of-range pages,
-//!   and totals over the caps below.
+//!   and totals over the caps below (including aggregate
+//!   split-output bytes: each output retains the whole input
+//!   as an incremental-update prefix, so output count alone
+//!   does not bound memory).
 //!
 //! Known limits (returned as warnings): outlines, named
 //! destinations, `/PageLabels`, form field trees and layer
@@ -46,6 +49,13 @@ pub const MAX_MERGE_DOCUMENTS: usize = 64;
 pub const MAX_MERGE_PAGES: usize = 10_000;
 pub const MAX_MERGE_OBJECTS: usize = 200_000;
 pub const MAX_SPLIT_OUTPUTS: usize = 1_000;
+/// Most bytes one split may materialise across all outputs.
+/// Every output is an incremental update retaining the whole
+/// input as a prefix (see [`crate::pages`]), and all outputs
+/// are held in memory at once, so the output-count cap alone
+/// still allows 1,000 copies of a 256 MiB document. Matches
+/// the decrypt layer's materialised-bytes ceiling.
+pub const MAX_SPLIT_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergeError(pub String);
@@ -499,6 +509,16 @@ fn scan_refs(body: &[u8], mut f: impl FnMut(u32, (usize, usize))) {
     let mut i = 0usize;
     while i < body.len() {
         match body[i] {
+            b'/' => {
+                // Name token: consume it whole. `/stream` is a
+                // name, not the stream keyword, and `/3 0 R`
+                // is a name `3` followed by numbers, not a
+                // reference to rewrite.
+                i += 1;
+                while i < body.len() && !is_delimiter(body[i]) {
+                    i += 1;
+                }
+            }
             b'(' => i = skip_literal_string(body, i),
             b'<' if body.get(i + 1) == Some(&b'<') => i += 2,
             b'<' => {
@@ -648,6 +668,13 @@ pub fn parse_page_groups(text: &str, page_count: usize) -> Result<Vec<Vec<usize>
     if page_count == 0 {
         return err("document has no pages");
     }
+    // A range typed in a dialog is short (same cap as the
+    // print range): a flood must not be split/trimmed term
+    // by term, and errors must not echo unbounded input.
+    const MAX_RANGE_TEXT: usize = 8192;
+    if text.len() > MAX_RANGE_TEXT {
+        return err("page range is too long");
+    }
     let mut groups = Vec::new();
     // Aggregate selected pages across all groups: per-group
     // and per-output caps alone still allow 1000 groups of
@@ -666,13 +693,13 @@ pub fn parse_page_groups(text: &str, page_count: usize) -> Result<Vec<Vec<usize>
             let a: usize = a
                 .trim()
                 .parse()
-                .map_err(|_| MergeError(format!("bad page range {term:?}")))?;
+                .map_err(|_| MergeError("bad page range".into()))?;
             let b: usize = b
                 .trim()
                 .parse()
-                .map_err(|_| MergeError(format!("bad page range {term:?}")))?;
+                .map_err(|_| MergeError("bad page range".into()))?;
             if a == 0 || b == 0 || a > page_count || b > page_count {
-                return err(format!("page range {term:?} outside 1..={page_count}"));
+                return err(format!("page range outside 1..={page_count}"));
             }
             let count = a.abs_diff(b) + 1;
             total_selected = total_selected.saturating_add(count);
@@ -689,7 +716,7 @@ pub fn parse_page_groups(text: &str, page_count: usize) -> Result<Vec<Vec<usize>
         } else {
             let p: usize = term
                 .parse()
-                .map_err(|_| MergeError(format!("bad page number {term:?}")))?;
+                .map_err(|_| MergeError("bad page number".into()))?;
             if p == 0 || p > page_count {
                 return err(format!("page {p} outside 1..={page_count}"));
             }
@@ -743,11 +770,45 @@ pub fn split_every_page(data: &[u8]) -> Result<SplitOutcome> {
 }
 
 fn split_groups(data: &[u8], groups: &[Vec<usize>]) -> Result<SplitOutcome> {
+    split_groups_capped(data, groups, MAX_SPLIT_TOTAL_BYTES)
+}
+
+fn split_groups_capped(
+    data: &[u8],
+    groups: &[Vec<usize>],
+    max_total_bytes: usize,
+) -> Result<SplitOutcome> {
+    // Each output retains the whole input as a prefix, so
+    // groups x input size is a floor on the bytes held at
+    // once: refuse up front, before building (and retaining)
+    // any output, instead of multiplying a large document
+    // into memory exhaustion. The per-output accounting
+    // below also catches the appended-update overhead the
+    // floor does not see.
+    let floor = groups.len().checked_mul(data.len());
+    if floor.is_none_or(|floor| floor > max_total_bytes) {
+        return err(format!(
+            "split into {} outputs of a {} byte document exceeds the \
+             {max_total_bytes} byte total-output cap; split in smaller batches",
+            groups.len(),
+            data.len()
+        ));
+    }
     let mut outputs = Vec::with_capacity(groups.len());
     let mut warnings = Vec::new();
+    let mut total_bytes = 0usize;
     for group in groups {
         let plan = PagePlan::extract(group);
         let outcome = organize_pages(data, &plan).map_err(|e| MergeError(e.0))?;
+        total_bytes = total_bytes
+            .checked_add(outcome.bytes.len())
+            .filter(|total| *total <= max_total_bytes)
+            .ok_or_else(|| {
+                MergeError(format!(
+                    "split outputs exceed the {max_total_bytes} byte \
+                     total-output cap; split in smaller batches"
+                ))
+            })?;
         for w in outcome.warnings {
             if !warnings.contains(&w) {
                 warnings.push(w);
@@ -914,5 +975,75 @@ mod proof13_tests {
         let data = b"%PDF-1.7\n5 0 obj\n<< /A 1 >> % endobj stream\nendobj\n";
         let raw = raw_objects(data);
         assert!(String::from_utf8_lossy(&raw[&5]).contains("/A 1"));
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    use super::*;
+    #[test]
+    fn proof17_split_range_text_and_error_echo_bounded() {
+        let err = parse_page_groups(&"x".repeat(100_000), 10).unwrap_err();
+        assert!(err.0.len() < 200, "error echoes input: {}", err.0.len());
+        let term = format!("{}-2", "9".repeat(5_000));
+        let err = parse_page_groups(&term, 10).unwrap_err();
+        assert!(err.0.len() < 200, "error echoes term: {}", err.0.len());
+        assert!(parse_page_groups(&"1,".repeat(10_000), 10).is_err());
+        assert_eq!(
+            parse_page_groups("1-3,5", 10).unwrap(),
+            vec![vec![0, 1, 2], vec![4]]
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_name_tokens_are_not_refs_or_stream() {
+        let map: BTreeMap<u32, u32> = [(3, 9), (4, 10)].into_iter().collect();
+        let out = rewrite_refs(b"<< /X /3 0 R /Annots [4 0 R] >>", &map);
+        assert_eq!(out, b"<< /X /3 0 R /Annots [10 0 R] >>".to_vec());
+        let out = rewrite_refs(b"<< /X /stream\n/Annots [4 0 R] >>", &map);
+        assert_eq!(out, b"<< /X /stream\n/Annots [10 0 R] >>".to_vec());
+    }
+}
+
+#[cfg(test)]
+mod split_budget_tests {
+    use super::*;
+    use crate::sample::sample_pdf;
+
+    #[test]
+    fn split_aggregate_output_bytes_are_capped() {
+        // Every output retains the whole input as a prefix and
+        // all outputs are held at once, so a group count under
+        // MAX_SPLIT_OUTPUTS could still multiply a large
+        // document without bound (1,000 x 256 MiB at the open
+        // cap). The floor check refuses before building any
+        // output: exercised here with a small cap so the test
+        // itself stays tiny.
+        let data = sample_pdf();
+        let groups = vec![vec![0], vec![1], vec![2]];
+        let err = split_groups_capped(&data, &groups, data.len() * 2).unwrap_err();
+        assert!(err.0.contains("total-output cap"), "{err}");
+        // The same split under a sufficient cap still works,
+        // and its outputs really do each carry the input.
+        let outcome = split_groups_capped(&data, &groups, MAX_SPLIT_TOTAL_BYTES).unwrap();
+        assert_eq!(outcome.outputs.len(), 3);
+        assert!(outcome.outputs.iter().all(|o| o.len() >= data.len()));
+    }
+
+    #[test]
+    fn split_appended_overhead_counts_toward_cap() {
+        // Floor (groups x input) fits, but each output also
+        // appends an incremental update: the running total,
+        // not just the floor, must enforce the cap.
+        let data = sample_pdf();
+        let groups = vec![vec![0]];
+        // Identity plans return the input unchanged, so use a
+        // non-identity extract whose output is input + append.
+        let err = split_groups_capped(&data, &groups, data.len()).unwrap_err();
+        assert!(err.0.contains("total-output cap"), "{err}");
     }
 }

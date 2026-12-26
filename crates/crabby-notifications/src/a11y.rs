@@ -5,11 +5,14 @@
 //! platform hard wall recorded in the testing backlog.
 
 use crate::i18n::Locale;
-use crate::model::{sanitize_text, Center, FocusMode, DEFAULT_MAX_ITEMS, MAX_ACTIONS};
+use crate::model::{
+    sanitize_text, Center, FocusMode, DEFAULT_MAX_ITEMS, MAX_ACTIONS, MAX_NOTIFICATION_ID,
+};
 
 /// Node cap for the flattened tree (window + switch + bounded
-/// items/actions), however the center was built.
-pub const MAX_A11Y_NODES: usize = 2 + DEFAULT_MAX_ITEMS * (2 + MAX_ACTIONS);
+/// items/actions + at most one truncation node), however the
+/// center was built.
+pub const MAX_A11Y_NODES: usize = 3 + DEFAULT_MAX_ITEMS * (2 + MAX_ACTIONS);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct A11yNode {
@@ -37,48 +40,141 @@ pub fn inbox_tree(center: &Center, now_unix: i64, locale: Locale) -> Vec<A11yNod
     let mut out = vec![
         A11yNode {
             role: "window",
-            label: locale.t("notifications").into(),
+            label: locale.t("notifications").into_owned(),
             state: format!("{} {}", center.unread(now_unix), locale.t("unread")),
         },
         A11yNode {
             role: "switch",
-            label: locale.t("focus_mode").into(),
+            label: locale.t("focus_mode").into_owned(),
             state: match center.effective_focus() {
                 FocusMode::Off => locale.t("off"),
                 FocusMode::DoNotDisturb => locale.t("do_not_disturb"),
                 FocusMode::Focus => locale.t("focus"),
             }
-            .into(),
+            .into_owned(),
         },
     ];
-    for n in center.items().iter().take(DEFAULT_MAX_ITEMS) {
+    // Identity discipline, however the center was built:
+    // invalid/duplicate notification ids are omitted (a second
+    // node set with the same id could not be addressed
+    // singly), empty app/title fall back to a named identity,
+    // and action buttons carry their action id in state so
+    // same-label actions (or one labelled like Dismiss) stay
+    // distinguishable. Anything omitted is counted into one
+    // truncation node instead of vanishing silently.
+    let mut seen_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut shown = 0usize;
+    let mut omitted_items = 0usize;
+    let mut omitted_actions = 0usize;
+    for (index, n) in center.items().iter().enumerate() {
+        if shown >= DEFAULT_MAX_ITEMS {
+            omitted_items += center.items().len() - index;
+            break;
+        }
+        if n.id == 0 || n.id > MAX_NOTIFICATION_ID || !seen_ids.insert(n.id) {
+            omitted_items += 1;
+            continue;
+        }
+        shown += 1;
         let mut states = vec![n.urgency.label().to_string()];
         states.push(if n.read { "read" } else { "unread" }.into());
         if n.is_snoozed(now_unix) {
             states.push("snoozed".into());
         }
+        let app = sanitize_text(&n.app_name, 60, false);
+        let app = if app.is_empty() {
+            let app_id = sanitize_text(&n.app_id, 60, false);
+            if app_id.is_empty() {
+                locale.t("unknown_app").into_owned()
+            } else {
+                app_id
+            }
+        } else {
+            app
+        };
+        let title = sanitize_text(&n.title, 120, false);
+        let title = if title.is_empty() {
+            locale.t("untitled_notification").into_owned()
+        } else {
+            title
+        };
         out.push(A11yNode {
             role: "listitem",
-            label: format!(
-                "{}: {}",
-                sanitize_text(&n.app_name, 60, false),
-                sanitize_text(&n.title, 120, false)
-            ),
+            label: format!("{app}: {title}"),
             state: states.join(", "),
         });
-        for a in n.actions.iter().take(MAX_ACTIONS) {
+        let mut seen_actions: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Bounded scan like sanitize_actions: only the first
+        // candidates can survive the cap; the rest are counted
+        // as omitted without walking a hostile action list.
+        for (action_index, a) in n.actions.iter().enumerate() {
+            if action_index >= 64 {
+                omitted_actions += n.actions.len() - action_index;
+                break;
+            }
+            let action_id = sanitize_text(&a.id, 64, false);
+            let label = sanitize_text(&a.label, 40, false);
+            if action_id.is_empty() && label.is_empty() {
+                omitted_actions += 1;
+                continue;
+            }
+            // An id-less action is identified by its label; a
+            // label-less one by its id. Duplicates of either
+            // identity are omitted, not stacked ambiguously.
+            let identity = if action_id.is_empty() {
+                format!("label:{label}")
+            } else {
+                format!("id:{action_id}")
+            };
+            if !seen_actions.insert(identity) {
+                omitted_actions += 1;
+                continue;
+            }
+            if seen_actions.len() > MAX_ACTIONS {
+                omitted_actions += 1;
+                continue;
+            }
             out.push(A11yNode {
                 role: "button",
-                label: sanitize_text(&a.label, 40, false),
-                state: format!("notification {}", n.id),
+                label: if label.is_empty() {
+                    action_id.clone()
+                } else {
+                    label
+                },
+                state: if action_id.is_empty() {
+                    format!("notification {}", n.id)
+                } else {
+                    format!("notification {} action {}", n.id, action_id)
+                },
             });
         }
         out.push(A11yNode {
             role: "button",
-            label: locale.t("dismiss").into(),
-            state: format!("notification {}", n.id),
+            label: locale.t("dismiss").into_owned(),
+            state: format!("notification {} dismiss", n.id),
         });
     }
+    if omitted_items > 0 || omitted_actions > 0 {
+        let mut parts = Vec::new();
+        if omitted_items > 0 {
+            parts.push(format!(
+                "{omitted_items} more notification{} not shown",
+                if omitted_items == 1 { "" } else { "s" }
+            ));
+        }
+        if omitted_actions > 0 {
+            parts.push(format!(
+                "{omitted_actions} more action{} not shown",
+                if omitted_actions == 1 { "" } else { "s" }
+            ));
+        }
+        out.push(A11yNode {
+            role: "status",
+            label: parts.join(", "),
+            state: "truncated".into(),
+        });
+    }
+    debug_assert!(out.len() <= MAX_A11Y_NODES);
     out
 }
 
@@ -123,5 +219,53 @@ mod tests {
                 || l.starts_with("button: Open Store")));
         let fr = inbox_lines(&center, 1_797_372_330, Locale::Fr);
         assert!(fr[1].contains("Mode concentration"), "{fr:?}");
+    }
+    #[test]
+    fn truncation_node_and_distinct_button_identity() {
+        // More live items than the tree shows: one truncation
+        // node counts the rest instead of silent omission.
+        let mut center = Center::default();
+        center.max_items = 10_000;
+        for i in 0..(DEFAULT_MAX_ITEMS + 5) {
+            center
+                .post(
+                    NewNotification::new("mail", "Mail", format!("Msg {i}"), "b"),
+                    1_797_372_330,
+                )
+                .unwrap();
+        }
+        let tree = inbox_tree(&center, 1_797_372_330, Locale::En);
+        assert!(tree.len() <= MAX_A11Y_NODES, "{}", tree.len());
+        let last = tree.last().unwrap();
+        assert_eq!(last.role, "status");
+        assert_eq!(last.state, "truncated");
+        assert!(
+            last.label.contains("5 more notifications"),
+            "{}",
+            last.label
+        );
+
+        // Same-label actions and an action labelled like the
+        // built-in Dismiss stay distinguishable by identity.
+        let mut center = Center::default();
+        center
+            .post(
+                NewNotification::new("mail", "Mail", "Hi", "b")
+                    .action("open", "Open")
+                    .action("open-again", "Open")
+                    .action("dismiss", "Dismiss"),
+                1_797_372_330,
+            )
+            .unwrap();
+        let lines = inbox_lines(&center, 1_797_372_330, Locale::En);
+        let buttons: Vec<&String> = lines.iter().filter(|l| l.starts_with("button:")).collect();
+        assert_eq!(buttons.len(), 4, "{lines:?}");
+        let unique: std::collections::HashSet<&&String> = buttons.iter().collect();
+        assert_eq!(unique.len(), buttons.len(), "{buttons:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("action open-again")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.ends_with("dismiss]")), "{lines:?}");
     }
 }

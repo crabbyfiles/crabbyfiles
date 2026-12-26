@@ -19,6 +19,8 @@
 //! Security invariants for agent access (an AI/agent acting through
 //! accessibility APIs on the user's behalf):
 //! * Agent access is off by default and requires the audit log.
+//!   An `Allow` the audit config would not log is never granted:
+//!   it downgrades to `Ask`, so nothing runs silently unlogged.
 //! * High/critical-risk actions can never be silently `Allow`ed; they
 //!   are capped at `Ask` even if a stale config says otherwise.
 //! * An agent can never change its own permissions: that action is
@@ -976,9 +978,29 @@ impl Default for AgentAccessSettings {
 impl AgentAccessSettings {
     /// Effective decision for an action right now. Disabled access and
     /// critical actions always deny; expired grants fall back to the
-    /// default; every result is clamped by [`permission_cap`].
+    /// default; every result is clamped by [`permission_cap`]. An
+    /// `Allow` the audit config would not record (see
+    /// [`AuditConfig::should_log`]) downgrades to `Ask` instead of
+    /// executing with no audit entry.
     pub fn decision(&self, action: AgentAction, now_unix: u64) -> Permission {
         if !self.enabled || action == AgentAction::ChangeAgentPermissions {
+            return Permission::Deny;
+        }
+        // Enforcement point fails closed on the audit /
+        // redaction invariants validate() reports
+        // (proof18): forged structs must not allow agent
+        // action with no audit log, or sensitive-content
+        // Allow without redaction.
+        if !self.audit.enabled {
+            return Permission::Deny;
+        }
+        // An audit log configured to retain nothing is the
+        // silent unlogged Allow proof27 banned, through a
+        // sibling field (proof28): retention/max-entries
+        // outside the ranges validate() accepts deny here.
+        if !(1..=365).contains(&self.audit.retention_days)
+            || !(100..=1_000_000).contains(&self.audit.max_entries)
+        {
             return Permission::Deny;
         }
         let requested = self
@@ -990,7 +1012,26 @@ impl AgentAccessSettings {
             // but if they do, the most restrictive one wins.
             .reduce(Permission::most_restrictive)
             .unwrap_or(self.default_permission);
-        requested.most_restrictive(permission_cap(action))
+        let decided = requested.most_restrictive(permission_cap(action));
+        if decided == Permission::Allow && !self.audit.should_log(action, Permission::Allow) {
+            // Audit on but this Allow would leave no entry
+            // (log_allowed off, and for a setting change
+            // log_setting_changes off too): never grant a
+            // silent, unlogged Allow. Downgrade to Ask, like
+            // the redaction guard below, so the user approves
+            // the single action in the moment. A setting
+            // change with log_setting_changes on is logged by
+            // should_log, so its Allow stands; that flag never
+            // covers non-setting actions.
+            return Permission::Ask;
+        }
+        if action.is_sensitive_content()
+            && !self.audit.redact_sensitive_content
+            && decided == Permission::Allow
+        {
+            return Permission::Ask;
+        }
+        decided
     }
 }
 
@@ -2430,5 +2471,100 @@ mod executor_tests {
         let out = apply_accessibility_with(&MockRunner::new(), OsKind::Other, &s);
         assert_eq!(out.status, HostStatus::Refused);
         assert!(out.attempted.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof18_tests {
+    use super::*;
+
+    #[test]
+    fn proof18_decision_fails_closed_without_audit_or_redaction() {
+        let mut agent = AgentAccessSettings {
+            enabled: true,
+            default_permission: Permission::Allow,
+            ..Default::default()
+        };
+        agent.audit.enabled = false;
+        assert_eq!(
+            agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Deny,
+            "agent allowed with audit off"
+        );
+        agent.audit.enabled = true;
+        agent.audit.redact_sensitive_content = false;
+        assert_ne!(
+            agent.decision(AgentAction::ReadScreenText, 100),
+            Permission::Allow,
+            "sensitive read allowed without redaction"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof27_tests {
+    use super::*;
+
+    #[test]
+    fn proof27_unlogged_allow_is_never_granted() {
+        // Audit on but allowed actions not logged: an Allow
+        // would execute with no audit entry at all.
+        let mut agent = AgentAccessSettings {
+            enabled: true,
+            default_permission: Permission::Allow,
+            ..Default::default()
+        };
+        agent.audit.log_allowed = false;
+        agent.audit.log_setting_changes = false;
+        for action in AgentAction::ALL {
+            assert_ne!(
+                agent.decision(action, 100),
+                Permission::Allow,
+                "{action:?} allowed with log_allowed=false"
+            );
+        }
+        // Even with setting-change logging on, non-setting
+        // actions must not slip through unlogged.
+        agent.audit.log_setting_changes = true;
+        assert_ne!(
+            agent.decision(AgentAction::ToggleMagnifier, 100),
+            Permission::Allow,
+            "non-setting action allowed unlogged"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    #[test]
+    fn proof28_decision_denies_when_audit_cannot_retain_entries() {
+        // Proof27: an Allow the audit log would not record
+        // downgrades. An audit config that retains nothing
+        // (zero entries / zero retention) is the same silent
+        // Allow through a sibling field.
+        let mut agent = AgentAccessSettings {
+            enabled: true,
+            default_permission: Permission::Allow,
+            ..Default::default()
+        };
+        assert_eq!(
+            agent.decision(AgentAction::ToggleMagnifier, 100),
+            Permission::Allow
+        );
+        agent.audit.max_entries = 0;
+        assert_ne!(
+            agent.decision(AgentAction::ToggleMagnifier, 100),
+            Permission::Allow,
+            "allowed with max_entries=0 audit"
+        );
+        agent.audit.max_entries = 10_000;
+        agent.audit.retention_days = 0;
+        assert_ne!(
+            agent.decision(AgentAction::ToggleMagnifier, 100),
+            Permission::Allow,
+            "allowed with retention_days=0 audit"
+        );
     }
 }

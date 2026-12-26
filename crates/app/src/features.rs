@@ -9,7 +9,7 @@ use crabby_core::nearby::{
     pairing_payload, send_files_with_control, TransferControl, TransferState, TrustAssessment,
 };
 use crabby_core::preview::preview_document_file;
-use crabby_core::rename::{batch_rename, RenameSpec};
+use crabby_core::rename::RenameSpec;
 use render::image::decode_image;
 use render::Image;
 use std::net::ToSocketAddrs;
@@ -17,12 +17,28 @@ use std::sync::mpsc::channel;
 
 pub(crate) const PREVIEW_W: f32 = 304.0;
 
+/// Worker duplicate scan: the finder used to hash synchronously
+/// on the UI thread, freezing the window on large trees.
+pub(crate) struct DupJob {
+    rx: std::sync::mpsc::Receiver<crabby_core::duplicates::DuplicateReport>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
 pub(crate) struct PreviewData {
     pub path: PathBuf,
     pub title: String,
     pub image: Option<Image>,
     pub lines: Vec<String>,
     pub fields: Vec<(String, String)>,
+    /// Which core preview handler claimed the file (None for
+    /// folders, whose listing is built here). Shown in the pane
+    /// and quick look so a masquerading extension is visible:
+    /// dispatch is magic-first, so the handler can disagree
+    /// with the name.
+    pub handler: Option<crabby_core::preview::PreviewHandlerKind>,
+    /// Handler had more lines than shown.
+    pub truncated: bool,
 }
 
 pub(crate) struct Palette {
@@ -87,6 +103,17 @@ pub(crate) enum IndexMsg {
     Failed(String),
 }
 
+/// How a background index run treats the stored crawl.
+/// `Auto` is startup/settings behavior (incremental, full
+/// refresh when older than a day); `Update` and `Rebuild` are
+/// the index/cache dialog's explicit actions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum IndexMode {
+    Auto,
+    Update,
+    Rebuild,
+}
+
 pub(crate) struct NearbyDlg {
     pub addr: TextField,
     pub pin: TextField,
@@ -95,6 +122,16 @@ pub(crate) struct NearbyDlg {
     pub selected_device: Option<usize>,
     /// Cached pairing QR (payload, symbol) so redraws don't re-encode.
     pub qr_cache: RefCell<Option<(String, crabby_core::QrCode)>>,
+}
+
+/// Algorithm named by a `checksum-create-<tag>` command id
+/// (the bare `checksum-create` is SHA-256 and handled
+/// separately). `None` for any other id.
+pub(crate) fn checksum_create_alg(id: &str) -> Option<crabby_core::ChecksumAlg> {
+    let tag = id.strip_prefix("checksum-create-")?;
+    crabby_core::ChecksumAlg::ALL
+        .into_iter()
+        .find(|alg| alg.tag() == tag && *alg != crabby_core::ChecksumAlg::Sha256)
 }
 
 /// (id, i18n label key, shortcut). Labels resolve in `palette_items`.
@@ -110,6 +147,14 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("treemap", "cmd.treemap", ""),
     ("name-audit", "cmd.name_audit", ""),
     ("checksum-create", "cmd.checksum_create", ""),
+    ("checksum-create-sha512", "cmd.checksum_create_alg", ""),
+    ("checksum-create-sha384", "cmd.checksum_create_alg", ""),
+    ("checksum-create-blake2b512", "cmd.checksum_create_alg", ""),
+    ("checksum-create-blake2s256", "cmd.checksum_create_alg", ""),
+    ("checksum-create-sha224", "cmd.checksum_create_alg", ""),
+    ("checksum-create-sha1", "cmd.checksum_create_alg", ""),
+    ("checksum-create-md5", "cmd.checksum_create_alg", ""),
+    ("checksum-create-crc32", "cmd.checksum_create_alg", ""),
     ("checksum-verify", "cmd.checksum_verify", ""),
     ("nearby", "cmd.nearby", ""),
     ("nearby-receiver", "cmd.nearby_receiver", ""),
@@ -145,6 +190,11 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("clear-tag-filter", "cmd.clear_tag_filter", ""),
     ("save-search", "cmd.save_search", "Ctrl+S"),
     ("collections", "cmd.collections", ""),
+    ("index-cache", "cmd.index_cache", ""),
+    ("clipboard-inspector", "cmd.clipboard_inspector", ""),
+    ("keyboard-drag", "cmd.keyboard_drag", ""),
+    ("transfer-queue", "cmd.transfer_queue", ""),
+    ("copy-preview", "cmd.copy_preview", ""),
     ("compress-zip", "cmd.compress_zip", ""),
     ("compress-targz", "cmd.compress_targz", ""),
     ("compress-7z", "cmd.compress_7z", ""),
@@ -159,6 +209,9 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("migration", "cmd.migration", ""),
     ("compare", "cmd.compare", ""),
     ("organize", "cmd.organize", ""),
+    ("storage", "cmd.storage", ""),
+    ("links", "cmd.links", ""),
+    ("journal", "cmd.journal", ""),
     ("pin", "cmd.pin", ""),
     ("speed-test", "cmd.speed_test", ""),
     ("toggle-reduce-motion", "cmd.toggle_reduce_motion", ""),
@@ -297,6 +350,8 @@ impl App {
             vec![(i18n::t("preview.type"), i18n::kind_label(entry.kind))];
         let mut lines = Vec::new();
         let mut image = None;
+        let mut handler = None;
+        let mut truncated = false;
         if entry.is_dir {
             let (files, folders) = crabby_core::entry::folder_counts(&entry.path);
             fields.push((
@@ -351,6 +406,8 @@ impl App {
             // video/PDF metadata fields, magic-first and size-capped.
             // The decoded image above still wins the visual slot.
             if let Some(doc) = preview_document_file(&entry.path, 40) {
+                handler = Some(doc.handler);
+                truncated = doc.truncated;
                 fields.push((i18n::t("preview.format"), doc.handler.label().into()));
                 if image.is_none() {
                     lines = doc.lines;
@@ -376,6 +433,8 @@ impl App {
             image,
             lines,
             fields,
+            handler,
+            truncated,
         }
     }
     /// Request a preview for the single selected entry if not already
@@ -404,6 +463,49 @@ impl App {
             None => {
                 *self.preview_cache.borrow_mut() = None;
                 *self.preview_pending.borrow_mut() = None;
+            }
+        }
+    }
+
+    /// Plain-text rendering of the current preview (handler,
+    /// lines, fields) for copy / accessibility value. Private
+    /// material never reaches here: the core handlers redact it
+    /// before lines/fields exist.
+    pub(crate) fn preview_text(&self) -> Option<String> {
+        let cache = self.preview_cache.borrow();
+        let prev = cache.as_ref()?;
+        let mut out = String::new();
+        if let Some(handler) = prev.handler {
+            out.push_str(&i18n::tf(
+                "preview.handler",
+                &[("handler", handler.label())],
+            ));
+            out.push('\n');
+        }
+        for line in &prev.lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        if prev.truncated {
+            out.push_str(&i18n::t("preview.truncated"));
+            out.push('\n');
+        }
+        for (label, value) in &prev.fields {
+            out.push_str(&format!("{label}: {value}\n"));
+        }
+        Some(out)
+    }
+
+    pub(crate) fn copy_preview_text(&mut self, window: &mut dyn Window) {
+        self.ensure_preview();
+        match self.preview_text() {
+            Some(text) if !text.trim().is_empty() => {
+                window.set_primary_text(text.clone());
+                window.set_clipboard_text(text);
+                self.tab().status = i18n::t("preview.copied");
+            }
+            _ => {
+                self.tab().status = i18n::t("preview.nothing_selected");
             }
         }
     }
@@ -556,9 +658,29 @@ impl App {
             text.draw(p, &v, x + 104.0, y + 14.0, 12.5, t.text);
             y += 24.0;
         }
+        if let Some(handler) = prev.handler {
+            let mut line = i18n::tf("preview.handler", &[("handler", handler.label())]);
+            line.push_str(" · ");
+            line.push_str(&i18n::tf(
+                "preview.lines",
+                &[("count", &i18n::fmt_int(prev.lines.len() as i64))],
+            ));
+            if prev.truncated {
+                line.push_str(" · ");
+                line.push_str(&i18n::t("preview.truncated"));
+            }
+            text.draw(
+                p,
+                &text.fit(&line, 11.5, PREVIEW_W - 36.0),
+                x + 18.0,
+                bottom - 34.0,
+                11.5,
+                t.text_muted,
+            );
+        }
         text.draw(
             p,
-            &i18n::t("preview.space_quicklook"),
+            &text.fit(&i18n::t("preview.hint"), 11.5, PREVIEW_W - 36.0),
             x + 18.0,
             bottom - 16.0,
             11.5,
@@ -640,6 +762,26 @@ impl App {
                 t.text,
             );
             y += 23.0;
+        }
+        if let Some(handler) = prev.handler {
+            let mut line = i18n::tf("preview.handler", &[("handler", handler.label())]);
+            line.push_str(" \u{00b7} ");
+            line.push_str(&i18n::tf(
+                "preview.lines",
+                &[("count", &i18n::fmt_int(prev.lines.len() as i64))],
+            ));
+            if prev.truncated {
+                line.push_str(" \u{00b7} ");
+                line.push_str(&i18n::t("preview.truncated"));
+            }
+            text.draw(
+                p,
+                &text.fit(&line, 11.5, bw - 56.0),
+                r.left() + 28.0,
+                r.bottom() - 40.0,
+                11.5,
+                t.text_muted,
+            );
         }
         text.draw(
             p,
@@ -856,19 +998,37 @@ impl App {
             ("view-grid", 88.0),
             ("view-list", 56.0),
         ];
+        // Narrow windows shrink the cluster (see
+        // `top_cluster_width`): proportional at >=700px,
+        // uniform icon-only below, four essentials below
+        // 520px. The old fixed 664px cluster clipped off the
+        // leading edge around 610px (#1333).
+        let cluster = crate::top_cluster_width(w);
+        let scaled: Vec<(&'static str, f32)> = if w >= 700.0 {
+            let scale = cluster / 664.0;
+            labels.iter().map(|(id, bw)| (*id, bw * scale)).collect()
+        } else if w >= 520.0 {
+            labels.iter().map(|(id, _)| (*id, 42.0)).collect()
+        } else {
+            labels
+                .iter()
+                .filter(|(id, _)| matches!(*id, "settings" | "theme" | "view-grid" | "view-list"))
+                .map(|(id, _)| (*id, 42.0))
+                .collect()
+        };
         let mut out = Vec::new();
         if rtl {
             // Mirrored: cluster hugs the left edge, order flipped.
             let mut x = 10.0;
-            for (id, bw) in labels.into_iter().rev() {
-                out.push((id, Rect::new(x, 6.0, bw - 6.0, TABS_H - 8.0)));
+            for (id, bw) in scaled.into_iter().rev() {
+                out.push((id, Rect::new(x, 6.0, (bw - 6.0).max(0.0), TABS_H - 8.0)));
                 x += bw;
             }
         } else {
             let mut x = w - 10.0;
-            for (id, bw) in labels {
+            for (id, bw) in scaled {
                 x -= bw;
-                out.push((id, Rect::new(x, 6.0, bw - 6.0, TABS_H - 8.0)));
+                out.push((id, Rect::new(x, 6.0, (bw - 6.0).max(0.0), TABS_H - 8.0)));
             }
         }
         out
@@ -915,13 +1075,17 @@ impl App {
                 "view-columns" => Some(crate::icons::Glyph::Columns),
                 _ => Some(crate::icons::Glyph::Gallery),
             };
-            if id == "settings" {
+            // Compact (narrow-window) buttons are icon-only:
+            // the label would not fit beside the glyph, and a
+            // clipped label reads worse than a clean glyph.
+            // The a11y name still carries the full label.
+            if id == "settings" || r.width() < 54.0 {
                 if let Some(g) = glyph {
                     crate::icons::glyph(
                         p,
                         Rect::new(r.center().x - 9.0, r.center().y - 9.0, 18.0, 18.0),
                         g,
-                        t.text,
+                        if on { t.accent } else { t.text },
                     );
                 }
             } else {
@@ -1341,10 +1505,22 @@ impl App {
         if self.wizard_wheel(delta_y) {
             return;
         }
+        if self.name_audit_wheel(delta_y) {
+            return;
+        }
         if self.compare_wheel(delta_y) {
             return;
         }
         if self.organize_wheel(delta_y) {
+            return;
+        }
+        if self.storage_wheel(delta_y) {
+            return;
+        }
+        if self.links_wheel(delta_y) {
+            return;
+        }
+        if self.journal_wheel(delta_y) {
             return;
         }
         if self.archive.session.is_some()
@@ -1487,8 +1663,14 @@ impl App {
             "batch-rename" => self.open_batch(),
             "duplicates" => self.open_duplicates(),
             "treemap" => self.open_treemap(),
-            "name-audit" => self.run_name_audit(),
+            "name-audit" => self.open_name_audit(),
+            "storage" => self.open_storage(),
+            "links" => self.open_links(),
+            "journal" => self.open_journal(),
             "checksum-create" => self.run_checksum_create(),
+            id if checksum_create_alg(id).is_some() => {
+                self.run_checksum_create_alg(checksum_create_alg(id).unwrap())
+            }
             "checksum-verify" => self.run_checksum_verify(),
             "nearby" => self.open_nearby(),
             "nearby-receiver" => {
@@ -1547,14 +1729,12 @@ impl App {
                 }
                 self.begin_save_search();
             }
-            "collections" => {
-                // Open the first saved search, or an empty global
-                // search ready to save as one.
-                match self.library.collections.first().cloned() {
-                    Some(c) => self.open_collection(&c.name, &c.query),
-                    None => self.open_global_search(None),
-                }
-            }
+            "collections" => self.open_saved_search_manager(),
+            "index-cache" => self.open_index_dialog(),
+            "clipboard-inspector" => self.open_clipboard_inspector(),
+            "keyboard-drag" => self.open_keyboard_drag(),
+            "transfer-queue" => self.open_transfer_queue(),
+            "copy-preview" => self.copy_preview_text(window),
             "settings" => self.open_settings(0),
             "check-updates" => self.check_for_updates(true),
             "reload-plugins" => {
@@ -1764,7 +1944,11 @@ impl App {
             return;
         }
         let batch = self.batch.take().unwrap();
-        match batch_rename(&batch.paths, &spec) {
+        // Journaled execution: opjournal planner (chains/cycles
+        // ordered, temp staging) with a write-ahead transaction,
+        // so a crash mid-batch is recoverable and the batch is
+        // one undo step. See journal_depth.
+        match self.journaled_batch_rename(&batch.paths, &spec) {
             Ok(new_paths) => {
                 self.reload();
                 self.tab().selected = new_paths.into_iter().collect();
@@ -1772,7 +1956,7 @@ impl App {
             }
             Err(e) => {
                 self.reload();
-                self.tab().status = i18n::tf("batch.failed", &[("error", &format!("{e:?}"))]);
+                self.tab().status = i18n::tf("batch.failed", &[("error", &e)]);
             }
         }
     }
@@ -2172,17 +2356,72 @@ impl App {
 
     // ---- duplicates / treemap -------------------------------------------
     pub(crate) fn open_duplicates(&mut self) {
-        let dir = self.tab_ref().current.clone();
+        if self.dup_job.is_some() {
+            return;
+        }
+        let dir = self
+            .selected_entries()
+            .into_iter()
+            .find(|e| e.is_dir)
+            .map(|e| e.path)
+            .unwrap_or_else(|| self.tab_ref().current.clone());
         self.tab().status = i18n::t("dup.scanning");
-        // Bounded scan with an honest partial note: a huge tree
-        // must not hang the dialog or present a capped scan as
-        // complete.
-        let report = find_duplicates_with(
-            std::slice::from_ref(&dir),
-            &DuplicateOptions::default(),
-            &std::sync::atomic::AtomicBool::new(false),
-            &mut |_, _| {},
-        );
+        // Bounded worker scan with cancel/progress and an honest
+        // partial note: a huge tree must not hang the dialog or
+        // present a capped scan as complete.
+        let (tx, rx) = channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let progress = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (cancel_w, progress_w) = (cancel.clone(), progress.clone());
+        std::thread::spawn(move || {
+            let report = find_duplicates_with(
+                std::slice::from_ref(&dir),
+                &DuplicateOptions::default(),
+                &cancel_w,
+                &mut |done, _| progress_w.store(done, std::sync::atomic::Ordering::SeqCst),
+            );
+            let _ = tx.send(report);
+        });
+        self.dup_job = Some(DupJob {
+            rx,
+            cancel,
+            progress,
+        });
+        self.dup_view = Some(Vec::new());
+        self.dup_plan = None;
+        self.dup_detect = None;
+        self.dup_confirm = false;
+        self.overlay_scroll = 0.0;
+    }
+
+    /// Drain the duplicate worker. Called every frame.
+    pub(crate) fn poll_duplicates(&mut self) -> bool {
+        let report = match self.dup_job.as_ref() {
+            Some(job) => match job.rx.try_recv() {
+                Ok(report) => Some(report),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    let done = job.progress.load(std::sync::atomic::Ordering::SeqCst);
+                    self.tab().status =
+                        i18n::tf("sto.scanning", &[("count", &i18n::fmt_int(done as i64))]);
+                    return true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.dup_job = None;
+                    self.tab().status = i18n::t("cmp.worker_lost");
+                    return true;
+                }
+            },
+            None => None,
+        };
+        let Some(report) = report else { return false };
+        self.dup_job = None;
+        if report.cancelled {
+            self.dup_view = None;
+            self.dup_plan = None;
+            self.dup_detect = None;
+            self.tab().status = i18n::t("dup.cancelled");
+            return true;
+        }
         let groups = report.groups;
         let wasted: u64 = groups.iter().map(|g| g.wasted_bytes()).sum();
         let summary = i18n::tf(
@@ -2192,7 +2431,7 @@ impl App {
                 ("size", &i18n::fmt_size(wasted)),
             ],
         );
-        self.tab().status = if report.truncated || report.cancelled {
+        self.tab().status = if report.truncated {
             format!(
                 "{summary} — {}",
                 i18n::tf(
@@ -2203,17 +2442,55 @@ impl App {
         } else {
             summary
         };
-        self.dup_plan = Some(build_plan(
-            &groups,
-            &PlanOptions {
-                rule: self.dup_rule,
+        self.dup_view = Some(groups);
+        self.rebuild_dup_plan();
+        true
+    }
+
+    /// Core detection plan over the confirmed groups: full
+    /// hashes are already known, so every group is confirmed;
+    /// the planner contributes keeper selection under the
+    /// current rule, name-grouping analysis, hard-link and
+    /// protected/system safety gates, and confirmed-vs-potential
+    /// reclaim accounting shown above the group list.
+    fn rebuild_dup_detect(&mut self) {
+        let Some(groups) = &self.dup_view else {
+            self.dup_detect = None;
+            return;
+        };
+        let mut candidates = Vec::new();
+        for group in groups {
+            for path in &group.paths {
+                let modified = std::fs::metadata(path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64);
+                let mut candidate =
+                    crabby_core::dup_detect::DetectCandidate::new(path.clone(), group.size)
+                        .with_full_hash(group.sha256_hex.clone());
+                if let Some(modified) = modified {
+                    candidate = candidate.with_modified(modified);
+                }
+                candidates.push(candidate);
+            }
+        }
+        let keeper = match self.dup_rule {
+            crabby_core::KeepRule::Newest => crabby_core::dup_detect::KeeperPolicy::Newest,
+            crabby_core::KeepRule::Oldest => crabby_core::dup_detect::KeeperPolicy::Oldest,
+            _ => crabby_core::dup_detect::KeeperPolicy::ShortestPath,
+        };
+        self.dup_detect = Some(crabby_core::dup_detect::plan_duplicate_detection(
+            &candidates,
+            &crabby_core::dup_detect::DetectOptions {
+                keeper,
+                name_grouping: self.dup_name_grouping,
+                include_empty: true,
                 ..Default::default()
             },
         ));
-        self.dup_confirm = false;
-        self.dup_view = Some(groups);
-        self.overlay_scroll = 0.0;
     }
+
     /// Rebuild the duplicate cleanup plan under the current keep
     /// rule (Leap-9). Pure preview: touches nothing on disk, and
     /// disarms any pending confirmation because the plan the user
@@ -2229,6 +2506,7 @@ impl App {
             ));
         }
         self.dup_confirm = false;
+        self.rebuild_dup_detect();
     }
     /// Execute the confirmed duplicate plan (Leap-9): trash every
     /// `remove` copy, keep the rest. Linux goes through the core
@@ -2250,9 +2528,32 @@ impl App {
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
-            let trash = crabby_core::trash::Trash::home();
-            match crabby_core::execute_plan(&plan, &plan.fingerprint(), &trash) {
+            // Per-volume: copies on other volumes land in
+            // that volume's trash, not the home trash.
+            match crabby_core::execute_plan_per_volume(&plan, &plan.fingerprint()) {
                 Ok(report) => {
+                    // Journal exactly what was trashed (per-file
+                    // outcomes), so the cleanup is recoverable /
+                    // undoable from the journal after restart.
+                    let steps: Vec<crabby_core::opjournal::JournalStep> = report
+                        .outcomes
+                        .iter()
+                        .filter_map(|outcome| match outcome {
+                            crabby_core::RemovalOutcome::Trashed { path, trashed_to } => {
+                                Some(crabby_core::opjournal::JournalStep::done(
+                                    crabby_core::opjournal::JournalStepKind::Trash {
+                                        original: path.clone(),
+                                        trashed: trashed_to.clone(),
+                                    },
+                                ))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !steps.is_empty() {
+                        let label = format!("Duplicate cleanup {} items", steps.len());
+                        self.journal_record(&label, steps);
+                    }
                     let count = i18n::fmt_int(report.trashed_count() as i64);
                     let size = i18n::fmt_size(report.reclaimed_bytes);
                     self.tab().status = if report.skipped_count() == 0 {
@@ -2312,129 +2613,83 @@ impl App {
         }
         self.dup_view = None;
         self.dup_plan = None;
+        self.dup_detect = None;
         self.reload();
     }
-    /// Filename portability audit (Leap-7): bounded recursive
-    /// scan of the current folder for names that break on
-    /// Windows/NTFS/FAT or case-insensitive filesystems. Read-only:
-    /// reports counts plus the first examples with safe-rename
-    /// suggestions in the status bar; never renames anything.
-    pub(crate) fn run_name_audit(&mut self) {
-        let dir = self.tab_ref().current.clone();
-        let audit = crabby_core::audit_tree(
-            &dir,
-            crabby_core::NameAuditOptions {
-                max_entries: 50_000,
-                ..crabby_core::NameAuditOptions::default()
-            },
-            &std::sync::atomic::AtomicBool::new(false),
-        );
-        let scanned = i18n::fmt_int(audit.scanned as i64);
-        if audit.issues.is_empty() && !audit.truncated {
-            self.tab().status = i18n::tf("name_audit.clean", &[("count", &scanned)]);
-            return;
-        }
-        // Distinct problem names (one name can carry several
-        // issues) and a short example list with suggestions.
-        let mut seen: Vec<&std::path::Path> = Vec::new();
-        for issue in &audit.issues {
-            if !seen.contains(&issue.path.as_path()) {
-                seen.push(issue.path.as_path());
-            }
-        }
-        let mut examples: Vec<String> = Vec::new();
-        for issue in &audit.issues {
-            if examples.len() >= 3 {
-                break;
-            }
-            let mut line = format!("{}: {}", issue.name, issue.kind.label());
-            if let Some(suggestion) = &issue.suggestion {
-                line.push_str(&format!(" -> {suggestion}"));
-            }
-            if !examples.contains(&line) {
-                examples.push(line);
-            }
-        }
-        let detail = examples.join("; ");
-        let count = i18n::fmt_int(seen.len() as i64);
-        let key = if audit.truncated {
-            "name_audit.truncated"
-        } else {
-            "name_audit.found"
-        };
-        self.tab().status = i18n::tf(
-            key,
-            &[
-                ("count", &count),
-                ("scanned", &scanned),
-                ("detail", &detail),
-            ],
-        );
-    }
     /// Create a `SHA256SUMS` manifest for the current folder
-    /// (Explorer Leap-8): bounded recursive SHA-256 of every
-    /// regular file, GNU `sha256sum` format so the file verifies
-    /// anywhere. Never overwrites an existing manifest and never
-    /// writes a truncated (partial-coverage) one; skipped entries
-    /// (hidden/symlink/special/unreadable) are counted in the
-    /// status instead of silently omitted.
+    /// (the default algorithm; see `run_checksum_create_alg`).
     pub(crate) fn run_checksum_create(&mut self) {
+        self.run_checksum_create_alg(crabby_core::ChecksumAlg::Sha256);
+    }
+
+    /// Create a checksum manifest for the current folder with
+    /// `algorithm` (Explorer Leap-8, algorithm choice added
+    /// 2026-12-22): bounded recursive hashing of every regular
+    /// file, written under the algorithm's conventional name
+    /// (`SHA512SUMS`, `B2SUMS`, `B2SSUMS`, `MD5SUMS`,
+    /// `checksums.sfv`, ...) in GNU/SFV format so the file
+    /// verifies anywhere. Never overwrites an existing
+    /// manifest and never writes a truncated
+    /// (partial-coverage) one; skipped entries
+    /// (hidden/symlink/special/unreadable) are counted in the
+    /// status instead of silently omitted, and a weak
+    /// algorithm (SHA-1/MD5/CRC-32, only ever chosen
+    /// explicitly) is labelled weak in the status.
+    pub(crate) fn run_checksum_create_alg(&mut self, algorithm: crabby_core::ChecksumAlg) {
         let dir = self.tab_ref().current.clone();
-        let manifest_path = dir.join(crabby_core::MANIFEST_NAME);
-        if manifest_path.symlink_metadata().is_ok() {
-            self.tab().status = i18n::t("checksum.exists");
-            return;
-        }
-        let build = crabby_core::build_manifest(
+        let name = algorithm.manifest_name();
+        let created = crabby_core::create_manifest(
             &dir,
+            algorithm,
             &crabby_core::ManifestOptions {
                 max_files: 50_000,
-                exclude: Some(manifest_path.clone()),
                 ..crabby_core::ManifestOptions::default()
             },
             &std::sync::atomic::AtomicBool::new(false),
         );
-        if build.truncated {
-            self.tab().status = i18n::t("checksum.truncated");
-            return;
-        }
-        if build.entries.is_empty() {
-            self.tab().status = i18n::t("checksum.empty");
-            return;
-        }
-        let text = crabby_core::format_manifest(&build.entries);
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&manifest_path)
-            .and_then(|mut file| {
-                use std::io::Write as _;
-                file.write_all(text.as_bytes())?;
-                file.sync_all()
-            });
-        match written {
-            Ok(()) => {
-                let count = i18n::fmt_int(build.entries.len() as i64);
-                self.tab().status = if build.skipped.is_empty() {
-                    i18n::tf("checksum.created", &[("count", &count)])
+        match created {
+            Ok(created) => {
+                let count = i18n::fmt_int(created.entries as i64);
+                let mut status = if created.skipped == 0 {
+                    i18n::tf("checksum.created", &[("count", &count), ("name", name)])
                 } else {
-                    let skipped = i18n::fmt_int(build.skipped.len() as i64);
+                    let skipped = i18n::fmt_int(created.skipped as i64);
                     i18n::tf(
                         "checksum.created_skipped",
-                        &[("count", &count), ("skipped", &skipped)],
+                        &[("count", &count), ("skipped", &skipped), ("name", name)],
                     )
                 };
+                if algorithm.is_weak() {
+                    status.push(' ');
+                    status.push_str(&i18n::t("checksum.weak_note"));
+                }
+                self.tab().status = status;
                 self.reload();
             }
-            Err(e) => {
-                let detail = e.to_string();
-                self.tab().status = i18n::tf("checksum.write_failed", &[("detail", &detail)]);
+            Err(crabby_core::ManifestCreateError::AlreadyExists { .. }) => {
+                self.tab().status = i18n::tf("checksum.exists", &[("name", name)]);
+            }
+            Err(crabby_core::ManifestCreateError::Truncated { .. }) => {
+                self.tab().status = i18n::t("checksum.truncated");
+            }
+            Err(crabby_core::ManifestCreateError::Empty { .. }) => {
+                self.tab().status = i18n::t("checksum.empty");
+            }
+            Err(crabby_core::ManifestCreateError::Io { message, .. }) => {
+                self.tab().status = i18n::tf(
+                    "checksum.write_failed",
+                    &[("name", name), ("detail", &message)],
+                );
             }
         }
     }
     /// Verify the current folder against its checksum manifest
     /// (Explorer Leap-8): a selected manifest file wins, otherwise
-    /// the conventional name in the folder. Read-only; reports
+    /// the strongest conventional name in the folder (SHA256SUMS
+    /// before MD5SUMS/SFV). Any supported algorithm verifies
+    /// (SHA-512/384, legacy SHA-1/MD5/CRC-32, bare-digest
+    /// sidecars); weak-algorithm cleans are labelled weak.
+    /// Read-only; reports
     /// OK/failed counts plus the first failures. Malformed or
     /// unsafe manifest lines count as failures, never as passes.
     pub(crate) fn run_checksum_verify(&mut self) {
@@ -2459,7 +2714,10 @@ impl App {
             self.tab().status = i18n::tf("checksum.unreadable", &[("detail", &detail)]);
             return;
         };
-        let parse = crabby_core::parse_manifest(&text);
+        let parse = crabby_core::parse_manifest_named(
+            &text,
+            manifest_path.file_name().and_then(|n| n.to_str()),
+        );
         let root = manifest_path
             .parent()
             .map(|p| p.to_path_buf())
@@ -2473,7 +2731,15 @@ impl App {
         let ok = i18n::fmt_int(report.ok_count() as i64);
         let failed_total = report.failed_count() + parse.errors.len();
         if failed_total == 0 && report.is_clean() {
-            self.tab().status = i18n::tf("checksum.clean", &[("count", &ok)]);
+            // A clean MD5/SHA-1/SFV verify proves only that the
+            // bytes are probably uncorrupted; say so instead of
+            // presenting it as SHA-256-grade verification.
+            self.tab().status = if report.weak_ok_count() > 0 {
+                let weak = i18n::fmt_int(report.weak_ok_count() as i64);
+                i18n::tf("checksum.clean_weak", &[("count", &ok), ("weak", &weak)])
+            } else {
+                i18n::tf("checksum.clean", &[("count", &ok)])
+            };
             return;
         }
         let mut examples = report.failure_examples(3);
@@ -2572,25 +2838,85 @@ impl App {
                 text.draw(p, &line, r.left() + 20.0, r.top() + 82.0, 13.0, color);
             }
         }
-        if groups.is_empty() {
+        if let Some(detect) = &self.dup_detect {
+            let mut gates: Vec<&str> = Vec::new();
+            for group in &detect.groups {
+                for gate in &group.gates {
+                    if !gates.contains(&gate.label()) {
+                        gates.push(gate.label());
+                    }
+                }
+            }
+            let line = i18n::tf(
+                "dup.detect_line",
+                &[
+                    (
+                        "confirmed",
+                        &i18n::fmt_int(detect.summary.confirmed_groups as i64),
+                    ),
+                    ("size", &i18n::fmt_size(detect.summary.reclaimable_bytes)),
+                    ("gates", &gates.join(", ")),
+                ],
+            );
+            text.draw(
+                p,
+                &text.fit(&line, 12.5, r.width() - 40.0),
+                r.left() + 20.0,
+                r.top() + 104.0,
+                12.5,
+                t.text_muted,
+            );
+            let mode = i18n::t(match self.dup_name_grouping {
+                crabby_core::dup_detect::NameGrouping::SizeWithNameAffinity => "dup.name_affinity",
+                crabby_core::dup_detect::NameGrouping::SizeAndName => "dup.name_size_name",
+                crabby_core::dup_detect::NameGrouping::SizeOnly => "dup.name_size_only",
+            });
+            text.draw(
+                p,
+                &text.fit(
+                    &format!(
+                        "{} · {}",
+                        i18n::tf("dup.name_grouping", &[("mode", &mode)]),
+                        i18n::t("dup.hint2")
+                    ),
+                    11.5,
+                    r.width() - 40.0,
+                ),
+                r.left() + 20.0,
+                r.top() + 124.0,
+                11.5,
+                t.text_muted,
+            );
+        }
+        if self.dup_job.is_some() {
+            text.draw(
+                p,
+                &i18n::t("dup.scanning"),
+                r.left() + 20.0,
+                r.top() + 104.0,
+                13.5,
+                t.text_muted,
+            );
+        }
+        if groups.is_empty() && self.dup_job.is_none() {
             text.draw(
                 p,
                 &i18n::t("dup.none"),
                 r.left() + 20.0,
-                r.top() + 96.0,
+                r.top() + 148.0,
                 14.0,
                 t.text,
             );
         }
         p.push_clip(Rect::new(
             r.left(),
-            r.top() + 74.0,
+            r.top() + 130.0,
             r.width(),
             r.height() - 74.0,
         ));
-        let mut y = r.top() + 96.0 - self.overlay_scroll * 22.0;
+        let mut y = r.top() + 152.0 - self.overlay_scroll * 22.0;
         for g in groups {
-            if y > r.top() + 60.0 {
+            if y > r.top() + 130.0 {
                 text.draw(
                     p,
                     &i18n::tf(
@@ -2609,7 +2935,7 @@ impl App {
             }
             y += 22.0;
             for path in &g.paths {
-                if y > r.top() + 60.0 && y < r.bottom() {
+                if y > r.top() + 130.0 && y < r.bottom() {
                     // Keep/trash marker from the cleanup plan so
                     // the confirmation shows exactly what moves.
                     let (marker, color) = match &self.dup_plan {
@@ -3721,28 +4047,42 @@ impl App {
     /// by default) from scratch, honoring configured exclusions.
     /// The UI thread only polls `index_rx`.
     pub(crate) fn start_indexing(&mut self) {
+        self.start_indexing_mode(IndexMode::Auto);
+    }
+
+    /// Spawn the background indexer in `mode`. Returns false
+    /// (and says why in `index_status`) when indexing is
+    /// disabled, no roots resolve, or a build already runs.
+    /// The previous index moves to the worker and comes back
+    /// on cancel/failure, so global search never loses its
+    /// index to a failed or cancelled rebuild; only a
+    /// successful run replaces (and persists) it.
+    pub(crate) fn start_indexing_mode(&mut self, mode: IndexMode) -> bool {
+        if self.index_rx.is_some() {
+            self.index_status = i18n::t("idx.already");
+            return false;
+        }
         if std::env::var_os("CRABBY_INDEX_DISABLE").is_some() {
             self.index_status = i18n::t("index.disabled");
-            return;
+            return false;
         }
-        let mut roots: Vec<PathBuf> = Vec::new();
-        if let Some(root) = std::env::var_os("CRABBY_INDEX_ROOT") {
-            roots.push(PathBuf::from(root));
-        } else {
-            roots = self.settings.index_root_paths();
-            if roots.is_empty() {
-                if let Some(home) = crabby_core::home_dir() {
-                    roots.push(home);
-                }
-            }
-        }
+        let roots = self.index_roots_resolved();
         if roots.is_empty() {
             self.index_status = i18n::t("index.unavailable");
-            return;
+            return false;
         }
         let file = crate::settings::index_path();
         let mut skip_paths = self.settings.index_exclusion_paths();
         skip_paths.push(file.clone());
+        // Hand the live index to the worker when it covers the
+        // same roots; a roots change starts from the stored
+        // file (filtered the same way) or from scratch.
+        let previous = self
+            .index
+            .take()
+            .filter(|idx| idx.roots() == roots.as_slice());
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        self.index_cancel = Some(cancel.clone());
         let (tx, rx) = channel::<IndexMsg>();
         self.index_rx = Some(rx);
         self.index_status = i18n::t("index.indexing");
@@ -3754,64 +4094,119 @@ impl App {
             let progress = |n: usize| {
                 let _ = tx.send(IndexMsg::Progress(n));
             };
-            let cancel = AtomicBool::new(false);
-            let loaded = crabby_core::FileIndex::load(&file)
-                .ok()
-                .filter(|idx| idx.roots() == roots.as_slice());
-            let result = match loaded {
+            let loaded = previous.or_else(|| {
+                crabby_core::FileIndex::load(&file)
+                    .ok()
+                    .filter(|idx| idx.roots() == roots.as_slice())
+            });
+            // Rebuild keeps the old index only as the restore
+            // copy; the crawl itself starts empty.
+            let (restore, work) = match mode {
+                IndexMode::Rebuild => (loaded, None),
+                _ => (None, loaded),
+            };
+            let result = match work {
                 Some(mut idx) => {
                     let age = crabby_core::entry::now_unix() - idx.built_unix();
-                    let updated = if age > 86_400 {
+                    let updated = if mode == IndexMode::Auto && age > 86_400 {
                         idx.refresh(&roots, &options, &progress, &cancel)
                     } else {
                         idx.update(&roots, &options, &progress, &cancel)
                     };
-                    updated.map(|stats| {
-                        let mut msg = i18n::tf(
-                            "index.ready_delta",
-                            &[
-                                ("count", &i18n::fmt_int(idx.len() as i64)),
-                                ("docs", &i18n::fmt_int(idx.content_doc_count() as i64)),
-                                ("added", &i18n::fmt_int(stats.added as i64)),
-                                ("removed", &i18n::fmt_int(stats.removed as i64)),
-                                ("changed", &i18n::fmt_int(stats.changed as i64)),
-                            ],
-                        );
-                        if stats.truncated {
-                            msg.push_str(&i18n::t("index.capped"));
+                    match updated {
+                        Ok(stats) => {
+                            let mut msg = i18n::tf(
+                                "index.ready_delta",
+                                &[
+                                    ("count", &i18n::fmt_int(idx.len() as i64)),
+                                    ("docs", &i18n::fmt_int(idx.content_doc_count() as i64)),
+                                    ("added", &i18n::fmt_int(stats.added as i64)),
+                                    ("removed", &i18n::fmt_int(stats.removed as i64)),
+                                    ("changed", &i18n::fmt_int(stats.changed as i64)),
+                                ],
+                            );
+                            if stats.truncated {
+                                msg.push_str(&i18n::t("index.capped"));
+                            }
+                            Ok((idx, msg))
                         }
-                        (idx, msg)
-                    })
+                        // rebuild() restores the pre-run entries
+                        // on error, so `idx` is still the old
+                        // index: hand it back, never drop it.
+                        Err(e) => Err((Some(idx), e)),
+                    }
                 }
-                None => crabby_core::FileIndex::build_with(&roots, &options, &progress, &cancel)
-                    .map(|(idx, stats)| {
-                        let mut msg = i18n::tf(
-                            "index.ready_size",
-                            &[
-                                ("count", &i18n::fmt_int(idx.len() as i64)),
-                                ("docs", &i18n::fmt_int(stats.content_docs as i64)),
-                                ("size", &i18n::fmt_size(stats.total_bytes)),
-                            ],
-                        );
-                        if stats.truncated {
-                            msg.push_str(&i18n::t("index.capped"));
+                None => {
+                    match crabby_core::FileIndex::build_with(&roots, &options, &progress, &cancel) {
+                        Ok((idx, stats)) => {
+                            let mut msg = i18n::tf(
+                                "index.ready_size",
+                                &[
+                                    ("count", &i18n::fmt_int(idx.len() as i64)),
+                                    ("docs", &i18n::fmt_int(stats.content_docs as i64)),
+                                    ("size", &i18n::fmt_size(stats.total_bytes)),
+                                ],
+                            );
+                            if stats.truncated {
+                                msg.push_str(&i18n::t("index.capped"));
+                            }
+                            Ok((idx, msg))
                         }
-                        (idx, msg)
-                    }),
+                        Err(e) => Err((restore, e)),
+                    }
+                }
             };
             match result {
                 Ok((idx, msg)) => {
                     let _ = idx.save(&file);
                     let _ = tx.send(IndexMsg::Ready(Box::new(idx), msg));
                 }
-                Err(e) => {
-                    let _ = tx.send(IndexMsg::Failed(i18n::tf(
-                        "index.failed",
-                        &[("error", &e.to_string())],
-                    )));
+                Err((Some(idx), e)) => {
+                    let msg = if matches!(e, crabby_core::IndexError::Cancelled) {
+                        i18n::t("idx.cancelled")
+                    } else {
+                        i18n::tf("index.failed", &[("error", &e.to_string())])
+                    };
+                    let _ = tx.send(IndexMsg::Ready(Box::new(idx), msg));
+                }
+                Err((None, e)) => {
+                    let msg = if matches!(e, crabby_core::IndexError::Cancelled) {
+                        i18n::t("idx.cancelled")
+                    } else {
+                        i18n::tf("index.failed", &[("error", &e.to_string())])
+                    };
+                    let _ = tx.send(IndexMsg::Failed(msg));
                 }
             }
         });
+        true
+    }
+
+    /// Roots the indexer covers: env override, else configured
+    /// roots, else home. Shared by the worker and the
+    /// index/cache dialog so both report the same set.
+    pub(crate) fn index_roots_resolved(&self) -> Vec<PathBuf> {
+        if let Some(root) = std::env::var_os("CRABBY_INDEX_ROOT") {
+            return vec![PathBuf::from(root)];
+        }
+        let roots = self.settings.index_root_paths();
+        if !roots.is_empty() {
+            return roots;
+        }
+        crabby_core::home_dir().into_iter().collect()
+    }
+
+    /// Ask the running index build to stop at its next
+    /// checkpoint. False when nothing is building.
+    pub(crate) fn cancel_indexing(&mut self) -> bool {
+        match &self.index_cancel {
+            Some(cancel) if self.index_rx.is_some() => {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.index_status = i18n::t("idx.cancelling");
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn poll_index(&mut self) -> bool {
@@ -3831,6 +4226,7 @@ impl App {
                     self.index = Some(*idx);
                     self.index_status = msg;
                     self.index_rx = None;
+                    self.index_cancel = None;
                     if self.global.is_some() {
                         self.run_global_query();
                     }
@@ -3840,6 +4236,7 @@ impl App {
                 Ok(IndexMsg::Failed(msg)) => {
                     self.index_status = msg;
                     self.index_rx = None;
+                    self.index_cancel = None;
                     changed = true;
                     break;
                 }
@@ -3961,6 +4358,25 @@ impl App {
             self.tab().selected = [entry.path.to_path_buf()].into_iter().collect();
             self.tab().status = i18n::tf("search.revealed", &[("name", &entry.name())]);
         }
+    }
+
+    /// Ctrl+Enter on a result: open its containing folder
+    /// (for a folder result, its parent) with the result
+    /// selected — the Explorer "Open file location" verb.
+    fn open_global_containing_folder(&mut self) {
+        let entry = self
+            .global
+            .as_ref()
+            .and_then(|g| g.results.get(g.sel))
+            .map(|hit| hit.entry.clone());
+        let Some(entry) = entry else { return };
+        let Some(parent) = entry.path.parent().map(|p| p.to_path_buf()) else {
+            return;
+        };
+        self.global = None;
+        self.navigate(parent);
+        self.tab().selected = [entry.path.to_path_buf()].into_iter().collect();
+        self.tab().status = i18n::tf("search.revealed", &[("name", &entry.name())]);
     }
 
     pub(crate) fn global_rect(w: f32, h: f32) -> Rect {
@@ -4245,11 +4661,19 @@ impl App {
         self.draw_trash_browser(p, text, w, h);
         self.draw_volumes(p, text, w, h);
         self.draw_cleanup(p, text, w, h);
+        self.draw_saved_search_manager(p, text, w, h);
+        self.draw_index_dialog(p, text, w, h);
+        self.draw_clipboard_inspector(p, text, w, h);
+        self.draw_keyboard_drag(p, text, w, h);
         self.draw_properties(p, text, w, h);
         self.draw_ops(p, text, w, h);
         self.draw_wizard(p, text, w, h);
         self.draw_compare(p, text, w, h);
+        self.draw_name_audit(p, text, w, h);
         self.draw_organize(p, text, w, h);
+        self.draw_storage(p, text, w, h);
+        self.draw_links(p, text, w, h);
+        self.draw_journal(p, text, w, h);
         self.draw_update_dialog(p, text, w, h);
         self.draw_plugin_consent(p, text, w, h);
         self.draw_crash_prompt(p, text, w, h);
@@ -4281,6 +4705,33 @@ impl App {
             _ => {}
         }
     }
+    /// An overlay with a text field is open, so Ctrl+V means
+    /// paste text into that field (delivered via
+    /// `paste_clipboard_text` -> `overlay_text`), not file
+    /// paste. Keep in sync with the field branches of
+    /// `overlay_text`; archive/network *listings* are excluded
+    /// on purpose — Ctrl+V there still pastes files.
+    fn text_overlay_active(&self) -> bool {
+        self.archive.prompt.is_some()
+            || self
+                .archive
+                .session
+                .as_ref()
+                .is_some_and(|s| s.search.as_ref().is_some_and(|q| q.editing))
+            || self.wizard.is_some()
+            || self.compare.is_some()
+            || self.links_dlg.is_some()
+            || self.saved_dlg.is_some()
+            || self.trash_dlg.is_some()
+            || self.tag_dlg.is_some()
+            || self.properties.is_some()
+            || self.settings_dlg.is_some()
+            || self.network.dialog.is_some()
+            || self.global.is_some()
+            || self.palette.is_some()
+            || self.batch.is_some()
+            || self.nearby.is_some()
+    }
     /// Some(quit) if an overlay consumed the key.
     pub(crate) fn overlay_key(
         &mut self,
@@ -4288,6 +4739,20 @@ impl App {
         mods: Modifiers,
         window: &mut dyn Window,
     ) -> Option<bool> {
+        // Ctrl+V into an overlay text field: no overlay handler
+        // could request clipboard text before (edit_field_key
+        // has no window), so paste silently did nothing in
+        // every dialog. Intercept here; delivery routes back
+        // through overlay_text to the focused field.
+        if matches!(key, Key::Char('v' | 'V'))
+            && mods.primary()
+            && !mods.alt
+            && !mods.shift
+            && self.text_overlay_active()
+        {
+            window.request_clipboard_text();
+            return Some(false);
+        }
         if self.archive_job_key(key) {
             return Some(false);
         }
@@ -4325,10 +4790,22 @@ impl App {
         if self.wizard_key(key, mods) {
             return Some(false);
         }
-        if self.compare_key(key, mods) {
+        if self.compare_key(key, mods, window) {
+            return Some(false);
+        }
+        if self.name_audit_key(key, mods, window) {
             return Some(false);
         }
         if self.organize_key(key) {
+            return Some(false);
+        }
+        if self.storage_key(key, window) {
+            return Some(false);
+        }
+        if self.links_key(key, mods, window) {
+            return Some(false);
+        }
+        if self.journal_key(key, window) {
             return Some(false);
         }
         if self.nearby_net.incoming.is_some() {
@@ -4357,6 +4834,22 @@ impl App {
         }
         if self.cleanup_dlg.is_some() {
             self.cleanup_key(key, mods);
+            return Some(false);
+        }
+        if self.saved_dlg.is_some() {
+            self.saved_key(key, mods);
+            return Some(false);
+        }
+        if self.index_dlg.is_some() {
+            self.index_key(key, mods);
+            return Some(false);
+        }
+        if self.clip_dlg.is_some() {
+            self.clip_key(key, window);
+            return Some(false);
+        }
+        if self.kb_drag.is_some() {
+            self.kb_drag_key(key, mods);
             return Some(false);
         }
         if self.tag_dlg.is_some() {
@@ -4397,6 +4890,22 @@ impl App {
             match key {
                 Key::Escape => self.global = None,
                 Key::Char('s') if mods.primary() => self.begin_save_search(),
+                // Ctrl+Shift+C copies the selected result's path
+                // (the copy-path shortcut everywhere else);
+                // plain Ctrl+C stays with the query field.
+                Key::Char('C' | 'c') if mods.primary() && mods.shift => {
+                    if let Some(entry) = self
+                        .global
+                        .as_ref()
+                        .and_then(|g| g.results.get(g.sel))
+                        .map(|hit| hit.entry.clone())
+                    {
+                        let path = entry.path.display().to_string();
+                        window.set_primary_text(path.clone());
+                        window.set_clipboard_text(path.clone());
+                        self.tab().status = i18n::tf("search.copied_path", &[("path", &path)]);
+                    }
+                }
                 Key::Up => {
                     if let Some(g) = &mut self.global {
                         g.sel = g.sel.saturating_sub(1);
@@ -4407,6 +4916,27 @@ impl App {
                         g.sel = (g.sel + 1).min(g.results.len().saturating_sub(1));
                     }
                 }
+                Key::PageUp => {
+                    if let Some(g) = &mut self.global {
+                        g.sel = g.sel.saturating_sub(10);
+                    }
+                }
+                Key::PageDown => {
+                    if let Some(g) = &mut self.global {
+                        g.sel = (g.sel + 10).min(g.results.len().saturating_sub(1));
+                    }
+                }
+                Key::Home if mods.primary() => {
+                    if let Some(g) = &mut self.global {
+                        g.sel = 0;
+                    }
+                }
+                Key::End if mods.primary() => {
+                    if let Some(g) = &mut self.global {
+                        g.sel = g.results.len().saturating_sub(1);
+                    }
+                }
+                Key::Enter if mods.primary() => self.open_global_containing_folder(),
                 Key::Enter => self.open_global_result(),
                 _ => {
                     if let Some(g) = &mut self.global {
@@ -4577,6 +5107,30 @@ impl App {
                         self.rebuild_dup_plan();
                         return Some(false);
                     }
+                    Key::Char('n') | Key::Char('N') => {
+                        self.dup_name_grouping = match self.dup_name_grouping {
+                            crabby_core::dup_detect::NameGrouping::SizeWithNameAffinity => {
+                                crabby_core::dup_detect::NameGrouping::SizeAndName
+                            }
+                            crabby_core::dup_detect::NameGrouping::SizeAndName => {
+                                crabby_core::dup_detect::NameGrouping::SizeOnly
+                            }
+                            crabby_core::dup_detect::NameGrouping::SizeOnly => {
+                                crabby_core::dup_detect::NameGrouping::SizeWithNameAffinity
+                            }
+                        };
+                        self.rebuild_dup_detect();
+                        return Some(false);
+                    }
+                    Key::Char('c') | Key::Char('C') => {
+                        if let Some(detect) = &self.dup_detect {
+                            let text = crabby_core::dup_detect::format_detect_plan_text(detect);
+                            window.set_primary_text(text.clone());
+                            window.set_clipboard_text(text);
+                            self.tab().status = i18n::t("common.report_copied");
+                        }
+                        return Some(false);
+                    }
                     Key::Char(c @ '1'..='5') => {
                         self.dup_rule = crabby_core::KeepRule::ALL[(c as u8 - b'1') as usize];
                         self.rebuild_dup_plan();
@@ -4596,8 +5150,13 @@ impl App {
                 }
             }
             if key == Key::Escape {
+                if let Some(job) = &self.dup_job {
+                    job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Some(false);
+                }
                 self.dup_view = None;
                 self.dup_plan = None;
+                self.dup_detect = None;
                 self.dup_confirm = false;
                 self.treemap = None;
             }
@@ -4616,6 +5175,9 @@ impl App {
             return true;
         }
         if self.archive_prompt_text(s) {
+            return true;
+        }
+        if self.archive_search_text(s) {
             return true;
         }
         if self.crash_prompt.is_some()
@@ -4637,13 +5199,37 @@ impl App {
         if self.compare_text(s) {
             return true;
         }
+        if self.name_audit.is_some() {
+            return true;
+        }
         if self.organize.is_some() {
+            return true;
+        }
+        if self.storage_dlg.is_some() {
+            return true;
+        }
+        if self.journal_dlg.is_some() {
+            return true;
+        }
+        if self.links_text(s) {
             return true;
         }
         if self.nearby_net.incoming.is_some() {
             return true;
         }
         if self.confirm_delete.is_some() {
+            return true;
+        }
+        if self.saved_dlg.is_some() {
+            return self.saved_text(s);
+        }
+        if self.trash_dlg.is_some() {
+            return self.trash_text(s);
+        }
+        if self.clip_dlg.is_some() || self.kb_drag.is_some() || self.index_dlg.is_some() {
+            return true;
+        }
+        if self.open_with_dlg.is_some() || self.volumes_dlg.is_some() {
             return true;
         }
         if self.tag_dlg.is_some() {
@@ -4733,10 +5319,22 @@ impl App {
         if self.wizard_click(x, y, w, h) {
             return true;
         }
-        if self.compare_click(x, y, w, h) {
+        if self.compare_click(x, y, w, h, window) {
             return true;
         }
-        if self.organize_click(x, y, w, h) {
+        if self.name_audit_click(x, y, w, h, window) {
+            return true;
+        }
+        if self.organize_click(x, y, w, h, window) {
+            return true;
+        }
+        if self.storage_click(x, y, w, h, window) {
+            return true;
+        }
+        if self.links_click(x, y, w, h, window) {
+            return true;
+        }
+        if self.journal_click(x, y, w, h, window) {
             return true;
         }
         if self.nearby_net.incoming.is_some() {
@@ -4764,6 +5362,18 @@ impl App {
         }
         if self.cleanup_dlg.is_some() {
             return self.cleanup_click(x, y, w, h);
+        }
+        if self.saved_dlg.is_some() {
+            return self.saved_click(x, y, w, h);
+        }
+        if self.index_dlg.is_some() {
+            return self.index_click(x, y, w, h);
+        }
+        if self.clip_dlg.is_some() {
+            return self.clip_click(x, y, w, h, window);
+        }
+        if self.kb_drag.is_some() {
+            return self.kb_drag_click(x, y, w, h);
         }
         if self.tag_dlg.is_some() {
             return self.tag_dialog_click(x, y, w, h);
@@ -4886,6 +5496,28 @@ mod shortcut_docs_tests {
         let rest = &guide[start..];
         let end = rest.find("\n## ").unwrap_or(rest.len());
         &rest[..end]
+    }
+
+    #[test]
+    fn chief1111_checksum_create_commands_cover_every_algorithm() {
+        use super::checksum_create_alg;
+        // Bare command stays SHA-256; every other algorithm has
+        // exactly one palette command naming it by tag.
+        assert_eq!(checksum_create_alg("checksum-create"), None);
+        assert_eq!(checksum_create_alg("checksum-verify"), None);
+        assert_eq!(checksum_create_alg("checksum-create-sha3"), None);
+        assert_eq!(checksum_create_alg("checksum-create-sha256"), None);
+        for alg in crabby_core::ChecksumAlg::ALL {
+            if alg == crabby_core::ChecksumAlg::Sha256 {
+                continue;
+            }
+            let id = format!("checksum-create-{}", alg.tag());
+            assert_eq!(checksum_create_alg(&id), Some(alg), "{id}");
+            assert!(
+                COMMANDS.iter().any(|(cid, _, _)| *cid == id),
+                "{id} missing from palette registry"
+            );
+        }
     }
 
     #[test]

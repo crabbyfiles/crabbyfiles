@@ -120,7 +120,7 @@ pub use locale::{detect_os_locale, detect_os_locale_from, parse_posix_locale};
 pub use merge::{
     merge_pdfs, merge_selected, parse_page_groups, split_every_page, split_pdf, MergeError,
     MergeOutcome, MergeSource, SplitOutcome, MAX_MERGE_DOCUMENTS, MAX_MERGE_PAGES,
-    MAX_SPLIT_OUTPUTS,
+    MAX_SPLIT_OUTPUTS, MAX_SPLIT_TOTAL_BYTES,
 };
 pub use optional_content::{
     parse_layer_identity_input, parse_layer_language_input, LayerConfiguration, LayerDisplayRow,
@@ -136,7 +136,10 @@ pub use pages::{
     PlanSummary, MAX_PLAN_PAGES,
 };
 pub use password_prompt::{password_rejected, password_required, scrub_password, PasswordPrompt};
-pub use print::{booklet_sides, PageRange, PageSubset, PrintLayout, PrintSettings, SheetSide};
+pub use print::{
+    booklet_sides, PageRange, PageSubset, PrintLayout, PrintSettings, SheetSide, MAX_JOB_SIDES,
+    MAX_PRINT_PAGES,
+};
 pub use recent::{RecentEntry, RecentFiles};
 pub use scan::{
     format_pdf_date, page_for_label, page_labels, DocumentProperties, EmbeddedFile, LinkAnnotation,
