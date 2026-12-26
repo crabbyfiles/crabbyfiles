@@ -77,6 +77,33 @@ fn finite(v: f64) -> bool {
     v.is_finite()
 }
 
+/// One Neumaier (improved Kahan) compensated-addition
+/// step: `(sum, compensation)` plus `x`, where the
+/// compensation accumulates the exact rounding error of
+/// each addition, so thousands of terms below half the
+/// running total's spacing are kept instead of vanishing
+/// (proof 36). A non-finite total keeps the plain sum's
+/// overflow behaviour instead of poisoning the
+/// compensation with NaN.
+fn compensated_add13((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
+    let total = sum + x;
+    if !total.is_finite() {
+        return (total, 0.0);
+    }
+    let error = if sum.abs() >= x.abs() {
+        (sum - total) + x
+    } else {
+        (x - total) + sum
+    };
+    (total, compensation + error)
+}
+
+/// Compensated sum of an iterator of terms (proof 36).
+fn compensated_sum13(terms: impl Iterator<Item = f64>) -> f64 {
+    let (sum, compensation) = terms.fold((0.0, 0.0), compensated_add13);
+    sum + compensation
+}
+
 fn valid_lat_lon(lat_deg: f64, lon_deg: f64) -> bool {
     finite(lat_deg)
         && finite(lon_deg)
@@ -583,11 +610,14 @@ pub fn allan_deviation(phase_secs: &[f64], tau0_secs: f64) -> Option<Vec<AllanPo
         let deviation = if max_diff == 0.0 {
             0.0
         } else {
-            let mut ss = 0.0f64;
-            for i in 0..terms {
+            // Compensated sum of squares: tens of
+            // thousands of tiny ratio squares below half
+            // the running total's spacing vanished from
+            // the naive sum (proof 36).
+            let ss = compensated_sum13((0..terms).map(|i| {
                 let ratio = second_diff(i) / max_diff;
-                ss += ratio * ratio;
-            }
+                ratio * ratio
+            }));
             // deviation = sqrt(ss / (2*terms)) * max_diff
             //             * 2^phase_exponent / tau, with the
             // division done on mantissas and the powers of
