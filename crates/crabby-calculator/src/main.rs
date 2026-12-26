@@ -31,9 +31,11 @@
 //! the expression / graph / unit / dataset fields. Not yet
 //! verified with a real screen reader.
 
-use crabby_suite_ui::chrome;
+use crabby_suite_ui::chrome::{self as suite, Btn, Hits, Pal, Text, CRAB};
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y};
 
+mod chrome;
+mod command_bar;
 mod theme;
 
 use theme::CalculatorDesign;
@@ -41,7 +43,6 @@ use theme::CalculatorDesign;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_calculator::analysis::{
     breakdown_between, business_days_between, geometric_mean, harmonic_mean, histogram,
     linear_regression, loan, median_absolute_deviation, outliers, parse_dataset, percentile,
@@ -69,6 +70,38 @@ const TABS: [&str; 6] = [
     "Graphing",
     "Date & Stats",
 ];
+
+/// Per-frame draw context: design tokens + shared palette,
+/// resolved once per frame (Paint/Text Editor/Terminal
+/// pattern). Region modules draw from this, never from
+/// hard-coded colours.
+pub(crate) struct DrawCtx {
+    pub design: CalculatorDesign,
+    pub pal: Pal,
+    pub w: f32,
+    pub h: f32,
+    pub high_contrast: bool,
+}
+
+impl DrawCtx {
+    /// Accent as a mark on navy chrome (AAA palette accent
+    /// in high contrast).
+    fn accent_mark(&self) -> Color {
+        if self.high_contrast {
+            self.pal.accent
+        } else {
+            self.design.accent_mark
+        }
+    }
+    /// Teal secondary mark (AAA info token in high contrast).
+    fn teal_mark(&self) -> Color {
+        if self.high_contrast {
+            self.pal.info
+        } else {
+            self.design.teal
+        }
+    }
+}
 
 /// Main-side input caps. The library expression store caps
 /// history expressions at 500 chars, so paste / AT text longer
@@ -350,7 +383,7 @@ impl App {
         }
         if !theme_explicit {
             if let Some(theme) = &ui.theme {
-                if let Some(kind) = chrome::theme_from_str(theme) {
+                if let Some(kind) = suite::theme_from_str(theme) {
                     self.kind = kind;
                 }
             }
@@ -789,9 +822,9 @@ impl App {
 
     fn activate(&mut self, id: &str) {
         if let Some(name) = id.strip_prefix("theme:") {
-            if let Some(k) = chrome::theme_from_str(name) {
+            if let Some(k) = suite::theme_from_str(name) {
                 self.kind = k;
-                self.status = format!("{} theme", chrome::theme_name(k));
+                self.status = format!("{} theme", suite::theme_name(k));
             }
             return;
         }
@@ -1366,85 +1399,62 @@ fn announcement_for(status: &str) -> LiveRegion {
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     // Accessibility settings (high contrast, reduced
-    // transparency) resolve through the shared surface.
+    // transparency) resolve through the shared surface; the
+    // design tokens and shared palette derive from them.
     let design = app.design();
-    let pal = design.pal(&app.a11y, app.high_contrast());
+    let high_contrast = app.high_contrast();
+    let pal = design.pal(&app.a11y, high_contrast);
     let glass = app.kind == ThemeKind::Glass;
+    let ctx = DrawCtx {
+        design,
+        pal,
+        w,
+        h,
+        high_contrast,
+    };
+    let pal = &ctx.pal;
     app.hits.clear();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
-    chrome::draw_titlebar(
-        text,
-        &mut p,
-        w,
-        "Crabby Calculator",
-        app.lang.tr("app.subtitle"),
-        app.kind,
-        &pal,
-        &mut app.hits,
-    );
+    chrome::draw_background(&mut p, &ctx);
+    chrome::draw_title_bar(app, text, &mut p, &ctx);
 
+    // Content group: capped and centred on wide displays so
+    // keypads/cards keep calculator proportions instead of
+    // stretching to desktop width; history tape on the right
+    // when there is room.
     let hist_w = if w >= 980.0 { 300.0 } else { 0.0 };
-    let main_x = 16.0;
-    let main_w = w - hist_w - if hist_w > 0.0 { 44.0 } else { 32.0 };
-    let tabs_y = chrome::title_h() + 12.0;
-    let tabs: [&str; 6] = [
-        app.lang.tr("tab.standard"),
-        app.lang.tr("tab.scientific"),
-        app.lang.tr("tab.units"),
-        app.lang.tr("tab.programmer"),
-        app.lang.tr("tab.graphing"),
-        app.lang.tr("tab.date_stats"),
-    ];
-    chrome::tab_strip(
-        text,
-        &mut p,
-        main_x,
-        tabs_y,
-        &tabs,
-        app.tab,
-        &pal,
-        app.hover,
-        &mut app.hits,
+    let group_w = (w - 32.0).min(1600.0).max(0.0);
+    let group_x = (w - group_w) / 2.0;
+    let main_w = group_w - hist_w - if hist_w > 0.0 { 12.0 } else { 0.0 };
+    let pill = Rect::new(
+        group_x,
+        suite::title_h() + 10.0,
+        group_w,
+        command_bar::COMMAND_H,
     );
-    if app.demo {
-        let label = app.lang.tr("demo.label");
-        let cw = text.width(label, 11.0) + 18.0;
-        let r = Rect::new(main_x + main_w - cw, tabs_y + 6.0, cw, 22.0);
-        p.rounded_rect(r, 11.0, CRAB.with_alpha(36));
-        p.border(r, 11.0, 1.0, CRAB.with_alpha(140));
-        text.draw_center(
-            &mut p,
-            label,
-            r.x() + cw / 2.0,
-            tabs_y + 21.0,
-            11.0,
-            CRAB,
-            true,
-        );
-    }
+    command_bar::draw_command_bar(app, text, &mut p, &ctx, pill);
 
-    let content_y = tabs_y + 46.0;
-    let content_h = h - chrome::status_h() - content_y - 14.0;
+    let content_y = pill.bottom() + 12.0;
+    let content_h = h - suite::status_h() - content_y - 14.0;
     match app.tab {
         0 => draw_keypad_tab(
-            app, text, &mut p, main_x, content_y, main_w, content_h, &pal, glass, false,
+            app, text, &mut p, group_x, content_y, main_w, content_h, pal, glass, false,
         ),
         1 => draw_keypad_tab(
-            app, text, &mut p, main_x, content_y, main_w, content_h, &pal, glass, true,
+            app, text, &mut p, group_x, content_y, main_w, content_h, pal, glass, true,
         ),
         2 => draw_units_tab(
-            app, text, &mut p, main_x, content_y, main_w, content_h, &pal, glass,
+            app, text, &mut p, group_x, content_y, main_w, content_h, pal, glass,
         ),
         3 => draw_prog_tab(
-            app, text, &mut p, main_x, content_y, main_w, content_h, &pal, glass,
+            app, text, &mut p, group_x, content_y, main_w, content_h, pal, glass,
         ),
         4 => draw_graph_tab(
-            app, text, &mut p, main_x, content_y, main_w, content_h, &pal, glass,
+            app, text, &mut p, group_x, content_y, main_w, content_h, pal, glass,
         ),
         _ => draw_date_stats_tab(
-            app, text, &mut p, main_x, content_y, main_w, content_h, &pal, glass,
+            app, text, &mut p, group_x, content_y, main_w, content_h, pal, glass,
         ),
     }
     if hist_w > 0.0 {
@@ -1452,11 +1462,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             app,
             text,
             &mut p,
-            w - hist_w - 16.0,
+            group_x + main_w + 12.0,
             content_y,
             hist_w,
             content_h,
-            &pal,
+            pal,
             glass,
         );
     }
@@ -1468,22 +1478,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         5 => app.lang.tr("hint.dates"),
         _ => app.lang.tr("hint.copy_paste"),
     };
-    chrome::draw_statusbar(
-        text,
-        &mut p,
-        w,
-        h,
-        &app.status.clone(),
-        right,
-        app.kind,
-        &pal,
-    );
+    chrome::draw_status_bar(app, text, &mut p, &ctx, right);
     app.hits.push_semantic(
         Rect::new(
             16.0,
-            h - chrome::status_h(),
+            h - suite::status_h(),
             (w - 32.0).max(80.0),
-            chrome::status_h(),
+            suite::status_h(),
         ),
         "status",
         HitMeta::button(format!("{}: {}", app.lang.tr("status.prefix"), app.status))
@@ -1612,7 +1613,7 @@ fn draw_display(
         p.rounded_rect(r, 12.0, pal.paper);
         p.border(r, 12.0, 1.0, pal.border);
     } else {
-        chrome::card(p, r, pal, glass);
+        suite::card(p, r, pal, glass);
     }
     // Expression line (right aligned, fitted).
     let expr = app.calc.pretty_expression();
@@ -1635,10 +1636,10 @@ fn draw_display(
     text.draw_right(p, &display, x + w - 18.0, y + 88.0, size, ink, true);
     // Angle + memory indicators, copy button.
     let mut cx = x + 14.0;
-    cx += chrome::chip(text, p, app.calc.angle.label(), cx, y + 12.0, pal) + 8.0;
+    cx += suite::chip(text, p, app.calc.angle.label(), cx, y + 12.0, pal) + 8.0;
     if let Some(m) = app.calc.memory() {
         let label = format!("M = {}", format_number(m));
-        cx += chrome::chip(text, p, &label, cx, y + 12.0, pal) + 8.0;
+        cx += suite::chip(text, p, &label, cx, y + 12.0, pal) + 8.0;
     }
     let _ = cx;
     // The display itself is the expression text field for AT
@@ -1658,7 +1659,7 @@ fn draw_display(
         HitMeta::button(expression_name).role(ui::Role::TextField),
     );
     let copy_r = Rect::new(x + 14.0, y + 72.0, 76.0, 26.0);
-    chrome::button(
+    suite::button(
         text,
         p,
         copy_r,
@@ -1803,7 +1804,7 @@ fn draw_keypad_tab(
     for (i, (label, id)) in mem.iter().enumerate() {
         let r = Rect::new(x + i as f32 * (mem_w + 6.0), cy, mem_w, 30.0);
         let disabled = matches!(*id, "mc" | "mr") && app.calc.memory().is_none();
-        chrome::button(
+        suite::button(
             text,
             p,
             r,
@@ -1835,7 +1836,7 @@ fn draw_keypad_tab(
         for (i, (label, id)) in MULTI_KEYS.iter().enumerate() {
             let r = Rect::new(x + i as f32 * (strip_w + gap), cy, strip_w, 34.0);
             let disabled = *id == "comma" && !app.calc.comma_available();
-            chrome::button(
+            suite::button(
                 text,
                 p,
                 r,
@@ -1881,7 +1882,7 @@ fn draw_keypad_tab(
                 key_h,
             );
             let digit = label.chars().all(|c| c.is_ascii_digit()) && label.len() == 1;
-            chrome::button(
+            suite::button(
                 text,
                 p,
                 r,
@@ -1925,7 +1926,7 @@ fn draw_units_tab(
         p.rounded_rect(r, 12.0, pal.paper);
         p.border(r, 12.0, 1.0, pal.border);
     } else {
-        chrome::card(p, r, pal, glass);
+        suite::card(p, r, pal, glass);
     }
     let from = &cat.units[app.unit_from];
     let to = &cat.units[app.unit_to];
@@ -1973,7 +1974,7 @@ fn draw_units_tab(
         .role(ui::Role::TextField),
     );
     let swap_r = Rect::new(x + w - 104.0, y + 48.0, 86.0, 36.0);
-    chrome::button(
+    suite::button(
         text,
         p,
         swap_r,
@@ -1993,7 +1994,7 @@ fn draw_units_tab(
     let list_h = y + h - cy;
     // Category column.
     let cat_w = 150.0;
-    chrome::heading(text, p, "Category", x, cy + 14.0, pal);
+    suite::heading(text, p, "Category", x, cy + 14.0, pal);
     // Shrink rows so every category stays visible and clickable
     // as the list grows, instead of clipping the tail.
     let row_h = ((list_h - 24.0) / CATEGORIES.len() as f32).min(36.0);
@@ -2007,7 +2008,7 @@ fn draw_units_tab(
         } else {
             Btn::Ghost
         };
-        chrome::button(text, p, r, c.name, style, pal, r.contains(app.hover), 13.5);
+        suite::button(text, p, r, c.name, style, pal, r.contains(app.hover), 13.5);
         app.hits.push_semantic(
             r,
             format!("unit-cat:{i}"),
@@ -2026,7 +2027,7 @@ fn draw_units_tab(
         ("from", app.unit_from, lists_x),
         ("to", app.unit_to, lists_x + list_w + 12.0),
     ] {
-        chrome::heading(
+        suite::heading(
             text,
             p,
             if which == "from" {
@@ -2048,7 +2049,7 @@ fn draw_units_tab(
             let r = Rect::new(lx, ry, list_w, unit_row_h - 4.0);
             let style = if i == sel { Btn::Selected } else { Btn::Ghost };
             let label = format!("{}  {}", unit.name, unit.symbol);
-            chrome::button(text, p, r, &label, style, pal, r.contains(app.hover), 13.0);
+            suite::button(text, p, r, &label, style, pal, r.contains(app.hover), 13.0);
             app.hits.push_semantic(
                 r,
                 format!("unit-{which}:{i}"),
@@ -2066,7 +2067,7 @@ fn draw_units_tab(
     }
     // Digit pad.
     let pad_x = x + w - pad_w;
-    chrome::heading(text, p, app.lang.tr("units.value"), pad_x, cy + 14.0, pal);
+    suite::heading(text, p, app.lang.tr("units.value"), pad_x, cy + 14.0, pal);
     let keys: [[&str; 3]; 5] = [
         ["7", "8", "9"],
         ["4", "5", "6"],
@@ -2087,7 +2088,7 @@ fn draw_units_tab(
                 kw,
                 kh,
             );
-            chrome::button(
+            suite::button(
                 text,
                 p,
                 r,
@@ -2134,7 +2135,7 @@ fn draw_prog_tab(
         p.rounded_rect(r, 12.0, pal.paper);
         p.border(r, 12.0, 1.0, pal.border);
     } else {
-        chrome::card(p, r, pal, glass);
+        suite::card(p, r, pal, glass);
     }
     for (i, base) in [Base::Hex, Base::Dec, Base::Oct, Base::Bin]
         .iter()
@@ -2143,7 +2144,7 @@ fn draw_prog_tab(
         let ry = y + 10.0 + i as f32 * 38.0;
         let row = Rect::new(x + 10.0, ry, w - 20.0, 34.0);
         let active = *base == app.prog_base;
-        chrome::list_row(p, row, pal, row.contains(app.hover), active);
+        suite::list_row(p, row, pal, row.contains(app.hover), active);
         text.draw_bold(
             p,
             base.label(),
@@ -2202,7 +2203,7 @@ fn draw_prog_tab(
         } else {
             Btn::Normal
         };
-        chrome::button(
+        suite::button(
             text,
             p,
             r,
@@ -2250,7 +2251,7 @@ fn draw_prog_tab(
         }
         let r = Rect::new(cx, cy, 68.0, 32.0);
         let pending = app.prog_pending.map(|(_, o)| o) == Some(op);
-        chrome::button(
+        suite::button(
             text,
             p,
             r,
@@ -2329,7 +2330,7 @@ fn draw_prog_tab(
                     )
                 }
             };
-            chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 16.0);
+            suite::button(text, p, r, label, style, pal, r.contains(app.hover), 16.0);
             let (meta_label, disabled) = match (row, *label) {
                 (4, "C") => ("Clear value".to_string(), false),
                 (4, "Del") => ("Delete digit".to_string(), false),
@@ -2352,7 +2353,7 @@ fn draw_prog_tab(
     // Bit grid: 4 rows x 16 bits, MSB first.
     let bits_x = x + pad_w + 20.0;
     let bits_w = x + w - bits_x;
-    chrome::heading(text, p, "Bits (click to toggle)", bits_x, cy + 14.0, pal);
+    suite::heading(text, p, "Bits (click to toggle)", bits_x, cy + 14.0, pal);
     let cell = ((bits_w - 15.0 * 4.0) / 16.0).min(34.0);
     for row in 0..4 {
         for col in 0..16 {
@@ -2455,7 +2456,7 @@ fn step_date(date: Date, part: &str, delta: i64) -> Date {
     }
 }
 
-/// Compact button for stepper grids (chrome::button truncates
+/// Compact button for stepper grids (suite::button truncates
 /// short labels in narrow cells due to its side padding).
 fn small_button(
     text: &Text,
@@ -2532,7 +2533,7 @@ fn draw_graph_tab(
         p.rounded_rect(field, 12.0, pal.paper);
         p.border(field, 12.0, 1.0, pal.border);
     } else {
-        chrome::card(p, field, pal, glass);
+        suite::card(p, field, pal, glass);
     }
     p.border(field, 12.0, 1.6, sel_color.with_alpha(170));
     text.draw(
@@ -2750,7 +2751,7 @@ fn draw_graph_tab(
         p.rounded_rect(plot, 12.0, pal.paper);
         p.border(plot, 12.0, 1.0, pal.border);
     } else {
-        chrome::card(p, plot, pal, glass);
+        suite::card(p, plot, pal, glass);
     }
     let range = app.graph.range;
     let y_range = range * (plot.height() / plot.width()) as f64;
@@ -3004,8 +3005,8 @@ fn draw_date_stats_tab(
     let col_w = (w - 16.0) / 2.0;
     // ---- left: dates + loan ----
     let left = Rect::new(x, y, col_w, h);
-    chrome::card(p, left, pal, glass);
-    chrome::heading(text, p, "Date difference", x + 18.0, y + 30.0, pal);
+    suite::card(p, left, pal, glass);
+    suite::heading(text, p, "Date difference", x + 18.0, y + 30.0, pal);
     let mut cy = y + 48.0;
     for (which, label, date) in [("a", "From", app.date_a), ("b", "To", app.date_b)] {
         text.draw(p, label, x + 18.0, cy + 20.0, 13.0, pal.muted);
@@ -3115,7 +3116,7 @@ fn draw_date_stats_tab(
     );
     cy += 84.0;
     // Loan.
-    chrome::heading(text, p, "Loan", x + 18.0, cy + 16.0, pal);
+    suite::heading(text, p, "Loan", x + 18.0, cy + 16.0, pal);
     cy += 28.0;
     for (label, value, key, step) in [
         (
@@ -3196,8 +3197,8 @@ fn draw_date_stats_tab(
     // ---- right: statistics ----
     let rx = x + col_w + 16.0;
     let right = Rect::new(rx, y, col_w, h);
-    chrome::card(p, right, pal, glass);
-    chrome::heading(text, p, "Statistics", rx + 18.0, y + 30.0, pal);
+    suite::card(p, right, pal, glass);
+    suite::heading(text, p, "Statistics", rx + 18.0, y + 30.0, pal);
     text.draw(
         p,
         "Dataset (comma or space separated)",
@@ -3464,8 +3465,8 @@ fn draw_history(
     glass: bool,
 ) {
     let r = Rect::new(x, y, w, h);
-    chrome::card(p, r, pal, glass);
-    chrome::heading(
+    suite::card(p, r, pal, glass);
+    suite::heading(
         text,
         p,
         app.lang.tr("history.title"),
@@ -3478,7 +3479,7 @@ fn draw_history(
         // are wider than Clear).
         let clear_w = (text.width(app.lang.tr("key.clear"), 12.5) + 44.0).max(66.0);
         let clear_r = Rect::new(x + w - 16.0 - clear_w, y + 12.0, clear_w, 26.0);
-        chrome::button(
+        suite::button(
             text,
             p,
             clear_r,
@@ -3515,7 +3516,7 @@ fn draw_history(
             break;
         }
         let row = Rect::new(x + 10.0, cy, w - 20.0, 56.0);
-        chrome::list_row(p, row, pal, row.contains(app.hover), false);
+        suite::list_row(p, row, pal, row.contains(app.hover), false);
         let expr = text.fit(&entry.pretty_expression(), 13.0, w - 48.0);
         text.draw_right(p, &expr, x + w - 24.0, cy + 22.0, 13.0, pal.muted, false);
         let result = text.fit(&format!("= {}", entry.pretty_result()), 18.0, w - 48.0);
@@ -3586,7 +3587,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
             "--theme" => {
                 let v = value(&mut it, "--theme")?;
                 a.theme = Some(
-                    chrome::theme_from_str(&v)
+                    suite::theme_from_str(&v)
                         .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
                 );
             }
@@ -3778,7 +3779,7 @@ fn main() {
     }
     let kind = args.theme.unwrap_or_else(|| {
         match std::env::var("CRABBY_CALCULATOR_THEME") {
-            Ok(v) if !v.is_empty() => chrome::theme_from_str(&v).unwrap_or_else(|| {
+            Ok(v) if !v.is_empty() => suite::theme_from_str(&v).unwrap_or_else(|| {
                 eprintln!("crabby-calculator: ignoring unknown CRABBY_CALCULATOR_THEME {v:?} (light|dark|glass)");
                 ThemeKind::Light
             }),
@@ -4084,7 +4085,7 @@ mod gui_wiring_tests {
         // Slot colours are distinct in every theme.
         for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
             let themed = App::new(kind, true);
-            let pal = chrome::palette(kind);
+            let pal = suite::palette(kind);
             let colors: Vec<_> = (0..4)
                 .map(|i| graph_color(&themed, &pal, i).to_argb_u32())
                 .collect();
