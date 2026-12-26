@@ -496,6 +496,12 @@ pub fn step(matches: &[SearchMatch], current: Option<usize>, forward: bool) -> O
     if current.is_some_and(|i| i >= matches.len()) {
         return None;
     }
+    // Past the producer cap the slice is forged/stale:
+    // wrapping into its tail navigates to matches no
+    // find produced (proof36).
+    if matches.len() > MAX_PLAIN_MATCHES {
+        return None;
+    }
     Some(match (current, forward) {
         (None, true) => 0,
         (None, false) => matches.len() - 1,
@@ -542,14 +548,31 @@ pub struct HighlightSpan {
 /// paint nothing and are dropped. Output is sorted by
 /// (line, start) so the painter can walk it once.
 pub fn highlight_spans(matches: &[SearchMatch], current: Option<usize>) -> Vec<HighlightSpan> {
-    // Forged matches: examined count, column and length
-    // capped to the searched-line domain so no unbounded
-    // paint range is minted (proof16 supplement).
+    // A current index that cannot be painted — out of
+    // range, past the examined cap, or on a match the
+    // caps drop — refuses whole (proof36): painting
+    // every run non-current silently claims there is no
+    // current match. step() refuses the same way.
+    if let Some(current) = current {
+        let paintable = matches.get(current).is_some_and(|m| {
+            current < MAX_PLAIN_MATCHES
+                && m.len > 0
+                && m.col < MAX_LINE_CHARS
+                && m.line < MAX_SEARCH_LINES
+        });
+        if !paintable {
+            return Vec::new();
+        }
+    }
+    // Forged matches: examined count, line, column and
+    // length capped to the searched domain so no
+    // unbounded paint range is minted (proof16
+    // supplement, line proof36).
     let mut spans: Vec<HighlightSpan> = matches
         .iter()
         .take(MAX_PLAIN_MATCHES)
         .enumerate()
-        .filter(|(_, m)| m.len > 0 && m.col < MAX_LINE_CHARS)
+        .filter(|(_, m)| m.len > 0 && m.col < MAX_LINE_CHARS && m.line < MAX_SEARCH_LINES)
         .map(|(i, m)| HighlightSpan {
             line: m.line,
             start: m.col,
@@ -579,6 +602,15 @@ pub fn spans_on_line(spans: &[HighlightSpan], line: usize) -> &[HighlightSpan] {
     // highlight_spans output is already bounded, a forged
     // slice was scanned and returned whole.
     let spans = &spans[..spans.len().min(MAX_PLAIN_MATCHES)];
+    // Forged spans outside the producer domain refuse
+    // whole (proof36): a slice return cannot cap an
+    // end past every searched line.
+    if spans
+        .iter()
+        .any(|s| s.line >= MAX_SEARCH_LINES || s.start >= s.end || s.end > MAX_LINE_CHARS)
+    {
+        return &[];
+    }
     // Sorted input (highlight_spans output) takes the
     // binary-search path. Unsorted forged input cannot be
     // represented by a slice return without silently
@@ -603,6 +635,9 @@ pub fn spans_on_line(spans: &[HighlightSpan], line: usize) -> &[HighlightSpan] {
 /// can produce abutting but not overlapping matches; a caller
 /// merging two queries could), the first covering match wins.
 pub fn match_at(matches: &[SearchMatch], line: usize, col: usize) -> Option<usize> {
+    if line >= MAX_SEARCH_LINES {
+        return None;
+    }
     matches.iter().take(MAX_PLAIN_MATCHES).position(|m| {
         m.line == line && col >= m.col && col < m.col.saturating_add(m.len).min(MAX_LINE_CHARS)
     })
@@ -619,6 +654,7 @@ pub fn match_density(matches: &[SearchMatch]) -> Vec<(usize, usize)> {
         .iter()
         .take(MAX_PLAIN_MATCHES)
         .map(|m| m.line)
+        .filter(|line| *line < MAX_SEARCH_LINES)
         .collect();
     sorted.sort_unstable();
     let mut out: Vec<(usize, usize)> = Vec::new();
