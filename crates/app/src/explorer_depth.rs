@@ -2961,6 +2961,7 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v >= 120.0)
+            .map(|v| v.min(5120.0))
             .unwrap_or(default)
     };
     let (w, h) = (
@@ -3632,6 +3633,44 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 std::thread::sleep(Duration::from_millis(10));
             }
             app.tab().status.clear();
+        }
+        "nearby" | "nearby-empty" => {
+            // Nearby share dialog seeded directly: three discovered
+            // devices (one selected) or the searching empty state.
+            // No sockets: receiver stays off, QR panel shows its
+            // off state, paths are seeded so Send is enabled.
+            if scene == "nearby" {
+                let dev = |name: &str, platform: &str, addr: &str, fp: &str| {
+                    crate::nearby_net::DiscoveredDevice {
+                        name: name.to_string(),
+                        platform: platform.to_string(),
+                        id_hex: String::new(),
+                        fingerprint: fp.to_string(),
+                        addr: addr.parse().unwrap(),
+                        last_seen: Instant::now(),
+                    }
+                };
+                app.nearby_net.devices = vec![
+                    dev(
+                        "Roshan-PC",
+                        "Windows",
+                        "192.168.1.42:47821",
+                        "a1b2-c3d4-e5f6-0718",
+                    ),
+                    dev(
+                        "Pixel 9",
+                        "Android",
+                        "192.168.1.57:47821",
+                        "192a-3b4c-5d6e-7f80",
+                    ),
+                    dev("Studio Mac", "macOS", "192.168.1.63:47821", ""),
+                ];
+            }
+            app.open_nearby();
+            if let Some(dlg) = &mut app.nearby {
+                dlg.paths = vec![root.join("report.pdf"), root.join("photo.jpg")];
+                dlg.pin.set_text("482913");
+            }
         }
         "open-with" => {
             // Chooser with a masquerade warning and ranked

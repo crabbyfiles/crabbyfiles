@@ -6,6 +6,22 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Nearby UI overhaul 2026-12-26: unified Crabby design
+
+- Share-nearby dialog + incoming-transfer prompt: floating navy
+  command pill header (small crab mark, status chip), warm cream
+  Light / navy Dark / sea Glass surfaces, device avatar rows with
+  teal selection wash + coral edge, receiver pill with state dot,
+  QR card with finder-pattern off state, pill Send/Accept with AA
+  user-accent derivation, radar-ring searching empty state,
+  sender/file cards on the incoming prompt. Colours resolve
+  through the shared `app_palette` single owner (no per-dialog
+  copy); high contrast wins verbatim. Geometry/hit-testing
+  unchanged. Perf: design tokens cached per (theme, accent,
+  contrast); identity fingerprint computed once per frame.
+  Seeded `nearby` / `nearby-empty` headless render scenes.
+  Headless screenshot proof only; real Windows/macOS retest owed.
+
 ### Chief cycle 2026-12-26 02:41 EST: sort-header predicate, backup resume shape
 
 - Files: one `sort_headers_visible()` predicate (single-pane
