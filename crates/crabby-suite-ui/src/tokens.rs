@@ -494,6 +494,100 @@ pub fn content_token(nominal: f32) -> f32 {
     nominal
 }
 
+/// One `layout.dialog.size.*` level: the nominal width and
+/// height of a centred modal dialog (or toast) card.
+/// Values are nominal logical pixels and do not scale by
+/// density — dialog sizes are fixed today at every density,
+/// and the window-edge clamp at call sites
+/// ([`dialog::EDGE_MARGIN`]) is what adapts them to small
+/// windows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DialogSize {
+    pub width: f32,
+    pub height: f32,
+}
+
+impl DialogSize {
+    pub const fn new(width: f32, height: f32) -> Self {
+        Self { width, height }
+    }
+}
+
+/// `layout.dialog.size.*` scale: the exact dialog card
+/// sizes the system apps already drew, named by role so a
+/// future reconciliation has one place to land. The apps
+/// diverged (widths 460..=600, heights 212..=664 for
+/// comparable confirmations); every level is preserved
+/// exactly rather than reconciled, so adoption is
+/// pixel-identical and reconciling to fewer sizes is a
+/// later design step. Dialog-internal geometry (button
+/// sizes, insets, text baselines) stays literal at call
+/// sites.
+pub mod dialog {
+    use super::DialogSize;
+
+    /// Window-edge margin dialog widths clamp against
+    /// (`width.min(w - EDGE_MARGIN)`).
+    pub const EDGE_MARGIN: f32 = 48.0;
+    /// Tighter window-edge margin (security vault height).
+    pub const EDGE_MARGIN_TIGHT: f32 = 32.0;
+    /// Toast banner (notifications).
+    pub const TOAST: DialogSize = DialogSize::new(384.0, 114.0);
+    /// Compact confirmation (event viewer clear-log).
+    pub const COMPACT: DialogSize = DialogSize::new(460.0, 230.0);
+    /// Small standard confirmation (devmgr device action).
+    pub const STANDARD_SM: DialogSize = DialogSize::new(480.0, 300.0);
+    /// Small confirmation (notifications clear-all/history).
+    pub const CONFIRM_SM: DialogSize = DialogSize::new(520.0, 212.0);
+    /// Unlocked card (lock).
+    pub const UNLOCKED: DialogSize = DialogSize::new(520.0, 248.0);
+    /// Medium confirmation (search delete).
+    pub const CONFIRM_MD: DialogSize = DialogSize::new(540.0, 260.0);
+    /// Launch confirmation (launcher).
+    pub const LAUNCH: DialogSize = DialogSize::new(560.0, 260.0);
+    /// Standard dialog (security info/grant, login
+    /// signed-in preview).
+    pub const STANDARD: DialogSize = DialogSize::new(560.0, 300.0);
+    /// Vault unlock form (security).
+    pub const VAULT_UNLOCK: DialogSize = DialogSize::new(560.0, 318.0);
+    /// Large confirmation (services service action).
+    pub const CONFIRM_LG: DialogSize = DialogSize::new(540.0, 320.0);
+    /// Tall confirmation (firewall rule change).
+    pub const CONFIRM_TALL: DialogSize = DialogSize::new(560.0, 340.0);
+    /// Power confirmation (login).
+    pub const POWER: DialogSize = DialogSize::new(560.0, 344.0);
+    /// Destructive confirmation (disk format/delete/unmount).
+    pub const DESTRUCTIVE: DialogSize = DialogSize::new(540.0, 360.0);
+    /// Credential form (security TOTP enrol, vault create).
+    pub const FORM: DialogSize = DialogSize::new(560.0, 396.0);
+    /// Details dialog (notifications).
+    pub const DETAILS: DialogSize = DialogSize::new(580.0, 416.0);
+    /// Reset dialog (recovery).
+    pub const RESET: DialogSize = DialogSize::new(580.0, 420.0);
+    /// TOTP verify form (security).
+    pub const TOTP_VERIFY: DialogSize = DialogSize::new(560.0, 474.0);
+    /// Recovery-drive dialog (recovery).
+    pub const DRIVE: DialogSize = DialogSize::new(580.0, 520.0);
+    /// Tall form (firewall new rule).
+    pub const FORM_TALL: DialogSize = DialogSize::new(560.0, 560.0);
+    /// Create-recovery dialog (recovery).
+    pub const CREATE: DialogSize = DialogSize::new(580.0, 600.0);
+    /// Unlocked vault (security).
+    pub const VAULT: DialogSize = DialogSize::new(600.0, 664.0);
+}
+
+/// `layout.dialog.size.*` helper for an off-scale dialog:
+/// name a nominal (width, height) pair as a
+/// [`DialogSize`], preserving both values exactly.
+/// Non-finite or non-positive components fail closed to a
+/// zero-size dialog.
+pub fn dialog_token(width: f32, height: f32) -> DialogSize {
+    if !width.is_finite() || width <= 0.0 || !height.is_finite() || height <= 0.0 {
+        return DialogSize::new(0.0, 0.0);
+    }
+    DialogSize::new(width, height)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -798,6 +892,53 @@ mod tests {
         assert_eq!(content_token(1440.0), 1440.0);
         for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1720.0] {
             assert_eq!(content_token(nominal), 0.0);
+        }
+    }
+
+    #[test]
+    fn dialog_size_scale_preserves_nominal_sizes() {
+        // Levels pin the exact card sizes the apps already
+        // drew; divergence is preserved, not reconciled.
+        let levels = [
+            (dialog::TOAST, 384.0, 114.0),
+            (dialog::COMPACT, 460.0, 230.0),
+            (dialog::STANDARD_SM, 480.0, 300.0),
+            (dialog::CONFIRM_SM, 520.0, 212.0),
+            (dialog::UNLOCKED, 520.0, 248.0),
+            (dialog::CONFIRM_MD, 540.0, 260.0),
+            (dialog::LAUNCH, 560.0, 260.0),
+            (dialog::STANDARD, 560.0, 300.0),
+            (dialog::VAULT_UNLOCK, 560.0, 318.0),
+            (dialog::CONFIRM_LG, 540.0, 320.0),
+            (dialog::CONFIRM_TALL, 560.0, 340.0),
+            (dialog::POWER, 560.0, 344.0),
+            (dialog::DESTRUCTIVE, 540.0, 360.0),
+            (dialog::FORM, 560.0, 396.0),
+            (dialog::DETAILS, 580.0, 416.0),
+            (dialog::RESET, 580.0, 420.0),
+            (dialog::TOTP_VERIFY, 560.0, 474.0),
+            (dialog::DRIVE, 580.0, 520.0),
+            (dialog::FORM_TALL, 560.0, 560.0),
+            (dialog::CREATE, 580.0, 600.0),
+            (dialog::VAULT, 600.0, 664.0),
+        ];
+        for (level, width, height) in levels {
+            assert_eq!(level.width, width);
+            assert_eq!(level.height, height);
+            assert_eq!(dialog_token(width, height), level);
+        }
+        assert_eq!(dialog::EDGE_MARGIN, 48.0);
+        assert_eq!(dialog::EDGE_MARGIN_TIGHT, 32.0);
+        // Off-scale sizes pass through nominally; invalid
+        // components fail closed to zero size.
+        assert_eq!(dialog_token(500.0, 280.0), DialogSize::new(500.0, 280.0));
+        for (w, h) in [
+            (f32::NAN, 280.0),
+            (500.0, f32::INFINITY),
+            (0.0, 280.0),
+            (500.0, -280.0),
+        ] {
+            assert_eq!(dialog_token(w, h), DialogSize::new(0.0, 0.0));
         }
     }
 }

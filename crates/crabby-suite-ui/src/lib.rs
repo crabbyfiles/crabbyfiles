@@ -24,7 +24,8 @@
 //!   opacity scale, [`scrim_alpha`] / [`wash_alpha`] overlay
 //!   opacity scales, [`stroke`] stroke-width scale,
 //!   [`content`] content max-width scale, [`breakpoint`]
-//!   layout-threshold scale)
+//!   layout-threshold scale, [`dialog`] dialog
+//!   size scale)
 //!   replacing the per-app copies, mirroring
 //!   [`radius_token`].
 //!
@@ -63,6 +64,9 @@
 //! `layout.breakpoint.*` is the [`breakpoint`] scale in
 //! [`tokens`] (nominal logical-pixel collapse/compact
 //! thresholds, not density-scaled);
+//! `layout.dialog.size.*` is the [`dialog`] scale in
+//! [`tokens`] (nominal centred dialog card sizes; density
+//! does not scale them, the window-edge clamp adapts);
 //! `motion.*` is [`motion`] (frame pacing only; transition
 //! durations live in `ui::animation`); `density.*` is
 //! [`UiDensity`] / [`Metrics`] in [`density`]. All of
@@ -115,9 +119,10 @@ pub use palette::{
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use tokens::{
-    breakpoint, breakpoint_token, content, content_token, elevation, elevation_token, icon_token,
-    icon_token_with, scrim_alpha, shadow_alpha, space_token, space_token_with, stroke,
-    stroke_token, type_token, type_token_with, wash_alpha, Elevation,
+    breakpoint, breakpoint_token, content, content_token, dialog, dialog_token, elevation,
+    elevation_token, icon_token, icon_token_with, scrim_alpha, shadow_alpha, space_token,
+    space_token_with, stroke, stroke_token, type_token, type_token_with, wash_alpha, DialogSize,
+    Elevation,
 };
 pub use ui::{Density, DensityMetrics, UiScaleSettings};
 
@@ -159,6 +164,8 @@ mod token_tests {
             content_token,
             breakpoint::SIDEBAR_W,
             breakpoint_token,
+            dialog::STANDARD,
+            dialog_token,
             shadow_alpha::CARD,
             scrim_alpha::MEDIUM,
             wash_alpha::TINT,
