@@ -154,14 +154,6 @@ impl DrawCtx {
     }
 }
 
-/// WCAG contrast ratio between two opaque colors.
-#[cfg(test)]
-fn contrast_ratio(a: Color, b: Color) -> f32 {
-    let (la, lb) = (a.relative_luminance(), b.relative_luminance());
-    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-    (hi + 0.05) / (lo + 0.05)
-}
-
 /// Density-scaled (was const 52.0 at 100%).
 fn title_h() -> f32 {
     52.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
@@ -3350,38 +3342,38 @@ mod gui_wiring_tests {
                 // reads (Glass alphas composited over canvas).
                 let chrome = d.surface_chrome_bottom.blend_over(d.surface_canvas_bottom);
                 assert!(
-                    contrast_ratio(Color::WHITE, chrome) >= 4.5,
+                    Color::WHITE.contrast_ratio(chrome) >= 4.5,
                     "{kind:?} chrome"
                 );
                 let sidebar = d.surface_sidebar.blend_over(d.surface_canvas_bottom);
                 assert!(
-                    contrast_ratio(Color::WHITE, sidebar) >= 4.5,
+                    Color::WHITE.contrast_ratio(sidebar) >= 4.5,
                     "{kind:?} sidebar"
                 );
                 assert!(
-                    contrast_ratio(d.on_accent, d.accent_fill) >= 4.5,
+                    d.on_accent.contrast_ratio(d.accent_fill) >= 4.5,
                     "{kind:?} {accent:?} accent"
                 );
                 // Entry-table/dialog surface is opaque in every
                 // theme (Glass rule) and carries ink/muted/teal.
                 assert_eq!(d.surface_dialog.a, 255, "{kind:?} dialog opaque");
                 assert!(
-                    contrast_ratio(d.ink, d.surface_dialog) >= 7.0,
+                    d.ink.contrast_ratio(d.surface_dialog) >= 7.0,
                     "{kind:?} ink"
                 );
                 assert!(
-                    contrast_ratio(d.muted, d.surface_dialog) >= 4.5,
+                    d.muted.contrast_ratio(d.surface_dialog) >= 4.5,
                     "{kind:?} muted"
                 );
                 assert!(
-                    contrast_ratio(d.accent_ink, d.surface_dialog) >= 4.5,
+                    d.accent_ink.contrast_ratio(d.surface_dialog) >= 4.5,
                     "{kind:?} accent_ink"
                 );
                 // Resting pill/key surfaces carry ink (the
                 // shared bridge key_op gap, repaired in theme).
-                assert!(contrast_ratio(d.ink, d.surface_key) >= 4.5, "{kind:?} key");
+                assert!(d.ink.contrast_ratio(d.surface_key) >= 4.5, "{kind:?} key");
                 assert!(
-                    contrast_ratio(d.ink, d.surface_key_op) >= 4.5,
+                    d.ink.contrast_ratio(d.surface_key_op) >= 4.5,
                     "{kind:?} key_op"
                 );
             }
