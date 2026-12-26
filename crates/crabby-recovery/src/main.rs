@@ -31,7 +31,7 @@ use crabby_suite_ui::{
     wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, Hits, SuiteA11y,
 };
 use crabby_suite_ui::{
-    content, dialog, elevation, hover_fill, icon_token, radius_token, stroke, HoverFades,
+    content, elevation, hover_fill, icon_token, panel_size, radius_token, stroke, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -719,9 +719,14 @@ fn cards_row(content: Rect) -> [Rect; 3] {
     let gap = 12.0;
     let w = (content.width() - gap * 2.0) / 3.0;
     [
-        Rect::new(content.x(), content.y(), w, 104.0),
-        Rect::new(content.x() + w + gap, content.y(), w, 104.0),
-        Rect::new(content.x() + (w + gap) * 2.0, content.y(), w, 104.0),
+        Rect::new(content.x(), content.y(), w, panel_size::CARD_H),
+        Rect::new(content.x() + w + gap, content.y(), w, panel_size::CARD_H),
+        Rect::new(
+            content.x() + (w + gap) * 2.0,
+            content.y(),
+            w,
+            panel_size::CARD_H,
+        ),
     ]
 }
 
@@ -735,7 +740,12 @@ fn points_table(content: Rect) -> Rect {
 }
 
 fn detail_panel(content: Rect) -> Rect {
-    Rect::new(content.x(), content.bottom() - 84.0, content.width(), 84.0)
+    Rect::new(
+        content.x(),
+        content.bottom() - panel_size::DETAIL_H_SM,
+        content.width(),
+        panel_size::DETAIL_H_SM,
+    )
 }
 
 /// Density-scaled (was const 46.0 at 100%).
@@ -1225,7 +1235,12 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 /// error Refresh is the real refresh click target in pill).
 fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette(app.theme.kind);
-    let card = Rect::new(l.content.center().x - 300.0, 260.0, 600.0, 220.0);
+    let card = Rect::new(
+        l.content.center().x - panel_size::STATE_W / 2.0,
+        260.0,
+        panel_size::STATE_W,
+        panel_size::STATE_H,
+    );
     // Opaque: pal.card is a translucent overlay and the table
     // behind would bleed through the state text.
     p.rounded_rect(card, radius_token(18.0), pal.content.with_alpha(255));
@@ -2106,7 +2121,12 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "Every reset path is disabled in Crabby Recovery. This page explains the options; it cannot run them.",
     );
     // Warning banner.
-    let banner = Rect::new(l.content.x(), l.content.y() + 68.0, l.content.width(), 56.0);
+    let banner = Rect::new(
+        l.content.x(),
+        l.content.y() + 68.0,
+        l.content.width(),
+        panel_size::BANNER_H,
+    );
     p.rounded_rect(
         banner,
         t.radius_lg,
@@ -2531,11 +2551,11 @@ struct DialogLayout {
 
 fn dialog_layout(app: &App, w: f32, h: f32) -> DialogLayout {
     let dh = match app.dialog {
-        Some(Dialog::Create) => dialog::CREATE.height,
-        Some(Dialog::Drive) => dialog::DRIVE.height,
-        _ => dialog::RESET.height,
+        Some(Dialog::Create) => 600.0,
+        Some(Dialog::Drive) => 520.0,
+        _ => 420.0,
     };
-    let rect = dialog_rect(w, h, dialog::CREATE.width, dh);
+    let rect = dialog_rect(w, h, 580.0, dh);
     let primary_btn = Rect::new(
         rect.right() - 24.0 - 170.0,
         rect.bottom() - 60.0,
@@ -3088,7 +3108,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             }
         }
         Section::Reset => {
-            let banner_bottom = l.content.y() + 68.0 + 56.0;
+            let banner_bottom = l.content.y() + 68.0 + panel_size::BANNER_H;
             let top = banner_bottom + 14.0;
             for (i, opt) in app.state.reset_options.iter().enumerate() {
                 let r = list_row(l.content, i, top, 104.0);
@@ -4884,17 +4904,17 @@ mod breakpoint_token_tests {
 }
 
 #[cfg(test)]
-mod dialog_token_tests {
-    use super::dialog;
+mod panel_token_tests {
+    use crabby_suite_ui::panel_size;
 
     #[test]
-    fn dialog_size_levels_pinned() {
-        // Shared layout.dialog.size.* levels pin the exact
-        // nominal card sizes this app drew before adoption;
-        // density does not scale dialog sizes.
-        assert_eq!(dialog::CREATE.width, 580.0);
-        assert_eq!(dialog::CREATE.height, 600.0);
-        assert_eq!(dialog::DRIVE.height, 520.0);
-        assert_eq!(dialog::RESET.height, 420.0);
+    fn panel_levels_pinned() {
+        // layout.panel.size.* levels pin the exact fixed
+        // panel/card dimensions this app drew before
+        // adoption; nominal, not density-scaled.
+        assert_eq!(panel_size::CARD_H, 104.0);
+        assert_eq!(panel_size::DETAIL_H_SM, 84.0);
+        assert_eq!(panel_size::BANNER_H, 56.0);
+        assert_eq!(panel_size::STATE_H, 220.0);
     }
 }
