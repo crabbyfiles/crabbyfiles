@@ -2958,6 +2958,21 @@ impl App {
         !self.dual && self.archive.session.is_none() && !self.network_listing_active()
     }
 
+    /// Whether the details column headers (sort zones) are
+    /// actually on screen: single-pane local List only. Dual
+    /// pane headers own the header band, archive/network
+    /// listings replace it with their own label +
+    /// Close/Disconnect pill, and Grid/Columns/Gallery draw a
+    /// view hint instead. Draw, mouse sort/columns-menu,
+    /// keyboard focus, and the a11y tree all gate on this one
+    /// predicate so stale Sort focus (view/dual/archive/network
+    /// switched under it) can never ring, sort, or be
+    /// announced invisibly. Sorting stays reachable in every
+    /// mode via the menu / command palette.
+    pub(crate) fn sort_headers_visible(&self) -> bool {
+        self.view == ViewMode::List && self.hidden_toggle_visible()
+    }
+
     /// Paint one frame through `p` — CPU rasterizer or scene
     /// recorder; draw code is identical either way.
     fn draw(&self, painter: &mut Painter, w: f32, h: f32, text: &TextRenderer) {
@@ -3370,7 +3385,7 @@ impl App {
                 13.0,
                 t.text_muted,
             );
-        } else if self.view == ViewMode::List {
+        } else if self.sort_headers_visible() {
             // Details columns from the shared core geometry:
             // labels, separators, sort zones, and row cells all
             // read the same spans. Right-click chooses columns;
@@ -4988,10 +5003,7 @@ impl App {
             // Dual pane headers cover this band: no sort,
             // column drag, or columns menu underneath them
             // (focus/a11y already exclude dual sort stops).
-            let local_list = self.view == ViewMode::List
-                && !self.dual
-                && self.archive.session.is_none()
-                && !self.network_listing_active();
+            let local_list = self.sort_headers_visible();
             if button == MouseButton::Right && local_list && x >= list_x && x < right {
                 self.open_columns_menu(x, y, w, h, text);
                 return;
@@ -7576,5 +7588,25 @@ mod perf_tests {
         // (and restores the starting state).
         assert!(app.activate_kb_focus(&mut window));
         assert!(!app.show_hidden);
+        // Same stale-focus class for sort headers: in dual
+        // the headers are covered by pane headers, so stale
+        // Sort focus must not sort invisibly; single-pane
+        // List activation still sorts.
+        app.dual = true;
+        let before = app.primary_sort();
+        app.kb_focus = Some(FocusTarget::Sort(SortKey::Name));
+        assert!(!app.activate_kb_focus(&mut window));
+        assert_eq!(
+            app.primary_sort(),
+            before,
+            "stale sort focus sorted in dual"
+        );
+        app.dual = false;
+        assert!(app.activate_kb_focus(&mut window));
+        assert_ne!(
+            app.primary_sort(),
+            before,
+            "visible sort header did not sort"
+        );
     }
 }
