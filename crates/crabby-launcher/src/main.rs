@@ -24,7 +24,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    border_alpha, hover_fill, ink_alpha, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    HoverFades,
 };
 
 use std::path::PathBuf;
@@ -809,12 +810,17 @@ fn draw_pin_button(
         p.shadow(
             r,
             radius_token(11.5),
-            elevation::GLOW.offset(),
-            elevation::GLOW.blur,
+            Point::new(0.0, 1.5),
+            4.0,
             pal.accent.with_alpha(shadow_alpha::GLOW),
         );
         p.rounded_rect(r, radius_token(11.5), pal.accent);
-        p.border(r, radius_token(11.5), 1.0, Color::WHITE.with_alpha(90));
+        p.border(
+            r,
+            radius_token(11.5),
+            1.0,
+            Color::WHITE.with_alpha(border_alpha::SOFT),
+        );
         draw_pin_glyph(
             p,
             Point::new(r.x() + 14.0, r.y() + 11.5),
@@ -830,12 +836,12 @@ fn draw_pin_button(
         p.shadow(
             r,
             radius_token(13.5),
-            elevation::GLOW.offset(),
-            elevation::GLOW.blur,
+            Point::new(0.0, 1.5),
+            4.0,
             pal.accent.with_alpha(shadow_alpha::GLOW),
         );
         p.circle(c, 13.5, pal.accent);
-        p.circle_border(c, 13.5, 1.0, Color::WHITE.with_alpha(90));
+        p.circle_border(c, 13.5, 1.0, Color::WHITE.with_alpha(border_alpha::SOFT));
         draw_pin_glyph(p, c, 7.5, pal.on_accent);
         r
     } else {
@@ -1074,9 +1080,9 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
         28.0,
         72.0,
         12.5,
-        Color::WHITE.with_alpha(200),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
-    let white_a = Color::WHITE.with_alpha(200);
+    let white_a = Color::WHITE.with_alpha(ink_alpha::STRONG);
     text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
     let (total, pinned_n, recent_n, frequent_n, categories) = {
         let d = app.derived();
@@ -1124,7 +1130,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
             cy += 6.0;
             p.fill_rect(
                 Rect::new(28.0, cy, sidebar.width() - 56.0, 1.0),
-                Color::WHITE.with_alpha(45),
+                Color::WHITE.with_alpha(border_alpha::DIVIDER),
             );
             cy += 10.0;
             text.draw(p, "CATEGORIES", 28.0, cy + 12.0, 10.5, white_a);
@@ -1298,8 +1304,8 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout, cy: f32) {
     p.shadow(
         card,
         radius_token(18.0),
-        elevation::CARD.offset(),
-        elevation::CARD.blur,
+        Point::new(0.0, 6.0),
+        18.0,
         app_pal.shadow,
     );
     p.rounded_rect(card, radius_token(18.0), app_pal.content.with_alpha(255));
@@ -1373,8 +1379,8 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
     p.shadow(
         card,
         radius_token(18.0),
-        elevation::FLOATING.offset(),
-        elevation::FLOATING.blur,
+        Point::new(0.0, 8.0),
+        22.0,
         app_pal.shadow,
     );
     p.rounded_rect(card, radius_token(18.0), app_pal.sidebar.with_alpha(255));
@@ -1421,7 +1427,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
             card.x() + 32.0,
             card.y() + 88.0 + i as f32 * 20.0,
             13.5,
-            Color::WHITE.with_alpha(210),
+            Color::WHITE.with_alpha(ink_alpha::CARD),
         );
     }
     if !cmd.is_empty() {
@@ -1561,7 +1567,12 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
             radius_token(12.0),
             pal.accent.with_alpha(wash_alpha::TINT),
         );
-        p.border(r, radius_token(12.0), 1.0, pal.accent.with_alpha(140));
+        p.border(
+            r,
+            radius_token(12.0),
+            1.0,
+            pal.accent.with_alpha(border_alpha::MEDIUM),
+        );
         text.draw_center(
             p,
             label,
@@ -1638,8 +1649,8 @@ fn draw_section_nav(
             p.shadow(
                 r,
                 radius_token(17.0),
-                elevation::ACCENT.offset(),
-                elevation::ACCENT.blur,
+                Point::new(0.0, 2.0),
+                5.0,
                 pal.accent.with_alpha(shadow_alpha::GLOW_SOFT),
             );
             p.rounded_rect(r, radius_token(17.0), pal.accent);
@@ -2140,7 +2151,7 @@ fn draw_linux_sidebar(
             cy += 8.0;
             p.fill_rect(
                 Rect::new(x + 14.0, cy, w - 28.0, 1.0),
-                Color::WHITE.with_alpha(45),
+                Color::WHITE.with_alpha(border_alpha::DIVIDER),
             );
             cy += 10.0;
             text.draw(p, "CATEGORIES", x + 16.0, cy + 12.0, 10.5, muted);
@@ -2175,7 +2186,7 @@ fn draw_linux_sidebar(
             cy + 22.0,
             12.0,
             if active {
-                pal.on_accent.with_alpha(210)
+                pal.on_accent.with_alpha(ink_alpha::ON_ACCENT)
             } else {
                 muted
             },
@@ -2250,7 +2261,12 @@ fn draw_crabby_home(
     // Hero band: big crab mark, suite counts.
     let hero = Rect::new(x, y, w, 84.0);
     p.rounded_rect_gradient(hero, radius_token(12.0), pal.chrome, pal.chrome_bottom);
-    p.border(hero, radius_token(12.0), 1.0, pal.accent.with_alpha(160));
+    p.border(
+        hero,
+        radius_token(12.0),
+        1.0,
+        pal.accent.with_alpha(border_alpha::STANDARD),
+    );
     chrome::crab_mark(p, Point::new(x + 58.0, y + 44.0), 13.0, pal.accent);
     text.draw_bold(p, "Crabby Start", x + 92.0, y + 40.0, 24.0, Color::WHITE);
     let suite_n = app
@@ -2270,7 +2286,7 @@ fn draw_crabby_home(
         x + 92.0,
         y + 64.0,
         13.0,
-        Color::WHITE.with_alpha(190),
+        Color::WHITE.with_alpha(ink_alpha::SUBTITLE),
     );
     text.draw_right(
         p,
@@ -2278,7 +2294,7 @@ fn draw_crabby_home(
         x + w - 20.0,
         y + 64.0,
         12.0,
-        Color::WHITE.with_alpha(150),
+        Color::WHITE.with_alpha(ink_alpha::MUTED),
         false,
     );
 
@@ -2649,7 +2665,7 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
         x + w - 16.0,
         y + TASKBAR_H / 2.0 + 5.0,
         12.5,
-        Color::WHITE.with_alpha(180),
+        Color::WHITE.with_alpha(ink_alpha::MUTED_STRONG),
         false,
     );
 }
@@ -3430,6 +3446,20 @@ mod args_tests {
     }
 
     #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(border_alpha::SOFT, 90);
+        assert_eq!(ink_alpha::STRONG, 200);
+        assert_eq!(border_alpha::DIVIDER, 45);
+        assert_eq!(ink_alpha::CARD, 210);
+        assert_eq!(border_alpha::MEDIUM, 140);
+        assert_eq!(ink_alpha::ON_ACCENT, 210);
+        assert_eq!(border_alpha::STANDARD, 160);
+        assert_eq!(ink_alpha::SUBTITLE, 190);
+        assert_eq!(ink_alpha::MUTED, 150);
+        assert_eq!(ink_alpha::MUTED_STRONG, 180);
+    }
+
+    #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
@@ -3450,27 +3480,5 @@ mod args_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
-    }
-}
-
-#[cfg(test)]
-mod elevation_token_tests {
-    use super::elevation;
-
-    #[test]
-    fn elevation_levels_preserve_shadow_pairs() {
-        // Shared elevation.* levels pin the exact nominal
-        // (offset, blur) pairs this app drew before adoption;
-        // the painter applies UI scale downstream.
-        for (level, offset_y, blur) in [
-            (elevation::GLOW, 1.5, 4.0),
-            (elevation::ACCENT, 2.0, 5.0),
-            (elevation::CARD, 6.0, 18.0),
-            (elevation::FLOATING, 8.0, 22.0),
-        ] {
-            assert_eq!(level.offset_y, offset_y);
-            assert_eq!(level.blur, blur);
-            assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
-        }
     }
 }
