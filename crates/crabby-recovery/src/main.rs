@@ -8,6 +8,12 @@
 //!   crabby-recovery --boot-status[-json] [--cmdline-file path]
 //! Env equivalents: CRABBY_RECOVERY_THEME, CRABBY_RECOVERY_RENDER
 //! (absolute .png), CRABBY_RECOVERY_LOCALE, CRABBY_CMDLINE_FILE.
+//! CRABBY_RECOVERY_RENDER_SIZE=2560x1440|1366x768 sizes the frame;
+//! CRABBY_RECOVERY_STATE=empty|error|loading forces that state
+//! in-frame (render only; refresh is synchronous, so loading
+//! never claims async progress live); CRABBY_RECOVERY_ACCENT=
+//! coral|teal|navy picks the accent token (command-pill dot
+//! cycles it live). All strict-validated in every mode.
 //! Invalid env values and mode conflicts are usage errors (exit 2);
 //! --dialog requires a render.
 //!
@@ -20,18 +26,116 @@ use std::time::{Duration, Instant};
 
 use crabby_recovery::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
+use crabby_suite_ui::{app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, Hits, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use render::framebuffer::{DamageRect, DamageSet};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
-const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
-const GREEN: Color = Color::rgb(0x22, 0xc5, 0x5e);
-const AMBER: Color = Color::rgb(0xf5, 0x9e, 0x0b);
-const BLUE: Color = Color::rgb(0x4c, 0xc2, 0xff);
-const PURPLE: Color = Color::rgb(0xa7, 0x8b, 0xfa);
+// ---------- shared design tokens (no local palette fork) ----------
+// Every surface/ink/accent resolves from the shared
+// `AppPalette` (`color.*`) plus suite `Pal` semantic tokens;
+// density/FramePacer/DamageSet are picked up, not forked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccentChoice {
+    Coral,
+    Teal,
+    Navy,
+}
+impl AccentChoice {
+    fn next(self) -> Self {
+        match self {
+            AccentChoice::Coral => AccentChoice::Teal,
+            AccentChoice::Teal => AccentChoice::Navy,
+            AccentChoice::Navy => AccentChoice::Coral,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            AccentChoice::Coral => "coral",
+            AccentChoice::Teal => "teal",
+            AccentChoice::Navy => "navy",
+        }
+    }
+    fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "coral" => Some(AccentChoice::Coral),
+            "teal" => Some(AccentChoice::Teal),
+            "navy" => Some(AccentChoice::Navy),
+            _ => None,
+        }
+    }
+    /// (fill, ink) from shared tokens only. Navy ink is the
+    /// palette ink, not the rail colour (invisible on the rail,
+    /// low contrast on dark content).
+    fn tokens(self, pal: &AppPalette) -> (Color, Color) {
+        match self {
+            AccentChoice::Coral => (pal.accent, pal.accent_ink),
+            AccentChoice::Teal => (pal.teal, pal.teal),
+            AccentChoice::Navy => (pal.sidebar, pal.ink),
+        }
+    }
+}
+
+/// Render-only forced UI state (refresh is synchronous, so
+/// loading never claims async progress in the live app).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UiState {
+    Normal,
+    Empty,
+    Error,
+    Loading,
+}
+
+/// Map shared `AppPalette` onto engine `Theme` roles so every
+/// section/dialog recolours from one token change.
+fn recovery_theme(kind: ThemeKind, accent: AccentChoice) -> Theme {
+    let pal = app_palette(kind);
+    let suite_pal = suite::palette(kind);
+    let (accent_fill, accent_ink) = accent.tokens(&pal);
+    let mut t = suite::theme_for(kind);
+    t.background = pal.bg_bottom;
+    t.surface = pal.sidebar;
+    t.content = pal.card;
+    t.control = pal.teal_soft;
+    t.control_hover = pal.teal_soft;
+    t.control_pressed = pal.teal_soft;
+    t.surface_hover = pal.teal_soft;
+    t.surface_selected = pal.teal_soft;
+    t.border = pal.line;
+    t.text = pal.ink;
+    t.text_muted = pal.muted;
+    t.text_faint = pal.muted;
+    t.accent = accent_ink;
+    t.accent_hover = accent_fill;
+    t.accent_pressed = accent_fill;
+    t.accent_text = pal.on_accent;
+    t.focus_ring = suite_pal.focus;
+    t.divider = pal.line;
+    t.shadow = pal.shadow;
+    t.danger = suite_pal.danger;
+    t
+}
+
+/// Semantic status ink from shared suite tokens; accent choice
+/// never overrides severity colours.
+fn good(app: &App) -> Color {
+    suite::palette(app.theme.kind).good
+}
+fn warn(app: &App) -> Color {
+    suite::palette(app.theme.kind).warn
+}
+fn info(app: &App) -> Color {
+    suite::palette(app.theme.kind).info
+}
+fn accent_fill(app: &App) -> Color {
+    app.accent.tokens(&app_palette(app.theme.kind)).0
+}
+fn accent_ink(app: &App) -> Color {
+    app.accent.tokens(&app_palette(app.theme.kind)).1
+}
 
 /// Every string the GUI draws passes through here (via
 /// Text::width/draw/fit/wrap): scan-derived labels, details,
@@ -234,8 +338,41 @@ enum Field {
     Admin,
 }
 
+/// Derived view data cached between frames: readiness,
+/// retention proposal and the (static-candidate) drive plan
+/// were recomputed on every frame. Invalidated on refresh
+/// and once a minute (age thresholds), never per frame.
+struct Derived {
+    score: u32,
+    reasons: Vec<String>,
+    retention: Vec<RetentionDecision>,
+    drive_plan: RecoveryDrivePlan,
+    computed_unix: i64,
+}
+impl Derived {
+    fn compute(state: &RecoveryState, now: i64) -> Self {
+        let (score, reasons) = state.readiness(now);
+        Self {
+            score,
+            reasons,
+            retention: plan_retention(&state.points, &RetentionPolicy::default(), now),
+            drive_plan: plan_recovery_drive(&DriveCandidate {
+                label: String::new(),
+                size_bytes: 0,
+                removable: false,
+                is_system_disk: false,
+                filesystem: String::new(),
+            }),
+            computed_unix: now,
+        }
+    }
+}
+
 struct App {
     theme: Theme,
+    accent: AccentChoice,
+    ui_state: UiState,
+    derived: Derived,
     state: RecoveryState,
     section: Section,
     selected: Option<String>,
@@ -287,8 +424,12 @@ impl App {
             &AgentRequest::new("recovery.summary"),
             &mut audit,
         );
+        let derived = Derived::compute(&state, now_unix());
         Self {
             theme,
+            accent: AccentChoice::Coral,
+            ui_state: UiState::Normal,
+            derived,
             status: tr(
                 locale,
                 if demo {
@@ -394,6 +535,7 @@ impl App {
             return;
         }
         self.state = scan_system();
+        self.derived = Derived::compute(&self.state, now_unix());
         if self
             .selected
             .as_ref()
@@ -415,6 +557,19 @@ impl App {
             self.state.providers.len(),
             self.state.points.len()
         );
+    }
+
+    /// Age-based derived data (readiness/retention) refreshes
+    /// at most once a minute; returns true when it changed so
+    /// the loop can request a full redraw.
+    fn maybe_refresh_derived(&mut self) -> bool {
+        let now = now_unix();
+        if now.saturating_sub(self.derived.computed_unix) >= 60 {
+            self.derived = Derived::compute(&self.state, now);
+            true
+        } else {
+            false
+        }
     }
 
     fn selected_point(&self) -> Option<&RestorePoint> {
@@ -521,6 +676,7 @@ impl App {
 
 // ---------- layout ----------
 struct Layout {
+    accent_btn: Rect,
     theme_btns: [Rect; 3],
     refresh_btn: Rect,
     sidebar: Rect,
@@ -532,30 +688,30 @@ struct Layout {
 }
 
 fn layout(w: f32, h: f32) -> Layout {
-    let pad = 24.0;
-    let refresh_btn = Rect::new(w - pad - 92.0, 20.0, 92.0, 36.0);
-    let theme_w = 64.0 * 3.0;
-    let tx = refresh_btn.x() - 12.0 - theme_w;
+    // Deep navy rail (264) + content capped at 1720 and centred
+    // on desktop widths; full-frame on laptop widths.
+    let sidebar = Rect::new(0.0, 0.0, 264.0, h);
+    let mut nav = [Rect::ZERO; 5];
+    for i in 0..5 {
+        nav[i] = Rect::new(16.0, 124.0 + i as f32 * 54.0, 232.0, 48.0);
+    }
+    let avail = (w - 264.0 - 48.0).max(320.0);
+    let cw = avail.min(1720.0);
+    let cx = 264.0 + 24.0 + (avail - cw) / 2.0;
+    let content = Rect::new(cx, 88.0, cw, (h - 88.0 - 60.0).max(120.0));
+    let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
+    let tx = refresh_btn.x() - 12.0 - 192.0;
     let theme_btns = [
         Rect::new(tx, 20.0, 64.0, 36.0),
         Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
         Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
     ];
-    let sidebar = Rect::new(pad, 88.0, 236.0, h - 88.0 - 60.0);
-    let mut nav = [Rect::ZERO; 5];
-    for i in 0..5 {
-        nav[i] = Rect::new(
-            sidebar.x() + 10.0,
-            sidebar.y() + 14.0 + i as f32 * 54.0,
-            sidebar.width() - 20.0,
-            48.0,
-        );
-    }
-    let content = Rect::new(276.0, 88.0, w - 276.0 - pad, h - 88.0 - 60.0);
-    let footer = Rect::new(pad, h - 48.0, w - pad * 2.0, 36.0);
-    let primary_btn = Rect::new(footer.right() - 196.0, footer.y(), 196.0, 36.0);
+    let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
+    let footer = Rect::new(cx, h - 48.0, cw, 36.0);
+    let primary_btn = Rect::new(footer.right() - 204.0, footer.y(), 196.0, 36.0);
     let secondary_btn = Rect::new(primary_btn.x() - 12.0 - 168.0, footer.y(), 168.0, 36.0);
     Layout {
+        accent_btn,
         theme_btns,
         refresh_btn,
         sidebar,
@@ -616,20 +772,14 @@ fn list_row(content: Rect, i: usize, top: f32, row_h: f32) -> Rect {
 
 // ---------- drawing helpers ----------
 fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
-    let t = &app.theme;
-    if t.is_glass() {
-        p.shadow(
-            r,
-            radius,
-            Point::new(0.0, 6.0),
-            18.0,
-            Color::BLACK.with_alpha(90),
-        );
-        p.glass_panel(r, radius, t.content, 6.0);
+    let pal = app_palette(app.theme.kind);
+    if app.theme.is_glass() {
+        p.shadow(r, radius, Point::new(0.0, 6.0), 18.0, pal.shadow);
+        p.glass_panel(r, radius, pal.card, 6.0);
     } else {
-        p.rounded_rect(r, radius, t.content);
+        p.rounded_rect(r, radius, pal.card);
     }
-    p.border(r, radius, 1.0, t.border);
+    p.border(r, radius, 1.0, pal.line);
 }
 
 fn chip(
@@ -654,24 +804,24 @@ fn chip(
 }
 
 fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, style: ButtonStyle) {
-    let t = &app.theme;
-    let hovered = style != ButtonStyle::DangerDisabled && r.contains(app.hover);
-    let pal = suite::palette(t.kind);
-    let style = match style {
-        ButtonStyle::Primary => suite::Btn::Accent,
-        ButtonStyle::Normal => suite::Btn::Normal,
-        ButtonStyle::DangerDisabled => suite::Btn::Danger,
+    let pal = app_palette(app.theme.kind);
+    let hovered =
+        style != ButtonStyle::DangerDisabled && r.contains(app.hover) && app.dialog.is_none();
+    // Primary follows the accent token; danger-disabled is a
+    // tinted fill with danger ink (suite danger is a pale ink
+    // token in Dark/Glass — white-on-pink would be illegible).
+    let (fill, ink) = match style {
+        ButtonStyle::Primary => (accent_fill(app), pal.on_accent),
+        ButtonStyle::Normal => (if hovered { pal.teal_soft } else { pal.card }, pal.ink),
+        ButtonStyle::DangerDisabled => (
+            app.theme
+                .danger
+                .with_alpha(if app.theme.is_glass() { 64 } else { 36 }),
+            app.theme.danger,
+        ),
     };
-    let (ink, _) = suite::button_surface(
-        p,
-        r,
-        style,
-        &pal,
-        suite::BtnState {
-            hover: hovered,
-            ..Default::default()
-        },
-    );
+    p.rounded_rect(r, r.height() / 2.0, fill);
+    p.border(r, r.height() / 2.0, 1.0, pal.line);
     text.draw_center(p, label, r.center().x, r.center().y + 5.0, 13.5, ink);
 }
 
@@ -684,20 +834,20 @@ enum ButtonStyle {
 
 fn status_color(app: &App, status: ProviderStatus) -> Color {
     match status {
-        ProviderStatus::Available => GREEN,
-        ProviderStatus::NotConfigured => AMBER,
+        ProviderStatus::Available => good(app),
+        ProviderStatus::NotConfigured => warn(app),
         ProviderStatus::PermissionDenied => app.theme.danger,
-        ProviderStatus::Stub => PURPLE,
+        ProviderStatus::Stub => info(app),
         _ => app.theme.text_faint,
     }
 }
 
 fn backup_color(app: &App, state: BackupState) -> Color {
     match state {
-        BackupState::Healthy => GREEN,
-        BackupState::Stale => AMBER,
+        BackupState::Healthy => good(app),
+        BackupState::Stale => warn(app),
         BackupState::NeverRun => app.theme.danger,
-        BackupState::Unknown => PURPLE,
+        BackupState::Unknown => info(app),
         BackupState::NotConfigured => app.theme.text_faint,
     }
 }
@@ -878,56 +1028,93 @@ fn draw_check(p: &mut Painter, cx: f32, cy: f32, passed: bool, ok: Color, bad: C
 
 // ---------- drawing: frame ----------
 fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    draw_clipped(app, text, fb, w, h, scale, None)
+}
+
+/// Full frame, optionally clipped to a damage rect (hover
+/// repaint into the retained framebuffer).
+fn draw_clipped(
+    app: &App,
+    text: &Text,
+    fb: &mut Framebuffer,
+    w: f32,
+    h: f32,
+    scale: f32,
+    clip: Option<Rect>,
+) {
     let t = &app.theme;
+    let pal = app_palette(t.kind);
     let l = layout(w, h);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
+    if let Some(c) = clip {
+        p.push_clip(c);
+    }
+    p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bottom);
 
-    suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
+    // Deep navy rail in every theme (shared chrome tokens):
+    // small 18px crab mark, no tile, coral-active sections.
+    p.rounded_rect_gradient(l.sidebar, 0.0, pal.chrome, pal.chrome_bottom);
+    suite::crab_mark(&mut p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
+    text.draw(&mut p, "Recovery", 54.0, 42.0, 17.0, Color::WHITE);
+    text.draw(
+        &mut p,
+        "Crabby restore & repair",
+        28.0,
+        72.0,
+        12.5,
+        Color::WHITE.with_alpha(200),
+    );
+    draw_sidebar(app, text, &mut p, &l);
 
-    let (score, _) = app.state.readiness(now_unix());
+    let score = app.derived.score;
     let sub = format!(
-        "{}  ·  {} restore point(s)  ·  readiness {}% ({})  ·  destructive actions disabled",
+        "{}  \u{b7}  {} restore point(s)  \u{b7}  readiness {}% ({})  \u{b7}  destructive actions disabled",
         app.state.platform.label(),
         app.state.points.len(),
         score,
         RecoveryState::readiness_label(score)
     );
-    // Navy OS header band (shared suite chrome); click rects unchanged.
-    suite::draw_os_header_ex(
+    let title_max = (l.accent_btn.x() - l.content.x() - 24.0).max(80.0);
+    text.draw(
         &mut p,
-        w,
-        "Crabby Recovery",
-        &sub,
-        t.kind,
-        &suite::palette(t.kind),
-        l.theme_btns,
-        l.theme_btns[0].x(),
-        Some((
-            tr(app.locale, I18nKey::Refresh),
-            l.refresh_btn,
-            l.refresh_btn.contains(app.hover),
-            false,
-        )),
-        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
-        &|s, size| text.width(s, size),
+        &text.fit(tr(app.locale, section_key(app.section)), 26.0, title_max),
+        l.content.x(),
+        44.0,
+        26.0,
+        pal.ink,
+    );
+    text.draw(
+        &mut p,
+        &text.fit(&sub, 13.0, title_max),
+        l.content.x(),
+        66.0,
+        13.0,
+        pal.muted,
     );
     if app.state.sample_data {
         let bw = text.width("SAMPLE DATA", 11.5) + 20.0;
-        let badge = Rect::new(77.0 + text.width(&sub, 12.5) + 14.0, 42.0, bw, 22.0);
-        p.rounded_rect(badge, 11.0, AMBER.with_alpha(64));
-        p.border(badge, 11.0, 1.0, AMBER.with_alpha(180));
-        text.draw_center(
-            &mut p,
-            "SAMPLE DATA",
-            badge.center().x,
-            badge.center().y + 4.0,
-            11.5,
-            Color::rgb(0xff, 0xd0, 0x8a),
+        let badge = Rect::new(
+            l.content.x() + text.width(&text.fit(&sub, 13.0, title_max), 13.0) + 14.0,
+            50.0,
+            bw,
+            22.0,
         );
+        if badge.right() < l.accent_btn.x() - 8.0 {
+            p.rounded_rect(badge, 11.0, warn(app).with_alpha(64));
+            p.border(badge, 11.0, 1.0, warn(app).with_alpha(180));
+            text.draw_center(
+                &mut p,
+                "SAMPLE DATA",
+                badge.center().x,
+                badge.center().y + 4.0,
+                11.5,
+                warn(app),
+            );
+        }
     }
+    draw_command_pill(app, text, &mut p, &l);
 
-    draw_sidebar(app, text, &mut p, &l);
     match app.section {
         Section::Points => draw_points(app, text, &mut p, &l),
         Section::Backup => draw_backup(app, text, &mut p, &l),
@@ -935,12 +1122,116 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         Section::Reset => draw_reset(app, text, &mut p, &l),
         Section::Drive => draw_drive(app, text, &mut p, &l),
     }
+    if app.ui_state != UiState::Normal {
+        draw_state(app, text, &mut p, &l);
+    }
     draw_footer(app, text, &mut p, &l);
 
     if app.dialog.is_some() {
         draw_dialog(app, text, &mut p, w, h);
     }
     app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
+}
+
+fn draw_command_pill(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let pal = app_palette(app.theme.kind);
+    let pill_r = Rect::new(
+        l.accent_btn.x() - 8.0,
+        16.0,
+        l.refresh_btn.right() - l.accent_btn.x() + 16.0,
+        44.0,
+    );
+    p.rounded_rect(pill_r, 22.0, pal.card);
+    p.border(pill_r, 22.0, 1.0, pal.line);
+    p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
+    p.circle_border(l.accent_btn.center(), 10.0, 1.5, pal.line);
+    for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
+        let r = l.theme_btns[i];
+        let active = app.theme.kind == [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
+        if active {
+            p.rounded_rect(r, r.height() / 2.0, accent_fill(app));
+        } else if r.contains(app.hover) && app.dialog.is_none() {
+            p.rounded_rect(r, r.height() / 2.0, pal.teal_soft);
+        }
+        text.draw_center(
+            p,
+            name,
+            r.center().x,
+            r.center().y + 5.0,
+            13.0,
+            if active { pal.on_accent } else { pal.ink },
+        );
+    }
+    let r = l.refresh_btn;
+    if r.contains(app.hover) && app.dialog.is_none() {
+        p.rounded_rect(r, r.height() / 2.0, pal.teal_soft);
+    }
+    text.draw_center(
+        p,
+        tr(app.locale, I18nKey::Refresh),
+        r.center().x,
+        r.center().y + 5.0,
+        13.0,
+        pal.ink,
+    );
+}
+
+/// Empty/error/loading overlay card (render-only forced;
+/// error Refresh is the real refresh click target in pill).
+fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let pal = app_palette(app.theme.kind);
+    let card = Rect::new(l.content.center().x - 300.0, 260.0, 600.0, 220.0);
+    // Opaque: pal.card is a translucent overlay and the table
+    // behind would bleed through the state text.
+    p.rounded_rect(card, 18.0, pal.content.with_alpha(255));
+    p.border(card, 18.0, 1.0, pal.line);
+    suite::crab_mark(
+        p,
+        Point::new(card.center().x, card.y() + 52.0),
+        13.0,
+        accent_fill(app),
+    );
+    let (title, body) = match app.ui_state {
+        UiState::Empty => (
+            "No restore points to show",
+            "Nothing was found on this machine yet. Set up Timeshift or Snapper, then press Refresh.",
+        ),
+        UiState::Error => (
+            "Recovery scan could not be read",
+            "Providers could not be scanned. Check they are available, then press Refresh to try again.",
+        ),
+        UiState::Loading => (
+            "Scanning recovery providers\u{2026}",
+            "Reading restore points and backup status. Large snapshot stores can take a moment.",
+        ),
+        UiState::Normal => return,
+    };
+    text.draw_center(p, title, card.center().x, card.y() + 104.0, 19.0, pal.ink);
+    for (i, line) in text
+        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .iter()
+        .enumerate()
+    {
+        text.draw_center(
+            p,
+            line,
+            card.center().x,
+            card.y() + 134.0 + i as f32 * 19.0,
+            13.5,
+            pal.muted,
+        );
+    }
+    if app.ui_state == UiState::Loading {
+        // Indeterminate bar (render QA only; live refresh is
+        // synchronous and never shows this).
+        let bar = Rect::new(card.center().x - 110.0, card.bottom() - 42.0, 220.0, 6.0);
+        p.rounded_rect(bar, 3.0, pal.line);
+        p.rounded_rect(
+            Rect::new(bar.x(), bar.y(), 88.0, 6.0),
+            3.0,
+            accent_fill(app),
+        );
+    }
 }
 
 fn section_key(section: Section) -> I18nKey {
@@ -985,6 +1276,14 @@ fn build_hits(app: &App, w: f32, h: f32) -> (Hits, Vec<(String, Rect)>) {
             app.section == *section,
         );
     }
+    push(
+        &mut hits,
+        &mut rects,
+        l.accent_btn,
+        "accent",
+        "Accent",
+        false,
+    );
     for (i, name) in ["Light", "Dark", "Glass"].iter().enumerate() {
         push(
             &mut hits,
@@ -992,7 +1291,7 @@ fn build_hits(app: &App, w: f32, h: f32) -> (Hits, Vec<(String, Rect)>) {
             l.theme_btns[i],
             &format!("theme:{i}"),
             name,
-            false,
+            app.theme.kind == [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i],
         );
     }
     push(
@@ -1033,24 +1332,20 @@ fn build_hits(app: &App, w: f32, h: f32) -> (Hits, Vec<(String, Rect)>) {
 }
 
 fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let t = &app.theme;
-    panel(app, p, l.sidebar, t.radius_lg);
+    let pal = app_palette(app.theme.kind);
+    let white_a = Color::WHITE.with_alpha(200);
+    text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
     for (i, section) in Section::ALL.iter().enumerate() {
         let r = l.nav[i];
         let active = app.section == *section;
-        suite::list_row(p, r, &suite::palette(t.kind), r.contains(app.hover), active);
-        let icon_color = if active {
-            if t.is_glass() {
-                BRAND
-            } else {
-                t.accent
-            }
-        } else {
-            t.text_muted
-        };
-        draw_icon(p, *section, r.x() + 26.0, r.center().y, icon_color);
+        if active {
+            p.rounded_rect(r, 12.0, accent_fill(app));
+        } else if r.contains(app.hover) && app.dialog.is_none() {
+            p.rounded_rect(r, 12.0, pal.teal_soft);
+        }
+        let fg = if active { pal.on_accent } else { Color::WHITE };
+        draw_icon(p, *section, r.x() + 26.0, r.center().y, fg);
         let label = tr(app.locale, section_key(*section));
-        // Keep the label clear of the Reset DISABLED chip.
         let label_max = if *section == Section::Reset {
             r.width() - 48.0 - (text.width(tr(app.locale, I18nKey::Disabled), 11.5) + 26.0)
         } else {
@@ -1062,7 +1357,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             r.x() + 48.0,
             r.center().y + 5.0,
             14.0,
-            if active { t.text } else { t.text_muted },
+            fg,
         );
         if *section == Section::Reset {
             chip(
@@ -1072,30 +1367,34 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 tr(app.locale, I18nKey::Disabled),
                 r.right() - 8.0,
                 r.center().y,
-                t.danger,
+                if active {
+                    pal.on_accent
+                } else {
+                    app.theme.danger
+                },
             );
         }
     }
 
-    // Providers mini-list pinned to the sidebar bottom.
+    // Providers mini-list pinned to the rail foot.
     let base = l.sidebar.bottom() - 16.0 - app.state.providers.len() as f32 * 34.0 - 28.0;
     text.draw(
         p,
         tr(app.locale, I18nKey::Providers),
-        l.sidebar.x() + 20.0,
+        28.0,
         base,
         11.5,
-        t.text_faint,
+        white_a,
     );
     for (i, provider) in app.state.providers.iter().enumerate() {
         let y = base + 22.0 + i as f32 * 34.0;
         p.circle(
-            Point::new(l.sidebar.x() + 26.0, y - 4.0),
+            Point::new(34.0, y - 4.0),
             4.5,
             status_color(app, provider.status),
         );
         let status_w = text.width(provider.status.label(), 11.5);
-        let name_max = (l.sidebar.right() - 16.0 - status_w - 10.0) - (l.sidebar.x() + 40.0);
+        let name_max = (248.0 - status_w - 10.0) - 48.0;
         text.draw(
             p,
             &text.fit(
@@ -1107,19 +1406,12 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 13.0,
                 name_max.max(40.0),
             ),
-            l.sidebar.x() + 40.0,
+            48.0,
             y,
             13.0,
-            t.text,
+            Color::WHITE,
         );
-        text.draw_right(
-            p,
-            provider.status.label(),
-            l.sidebar.right() - 16.0,
-            y,
-            11.5,
-            t.text_muted,
-        );
+        text.draw_right(p, provider.status.label(), 248.0, y, 11.5, white_a);
     }
 }
 
@@ -1159,7 +1451,7 @@ fn checklist_panel(
         if y > r.bottom() - 14.0 {
             break;
         }
-        draw_check(p, r.x() + 30.0, y - 4.0, *ok, GREEN, AMBER);
+        draw_check(p, r.x() + 30.0, y - 4.0, *ok, good(app), warn(app));
         let lines = text.wrap(item, 13.0, r.width() - 84.0, 2);
         for (i, line) in lines.iter().enumerate() {
             text.draw(
@@ -1189,7 +1481,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     let now = now_unix();
     let cards = cards_row(l.content);
-    let (score, reasons) = app.state.readiness(now);
+    let (score, reasons) = (app.derived.score, &app.derived.reasons);
 
     // Readiness card.
     let r = cards[0];
@@ -1216,14 +1508,14 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         r.x() + 16.0 + text.width(&format!("{score}%"), 30.0) + 12.0,
         r.y() + 62.0,
         14.0,
-        if score >= 55 { GREEN } else { AMBER },
+        if score >= 55 { good(app) } else { warn(app) },
     );
     meter(
         app,
         p,
         Rect::new(r.x() + 16.0, r.bottom() - 24.0, r.width() - 32.0, 8.0),
         score as f32,
-        if score >= 55 { GREEN } else { AMBER },
+        if score >= 55 { good(app) } else { warn(app) },
     );
 
     // Points card.
@@ -1358,7 +1650,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             .take(page)
             .enumerate()
         {
-            let idx = app.scroll + i;
+            let _idx = app.scroll + i;
             let r = Rect::new(
                 table.x() + 6.0,
                 table.y() + table_header_h() + 4.0 + i as f32 * row_h(),
@@ -1366,21 +1658,21 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 row_h() - 2.0,
             );
             let selected = app.selected.as_deref() == Some(point.id.as_str());
-            suite::list_row(
-                p,
-                r,
-                &suite::palette(t.kind),
-                r.contains(app.hover),
-                selected,
-            );
-            if !(selected) && !(r.contains(app.hover)) && idx % 2 == 1 && !t.is_glass() {
-                p.rounded_rect(r, 7.0, t.surface_hover.with_alpha(90));
+            if selected {
+                p.rounded_rect(r, 10.0, app_palette(t.kind).teal_soft);
+                p.rounded_rect(
+                    Rect::new(r.x(), r.y() + 6.0, 4.0, r.height() - 12.0),
+                    2.0,
+                    accent_fill(app),
+                );
+            } else if r.contains(app.hover) && app.dialog.is_none() {
+                p.rounded_rect(r, 10.0, app_palette(t.kind).teal_soft);
             }
             let base = r.center().y + 5.0;
             p.circle(
                 Point::new(table.x() + 26.0, r.center().y),
                 4.5,
-                if point.verified { GREEN } else { AMBER },
+                if point.verified { good(app) } else { warn(app) },
             );
             text.draw(
                 p,
@@ -1413,7 +1705,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 point.kind.label(),
                 table.right() - 96.0,
                 r.center().y,
-                BLUE,
+                info(app),
             );
             let size = point
                 .size_bytes
@@ -1506,7 +1798,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 },
                 detail.right() - 16.0,
                 detail.y() + 22.0,
-                if point.verified { GREEN } else { AMBER },
+                if point.verified { good(app) } else { warn(app) },
             );
             text.draw_wrapped(
                 p,
@@ -1520,9 +1812,12 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             );
             // Retention proposal for this point (planning only:
             // this build never deletes a restore point).
-            let decisions =
-                plan_retention(&app.state.points, &RetentionPolicy::default(), now_unix());
-            if let Some(d) = decisions.iter().find(|d| d.point_id == point.id) {
+            if let Some(d) = app
+                .derived
+                .retention
+                .iter()
+                .find(|d| d.point_id == point.id)
+            {
                 text.draw(
                     p,
                     &text.fit(
@@ -1563,20 +1858,14 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 }
 
-fn section_header(app: &App, text: &Text, p: &mut Painter, content: Rect, title: &str, sub: &str) {
+fn section_header(app: &App, text: &Text, p: &mut Painter, content: Rect, _title: &str, sub: &str) {
+    // Section name is the content title in the frame header;
+    // here only the explanatory subtitle (no duplicate title).
     text.draw(
         p,
-        title,
+        &text.fit(sub, 13.0, content.width()),
         content.x(),
-        content.y() + 26.0,
-        20.0,
-        app.theme.text,
-    );
-    text.draw(
-        p,
-        sub,
-        content.x(),
-        content.y() + 50.0,
+        content.y() + 24.0,
         13.0,
         app.theme.text_muted,
     );
@@ -1657,7 +1946,7 @@ fn draw_backup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
     let rows_bottom = top + app.state.backups.len() as f32 * 102.0;
     if l.content.bottom() - rows_bottom > 120.0 {
-        let (score, reasons) = app.state.readiness(now_unix());
+        let (score, reasons) = (app.derived.score, &app.derived.reasons);
         // Structured checks, not string prefixes: a stale or
         // future-dated reason must not render as a green check.
         let now = now_unix();
@@ -1729,7 +2018,7 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             break;
         }
         panel(app, p, r, t.radius_lg);
-        draw_icon(p, Section::Startup, r.x() + 34.0, r.center().y, BLUE);
+        draw_icon(p, Section::Startup, r.x() + 34.0, r.center().y, info(app));
         text.draw(p, &opt.title, r.x() + 64.0, r.y() + 30.0, 15.5, t.text);
         chip(
             app,
@@ -1738,7 +2027,7 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             opt.availability.label(),
             r.right() - 16.0,
             r.y() + 24.0,
-            BLUE,
+            info(app),
         );
         let mut detail = opt.detail.clone();
         if let Some(reference) = &opt.reference {
@@ -1810,7 +2099,15 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         let mut right = r.right() - 16.0;
         right = chip(app, text, p, "DISABLED", right, r.y() + 26.0, t.danger) - 8.0;
-        right = chip(app, text, p, opt.danger.label(), right, r.y() + 26.0, AMBER) - 8.0;
+        right = chip(
+            app,
+            text,
+            p,
+            opt.danger.label(),
+            right,
+            r.y() + 26.0,
+            warn(app),
+        ) - 8.0;
         chip(
             app,
             text,
@@ -1822,7 +2119,7 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             },
             right,
             r.y() + 26.0,
-            if opt.keeps_files { BLUE } else { t.danger },
+            if opt.keeps_files { info(app) } else { t.danger },
         );
         text.draw_wrapped(
             p,
@@ -1907,16 +2204,15 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         l.content.height() - 72.0,
     );
     panel(app, p, left, t.radius_lg);
-    draw_icon(p, Section::Drive, left.x() + 34.0, left.y() + 38.0, BLUE);
+    draw_icon(
+        p,
+        Section::Drive,
+        left.x() + 34.0,
+        left.y() + 38.0,
+        info(app),
+    );
     text.draw(p, "Plan", left.x() + 64.0, left.y() + 46.0, 16.0, t.text);
-    let candidate = DriveCandidate {
-        label: String::new(),
-        size_bytes: 0,
-        removable: false,
-        is_system_disk: false,
-        filesystem: String::new(),
-    };
-    let plan = plan_recovery_drive(&candidate);
+    let plan = &app.derived.drive_plan;
     let rows = [
         ("Minimum size", format_bytes(plan.required_bytes)),
         ("Target filesystem", plan.target_filesystem.clone()),
@@ -1948,9 +2244,9 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p.circle(
             Point::new(left.x() + 30.0, y - 4.0),
             10.0,
-            BLUE.with_alpha(48),
+            info(app).with_alpha(48),
         );
-        text.draw_center(p, &(i + 1).to_string(), left.x() + 30.0, y, 12.0, BLUE);
+        text.draw_center(p, &(i + 1).to_string(), left.x() + 30.0, y, 12.0, info(app));
         text.draw_wrapped(
             p,
             step,
@@ -1983,7 +2279,7 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     let mut y = right.y() + 70.0;
     for blocker in &plan.blockers {
-        draw_check(p, right.x() + 28.0, y - 4.0, false, GREEN, t.danger);
+        draw_check(p, right.x() + 28.0, y - 4.0, false, good(app), t.danger);
         let lines = text.wrap(blocker, 12.5, right.width() - 76.0, 3);
         for (i, line) in lines.iter().enumerate() {
             text.draw(
@@ -2023,7 +2319,7 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         "Target is not the system disk and holds no mounted system volume.",
         "Written image checksums verify before the drive is called ready.",
     ] {
-        draw_check(p, right.x() + 28.0, hy - 4.0, false, GREEN, AMBER);
+        draw_check(p, right.x() + 28.0, hy - 4.0, false, good(app), warn(app));
         let lines = text.wrap(item, 12.5, right.width() - 76.0, 2);
         for (i, line) in lines.iter().enumerate() {
             text.draw(
@@ -2071,6 +2367,14 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
 fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
+    let pal = app_palette(t.kind);
+    p.rounded_rect(l.footer, 16.0, pal.card);
+    p.border(l.footer, 16.0, 1.0, pal.line);
+    p.circle(
+        Point::new(l.footer.x() + 18.0, l.footer.center().y),
+        4.0,
+        accent_fill(app),
+    );
     let status = format!(
         "{}  ·  audit: {} entr{}",
         app.status,
@@ -2083,8 +2387,12 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     text.draw(
         p,
-        &text.fit(&status, 12.5, l.secondary_btn.x() - l.footer.x() - 16.0),
-        l.footer.x(),
+        &text.fit(
+            &status,
+            12.5,
+            (l.secondary_btn.x() - l.footer.x() - 46.0).max(60.0),
+        ),
+        l.footer.x() + 30.0,
         l.footer.center().y + 4.0,
         12.5,
         t.text_muted,
@@ -2165,7 +2473,7 @@ struct DialogLayout {
 
 fn dialog_layout(app: &App, w: f32, h: f32) -> DialogLayout {
     let dh = match app.dialog {
-        Some(Dialog::Create) => 560.0,
+        Some(Dialog::Create) => 600.0,
         Some(Dialog::Drive) => 520.0,
         _ => 420.0,
     };
@@ -2203,18 +2511,14 @@ fn draw_field(
 ) {
     let t = &app.theme;
     // Opaque field fill even in Glass.
-    let fill = if t.is_glass() {
-        Color::rgb(0x12, 0x26, 0x42)
-    } else {
-        t.content.with_alpha(255)
-    };
+    let fill = app_palette(t.kind).bg_bottom.with_alpha(255);
     p.rounded_rect(r, 9.0, fill);
     p.border(
         r,
         9.0,
         if focused { 2.0 } else { 1.0 },
         if focused {
-            BRAND
+            accent_ink(app)
         } else {
             t.border.with_alpha(255)
         },
@@ -2253,12 +2557,18 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         Color::BLACK.with_alpha(160),
     );
     // Opaque dialog surface in every theme (Glass included).
-    p.rounded_rect(r, 16.0, t.dialog_surface());
+    p.rounded_rect(r, 16.0, app_palette(t.kind).content.with_alpha(255));
     p.border(r, 16.0, 1.0, t.border.with_alpha(255));
 
     match &app.dialog {
         Some(Dialog::Create) => {
-            draw_icon(p, Section::Points, r.x() + 40.0, r.y() + 42.0, BRAND);
+            draw_icon(
+                p,
+                Section::Points,
+                r.x() + 40.0,
+                r.y() + 42.0,
+                accent_ink(app),
+            );
             text.draw(
                 p,
                 "Create restore point",
@@ -2314,9 +2624,9 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 bx,
                 6.0,
                 if app.create_admin {
-                    BRAND
+                    accent_fill(app)
                 } else {
-                    t.dialog_card()
+                    app_palette(t.kind).bg_bottom.with_alpha(255)
                 },
             );
             p.border(
@@ -2324,7 +2634,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 6.0,
                 if app.focus == Field::Admin { 2.5 } else { 1.0 },
                 if app.focus == Field::Admin || app.create_admin {
-                    BRAND
+                    accent_ink(app)
                 } else {
                     t.border.with_alpha(255)
                 },
@@ -2335,8 +2645,8 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     bx.center().x,
                     bx.center().y,
                     true,
-                    Color::WHITE,
-                    Color::WHITE,
+                    app_palette(t.kind).on_accent,
+                    app_palette(t.kind).on_accent,
                 );
             }
             text.draw(
@@ -2357,21 +2667,22 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             let mut y = r.y() + 308.0;
             for check in &plan.checks {
-                draw_check(p, r.x() + 36.0, y - 4.0, check.passed, GREEN, t.danger);
+                draw_check(p, r.x() + 36.0, y - 4.0, check.passed, good(app), t.danger);
                 text.draw(p, &check.name, r.x() + 56.0, y, 13.0, t.text);
+                let detail_x = r.x() + 56.0 + text.width(&check.name, 13.0) + 16.0;
                 text.draw(
                     p,
-                    &text.fit(&check.detail, 12.0, r.width() - 260.0),
-                    r.x() + 232.0,
+                    &text.fit(&check.detail, 12.0, (r.right() - 24.0 - detail_x).max(60.0)),
+                    detail_x,
                     y,
                     12.0,
                     t.text_muted,
                 );
-                y += 26.0;
+                y += 24.0;
             }
             y += 4.0;
             let cmd = Rect::new(r.x() + 24.0, y, r.width() - 48.0, 36.0);
-            p.rounded_rect(cmd, 8.0, t.dialog_card());
+            p.rounded_rect(cmd, 8.0, app_palette(t.kind).bg_bottom.with_alpha(255));
             p.border(cmd, 8.0, 1.0, t.border.with_alpha(255));
             text.draw(
                 p,
@@ -2390,7 +2701,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     12.0,
                     r.width() - 48.0,
                     2,
-                    if *gates_passed { AMBER } else { t.danger },
+                    if *gates_passed { warn(app) } else { t.danger },
                 );
             }
             button(app, text, p, dl.close_btn, "Cancel", ButtonStyle::Normal);
@@ -2404,7 +2715,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
         }
         Some(Dialog::Drive) => {
-            draw_icon(p, Section::Drive, r.x() + 40.0, r.y() + 42.0, BLUE);
+            draw_icon(p, Section::Drive, r.x() + 40.0, r.y() + 42.0, info(app));
             text.draw(
                 p,
                 "Recovery drive plan",
@@ -2421,18 +2732,12 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 12.5,
                 t.text_muted,
             );
-            let plan = plan_recovery_drive(&DriveCandidate {
-                label: String::new(),
-                size_bytes: 0,
-                removable: false,
-                is_system_disk: false,
-                filesystem: String::new(),
-            });
+            let plan = &app.derived.drive_plan;
             let mut y = r.y() + 104.0;
             text.draw(p, "BLOCKERS", r.x() + 24.0, y, 11.5, t.text_faint);
             y += 26.0;
             for blocker in &plan.blockers {
-                draw_check(p, r.x() + 36.0, y - 4.0, false, GREEN, t.danger);
+                draw_check(p, r.x() + 36.0, y - 4.0, false, good(app), t.danger);
                 let lines = text.wrap(blocker, 12.5, r.width() - 104.0, 2);
                 for (i, line) in lines.iter().enumerate() {
                     text.draw(
@@ -2457,7 +2762,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             y += 26.0;
             for (i, step) in plan.steps.iter().enumerate() {
-                text.draw(p, &format!("{}.", i + 1), r.x() + 24.0, y, 12.5, BLUE);
+                text.draw(p, &format!("{}.", i + 1), r.x() + 24.0, y, 12.5, info(app));
                 text.draw(
                     p,
                     &text.fit(step, 12.5, r.width() - 96.0),
@@ -2476,7 +2781,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 12.5,
                 r.width() - 48.0,
                 3,
-                AMBER,
+                warn(app),
             );
             button(app, text, p, dl.close_btn, "Close", ButtonStyle::Normal);
             button(
@@ -2509,7 +2814,15 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             let mut y = r.y() + 104.0;
             if let Some(opt) = opt {
-                chip(app, text, p, opt.danger.label(), r.x() + 150.0, y, AMBER);
+                chip(
+                    app,
+                    text,
+                    p,
+                    opt.danger.label(),
+                    r.x() + 150.0,
+                    y,
+                    warn(app),
+                );
                 chip(
                     app,
                     text,
@@ -2521,7 +2834,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     },
                     r.x() + 300.0,
                     y,
-                    if opt.keeps_files { BLUE } else { t.danger },
+                    if opt.keeps_files { info(app) } else { t.danger },
                 );
                 y += 36.0;
                 y = text.draw_wrapped(
@@ -2611,17 +2924,19 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
 
     let l = layout(w, h);
+    if l.accent_btn.contains(pt) {
+        app.accent = app.accent.next();
+        app.theme = recovery_theme(app.theme.kind, app.accent);
+        app.status = format!("Accent: {}", app.accent.name());
+        return;
+    }
     for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
         .iter()
         .enumerate()
     {
         if l.theme_btns[i].contains(pt) {
             app.theme_changed_by_user = true;
-            app.theme = match kind {
-                ThemeKind::Light => suite::theme_for(ThemeKind::Light),
-                ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
-                ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
-            };
+            app.theme = recovery_theme(*kind, app.accent);
             return;
         }
     }
@@ -2745,10 +3060,47 @@ fn merge_close_prefs(
 }
 
 fn theme_from(choice: ThemeChoice) -> Theme {
-    match choice {
-        ThemeChoice::Light => suite::theme_for(ThemeKind::Light),
-        ThemeChoice::Dark => suite::theme_for(ThemeKind::Dark),
-        ThemeChoice::Glass => suite::theme_for(ThemeKind::Glass),
+    recovery_theme(
+        match choice {
+            ThemeChoice::Light => ThemeKind::Light,
+            ThemeChoice::Dark => ThemeKind::Dark,
+            ThemeChoice::Glass => ThemeKind::Glass,
+        },
+        AccentChoice::Coral,
+    )
+}
+
+fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (a, b) = v.split_once('x')?;
+    let w: u32 = a.parse().ok()?;
+    let h: u32 = b.parse().ok()?;
+    if (1000..=3840).contains(&w) && (720..=2160).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// Pending redraw flags hoisted outside the event loop: a
+/// click/key coalescing with hover damage inside one frame
+/// interval must not lose its full redraw (cleared only
+/// after a present).
+#[derive(Default)]
+struct PendingRedraw {
+    dirty: bool,
+    full: bool,
+}
+impl PendingRedraw {
+    fn request_damage(&mut self) {
+        self.dirty = true;
+    }
+    fn request_full(&mut self) {
+        self.dirty = true;
+        self.full = true;
+    }
+    fn clear_after_present(&mut self) {
+        self.dirty = false;
+        self.full = false;
     }
 }
 
@@ -3103,12 +3455,12 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn render_png(app: &App, text: &Text, path: &str) {
+fn render_png(app: &App, text: &Text, path: &str, size: Option<(u32, u32)>) {
     if !text.has_font() {
         write_stderr("crabby-recovery: no UI font available; refusing to render unlabelled UI\n");
         std::process::exit(1);
     }
-    let (w, h) = (1180u32, 800u32);
+    let (w, h) = size.unwrap_or((1180, 800));
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
@@ -3131,6 +3483,9 @@ struct EnvOverrides {
     theme: Option<ThemeChoice>,
     locale: Option<Locale>,
     cmdline_file: Option<String>,
+    accent: Option<AccentChoice>,
+    ui_state: Option<UiState>,
+    render_size: Option<(u32, u32)>,
 }
 
 fn env_string(name: &str, v: Option<std::ffi::OsString>) -> Result<Option<String>, String> {
@@ -3173,6 +3528,9 @@ fn validate_modes_and_env(
     locale_env: Option<std::ffi::OsString>,
     cmdline_env: Option<std::ffi::OsString>,
     prefs_env_invalid: bool,
+    accent_env: Option<std::ffi::OsString>,
+    state_env: Option<std::ffi::OsString>,
+    size_env: Option<std::ffi::OsString>,
 ) -> Result<EnvOverrides, String> {
     // --help is never blocked by environment state.
     if args.help {
@@ -3234,6 +3592,41 @@ fn validate_modes_and_env(
             }
         }
     }
+    if let Some(v) = env_string("CRABBY_RECOVERY_ACCENT", accent_env)? {
+        env.accent = Some(AccentChoice::from_name(&v).ok_or_else(|| {
+            format!(
+                "CRABBY_RECOVERY_ACCENT is not coral|teal|navy: {} (try --help)",
+                echo_capped(&v)
+            )
+        })?);
+    }
+    if let Some(v) = env_string("CRABBY_RECOVERY_STATE", state_env)? {
+        if !rendering {
+            return Err("CRABBY_RECOVERY_STATE requires --render (try --help)".into());
+        }
+        env.ui_state = Some(match v.as_str() {
+            "empty" => UiState::Empty,
+            "error" => UiState::Error,
+            "loading" => UiState::Loading,
+            _ => {
+                return Err(format!(
+                    "CRABBY_RECOVERY_STATE is not empty|error|loading: {} (try --help)",
+                    echo_capped(&v)
+                ))
+            }
+        });
+    }
+    if let Some(v) = env_string("CRABBY_RECOVERY_RENDER_SIZE", size_env)? {
+        if !rendering {
+            return Err("CRABBY_RECOVERY_RENDER_SIZE requires --render (try --help)".into());
+        }
+        env.render_size = Some(parse_render_size(&v).ok_or_else(|| {
+            format!(
+                "CRABBY_RECOVERY_RENDER_SIZE must be WxH within 1000x720..3840x2160: {} (try --help)",
+                echo_capped(&v)
+            )
+        })?);
+    }
     // --dialog is a screenshot/QA affordance: it requires a
     // render (CLI or env), never a bare GUI launch with a
     // pre-opened dialog.
@@ -3265,6 +3658,9 @@ fn main() {
         std::env::var_os("CRABBY_RECOVERY_LOCALE"),
         std::env::var_os("CRABBY_CMDLINE_FILE"),
         std::env::var_os("CRABBY_RECOVERY_PREFS").is_some() && Prefs::path().is_none(),
+        std::env::var_os("CRABBY_RECOVERY_ACCENT"),
+        std::env::var_os("CRABBY_RECOVERY_STATE"),
+        std::env::var_os("CRABBY_RECOVERY_RENDER_SIZE"),
     ) {
         Ok(env) => env,
         Err(e) => {
@@ -3365,6 +3761,19 @@ fn main() {
         args.section.unwrap_or(prefs.section),
         locale,
     );
+    if let Some(accent) = env.accent {
+        app.accent = accent;
+        app.theme = recovery_theme(app.theme.kind, accent);
+    }
+    if let Some(state) = env.ui_state {
+        app.ui_state = state;
+        app.status = match state {
+            UiState::Empty => "No restore points found.".into(),
+            UiState::Error => "Recovery scan could not be read.".into(),
+            UiState::Loading => "Scanning recovery providers\u{2026}".into(),
+            UiState::Normal => app.status.clone(),
+        };
+    }
     if let Some(dialog) = &args.dialog {
         match dialog.as_str() {
             "create" => {
@@ -3399,7 +3808,7 @@ fn main() {
     let text = Text::load();
 
     if let Some(path) = args.render.clone().or_else(|| env.render.clone()) {
-        render_png(&app, &text, &path);
+        render_png(&app, &text, &path, env.render_size);
         return;
     }
 
@@ -3423,10 +3832,30 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // Shared frame pacing + damage: hover moves repaint/present
+    // only the damaged region into a retained framebuffer;
+    // everything else is a full frame. Pending flags live
+    // outside the loop (see PendingRedraw). 1s tick keeps
+    // confirmation expiry + derived-cache ageing live (was a
+    // 250ms full repaint).
+    let mut pacer = suite::motion::frame_pacer();
+    pacer.request_redraw();
+    let mut damage = DamageSet::new();
+    let mut retained: Option<Framebuffer> = None;
+    let mut pending = PendingRedraw::default();
+    pending.request_full();
     loop {
-        app.expire_create_confirmation();
-        let mut dirty = true;
-        match window.next_event(Duration::from_millis(250)) {
+        if app.expire_create_confirmation() {
+            pending.request_full();
+        }
+        if app.maybe_refresh_derived() {
+            pending.request_full();
+        }
+        let wait = pacer
+            .wait_duration(Instant::now())
+            .unwrap_or(Duration::from_millis(1000))
+            .min(Duration::from_millis(1000));
+        match window.next_event(wait) {
             Some(Event::Close) => {
                 app.clear_create_confirmation();
                 // Demo is a QA session: it never writes prefs.
@@ -3462,14 +3891,36 @@ fn main() {
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
+                retained = None;
+                // Keep scroll/selection inside the new page.
+                let page = visible_rows(points_table(layout(w as f32, h as f32).content));
+                app.scroll = app.scroll.min(app.state.points.len().saturating_sub(page));
+                pending.request_full();
             }
-            Some(Event::MouseMove { x, y, .. }) => app.hover = Point::new(x as f32, y as f32),
+            Some(Event::MouseMove { x, y, .. }) => {
+                let old = app.hover;
+                app.hover = Point::new(x as f32, y as f32);
+                if app.dialog.is_none() {
+                    for pt in [old, app.hover] {
+                        damage.add_rect(DamageRect::new(
+                            (pt.x - 280.0) as i32,
+                            (pt.y - 48.0) as i32,
+                            560,
+                            96,
+                        ));
+                    }
+                    pending.request_damage();
+                }
+            }
             Some(Event::MouseDown {
                 x,
                 y,
                 button: MouseButton::Left,
                 ..
-            }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
+            }) => {
+                click(&mut app, x as f32, y as f32, w as f32, h as f32);
+                pending.request_full();
+            }
             Some(Event::Wheel { delta_y, .. }) => {
                 if app.section == Section::Points && app.dialog.is_none() {
                     let page = visible_rows(points_table(layout(w as f32, h as f32).content));
@@ -3478,6 +3929,7 @@ fn main() {
                     let cur = app.scroll.min(i32::MAX as usize) as i32;
                     let max = max_scroll.min(i32::MAX as usize) as i32;
                     app.scroll = cur.saturating_add(step).clamp(0, max) as usize;
+                    pending.request_full();
                 }
             }
             Some(Event::Text(s)) => {
@@ -3501,117 +3953,164 @@ fn main() {
                         Field::Admin => {}
                     }
                     app.dialog_result = None;
-                } else {
-                    dirty = false;
+                    pending.request_full();
                 }
             }
             Some(Event::Key {
                 key,
                 pressed: true,
                 modifiers,
-            }) => match key {
-                Key::Escape => {
-                    if app.dialog.is_some() {
-                        app.close_dialog();
-                    }
-                }
-                Key::Tab => {
-                    if matches!(app.dialog, Some(Dialog::Create)) {
-                        app.focus = match (app.focus, modifiers.shift) {
-                            (Field::Label, false) => Field::Phrase,
-                            (Field::Phrase, false) => Field::Admin,
-                            (Field::Admin, false) => Field::Label,
-                            (Field::Label, true) => Field::Admin,
-                            (Field::Admin, true) => Field::Phrase,
-                            (Field::Phrase, true) => Field::Label,
-                        };
-                    } else if app.dialog.is_none() {
-                        let (hits, _) = build_hits(&app, w as f32, h as f32);
-                        app.a11y.sync_hits(&hits);
-                        let key = if modifiers.shift {
-                            A11yKey::ShiftTab
-                        } else {
-                            A11yKey::Tab
-                        };
-                        let _ = app.a11y.handle_key(key);
-                    }
-                }
-                Key::Backspace => {
-                    if matches!(app.dialog, Some(Dialog::Create)) {
-                        match app.focus {
-                            Field::Label => {
-                                app.create_label.pop();
-                                app.create_phrase.clear();
-                                app.create_admin = false;
-                                app.create_confirm_since = None;
-                            }
-                            Field::Phrase => {
-                                app.create_phrase.pop();
-                                app.touch_create_confirmation();
-                            }
-                            Field::Admin => {}
-                        }
-                        app.dialog_result = None;
-                    }
-                }
-                Key::Char(' ')
-                    if matches!(app.dialog, Some(Dialog::Create)) && app.focus == Field::Admin =>
-                {
-                    app.toggle_create_admin();
-                }
-                Key::Enter => {
-                    if matches!(app.dialog, Some(Dialog::Create)) {
-                        match app.focus {
-                            Field::Label => app.focus = Field::Phrase,
-                            Field::Admin => app.toggle_create_admin(),
-                            Field::Phrase => app.review_create_plan(),
-                        }
-                    } else if app.dialog.is_none() {
-                        if let A11yKeyOutcome::Activate(id) = app.a11y.handle_key(A11yKey::Enter) {
-                            let (_, rects) = build_hits(&app, w as f32, h as f32);
-                            if let Some((_, r)) = rects.iter().find(|(i, _)| *i == id) {
-                                let c = r.center();
-                                click(&mut app, c.x, c.y, w as f32, h as f32);
-                            }
+            }) => {
+                let mut acted = true;
+                match key {
+                    Key::Escape => {
+                        if app.dialog.is_some() {
+                            app.close_dialog();
                         }
                     }
-                }
-                Key::Down => {
-                    if app.dialog.is_none() {
-                        app.section = Section::Points;
-                        app.section_changed_by_user = true;
-                        let page = visible_rows(points_table(layout(w as f32, h as f32).content));
-                        app.move_selection_page(1, page);
+                    Key::Tab => {
+                        if matches!(app.dialog, Some(Dialog::Create)) {
+                            app.focus = match (app.focus, modifiers.shift) {
+                                (Field::Label, false) => Field::Phrase,
+                                (Field::Phrase, false) => Field::Admin,
+                                (Field::Admin, false) => Field::Label,
+                                (Field::Label, true) => Field::Admin,
+                                (Field::Admin, true) => Field::Phrase,
+                                (Field::Phrase, true) => Field::Label,
+                            };
+                        } else if app.dialog.is_none() {
+                            let (hits, _) = build_hits(&app, w as f32, h as f32);
+                            app.a11y.sync_hits(&hits);
+                            let key = if modifiers.shift {
+                                A11yKey::ShiftTab
+                            } else {
+                                A11yKey::Tab
+                            };
+                            let _ = app.a11y.handle_key(key);
+                        }
                     }
-                }
-                Key::Up => {
-                    if app.dialog.is_none() {
-                        app.section = Section::Points;
-                        app.section_changed_by_user = true;
-                        let page = visible_rows(points_table(layout(w as f32, h as f32).content));
-                        app.move_selection_page(-1, page);
+                    Key::Backspace => {
+                        if matches!(app.dialog, Some(Dialog::Create)) {
+                            match app.focus {
+                                Field::Label => {
+                                    app.create_label.pop();
+                                    app.create_phrase.clear();
+                                    app.create_admin = false;
+                                    app.create_confirm_since = None;
+                                }
+                                Field::Phrase => {
+                                    app.create_phrase.pop();
+                                    app.touch_create_confirmation();
+                                }
+                                Field::Admin => {}
+                            }
+                            app.dialog_result = None;
+                        }
                     }
-                }
-                Key::F(5) => app.refresh(),
-                Key::Char('r') if modifiers.primary() => app.refresh(),
-                Key::Char(c @ '1'..='5') => {
-                    if app.dialog.is_none() {
-                        app.section = Section::ALL[(c as usize) - ('1' as usize)];
-                        app.section_changed_by_user = true;
+                    Key::Char(' ')
+                        if matches!(app.dialog, Some(Dialog::Create))
+                            && app.focus == Field::Admin =>
+                    {
+                        app.toggle_create_admin();
                     }
+                    Key::Enter => {
+                        if matches!(app.dialog, Some(Dialog::Create)) {
+                            match app.focus {
+                                Field::Label => app.focus = Field::Phrase,
+                                Field::Admin => app.toggle_create_admin(),
+                                Field::Phrase => app.review_create_plan(),
+                            }
+                        } else if app.dialog.is_none() {
+                            if let A11yKeyOutcome::Activate(id) =
+                                app.a11y.handle_key(A11yKey::Enter)
+                            {
+                                let (_, rects) = build_hits(&app, w as f32, h as f32);
+                                if let Some((_, r)) = rects.iter().find(|(i, _)| *i == id) {
+                                    let c = r.center();
+                                    click(&mut app, c.x, c.y, w as f32, h as f32);
+                                }
+                            }
+                        }
+                    }
+                    Key::Down => {
+                        if app.dialog.is_none() {
+                            app.section = Section::Points;
+                            app.section_changed_by_user = true;
+                            let page =
+                                visible_rows(points_table(layout(w as f32, h as f32).content));
+                            app.move_selection_page(1, page);
+                        }
+                    }
+                    Key::Up => {
+                        if app.dialog.is_none() {
+                            app.section = Section::Points;
+                            app.section_changed_by_user = true;
+                            let page =
+                                visible_rows(points_table(layout(w as f32, h as f32).content));
+                            app.move_selection_page(-1, page);
+                        }
+                    }
+                    Key::F(5) => app.refresh(),
+                    Key::Char('r') if modifiers.primary() => app.refresh(),
+                    Key::Char(c @ '1'..='5') => {
+                        if app.dialog.is_none() {
+                            app.section = Section::ALL[(c as usize) - ('1' as usize)];
+                            app.section_changed_by_user = true;
+                        }
+                    }
+                    _ => acted = false,
                 }
-                _ => dirty = false,
-            },
+                if acted {
+                    pending.request_full();
+                }
+            }
             _ => {}
         }
-        if dirty {
+        if pending.dirty {
+            pacer.request_redraw();
+        }
+        if pacer.take_due(Instant::now()) && pending.dirty {
             let (hits, _) = build_hits(&app, w as f32, h as f32);
             app.a11y.sync_hits(&hits);
             let scale = window.scale_factor();
-            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            let scale = if scale.is_finite() {
+                scale.clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            let (pw, ph) = (
+                ((w as f32 * scale) as u32).clamp(1, 8192),
+                ((h as f32 * scale) as u32).clamp(1, 8192),
+            );
+            let fb = retained.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if fb.width() != pw || fb.height() != ph {
+                *fb = Framebuffer::new(pw, ph);
+                pending.full = true;
+            }
+            if pending.full || damage.is_empty() {
+                draw(&app, &text, fb, w as f32, h as f32, scale);
+                window.present(fb.pixels(), pw, ph);
+            } else if let Some(b) = damage.bounding_rect() {
+                let clip = Rect::new(
+                    b.x.max(0) as f32,
+                    b.y.max(0) as f32,
+                    b.w.max(0) as f32,
+                    b.h.max(0) as f32,
+                );
+                draw_clipped(&app, &text, fb, w as f32, h as f32, scale, Some(clip));
+                let region = DamageRect::new(
+                    (b.x as f32 * scale) as i32,
+                    (b.y as f32 * scale) as i32,
+                    (b.w as f32 * scale).ceil() as i32,
+                    (b.h as f32 * scale).ceil() as i32,
+                );
+                match region.to_present_region(pw, ph) {
+                    Some(r) => window.present_region(fb.pixels(), pw, ph, r),
+                    None => window.present(fb.pixels(), pw, ph),
+                }
+            }
+            damage.clear();
+            pending.clear_after_present();
         }
     }
 }
@@ -3757,32 +4256,95 @@ mod hardening_tests {
         let os = |s: &str| Some(std::ffi::OsString::from(s));
         let mut args = Args::default();
         args.dialog = Some("create".into());
-        assert!(validate_modes_and_env(&args, None, None, None, None, false).is_err());
+        assert!(
+            validate_modes_and_env(&args, None, None, None, None, false, None, None, None).is_err()
+        );
         args.render = Some("/tmp/x.png".into());
-        assert!(validate_modes_and_env(&args, None, None, None, None, false).is_ok());
+        assert!(
+            validate_modes_and_env(&args, None, None, None, None, false, None, None, None).is_ok()
+        );
         // Relative render (CLI or env) refuses.
         args.render = Some("rel/x.png".into());
-        assert!(validate_modes_and_env(&args, None, None, None, None, false).is_err());
+        assert!(
+            validate_modes_and_env(&args, None, None, None, None, false, None, None, None).is_err()
+        );
         let mut once = Args::default();
         once.once = true;
-        assert!(validate_modes_and_env(&once, os("/tmp/x.png"), None, None, None, false).is_err());
+        assert!(validate_modes_and_env(
+            &once,
+            os("/tmp/x.png"),
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None
+        )
+        .is_err());
         // Invalid env values refuse instead of falling back.
         let gui = Args::default();
-        assert!(validate_modes_and_env(&gui, None, os("banana"), None, None, false).is_err());
-        assert!(validate_modes_and_env(&gui, None, None, os("xx"), None, false).is_err());
-        assert!(validate_modes_and_env(&gui, os(""), None, None, None, false).is_err());
+        assert!(validate_modes_and_env(
+            &gui,
+            None,
+            os("banana"),
+            None,
+            None,
+            false,
+            None,
+            None,
+            None
+        )
+        .is_err());
+        assert!(
+            validate_modes_and_env(&gui, None, None, os("xx"), None, false, None, None, None)
+                .is_err()
+        );
+        assert!(
+            validate_modes_and_env(&gui, os(""), None, None, None, false, None, None, None)
+                .is_err()
+        );
         // Cmdline env is irrelevant outside --boot-status: it
         // must not block a GUI launch, but errors in its mode.
-        assert!(validate_modes_and_env(&gui, None, None, None, os(""), false).is_ok());
+        assert!(
+            validate_modes_and_env(&gui, None, None, None, os(""), false, None, None, None).is_ok()
+        );
         let mut boot = Args::default();
         boot.boot_status = true;
-        assert!(validate_modes_and_env(&boot, None, None, None, os(""), false).is_err());
+        assert!(
+            validate_modes_and_env(&boot, None, None, None, os(""), false, None, None, None)
+                .is_err()
+        );
         // --help is never blocked by env state.
         let mut help = Args::default();
         help.help = true;
-        assert!(validate_modes_and_env(&help, os(""), os("banana"), None, None, true).is_ok());
-        assert!(validate_modes_and_env(&gui, None, None, None, None, true).is_err());
-        let env = validate_modes_and_env(&gui, None, os("dark"), os("fr"), None, false).unwrap();
+        assert!(validate_modes_and_env(
+            &help,
+            os(""),
+            os("banana"),
+            None,
+            None,
+            true,
+            None,
+            None,
+            None
+        )
+        .is_ok());
+        assert!(
+            validate_modes_and_env(&gui, None, None, None, None, true, None, None, None).is_err()
+        );
+        let env = validate_modes_and_env(
+            &gui,
+            None,
+            os("dark"),
+            os("fr"),
+            None,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(env.theme, Some(ThemeChoice::Dark));
         assert_eq!(env.locale, Some(Locale::Fr));
     }
@@ -3867,9 +4429,13 @@ mod recovery5_tests {
     fn demo_ignores_invalid_prefs_env() {
         let mut args = Args::default();
         args.demo = true;
-        assert!(validate_modes_and_env(&args, None, None, None, None, true).is_ok());
+        assert!(
+            validate_modes_and_env(&args, None, None, None, None, true, None, None, None).is_ok()
+        );
         args.demo = false;
-        assert!(validate_modes_and_env(&args, None, None, None, None, true).is_err());
+        assert!(
+            validate_modes_and_env(&args, None, None, None, None, true, None, None, None).is_err()
+        );
     }
 }
 
@@ -3955,5 +4521,90 @@ mod recovery7_tests {
         let out = render_once(&state);
         assert!(!out.contains("hunter2"), "{out}");
         assert!(!gui_clean("token=hunter2").contains("hunter2"));
+    }
+}
+
+#[cfg(test)]
+mod recovery_ui_tests {
+    use super::*;
+
+    #[test]
+    fn accent_and_render_size_strict() {
+        assert_eq!(AccentChoice::from_name("coral"), Some(AccentChoice::Coral));
+        assert_eq!(AccentChoice::from_name("teal"), Some(AccentChoice::Teal));
+        assert_eq!(AccentChoice::from_name("navy"), Some(AccentChoice::Navy));
+        assert_eq!(AccentChoice::from_name("amber"), None);
+        assert_eq!(
+            AccentChoice::Coral.next().next().next(),
+            AccentChoice::Coral
+        );
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
+        assert_eq!(parse_render_size("999x768"), None);
+        assert_eq!(parse_render_size("2560"), None);
+        assert_eq!(parse_render_size("2560x1440x2"), None);
+    }
+
+    #[test]
+    fn shared_palette_theme_mapping() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let t = recovery_theme(kind, AccentChoice::Coral);
+            let pal = app_palette(kind);
+            assert_eq!(t.content, pal.card);
+            assert_eq!(t.text, pal.ink);
+            assert_eq!(t.border, pal.line);
+            assert_eq!(t.accent, pal.accent_ink);
+            assert_eq!(t.accent_hover, pal.accent);
+        }
+        // Navy accent ink is palette ink, never the rail colour.
+        let pal = app_palette(ThemeKind::Dark);
+        assert_eq!(AccentChoice::Navy.tokens(&pal).1, pal.ink);
+    }
+
+    #[test]
+    fn layout_caps_content_and_fits_laptop() {
+        let d = layout(2560.0, 1440.0);
+        assert!(d.content.width() <= 1720.0);
+        assert!(d.content.x() > 264.0);
+        assert!(d.refresh_btn.right() <= d.content.right() + 0.5);
+        assert!(d.accent_btn.x() > d.content.x());
+        assert!(d.content.bottom() <= d.footer.y());
+        assert!(d.nav[4].bottom() < d.sidebar.bottom() - 120.0);
+        let l = layout(1366.0, 768.0);
+        assert!(l.content.right() <= 1366.0);
+        assert!(l.content.width() > 900.0);
+        assert!(l.footer.right() <= 1366.0);
+        assert!(l.primary_btn.right() <= l.footer.right());
+    }
+
+    #[test]
+    fn full_redraw_survives_coalesced_hover_damage() {
+        let mut pending = PendingRedraw::default();
+        pending.request_damage(); // hover, pacer not due
+        pending.request_full(); // click coalesces in same interval
+        assert!(pending.dirty && pending.full);
+        pending.clear_after_present();
+        assert!(!pending.dirty && !pending.full);
+        pending.request_damage(); // hover alone stays clipped
+        assert!(pending.dirty && !pending.full);
+        pending.request_full();
+        pending.request_damage(); // hover must not downgrade full
+        assert!(pending.full);
+    }
+
+    #[test]
+    fn derived_cache_invalidation() {
+        let mut app = App::new(
+            theme_from(ThemeChoice::Dark),
+            true,
+            Section::Points,
+            Locale::En,
+        );
+        // Sample data scores nothing, cached at construction.
+        assert_eq!(app.derived.score, 0);
+        assert!(!app.maybe_refresh_derived());
+        app.derived.computed_unix -= 61;
+        assert!(app.maybe_refresh_derived());
+        assert!(!app.maybe_refresh_derived());
     }
 }
