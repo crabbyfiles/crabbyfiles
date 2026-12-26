@@ -2135,6 +2135,53 @@ pub fn audit_jpeg(data: &[u8]) -> AuditReport {
     jpeg_segments(data).1
 }
 
+/// [`audit_jpeg`] as the still-decoder gate judges it
+/// (proof34): JPEG joins PNG as a metadata-payload
+/// format under the audit, so metadata-payload errors
+/// are exempt -- bad or duplicated EXIF/XMP, an XMP
+/// extension carrier, and a duplicated Photoshop/IRB
+/// segment keep decoding while the audit and the
+/// metadata readers name them -- and so is the whole
+/// ICC family (short or sequence-broken APP2
+/// ICC_PROFILE sets: shapes real encoders produce,
+/// whose verdict the colour reader owns). Everything
+/// else the audit errors on refuses: coding structure
+/// (duplicate SOF, standalone/reserved markers, table
+/// redefinition and unreferenced tables, DNL/DRI
+/// discipline, scan coverage), the JFIF/JFXX/Adobe
+/// header claims (Adobe transform is a colour-
+/// interpretation claim, not payload), the pixel
+/// claim, and the segment walk cap (past it the audit
+/// is incomplete, not the file clean). Trailing bytes
+/// after EOI stay a warning. Suppressed errors past
+/// the findings cap stay errors: which findings they
+/// were is unknown.
+pub(crate) fn audit_jpeg_still(data: &[u8]) -> AuditReport {
+    fn exempt(finding: &Finding) -> bool {
+        match finding.code {
+            "jpeg-exif-subaudit"
+            | "jpeg-xmp-subaudit"
+            | "jpeg-xmp-extension-carrier"
+            | "jpeg-bad-icc-app2"
+            | "jpeg-bad-icc-sequence" => true,
+            // The duplicated carrier decides: EXIF/XMP/
+            // Photoshop payload duplicates are metadata,
+            // JFIF/JFXX/Adobe duplicates are header claims.
+            "jpeg-duplicate-metadata" => {
+                finding.message.contains("EXIF")
+                    || finding.message.contains("XMP")
+                    || finding.message.contains("Photoshop")
+            }
+            _ => false,
+        }
+    }
+    let mut report = audit_jpeg(data);
+    report
+        .findings
+        .retain(|finding| finding.severity != Severity::Error || !exempt(finding));
+    report
+}
+
 // ----------------------------------------------------------------- PNG
 
 /// One PNG chunk located by [`png_chunks`].

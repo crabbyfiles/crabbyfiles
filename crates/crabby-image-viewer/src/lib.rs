@@ -68,6 +68,7 @@
 //! - [`proof31`]: hostile/false-ready depth round 31.
 //! - [`proof32`]: hostile/false-ready depth round 32.
 //! - [`proof33`]: hostile/false-ready depth round 33.
+//! - [`proof34`]: hostile/false-ready depth round 34.
 //! - [`hostile`]: strict structural audit (false-ready /
 //!   hostile-input findings per container) plus the seeded
 //!   mutation/truncation corpus harness over every parser.
@@ -122,6 +123,7 @@ pub mod proof30;
 pub mod proof31;
 pub mod proof32;
 pub mod proof33;
+pub mod proof34;
 pub mod proof4;
 pub mod proof5;
 pub mod proof6;
@@ -279,7 +281,8 @@ pub fn unsupported_bmff_brand(data: &[u8]) -> Option<&'static str> {
 ///
 /// GIF and BMP joined PNM under the full audit in
 /// proof31, SVG in proof32 (pixel-claim exempt), and
-/// PNG in proof33 (metadata/ICC exempt):
+/// PNG in proof33 and JPEG in proof34 (both
+/// metadata/ICC exempt):
 /// like PNM they carry no EXIF/XMP payload to
 /// spare (a GIF comment extension audits as info, a BMP
 /// V5 profile is a colour claim the colour reader
@@ -366,59 +369,19 @@ fn still_gate_refusal(data: &[u8]) -> Option<String> {
         return None;
     }
     if data.starts_with(&[0xFF, 0xD8]) {
-        // Segment/entropy walk to EOI, mirroring the
-        // metadata walk: entropy runs to the next real
-        // marker (FF00 stuffed, RSTn inline, fill FFs
-        // skipped). Ending anywhere else is truncated.
-        let mut pos = 2usize;
-        loop {
-            if data.get(pos) != Some(&0xFF) {
-                return Some("JPEG: missing EOI (truncated)".into());
-            }
-            let mut marker_at = pos + 1;
-            while data.get(marker_at) == Some(&0xFF) {
-                marker_at += 1;
-            }
-            let Some(&marker) = data.get(marker_at) else {
-                return Some("JPEG: missing EOI (truncated)".into());
-            };
-            if marker == 0xD9 {
-                return None;
-            }
-            if marker == 0x00 || marker == 0xD8 {
-                return Some("JPEG: missing EOI (truncated)".into());
-            }
-            if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
-                pos = marker_at + 1;
-                continue;
-            }
-            let len_at = marker_at + 1;
-            let (Some(&hi), Some(&lo)) = (data.get(len_at), data.get(len_at + 1)) else {
-                return Some("JPEG: missing EOI (truncated)".into());
-            };
-            let len = u16::from_be_bytes([hi, lo]) as usize;
-            if len < 2 || len_at + len > data.len() {
-                return Some("JPEG: missing EOI (truncated)".into());
-            }
-            pos = len_at + len;
-            if marker == 0xDA {
-                let mut i = pos;
-                loop {
-                    if i + 1 >= data.len() {
-                        return Some("JPEG: missing EOI (truncated)".into());
-                    }
-                    if data[i] == 0xFF && !matches!(data[i + 1], 0x00 | 0xD0..=0xD7) {
-                        if data[i + 1] == 0xFF {
-                            i += 1;
-                            continue;
-                        }
-                        break;
-                    }
-                    i += if data[i] == 0xFF { 2 } else { 1 };
-                }
-                pos = i;
-            }
+        // JPEG joined the audit in proof34, the second
+        // metadata-payload format to do so: coding
+        // structure, table discipline, scan coverage
+        // and the JFIF/JFXX/Adobe header claims refuse,
+        // while metadata-payload and ICC-family errors
+        // stay exempt (see hostile::audit_jpeg_still)
+        // and trailing bytes after EOI stay tolerated
+        // at audit-warning parity.
+        let report = hostile::audit_jpeg_still(data);
+        if report.has_errors() {
+            return Some(format!("JPEG: {}", report.summary()));
         }
+        return None;
     }
     if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         // Exact RIFF accounting, as the metadata readers
