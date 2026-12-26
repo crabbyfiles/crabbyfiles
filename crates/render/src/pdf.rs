@@ -16762,8 +16762,9 @@ fn interleaved_segment_predefined_name(segments: &[&str]) -> bool {
         }
         relevant.sort_by_key(|(position, _, _, _, _, _, span)| (*position, span.0, span.1));
         let full_mask = (1usize << known_segments.len()) - 1;
-        // State (mask, edits spent, gap opened) -> the
-        // frontier of last matched pieces reaching it:
+        // State (mask, edits spent, gap opened, tight
+        // buried span) -> the frontier of last matched
+        // pieces reaching it:
         // the earliest position, which dominates any
         // later one across segments, and the pieces at
         // the latest position, which a further piece
@@ -16772,9 +16773,26 @@ fn interleaved_segment_predefined_name(segments: &[&str]) -> bool {
         // state, so an exact four-character path never
         // masks an edited one).
         type Frontier = Vec<(usize, Option<usize>, (usize, usize))>;
-        let mut states: Vec<Frontier> = vec![Vec::new(); (full_mask + 1) * 8];
-        let state_index =
-            |mask: usize, edits: usize, gap: bool| (mask * 4 + edits) * 2 + usize::from(gap);
+        // A name squashing to fewer than five
+        // characters (`euc-h`, `ksc-h`, `78-h`) claims
+        // on an exact buried piece only in a tight
+        // span: the extra material is inside a
+        // segment carrying a piece and no segment is
+        // skipped between pieces (proof204
+        // `eucustom-h`, `eucxy-h`). The exact pins
+        // with a custom segment between the pieces
+        // (`euc-custom-h`) and a buried piece beside
+        // decoy segments and a custom tail
+        // (proof214) keep, so the span kind is part
+        // of the state: 0 no buried piece yet, 1
+        // buried with no skip, 2 a segment skipped.
+        // Longer names claim on the gap alone, as
+        // before, and carry kind 0 throughout.
+        let short_name = *squashed_len < 5;
+        let mut states: Vec<Frontier> = vec![Vec::new(); (full_mask + 1) * 24];
+        let state_index = |mask: usize, edits: usize, gap: bool, kind: usize| {
+            ((mask * 4 + edits) * 2 + usize::from(gap)) * 3 + kind
+        };
         fn insert_state(
             states: &mut [Vec<(usize, Option<usize>, (usize, usize))>],
             slot: usize,
@@ -16815,7 +16833,12 @@ fn interleaved_segment_predefined_name(segments: &[&str]) -> bool {
             // is outside the span (proof203).
             insert_state(
                 &mut states,
-                state_index(mask, usize::from(*edited), *tail_gap),
+                state_index(
+                    mask,
+                    usize::from(*edited),
+                    *tail_gap,
+                    usize::from(short_name && (*prefix_gap || *tail_gap)),
+                ),
                 (*position, *reading_id, *span),
             );
             for prev_mask in 1..=full_mask {
@@ -16828,45 +16851,77 @@ fn interleaved_segment_predefined_name(segments: &[&str]) -> bool {
                         continue;
                     }
                     for prev_gap in [false, true] {
-                        let frontier = states[state_index(prev_mask, prev_edits, prev_gap)].clone();
-                        for (last, last_reading, last_span) in frontier {
-                            let new_gap = if last == *position {
-                                // Two pieces in one segment
-                                // combine only in one
-                                // reading, in
-                                // non-overlapping spans,
-                                // and the custom material
-                                // between them is the gap
-                                // (proof204).
-                                if last_reading.is_none()
-                                    || last_reading != *reading_id
-                                    || (last_span.0 < span.1 && span.0 < last_span.1)
-                                {
-                                    continue;
-                                }
-                                let between = if last_span.1 <= span.0 {
-                                    span.0 - last_span.1
+                        for prev_kind in 0..if short_name { 3 } else { 1 } {
+                            let frontier = states
+                                [state_index(prev_mask, prev_edits, prev_gap, prev_kind)]
+                            .clone();
+                            for (last, last_reading, last_span) in frontier {
+                                let (new_gap, new_kind) = if last == *position {
+                                    // Two pieces in one segment
+                                    // combine only in one
+                                    // reading, in
+                                    // non-overlapping spans,
+                                    // and the custom material
+                                    // between them is the gap
+                                    // (proof204).
+                                    if last_reading.is_none()
+                                        || last_reading != *reading_id
+                                        || (last_span.0 < span.1 && span.0 < last_span.1)
+                                    {
+                                        continue;
+                                    }
+                                    let between = if last_span.1 <= span.0 {
+                                        span.0 - last_span.1
+                                    } else {
+                                        last_span.0 - span.1
+                                    };
+                                    let kind = if !short_name {
+                                        0
+                                    } else if prev_kind == 2 {
+                                        2
+                                    } else if prev_kind == 1
+                                        || between > 0
+                                        || *prefix_gap
+                                        || *tail_gap
+                                    {
+                                        1
+                                    } else {
+                                        0
+                                    };
+                                    (prev_gap || between > 0, kind)
+                                } else if last < *position {
+                                    let skipped = last + 1 < *position;
+                                    let kind = if !short_name {
+                                        0
+                                    } else if prev_kind == 2 || skipped {
+                                        2
+                                    } else if prev_kind == 1 || *prefix_gap || *tail_gap {
+                                        1
+                                    } else {
+                                        0
+                                    };
+                                    (prev_gap || skipped || *prefix_gap, kind)
                                 } else {
-                                    last_span.0 - span.1
+                                    continue;
                                 };
-                                prev_gap || between > 0
-                            } else if last < *position {
-                                prev_gap || last + 1 < *position || *prefix_gap
-                            } else {
-                                continue;
-                            };
-                            let new_mask = prev_mask | mask;
-                            if new_mask == full_mask
-                                && new_gap
-                                && (*squashed_len >= 5 || new_edits >= 1)
-                            {
-                                return true;
+                                let new_mask = prev_mask | mask;
+                                if new_mask == full_mask
+                                    && ((new_gap && (*squashed_len >= 5 || new_edits >= 1))
+                                        || new_kind == 1)
+                                {
+                                    return true;
+                                }
+                                insert_state(
+                                    &mut states,
+                                    state_index(
+                                        new_mask,
+                                        new_edits,
+                                        new_gap || *tail_gap,
+                                        new_kind,
+                                    ),
+                                    (*position, *reading_id, *span),
+                                );
                             }
-                            insert_state(
-                                &mut states,
-                                state_index(new_mask, new_edits, new_gap || *tail_gap),
-                                (*position, *reading_id, *span),
-                            );
                         }
                     }
                 }

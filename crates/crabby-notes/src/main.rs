@@ -59,8 +59,8 @@ use crabby_notes::{
     export_enex, export_note_markdown_to_new_file, export_notebook_markdown_with_attachments,
     hub_notes, import_enex_to_dir, import_markdown_dir_with_attachments, link_summary,
     load_or_create_store, load_prefs, load_sync_state, note_health, now_unix, orphan_notes,
-    outgoing_links, parse_markdown, related_notes, relative_date, rename_note,
-    restore_revision_rewriting_links, rewrite_inbound_links, save_prefs, save_store,
+    outgoing_links, parse_markdown, read_export_attachment, related_notes, relative_date,
+    rename_note, restore_revision_rewriting_links, rewrite_inbound_links, save_prefs, save_store,
     save_sync_state, slugify, sync_with_folder, tag_merge_suggestions, tr_chrome, ChromeKey,
     DatePicker, EditorBuffer, Id, Locale, NoteTemplate, NotesPrefs, PanelPref, ReminderFreq,
     ReminderRepeat, ReminderState, Resolution, SearchIndex, SortOrder, Span, Store, ThemePref,
@@ -942,14 +942,34 @@ fn editor_action_rect(i: usize, editor: Rect) -> Rect {
 /// Read an ENEX file with the parser's byte cap enforced
 /// before allocation; non-UTF-8 is a named error.
 fn read_enex_file(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    use std::io::Read;
+    // Open first, then check the handle: a metadata-then-read
+    // pair lets a swapped/growing file (or a special file whose
+    // metadata length is 0) be read without bound. The `take`
+    // cap is the enforcement; the length check only fails fast.
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
     if meta.len() > MAX_ENEX_BYTES as u64 {
         return Err(format!(
             "{} exceeds the {MAX_ENEX_BYTES}-byte ENEX cap",
             path.display()
         ));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ENEX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() > MAX_ENEX_BYTES {
+        return Err(format!(
+            "{} exceeds the {MAX_ENEX_BYTES}-byte ENEX cap",
+            path.display()
+        ));
+    }
     String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8 ENEX text", path.display()))
 }
 
@@ -2369,18 +2389,12 @@ impl App {
                     .unwrap_or_else(|| PathBuf::from("."));
                 let notes: Vec<&crabby_notes::Note> =
                     self.store.notes.iter().filter(|n| !n.trashed).collect();
-                let (enex, warnings) = export_enex(&notes, now, &|att| {
-                    // Attachment bytes beside the store; an
-                    // oversized or unreadable file exports as a
-                    // body reference only (named in warnings).
-                    let path = base.join(&att.relative_path);
-                    let meta = std::fs::metadata(&path).ok()?;
-                    if !meta.is_file() || meta.len() > crabby_notes::MAX_ENEX_RESOURCE_BYTES as u64
-                    {
-                        return None;
-                    }
-                    std::fs::read(path).ok()
-                });
+                // Symlink-safe capped attachment reads beside the
+                // store; a refused/oversized/unreadable file
+                // exports as a body reference only (named in
+                // warnings), never as outside bytes.
+                let (enex, warnings) =
+                    export_enex(&notes, now, &|att| read_export_attachment(&base, att));
                 // Never overwrite an earlier export.
                 let mut path = base.join("crabby-notes-export.enex");
                 let mut n = 2;
@@ -7014,12 +7028,7 @@ fn main() {
             let notes: Vec<&crabby_notes::Note> =
                 store.notes.iter().filter(|n| !n.trashed).collect();
             let (enex, warnings) = export_enex(&notes, now_unix(), &|att| {
-                let path = base.join(&att.relative_path);
-                let meta = std::fs::metadata(&path).ok()?;
-                if !meta.is_file() || meta.len() > crabby_notes::MAX_ENEX_RESOURCE_BYTES as u64 {
-                    return None;
-                }
-                std::fs::read(path).ok()
+                read_export_attachment(&base, att)
             });
             for w in &warnings {
                 eprintln!("crabby-notes: warning: {w}");

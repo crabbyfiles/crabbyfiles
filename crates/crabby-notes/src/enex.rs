@@ -46,7 +46,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use crate::attachments::{dedupe_file_name, markdown_destination, safe_file_name, sha256_hex};
@@ -54,7 +54,9 @@ use crate::markdown::{parse_markdown, Block, Span};
 use crate::model::{
     civil_from_unix, normalize_tag, unix_from_civil, Attachment, Id, Note, Reminder, Store,
 };
-use crate::persist::{import_into, ImportedAttachment, ImportedNote};
+use crate::persist::{
+    import_into, open_regular, safe_attachment_rel, ImportedAttachment, ImportedNote,
+};
 
 /// Largest ENEX document accepted in one parse.
 pub const MAX_ENEX_BYTES: usize = 128 * 1024 * 1024;
@@ -1855,18 +1857,82 @@ fn markdown_to_enml(note: &Note, media: &[(String, String, String)]) -> String {
     out
 }
 
+/// Read one attachment's bytes for ENEX export from the store
+/// folder `base`, symlink-safely: the recorded relative path
+/// must stay inside `base` (no absolute or `..` components on
+/// either separator), every component below `base` must be a
+/// real directory / regular file (a planted symlink — file or
+/// intermediate folder — is refused, so an export can never
+/// embed bytes from outside the store), and the read itself is
+/// capped at [`MAX_ENEX_RESOURCE_BYTES`] via `take`, so a file
+/// that grows or is swapped after the metadata check is never
+/// materialised without bound. `None` = export without the
+/// resource (the caller names it in the export warnings).
+pub fn read_export_attachment(base: &Path, att: &Attachment) -> Option<Vec<u8>> {
+    if att
+        .relative_path
+        .split(['/', '\\'])
+        .any(|part| part == "..")
+    {
+        return None;
+    }
+    let rel = safe_attachment_rel(&att.relative_path)?;
+    let mut path = base.to_path_buf();
+    let mut comps = rel.components().peekable();
+    while let Some(comp) = comps.next() {
+        path.push(comp.as_os_str());
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if comps.peek().is_some() {
+            if !meta.is_dir() {
+                return None;
+            }
+        } else if !meta.is_file() || meta.len() > MAX_ENEX_RESOURCE_BYTES as u64 {
+            return None;
+        }
+    }
+    let file = open_regular(&path, false).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_ENEX_RESOURCE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    (buf.len() <= MAX_ENEX_RESOURCE_BYTES).then_some(buf)
+}
+
 /// Export notes as an ENEX document. `read_attachment` supplies
 /// bytes for a note's attachments (host reads its attachment
-/// folder); attachments whose bytes are unavailable are exported
-/// as body references only and named in the returned warnings.
-/// Trashed notes are the caller's choice: pass only the notes to
-/// export.
+/// folder; see [`read_export_attachment`]); attachments whose
+/// bytes are unavailable are exported as body references only
+/// and named in the returned warnings. Embedded resources are
+/// capped per resource ([`MAX_ENEX_RESOURCE_BYTES`]) and in
+/// aggregate ([`MAX_ENEX_TOTAL_RESOURCE_BYTES`], the same bound
+/// import enforces, so an export is always re-importable);
+/// over-cap resources are skipped and named in the warnings,
+/// never embedded partially. Trashed notes are the caller's
+/// choice: pass only the notes to export.
 pub fn export_enex(
     notes: &[&Note],
     export_date_unix: i64,
     read_attachment: &dyn Fn(&Attachment) -> Option<Vec<u8>>,
 ) -> (String, Vec<String>) {
+    export_enex_capped(
+        notes,
+        export_date_unix,
+        MAX_ENEX_TOTAL_RESOURCE_BYTES,
+        read_attachment,
+    )
+}
+
+fn export_enex_capped(
+    notes: &[&Note],
+    export_date_unix: i64,
+    total_resource_cap: usize,
+    read_attachment: &dyn Fn(&Attachment) -> Option<Vec<u8>>,
+) -> (String, Vec<String>) {
     let mut warnings = Vec::new();
+    let mut total_resource_bytes: usize = 0;
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str(
@@ -1884,10 +1950,30 @@ pub fn export_enex(
         let mut seen_hashes: HashSet<String> = HashSet::new();
         for att in &note.attachments {
             match read_attachment(att) {
+                Some(bytes) if bytes.len() > MAX_ENEX_RESOURCE_BYTES => warnings.push(format!(
+                    "note {:?}: attachment {} over the {MAX_ENEX_RESOURCE_BYTES}-byte \
+                     ENEX resource cap, exported without resource",
+                    note.display_title(),
+                    att.file_name
+                )),
                 Some(bytes) => {
                     let hash = md5_hex(&bytes);
-                    media.push((att.relative_path.clone(), hash.clone(), att.mime.clone()));
-                    if seen_hashes.insert(hash) {
+                    if seen_hashes.contains(&hash) {
+                        // Already embedded for this note: the
+                        // reference costs no extra resource bytes.
+                        media.push((att.relative_path.clone(), hash, att.mime.clone()));
+                    } else if total_resource_bytes.saturating_add(bytes.len()) > total_resource_cap
+                    {
+                        warnings.push(format!(
+                            "note {:?}: attachment {} over the {total_resource_cap}-byte \
+                             aggregate ENEX resource cap, exported without resource",
+                            note.display_title(),
+                            att.file_name
+                        ));
+                    } else {
+                        total_resource_bytes += bytes.len();
+                        seen_hashes.insert(hash.clone());
+                        media.push((att.relative_path.clone(), hash, att.mime.clone()));
                         resources.push((att, bytes));
                     }
                 }
@@ -2368,6 +2454,92 @@ mod tests {
         assert!(parse_enex(mixed).is_err(), "mixed-case ENTITY");
         let raw_lt = "<en-export note=\"a<b\"></en-export>";
         assert!(parse_enex(raw_lt).is_err(), "raw < in attribute");
+    }
+
+    #[test]
+    fn export_attachment_reader_refuses_symlinks_traversal_and_oversize() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-enex-export-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = dir.join("store");
+        std::fs::create_dir_all(base.join("attachments")).unwrap();
+        std::fs::write(base.join("attachments/real.png"), b"PNGDATA").unwrap();
+        std::fs::write(dir.join("secret.txt"), b"secret").unwrap();
+        let att = |rel: &str| Attachment {
+            id: 1,
+            file_name: "x.png".into(),
+            mime: "image/png".into(),
+            size_bytes: 7,
+            sha256_hex: None,
+            relative_path: rel.into(),
+        };
+        assert_eq!(
+            read_export_attachment(&base, &att("attachments/real.png")),
+            Some(b"PNGDATA".to_vec())
+        );
+        // Traversal / absolute recorded paths never escape the store.
+        assert_eq!(read_export_attachment(&base, &att("../secret.txt")), None);
+        assert_eq!(
+            read_export_attachment(&base, &att("attachments/../../secret.txt")),
+            None
+        );
+        assert_eq!(
+            read_export_attachment(&base, &att(dir.join("secret.txt").to_str().unwrap())),
+            None
+        );
+        // Oversized regular file (sparse) is refused, not read whole.
+        let big = std::fs::File::create(base.join("attachments/big.png")).unwrap();
+        big.set_len(MAX_ENEX_RESOURCE_BYTES as u64 + 1).unwrap();
+        drop(big);
+        assert_eq!(
+            read_export_attachment(&base, &att("attachments/big.png")),
+            None
+        );
+        #[cfg(unix)]
+        {
+            // A planted symlink (file or intermediate dir) must not
+            // let an export embed bytes from outside the store.
+            std::os::unix::fs::symlink(dir.join("secret.txt"), base.join("attachments/link.png"))
+                .unwrap();
+            assert_eq!(
+                read_export_attachment(&base, &att("attachments/link.png")),
+                None
+            );
+            std::os::unix::fs::symlink(&dir, base.join("linked")).unwrap();
+            assert_eq!(
+                read_export_attachment(&base, &att("linked/secret.txt")),
+                None
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_aggregate_resource_cap_skips_with_warning() {
+        let mut store = Store::new();
+        let id = store.create_note(
+            "t",
+            "![a](attachments/a.png)\n\n![b](attachments/b.png)",
+            None,
+            1_767_000_000,
+        );
+        store.add_attachment(id, "a.png", 4, None, "attachments/a.png", 1_767_000_000);
+        store.add_attachment(id, "b.png", 4, None, "attachments/b.png", 1_767_000_000);
+        let note = store.note(id).unwrap().clone();
+        // Cap fits one 4-byte resource, not both distinct ones.
+        let (enex, warnings) = export_enex_capped(&[&note], 1_800_000_000, 4, &|att| {
+            Some(if att.file_name == "a.png" {
+                b"AAAA".to_vec()
+            } else {
+                b"BBBB".to_vec()
+            })
+        });
+        assert!(enex.contains(&base64_encode(b"AAAA")), "{enex}");
+        assert!(!enex.contains(&base64_encode(b"BBBB")), "{enex}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("b.png"), "{warnings:?}");
+        // No dangling en-media reference for the skipped resource.
+        assert!(!enex.contains(&md5_hex(b"BBBB")), "{enex}");
     }
 
     #[test]

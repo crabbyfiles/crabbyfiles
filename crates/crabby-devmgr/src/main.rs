@@ -44,17 +44,35 @@ use ui::{Theme, ThemeKind};
 // color.accent.* / space.* / radius.* / density.* — space, radius
 // and density come from the shared owner
 // (`crabby_suite_ui::density_metrics`), never a local fork.
-/// `motion.*` adoption: this app has no hover or
-/// transition animation (hover is instant), so the
-/// shared duration tokens (`ui::motion`) have no
-/// literal to replace here. The
-/// event-loop sleep cap below is a wakeup bound — how
-/// long the loop may sleep before rechecking tick/
-/// expiry state with no following event — not a
-/// transition duration, so it stays a named local
-/// constant rather than borrowing a motion token
-/// with the wrong meaning.
+/// `motion.*` adoption: sidebar/command hover fades via
+/// the shared `ui::HoverMap` (`motion.hover-in` 120ms /
+/// `motion.hover-out` 180ms; reduced motion snaps), and
+/// the event-loop wait is capped at
+/// `motion.frame-interval` while a fade is animating.
+/// The event-loop sleep cap below remains a wakeup
+/// bound — how long the loop may sleep before
+/// rechecking tick/expiry state with no following
+/// event — not a transition duration, so it stays a
+/// named local constant rather than borrowing a motion
+/// token with the wrong meaning.
 const TICK_WAKEUP_CAP: Duration = Duration::from_millis(200);
+
+/// Register `slot`'s hover state for this frame and return its
+/// current fade factor (0.0..=1.0). Called unconditionally for
+/// every sidebar/command element so fade-out progresses after
+/// the pointer leaves; slot category 0 = sidebar elements,
+/// 1 = command-bar elements (theme buttons 0..2, other
+/// buttons 16+).
+fn hover_fade(app: &App, slot: (u8, usize), hovered: bool) -> f32 {
+    app.hover_fades.borrow_mut().set(slot, hovered)
+}
+
+/// Hover fill colour at fade factor `fade`: the existing hover
+/// colour with its alpha scaled, so a settled fade is
+/// pixel-identical to the old instant hover fill.
+fn hover_fill(color: Color, fade: f32) -> Color {
+    color.scale_alpha(fade)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AccentChoice {
@@ -845,6 +863,11 @@ struct App {
     /// Last known list page size, for scroll clamping on reconcile.
     page: usize,
     hover: Point,
+    /// Per-element sidebar/command hover fades (shared
+    /// `ui::HoverMap`: `motion.hover-in` 120ms /
+    /// `motion.hover-out` 180ms; reduced motion snaps).
+    /// Chrome only, never content/credential surfaces.
+    hover_fades: RefCell<ui::HoverMap<(u8, usize)>>,
     status: String,
     confirm: Option<ConfirmState>,
     undo_arm: Option<UndoArm>,
@@ -957,6 +980,9 @@ impl App {
             scroll: 0,
             page: 10,
             hover: Point::new(-100.0, -100.0),
+            hover_fades: RefCell::new(ui::HoverMap::new(
+                crabby_suite_ui::SuiteA11y::load().reduced_motion(),
+            )),
             status,
             confirm: None,
             undo_arm: None,
@@ -1625,32 +1651,37 @@ struct Layout {
 }
 
 /// layout_content: one geometry owner for draw + hit testing.
-/// Content caps at 1680 and centers on desktop; laptop uses the
-/// full frame. space.*/radius.*/density.* from shared metrics.
+/// Content caps at 1680x1080 and centers on desktop; laptop uses
+/// the full frame. Without the height cap a 2560x1440 window
+/// stretched the body panels full-height, stranding the detail
+/// diagnosis/actions at the bottom under a tall void.
+/// space.*/radius.*/density.* from shared metrics.
 fn layout_content(w: f32, h: f32) -> Layout {
     let m = crabby_suite_ui::density_metrics();
     let content_w = w.min(1680.0);
     let ox = (w - content_w) / 2.0;
+    let content_h = h.min(1080.0);
+    let oy = (h - content_h) / 2.0;
     let pad = (content_w * 0.02).clamp(16.0, 32.0);
     let gap = m.card_gap.max(12.0);
     // Command pill (header right): locale | accent dot | theme | refresh.
-    let refresh_btn = Rect::new(ox + content_w - pad - 104.0, 14.0, 96.0, 32.0);
+    let refresh_btn = Rect::new(ox + content_w - pad - 104.0, oy + 14.0, 96.0, 32.0);
     let tx = refresh_btn.x() - 8.0 - 62.0 * 3.0;
     let theme_btns = [
-        Rect::new(tx, 14.0, 62.0, 32.0),
-        Rect::new(tx + 62.0, 14.0, 62.0, 32.0),
-        Rect::new(tx + 124.0, 14.0, 62.0, 32.0),
+        Rect::new(tx, oy + 14.0, 62.0, 32.0),
+        Rect::new(tx + 62.0, oy + 14.0, 62.0, 32.0),
+        Rect::new(tx + 124.0, oy + 14.0, 62.0, 32.0),
     ];
-    let accent_btn = Rect::new(tx - 8.0 - 32.0, 14.0, 32.0, 32.0);
-    let locale_btn = Rect::new(accent_btn.x() - 8.0 - 52.0, 14.0, 52.0, 32.0);
+    let accent_btn = Rect::new(tx - 8.0 - 32.0, oy + 14.0, 32.0, 32.0);
+    let locale_btn = Rect::new(accent_btn.x() - 8.0 - 52.0, oy + 14.0, 52.0, 32.0);
     let command_bar = Rect::new(
         locale_btn.x() - 8.0,
-        10.0,
+        oy + 10.0,
         refresh_btn.right() + 8.0 - (locale_btn.x() - 8.0),
         40.0,
     );
     // Toolbar: search | problems toggle | rescan.
-    let toolbar_y = 64.0;
+    let toolbar_y = oy + 64.0;
     let rescan_btn = Rect::new(ox + content_w - pad - 196.0, toolbar_y, 196.0, 42.0);
     let problems_btn = Rect::new(rescan_btn.x() - gap - 168.0, toolbar_y, 168.0, 42.0);
     let search_w = (problems_btn.x() - gap - (ox + pad)).clamp(220.0, 560.0);
@@ -1666,7 +1697,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
         Rect::new(ox + pad + (card_w + gap) * 3.0, card_y, card_w, card_h),
     ];
     // Body: sidebar | device list | detail. Status pill status_bar.
-    let status_bar = Rect::new(ox + pad, h - 50.0, content_w - pad * 2.0, 40.0);
+    let status_bar = Rect::new(ox + pad, oy + content_h - 50.0, content_w - pad * 2.0, 40.0);
     let body_y = card_y + card_h + gap;
     let body_h = (status_bar.y() - gap - body_y).max(200.0);
     let sidebar_w = (content_w * 0.17).clamp(200.0, 256.0);
@@ -2052,12 +2083,17 @@ fn draw_header(
 ) {
     let tk = app.tk();
     let hx = l.cards[0].x();
-    suite::crab_mark(p, Point::new(hx + 9.0, 31.0), 9.0, tk.accent_ink);
+    suite::crab_mark(
+        p,
+        Point::new(hx + 9.0, l.command_bar.y() + 21.0),
+        9.0,
+        tk.accent_ink,
+    );
     text.draw(
         p,
         &format!("Crabby {}", app.locale.tr("title")),
         hx + 28.0,
-        30.0,
+        l.command_bar.y() + 20.0,
         19.0,
         tk.ink_primary,
     );
@@ -2069,7 +2105,7 @@ fn draw_header(
         p,
         &text.fit(&sub, 12.5, (l.command_bar.x() - hx - 44.0).max(40.0)),
         hx + 28.0,
-        50.0,
+        l.command_bar.y() + 40.0,
         12.5,
         tk.ink_muted,
     );
@@ -2087,12 +2123,13 @@ fn draw_header(
         p.rounded_rect(l.command_bar, radius_token(20.0), tk.surface_chrome);
     }
     p.border(l.command_bar, radius_token(20.0), 1.0, tk.border);
-    let pill_btn = |p: &mut Painter, r: Rect, label: &str, active: bool| {
+    let pill_btn = |p: &mut Painter, r: Rect, label: &str, active: bool, slot: (u8, usize)| {
+        let fade = hover_fade(app, slot, !active && r.contains(app.hover));
         if active {
             p.rounded_rect(r, radius_token(16.0), tk.accent);
-        } else if r.contains(app.hover) {
+        } else if fade > 0.001 {
             // Shared chrome is dark navy-teal in every theme.
-            p.rounded_rect(r, radius_token(16.0), tk.navy);
+            p.rounded_rect(r, radius_token(16.0), hover_fill(tk.navy, fade));
         }
         text.draw_center(
             p,
@@ -2105,7 +2142,13 @@ fn draw_header(
             if active { tk.on_accent } else { Color::WHITE },
         );
     };
-    pill_btn(p, l.locale_btn, &app.locale.code().to_uppercase(), false);
+    pill_btn(
+        p,
+        l.locale_btn,
+        &app.locale.code().to_uppercase(),
+        false,
+        (1, 16),
+    );
     p.circle(l.accent_btn.center(), 9.0, tk.accent);
     p.circle_border(l.accent_btn.center(), 9.0, 1.5, tk.border);
     for (i, (label, kind)) in [
@@ -2116,9 +2159,9 @@ fn draw_header(
     .iter()
     .enumerate()
     {
-        pill_btn(p, l.theme_btns[i], label, app.theme.kind == *kind);
+        pill_btn(p, l.theme_btns[i], label, app.theme.kind == *kind, (1, i));
     }
-    pill_btn(p, l.refresh_btn, app.locale.tr("refresh"), false);
+    pill_btn(p, l.refresh_btn, app.locale.tr("refresh"), false, (1, 17));
 }
 
 fn draw_toolbar(
@@ -2344,6 +2387,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             break;
         }
         let selected = app.category == *cat;
+        let fade = hover_fade(app, (0, i), !selected && r.contains(app.hover));
         if selected {
             p.rounded_rect(r, radius_token(10.0), tk.accent_soft);
             p.rounded_rect(
@@ -2351,8 +2395,8 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 1.5,
                 tk.accent,
             );
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, radius_token(10.0), tk.surface_panel2);
+        } else if fade > 0.001 {
+            p.rounded_rect(r, radius_token(10.0), hover_fill(tk.surface_panel2, fade));
         }
         category_icon(
             p,
@@ -2529,6 +2573,17 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 }
 
+/// Detail property-row divider Y for a row whose first baseline
+/// is `baseline` and whose value wrapped to `value_lines` lines.
+/// Rows advance 22px per line-block (16px per extra value line);
+/// the divider sits 5px below the last baseline — clear of
+/// descenders (~3px) and of the next row's text top (~10px
+/// above its baseline). The old `next_baseline - 6` placement
+/// struck through the next row's text.
+fn detail_divider_y(baseline: f32, value_lines: usize) -> f32 {
+    baseline + value_lines.saturating_sub(1) as f32 * 16.0 + 5.0
+}
+
 fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let tk = app.tk();
     draw_panel(app, p, l.detail, radius_token(16.0));
@@ -2618,9 +2673,10 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 tk.ink_primary,
             );
         }
+        let divider_y = detail_divider_y(y, vlines.len());
         y += 22.0 + (vlines.len().saturating_sub(1) as f32) * 16.0;
         p.fill_rect(
-            Rect::new(x, y - 6.0, inner_w, 1.0),
+            Rect::new(x, divider_y, inner_w, 1.0),
             tk.border.with_alpha(90),
         );
     }
@@ -3351,6 +3407,8 @@ fn main() {
     pacer.request_redraw();
     let mut front = Framebuffer::new(1, 1);
     let mut back = Framebuffer::new(1, 1);
+    let mut hover_last_tick = Instant::now();
+    let mut hover_prev = app.hover;
     loop {
         let mut dirty = false;
         app.page = page_size(&layout_content(w as f32, h as f32));
@@ -3360,12 +3418,28 @@ fn main() {
         if expired {
             dirty = true;
         }
+        // Advance hover fades; while animating keep redrawing
+        // (diff-present confines the present to the changed
+        // neighbourhood around hover_prev/app.hover) and cap
+        // the wait at the frame interval.
+        let hover_animating = app
+            .hover_fades
+            .borrow_mut()
+            .tick(hover_last_tick.elapsed().as_secs_f32());
+        hover_last_tick = Instant::now();
+        if hover_animating {
+            let _ = hover_prev;
+            dirty = true;
+        }
         // Sleep until the next frame is due (capped so confirmation
         // expiry is still noticed with no following event).
-        let wait = pacer
+        let mut wait = pacer
             .wait_duration(Instant::now())
             .unwrap_or(TICK_WAKEUP_CAP)
             .min(TICK_WAKEUP_CAP);
+        if hover_animating {
+            wait = wait.min(suite::motion::FRAME_INTERVAL);
+        }
         let event = window.next_event(wait);
         if event.is_some() {
             dirty = true;
@@ -3376,7 +3450,10 @@ fn main() {
                 w = width;
                 h = height;
             }
-            Some(Event::MouseMove { x, y, .. }) => app.hover = Point::new(x as f32, y as f32),
+            Some(Event::MouseMove { x, y, .. }) => {
+                hover_prev = app.hover;
+                app.hover = Point::new(x as f32, y as f32);
+            }
             Some(Event::MouseDown {
                 x,
                 y,
@@ -4007,6 +4084,38 @@ mod devmgr_ui_tests {
     }
 
     #[test]
+    fn layout_caps_height_and_centers_at_2560() {
+        // 2560x1440: content is 1680x1080 centered, so the body
+        // panels match a 1080-tall frame instead of stretching
+        // to the full 1440 height.
+        let big = layout_content(2560.0, 1440.0);
+        let capped = layout_content(1680.0, 1080.0);
+        assert_eq!(big.detail.height(), capped.detail.height());
+        assert_eq!(big.list.height(), capped.list.height());
+        assert_eq!(big.command_bar.y(), 190.0);
+        assert_eq!(big.status_bar.bottom(), 1440.0 - 180.0 - 10.0);
+        assert_eq!(big.sidebar.x(), capped.sidebar.x() + 440.0);
+        // Laptop/normal sizes are unchanged (no vertical offset).
+        let lap = layout_content(1366.0, 768.0);
+        assert_eq!(lap.command_bar.y(), 10.0);
+        assert_eq!(lap.status_bar.bottom(), 758.0);
+    }
+
+    #[test]
+    fn detail_divider_clears_both_rows() {
+        for lines in [1usize, 2] {
+            let baseline = 100.0;
+            let last_baseline = baseline + (lines - 1) as f32 * 16.0;
+            let next_baseline = baseline + 22.0 + (lines - 1) as f32 * 16.0;
+            let d = detail_divider_y(baseline, lines);
+            // Below descenders of this row, above the next row's
+            // text top (12.5px font, ~10px ascent): no strikethrough.
+            assert!(d > last_baseline + 3.0, "{lines}: {d}");
+            assert!(d + 1.0 < next_baseline - 10.0, "{lines}: {d}");
+        }
+    }
+
+    #[test]
     fn tokens_and_accent_cycle() {
         assert_eq!(AccentChoice::parse("coral"), Some(AccentChoice::Coral));
         assert_eq!(AccentChoice::parse("teal"), Some(AccentChoice::Teal));
@@ -4116,6 +4225,23 @@ mod devmgr_ui_tests {
         assert_eq!(parse_render_size("wide"), None);
         assert_eq!(parse_render_size("2560"), None);
     }
+    #[test]
+    fn hover_fade_fill_alpha_and_slot_behaviour() {
+        // hover_fill scales alpha only.
+        assert_eq!(hover_fill(Color::WHITE, 1.0).a, 255);
+        assert_eq!(hover_fill(Color::WHITE, 0.5).a, 128);
+        assert_eq!(hover_fill(Color::WHITE, 0.0).a, 0);
+        // A partial tick lands strictly between rest and full.
+        let mut fades: ui::HoverMap<(u8, usize)> = ui::HoverMap::new(false);
+        assert_eq!(fades.set((0, 1), true), 0.0);
+        assert!(fades.tick(0.016));
+        let v = fades.set((0, 1), true);
+        assert!(v > 0.0 && v < 1.0, "{v}");
+        // Reduced motion snaps straight to full.
+        let mut reduced: ui::HoverMap<(u8, usize)> = ui::HoverMap::new(true);
+        assert_eq!(reduced.set((1, 0), true), 1.0);
+    }
+
     #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         // Device call sites resolve to the shared suite-ui helper.

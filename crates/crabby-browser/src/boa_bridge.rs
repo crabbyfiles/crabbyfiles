@@ -35,6 +35,9 @@ pub struct PageState {
     pub session_storage: HashMap<String, String>,
     pub navigation: Option<String>,
     pub cookie: String,
+    pub csp: crate::web_security::CspSet,
+    pub base_url: String,
+    pub referrer_policy: crate::transport_security::ReferrerPolicy,
 }
 
 thread_local! {
@@ -47,11 +50,18 @@ pub fn with_page<R>(f: impl FnOnce(&mut PageState) -> R) -> Option<R> {
 
 #[cfg(feature = "boa-js")]
 pub fn eval_isolated(source: &str) -> Result<String, String> {
-    use boa_engine::{Context, Source};
+    use boa_engine::{module::IdleModuleLoader, Context, Source};
     if source.len() > 1_000_000 {
         return Err("script too large".to_string());
     }
-    let mut ctx = Context::default();
+    // IdleModuleLoader: Boa's default SimpleModuleLoader
+    // resolves import() against the process CWD and reads
+    // local files — never acceptable for page/isolated code.
+    let mut ctx = Context::builder()
+        .module_loader(std::rc::Rc::new(IdleModuleLoader))
+        .build()
+        .map_err(|e| e.to_string())?;
+    ctx.runtime_limits_mut().set_loop_iteration_limit(50_000_000);
     match ctx.eval(Source::from_bytes(source)) {
         Ok(v) => Ok(v.display().to_string()),
         Err(e) => Err(e.to_string()),
@@ -63,10 +73,10 @@ pub fn eval_isolated(_source: &str) -> Result<String, String> {
     Err("boa-js feature not enabled".to_string())
 }
 
-/// Collect (src, code, type, nonce) script tags in document order.
+/// Collect (src, code, type, nonce, integrity) in doc order.
 fn collect_scripts(
     el: &crate::engine::Element,
-    out: &mut Vec<(Option<String>, String, String, Option<String>)>,
+    out: &mut Vec<(Option<String>, String, String, Option<String>, Option<String>)>,
 ) {
     if el.tag == "script" {
         out.push((
@@ -74,6 +84,7 @@ fn collect_scripts(
             el.text_content(),
             el.attr("type").unwrap_or("").trim().to_ascii_lowercase(),
             el.attr("nonce").map(|s| s.to_string()),
+            el.attr("integrity").map(|s| s.to_string()),
         ));
     }
     for child in &el.children {
@@ -93,7 +104,7 @@ pub fn run_page_scripts_boa(_doc: &mut Document) -> BoaPageReport {
 
 #[cfg(feature = "boa-js")]
 pub fn run_page_scripts_boa(doc: &mut Document) -> BoaPageReport {
-    use boa_engine::{Context, Source};
+    use boa_engine::{module::IdleModuleLoader, Context, Source};
     let mut scripts = Vec::new();
     collect_scripts(&doc.root.clone(), &mut scripts);
     let mut report = BoaPageReport::default();
@@ -106,19 +117,32 @@ pub fn run_page_scripts_boa(doc: &mut Document) -> BoaPageReport {
             session_storage: HashMap::new(),
             navigation: None,
             cookie: String::new(),
+            csp: doc.csp.clone(),
+            base_url: doc.base_url.clone(),
+            referrer_policy: doc.referrer_policy,
         })
     });
-    let mut ctx = Context::default();
+    let mut ctx = match Context::builder()
+        .module_loader(std::rc::Rc::new(IdleModuleLoader))
+        .build()
+    {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            report.errors.push(format!("boa context: {e}"));
+            return report;
+        }
+    };
+    ctx.runtime_limits_mut().set_loop_iteration_limit(200_000_000);
     if let Err(e) = host::register(&mut ctx) {
         report.errors.push(format!("boa host register: {e}"));
         return report;
     }
-    let prelude = prelude_js(&doc.source_url, &doc.title);
+    let prelude = prelude_js(&doc.source_url, doc.csp.allows_eval());
     if let Err(e) = ctx.eval(Source::from_bytes(prelude.as_str())) {
         report.errors.push(format!("boa prelude: {e}"));
         return report;
     }
-    for (src, code, type_attr, nonce) in &scripts {
+    for (src, code, type_attr, nonce, integrity) in &scripts {
         let is_module = type_attr == "module";
         match type_attr.as_str() {
             ""
@@ -143,14 +167,64 @@ pub fn run_page_scripts_boa(doc: &mut Document) -> BoaPageReport {
                     report.errors.push(format!("script src {src} not loadable"));
                     continue;
                 };
-                match crate::engine::fetch_subresource(&url) {
-                    Ok(f) if f.bytes.len() <= 4_500_000 => {
-                        String::from_utf8_lossy(&f.bytes).into_owned()
-                    }
-                    Ok(f) if f.body.len() <= 4_500_000 && !f.body_truncated => f.body,
-                    Ok(_) => {
+                // Same gate as own-JS: HSTS upgrade, CSP
+                // script-src/mixed-content, referrer policy,
+                // nosniff, COEP/CORP, SRI, truncation.
+                let url = crate::engine::hsts_upgraded_url(&url);
+                let url = match doc.csp.check_load(
+                    crate::web_security::ResourceKind::ScriptElem,
+                    &doc.source_url.clone(),
+                    &url,
+                    nonce.as_deref(),
+                ) {
+                    Ok(url) => url,
+                    Err(e) => {
                         report.skipped += 1;
+                        report.errors.push(e);
                         continue;
+                    }
+                };
+                match crate::engine::fetch_subresource_with_referrer(
+                    &url,
+                    &doc.source_url.clone(),
+                    doc.referrer_policy,
+                ) {
+                    Ok(f) => {
+                        if let Some(reason) = crate::transport_security::nosniff_block(
+                            &f.headers,
+                            crate::transport_security::NosniffKind::Script,
+                        ) {
+                            report.skipped += 1;
+                            report.errors.push(format!("script {url}: {reason}"));
+                            continue;
+                        }
+                        if let Some(reason) = doc.embedding_block_for(
+                            &f.final_url,
+                            &f.headers,
+                            crate::transport_security::EmbedMode::NoCors,
+                        ) {
+                            report.skipped += 1;
+                            report.errors.push(format!("script {url}: {reason}"));
+                            continue;
+                        }
+                        if let Some(integrity) = integrity {
+                            if let Err(e) =
+                                crate::web_security::verify_integrity(integrity, &f.bytes)
+                            {
+                                report.skipped += 1;
+                                report.errors.push(format!("script {url}: {e}"));
+                                continue;
+                            }
+                        }
+                        if f.bytes.len() <= 4_500_000 && !f.body_truncated {
+                            String::from_utf8_lossy(&f.bytes).into_owned()
+                        } else if f.body.len() <= 4_500_000 && !f.body_truncated {
+                            f.body
+                        } else {
+                            report.skipped += 1;
+                            report.errors.push(format!("script {url}: truncated/oversize"));
+                            continue;
+                        }
                     }
                     Err(e) => {
                         report.failed += 1;
@@ -216,6 +290,7 @@ pub fn run_page_scripts_boa(doc: &mut Document) -> BoaPageReport {
             report.navigation = state.navigation;
         }
     });
+    doc.refresh_inline_stylesheets();
     doc.image_count = doc.root.count_tag("img");
     doc.notes.retain(|n| !n.contains("script(s)"));
     doc.notes.insert(
@@ -297,8 +372,26 @@ fn drain_dynamic(ctx: &mut boa_engine::Context, doc: &Document, report: &mut Boa
                     report.failed += 1;
                     continue;
                 };
-                match crate::engine::fetch_subresource(&url) {
-                    Ok(f) if f.bytes.len() <= 4_500_000 => {
+                let url = crate::engine::hsts_upgraded_url(&url);
+                let url = match doc.csp.check_load(
+                    crate::web_security::ResourceKind::ScriptElem,
+                    &doc.source_url.clone(),
+                    &url,
+                    None,
+                ) {
+                    Ok(url) => url,
+                    Err(e) => {
+                        report.skipped += 1;
+                        report.errors.push(e);
+                        continue;
+                    }
+                };
+                match crate::engine::fetch_subresource_with_referrer(
+                    &url,
+                    &doc.source_url.clone(),
+                    doc.referrer_policy,
+                ) {
+                    Ok(f) if f.bytes.len() <= 4_500_000 && !f.body_truncated => {
                         String::from_utf8_lossy(&f.bytes).into_owned()
                     }
                     Ok(f) if f.body.len() <= 4_500_000 && !f.body_truncated => f.body,
@@ -315,6 +408,14 @@ fn drain_dynamic(ctx: &mut boa_engine::Context, doc: &Document, report: &mut Boa
                     }
                 }
             } else {
+                if !doc.csp.allows_inline(
+                    crate::web_security::ResourceKind::ScriptElem,
+                    None,
+                    payload,
+                ) {
+                    report.skipped += 1;
+                    continue;
+                }
                 payload.to_string()
             };
             match ctx.eval(Source::from_bytes(code.as_str())) {
@@ -331,9 +432,11 @@ fn drain_dynamic(ctx: &mut boa_engine::Context, doc: &Document, report: &mut Boa
     }
 }
 
-fn prelude_js(url: &str, _title: &str) -> String {
+fn prelude_js(url: &str, allows_eval: bool) -> String {
     let url_json = format!("{:?}", url);
-    PRELUDE.replace("__CB_URL__", &url_json)
+    PRELUDE
+        .replace("__CB_URL__", &url_json)
+        .replace("__CB_ALLOWS_EVAL__", if allows_eval { "true" } else { "false" })
 }
 
 const PRELUDE: &str = include_str!("boa_prelude.js");
@@ -381,6 +484,13 @@ mod host {
             &str,
             fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
         )] = &[
+            f!("__cb_define_custom", |_, a, c| {
+                let name = s(a, 0, c);
+                with_page(|p| {
+                    p.dom.defined_custom_elements.insert(name);
+                });
+                Ok(JsValue::undefined())
+            }),
             f!("__cb_log", |_, a, c| {
                 let m = s(a, 0, c);
                 with_page(|p| p.console.push(m));
@@ -704,8 +814,21 @@ mod host {
                 // method, url, body, headers(k\u1v pairs \u2-joined), content-type
                 let (method, url, body, headers_raw, ctype) =
                     (s(a, 0, c), s(a, 1, c), s(a, 2, c), s(a, 3, c), s(a, 4, c));
-                let base = with_page(|p| p.url.clone()).unwrap_or_default();
+                let (base, csp) = with_page(|p| (p.url.clone(), p.csp.clone()))
+                    .unwrap_or_default();
                 let resolved = crate::engine::resolve_url(&base, &url).unwrap_or(url);
+                let resolved = crate::engine::hsts_upgraded_url(&resolved);
+                let resolved = match csp.check_load(
+                    crate::web_security::ResourceKind::Connect,
+                    &base,
+                    &resolved,
+                    None,
+                ) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        return Ok(js(format!("0\u{3}\u{3}{resolved}\u{3}\u{3}{e}")));
+                    }
+                };
                 let mut req = crate::engine::HttpRequest::get();
                 req.method = if method.is_empty() {
                     "GET".into()
@@ -727,6 +850,26 @@ mod host {
                 }
                 match crate::engine::fetch_api(&resolved, &base, &req) {
                     Ok(f) => {
+                        // CORS: cross-origin responses need ACAO
+                        // matching the page origin (or *).
+                        let cross = crate::web_security::origin_of(&base)
+                            != crate::web_security::origin_of(&f.final_url);
+                        if cross {
+                            let acao = f.headers.iter().find(|(k, _)| {
+                                k.eq_ignore_ascii_case("access-control-allow-origin")
+                            });
+                            let page_origin =
+                                crate::web_security::origin_of(&base).unwrap_or_default();
+                            let ok = acao.is_some_and(|(_, v)| {
+                                v.trim() == "*" || v.trim() == page_origin
+                            });
+                            if !ok {
+                                return Ok(js(format!(
+                                    "0\u{3}\u{3}{}\u{3}\u{3}CORS blocked",
+                                    f.final_url
+                                )));
+                            }
+                        }
                         let headers = f
                             .headers
                             .iter()
@@ -748,8 +891,21 @@ mod host {
             f!("__cb_fetch", |_, a, c| {
                 // Synchronous fetch under Promise (honest limit).
                 let url = s(a, 0, c);
-                let base = with_page(|p| p.url.clone()).unwrap_or_default();
+                let (base, csp) = with_page(|p| (p.url.clone(), p.csp.clone()))
+                    .unwrap_or_default();
                 let resolved = crate::engine::resolve_url(&base, &url).unwrap_or(url);
+                let resolved = crate::engine::hsts_upgraded_url(&resolved);
+                let resolved = match csp.check_load(
+                    crate::web_security::ResourceKind::Connect,
+                    &base,
+                    &resolved,
+                    None,
+                ) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        return Ok(js(format!("0\u{3}\u{3}{resolved}\u{3}\u{3}{e}")));
+                    }
+                };
                 match crate::engine::fetch_subresource(&resolved) {
                     Ok(f) => Ok(js(format!(
                         "{}\u{1}{}\u{1}{}",
@@ -807,6 +963,21 @@ mod tests {
         assert!(text.contains("Hi") && text.contains("Shadow"), "{text}");
         assert!(text.contains("TT") && text.contains("Stamp"), "{text}");
         assert!(r.console.iter().any(|c| c.contains("url=example.com")));
+    }
+    #[test]
+    fn boa_defined_host_hidden_and_style_refresh() {
+        let mut doc = crate::engine::parse_html(
+            "<html><head><style>x-app:not(:defined){display:none}</style></head><body><x-app>Shown</x-app><script>class XApp extends HTMLElement{}customElements.define('x-app',XApp);console.log('host='+typeof globalThis.__cb_fetch);const st=document.createElement('style');st.textContent='x-app{color:rgb(1,2,3)}';document.head.appendChild(st);document.querySelector('x-app').style.setProperty('--c','red');document.querySelector('x-app').style.backgroundColor='blue';</script></body></html>",
+            "https://example.com/",
+        );
+        let r = super::run_page_scripts_boa(&mut doc);
+        assert_eq!(r.ran, 1, "errors: {:?}", r.errors);
+        assert!(r.console.iter().any(|c| c.contains("host=undefined")), "{:?}", r.console);
+        let x = doc.root.find_first("x-app").expect("x-app");
+        assert!(x.attr("data-cb-defined").is_some());
+        let style = x.attr("style").unwrap_or("");
+        assert!(style.contains("--c: red") && style.contains("background-color: blue"), "{style}");
+        assert!(doc.stylesheets.len() >= 2, "JS style refreshed: {}", doc.stylesheets.len());
     }
     #[test]
     fn boa_dynamic_script_and_module_transform() {

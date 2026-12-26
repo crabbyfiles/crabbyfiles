@@ -48,6 +48,7 @@ pub struct ArenaNode {
 pub struct ArenaDom {
     pub nodes: Vec<ArenaNode>,
     pub root: NodeId,
+    pub defined_custom_elements: std::collections::HashSet<String>,
 }
 
 const MAX_NODES: usize = 2_000_000;
@@ -69,6 +70,7 @@ impl ArenaDom {
                 template_content: None,
             }],
             root: NodeId(0),
+            defined_custom_elements: Default::default(),
         }
     }
 
@@ -813,13 +815,18 @@ impl ArenaDom {
     pub fn to_element(&self) -> Element {
         fn build(dom: &ArenaDom, id: NodeId, depth: usize) -> Element {
             let n = dom.get(id);
-            let (tag, attrs) = match n {
+            let (tag, mut attrs) = match n {
                 Some(n) => match &n.kind {
                     ArenaKind::Element { tag } => (tag.clone(), n.attrs.clone()),
                     _ => ("div".to_string(), Vec::new()),
                 },
                 None => ("div".to_string(), Vec::new()),
             };
+            if dom.defined_custom_elements.contains(&tag)
+                && !attrs.iter().any(|(k, _)| k == "data-cb-defined")
+            {
+                attrs.push(("data-cb-defined".to_string(), String::new()));
+            }
             let mut children = Vec::new();
             if depth < 512 && tag != "template" {
                 let source = dom.shadow_root(id).unwrap_or(id);

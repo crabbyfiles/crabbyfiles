@@ -326,7 +326,10 @@ fn read_journal(home: &Path) -> Result<Option<InstallBatchTxn>, String> {
         ));
     }
     let mut bytes = Vec::new();
-    fs::File::open(&path)
+    // Single no-follow/nonblocking open + fstat, so a
+    // FIFO/symlink swapped in after the metadata check
+    // refuses promptly instead of hanging recovery.
+    crate::open_regular_nofollow(&path)
         .and_then(|f| f.take(MAX_JOURNAL_BYTES + 1).read_to_end(&mut bytes))
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_JOURNAL_BYTES {
@@ -355,7 +358,7 @@ fn verify_file(path: &Path, sha256_hex: &str, size: u64) -> Result<(), String> {
             meta.len()
         ));
     }
-    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut file = crate::open_regular_nofollow(path).map_err(|e| e.to_string())?;
     let mut hasher = foundation::crypto::Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut len = 0u64;
@@ -621,7 +624,7 @@ pub fn execute_install_batch(
         let path = artifact_map[app.app_id.as_str()];
         let step = (|| -> Result<(), String> {
             let mut bytes = Vec::new();
-            fs::File::open(path)
+            crate::open_regular_nofollow(path)
                 .and_then(|f| f.take(entry.size_bytes + 1).read_to_end(&mut bytes))
                 .map_err(|e| e.to_string())?;
             stage_artifact_bytes(entry, &bytes, &home.join("stage"), "batch-install")

@@ -6,6 +6,41 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief 0511 residuals 2026-12-26: Notes/Store/Office hardening
+
+- Notes: ENEX export attachments now read through the
+  symlink-safe bounded reader (traversal, symlinked file or
+  folder, and oversize refused); export enforces the same
+  64 MiB per-resource and 512 MiB aggregate caps as import,
+  skipping over-cap resources with a named warning instead
+  of embedding them. ENEX import reads via the opened
+  handle with a bounded take.
+- Store: artifact, staged-marker, validators, and
+  install/uninstall journal reads go through the
+  single-open regular-file nofollow helper, so a planted
+  FIFO or swapped symlink refuses promptly instead of
+  hanging or being followed outside the store tree.
+- Office: spill reshape functions (EXPAND, WRAPROWS,
+  WRAPCOLS, HSTACK, VSTACK, CHOOSECOLS, CHOOSEROWS,
+  TEXTSPLIT padding) check output dimensions against the
+  100,000-cell cap before materialising, so hostile
+  formulas return #VALUE! instead of attempting huge
+  allocations.
+
+### Browser: Boa hardening + :defined/styles 2026-12-26
+
+- Security: Boa contexts use IdleModuleLoader (default
+  SimpleModuleLoader read local files on import()), loop
+  limits set, external/dynamic scripts and fetch/XHR now
+  pass CSP/mixed-content/HSTS/nosniff/COEP-CORP/SRI/
+  truncation and CORS checks, eval/Function/string timers
+  obey 'unsafe-eval', and __cb_* host natives are captured
+  by the prelude and deleted from page globals.
+- Blank-page fixes: customElements.define() annotates
+  defined elements so :defined/:not(:defined) match,
+  JS-inserted/mutated styles refresh into the cascade
+  (template/noscript styles no longer leak), and
+  style.setProperty/camelCase serialize to the style attr.
 ### Chief residuals 2026-12-26: Store detail containment, Quick Settings tall cards
 
 - Store: detail button rows no longer overflow the header

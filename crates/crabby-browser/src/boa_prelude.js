@@ -1,3 +1,6 @@
+const __H={append:globalThis.__cb_append,assigned_nodes:globalThis.__cb_assigned_nodes,attach_shadow:globalThis.__cb_attach_shadow,attr:globalThis.__cb_attr,attrs:globalThis.__cb_attrs,body:globalThis.__cb_body,by_class:globalThis.__cb_by_class,by_id:globalThis.__cb_by_id,by_tag:globalThis.__cb_by_tag,child_nodes:globalThis.__cb_child_nodes,children:globalThis.__cb_children,clone:globalThis.__cb_clone,cookie_get:globalThis.__cb_cookie_get,cookie_set:globalThis.__cb_cookie_set,create:globalThis.__cb_create,create_comment:globalThis.__cb_create_comment,create_fragment:globalThis.__cb_create_fragment,create_text:globalThis.__cb_create_text,define_custom:globalThis.__cb_define_custom,docel:globalThis.__cb_docel,fetch:globalThis.__cb_fetch,fetch2:globalThis.__cb_fetch2,has_attr:globalThis.__cb_has_attr,head:globalThis.__cb_head,inner_html:globalThis.__cb_inner_html,insert_before:globalThis.__cb_insert_before,is_connected:globalThis.__cb_is_connected,kind:globalThis.__cb_kind,log:globalThis.__cb_log,matches:globalThis.__cb_matches,navigate:globalThis.__cb_navigate,outer_html:globalThis.__cb_outer_html,parent:globalThis.__cb_parent,query:globalThis.__cb_query,remove:globalThis.__cb_remove,remove_attr:globalThis.__cb_remove_attr,root:globalThis.__cb_root,set_attr:globalThis.__cb_set_attr,set_inner_html:globalThis.__cb_set_inner_html,set_text:globalThis.__cb_set_text,set_title:globalThis.__cb_set_title,shadow_host:globalThis.__cb_shadow_host,shadow_mode:globalThis.__cb_shadow_mode,shadow_root:globalThis.__cb_shadow_root,storage_clear:globalThis.__cb_storage_clear,storage_get:globalThis.__cb_storage_get,storage_remove:globalThis.__cb_storage_remove,storage_set:globalThis.__cb_storage_set,tag:globalThis.__cb_tag,template_content:globalThis.__cb_template_content,text:globalThis.__cb_text,title:globalThis.__cb_title};
+for(const k of Object.keys(__H))delete globalThis['__cb_'+k];
+if(!__CB_ALLOWS_EVAL__){const blocked=()=>{throw new EvalError("Content Security Policy blocked eval")};globalThis.eval=blocked;globalThis.Function=function(){throw new EvalError("Content Security Policy blocked Function")};}
 // Crabby Browser Web API prelude for Boa (ours, 2026-12-26).
 // Element wrappers hold only numeric arena ids (__id).
 (function () {
@@ -56,7 +59,7 @@
     try {
       if (typeof x.fn === "function") x.fn.call(current, ev);
       else x.fn.handleEvent(ev);
-    } catch (e) { __cb_log("listener error: " + e); }
+    } catch (e) { __H.log("listener error: " + e); }
   }
   function fire(key, ev, targetObj) {
     const list = (listeners.get(key) || []).filter(x => x.type === ev.type);
@@ -79,7 +82,7 @@
       path.push(node);
       let parent = node.parentNode;
       if (!parent && node.__id !== undefined) {
-        const host = __cb_shadow_host(node.__id);
+        const host = __H.shadow_host(node.__id);
         if (host >= 0) {
           if (!ev.composed && node !== target) break;
           parent = wrap(host);
@@ -118,7 +121,7 @@
     while (t && t.__id !== undefined) {
       const root = rootOf(t);
       if (!root || root === documentObj) return t;
-      const hostId = root.__id !== undefined ? __cb_shadow_host(root.__id) : -1;
+      const hostId = root.__id !== undefined ? __H.shadow_host(root.__id) : -1;
       if (hostId < 0) return t;
       if (listenerObj && listenerObj.__id !== undefined && rootOf(listenerObj) === root) return t;
       t = wrap(hostId);
@@ -130,7 +133,7 @@
     while (cur && cur.__id !== undefined) {
       const parent = cur.parentNode;
       if (!parent) {
-        const host = __cb_shadow_host(cur.__id);
+        const host = __H.shadow_host(cur.__id);
         return host >= 0 ? cur : documentObj;
       }
       cur = parent;
@@ -186,7 +189,7 @@
           el.__cbConnected = false;
           if (typeof el.disconnectedCallback === "function") el.disconnectedCallback();
         }
-      } catch (e) { __cb_log("lifecycle error: " + e); }
+      } catch (e) { __H.log("lifecycle error: " + e); }
     }
   }
   function notifyAttribute(el, name, oldValue, newValue) {
@@ -195,17 +198,17 @@
     const def = customRegistry.get(el.localName);
     if (def && def.observed.includes(name) && typeof el.attributeChangedCallback === "function") {
       try { el.attributeChangedCallback(name, oldValue, newValue); }
-      catch (e) { __cb_log("attributeChanged error: " + e); }
+      catch (e) { __H.log("attributeChanged error: " + e); }
     }
   }
   function setAttrObserved(el, name, value) {
-    const old = __cb_attr(el.__id, name);
-    __cb_set_attr(el.__id, name, String(value));
+    const old = __H.attr(el.__id, name);
+    __H.set_attr(el.__id, name, String(value));
     notifyAttribute(el, name, old, String(value));
   }
   function removeAttrObserved(el, name) {
-    const old = __cb_attr(el.__id, name);
-    __cb_remove_attr(el.__id, name);
+    const old = __H.attr(el.__id, name);
+    __H.remove_attr(el.__id, name);
     notifyAttribute(el, name, old, null);
   }
   const mutationObservers = new Set();
@@ -217,17 +220,17 @@
       this.__id = id !== undefined ? id : pendingElementId;
       pendingElementId = null;
     }
-    get tagName() { return __cb_tag(this.__id).toUpperCase(); }
-    get localName() { return __cb_tag(this.__id); }
+    get tagName() { return __H.tag(this.__id).toUpperCase(); }
+    get localName() { return __H.tag(this.__id); }
     get nodeName() { return this.tagName; }
-    get nodeType() { return __cb_kind(this.__id) || 1; }
-    get isConnected() { return __cb_is_connected(this.__id); }
+    get nodeType() { return __H.kind(this.__id) || 1; }
+    get isConnected() { return __H.is_connected(this.__id); }
     get ownerDocument() { return documentObj; }
     get baseURI() { return __CB_URL__; }
     get namespaceURI() { return "http://www.w3.org/1999/xhtml"; }
     get prefix() { return null; }
-    get nodeValue() { return this.nodeType === 3 || this.nodeType === 8 ? __cb_text(this.__id) : null; }
-    set nodeValue(v) { if (this.nodeType === 3 || this.nodeType === 8) __cb_set_text(this.__id, v == null ? "" : String(v)); }
+    get nodeValue() { return this.nodeType === 3 || this.nodeType === 8 ? __H.text(this.__id) : null; }
+    set nodeValue(v) { if (this.nodeType === 3 || this.nodeType === 8) __H.set_text(this.__id, v == null ? "" : String(v)); }
     get data() { return this.nodeValue || ""; }
     set data(v) { this.nodeValue = v; }
     get firstChild() { return this.childNodes[0] || null; }
@@ -237,16 +240,16 @@
     hasChildNodes() { return this.childNodes.length > 0; }
     getRootNode() { return rootOf(this); }
     get shadowRoot() {
-      const r = __cb_shadow_root(this.__id);
+      const r = __H.shadow_root(this.__id);
       if (r < 0) return null;
-      if (__cb_shadow_mode(r) === "closed") return null;
+      if (__H.shadow_mode(r) === "closed") return null;
       return wrap(r);
     }
     attachShadow(opts) {
-      const existing = __cb_shadow_root(this.__id);
+      const existing = __H.shadow_root(this.__id);
       if (existing >= 0) throw new Error("shadow root already attached");
       const mode = opts && opts.mode === "closed" ? "closed" : "open";
-      const id = __cb_attach_shadow(this.__id, mode);
+      const id = __H.attach_shadow(this.__id, mode);
       if (id < 0) throw new Error("attachShadow not supported on this element");
       const root = wrap(id);
       root.__delegatesFocus = !!(opts && opts.delegatesFocus);
@@ -263,9 +266,9 @@
     }
     get slot() { return this.getAttribute("slot") || ""; }
     set slot(v) { setAttrObserved(this, "slot", v); }
-    get id() { return __cb_attr(this.__id, "id") || ""; }
+    get id() { return __H.attr(this.__id, "id") || ""; }
     set id(v) { setAttrObserved(this, "id", v); }
-    get className() { return __cb_attr(this.__id, "class") || ""; }
+    get className() { return __H.attr(this.__id, "class") || ""; }
     set className(v) { setAttrObserved(this, "class", v); }
     get classList() {
       const self = this;
@@ -281,30 +284,32 @@
     get dataset() {
       const self = this;
       return new Proxy({}, {
-        get(_, k) { const v = __cb_attr(self.__id, "data-" + String(k).replace(/[A-Z]/g, m => "-" + m.toLowerCase())); return v === null ? undefined : v; },
-        set(_, k, v) { __cb_set_attr(self.__id, "data-" + String(k).replace(/[A-Z]/g, m => "-" + m.toLowerCase()), String(v)); return true; }
+        get(_, k) { const v = __H.attr(self.__id, "data-" + String(k).replace(/[A-Z]/g, m => "-" + m.toLowerCase())); return v === null ? undefined : v; },
+        set(_, k, v) { __H.set_attr(self.__id, "data-" + String(k).replace(/[A-Z]/g, m => "-" + m.toLowerCase()), String(v)); return true; }
       });
     }
     get style() {
       if (!this._style) {
         const self = this; const props = {};
-        const css = __cb_attr(this.__id, "style") || "";
+        const css = __H.attr(this.__id, "style") || "";
         css.split(";").forEach(d => { const i = d.indexOf(":"); if (i > 0) props[d.slice(0, i).trim()] = d.slice(i + 1).trim(); });
+        const kebab = k => String(k).startsWith("--") ? String(k) : String(k).replace(/[A-Z]/g, m => "-" + m.toLowerCase());
+        const serialize = t => __H.set_attr(self.__id, "style", Object.entries(t).map(([a, b]) => kebab(a) + ": " + b).join("; "));
         this._style = new Proxy(props, {
-          set(t, k, v) { t[k] = v; __cb_set_attr(self.__id, "style", Object.entries(t).map(([a, b]) => a + ": " + b).join("; ")); return true; },
-          get(t, k) { if (k === "cssText") return Object.entries(t).map(([a, b]) => a + ": " + b).join("; "); if (k === "setProperty") return (a, b) => { t[a] = b; }; if (k === "getPropertyValue") return a => t[a] || ""; if (k === "removeProperty") return a => { delete t[a]; }; return t[k] || ""; }
+          set(t, k, v) { if (k === "cssText") { for (const key of Object.keys(t)) delete t[key]; String(v).split(";").forEach(d => { const i = d.indexOf(":"); if (i > 0) t[d.slice(0, i).trim()] = d.slice(i + 1).trim(); }); } else t[kebab(k)] = v; serialize(t); return true; },
+          get(t, k) { if (k === "cssText") return Object.entries(t).map(([a, b]) => kebab(a) + ": " + b).join("; "); if (k === "setProperty") return (a, b) => { t[kebab(a)] = b; serialize(t); }; if (k === "getPropertyValue") return a => t[kebab(a)] || ""; if (k === "removeProperty") return a => { const old = t[kebab(a)] || ""; delete t[kebab(a)]; serialize(t); return old; }; return t[kebab(k)] || ""; }
         });
       }
       return this._style;
     }
-    get textContent() { return __cb_text(this.__id); }
-    set textContent(v) { __cb_set_text(this.__id, v == null ? "" : String(v)); }
+    get textContent() { return __H.text(this.__id); }
+    set textContent(v) { __H.set_text(this.__id, v == null ? "" : String(v)); }
     get innerText() { return this.textContent; }
     set innerText(v) { this.textContent = v; }
-    get innerHTML() { return __cb_inner_html(this.__id); }
+    get innerHTML() { return __H.inner_html(this.__id); }
     set innerHTML(v) {
       const before = customRegistry.size ? subtreeElements(this) : [];
-      __cb_set_inner_html(this.__id, unwrapTrusted(v));
+      __H.set_inner_html(this.__id, unwrapTrusted(v));
       for (const el of before) if (el !== this) notifyLifecycle(el, false);
       notifyLifecycle(this, this.isConnected);
       recordMutation({ type: "childList", target: this, addedNodes: this.childNodes, removedNodes: [] });
@@ -332,18 +337,18 @@
     before(...nodes) { for (const nd of nodes) this.insertAdjacentElement("beforebegin", typeof nd === "string" ? documentObj.createTextNode(nd) : nd); }
     after(...nodes) { for (const nd of nodes.slice().reverse()) this.insertAdjacentElement("afterend", typeof nd === "string" ? documentObj.createTextNode(nd) : nd); }
     replaceWith(...nodes) { this.before(...nodes); this.remove(); }
-    get outerHTML() { return __cb_outer_html(this.__id); }
-    get children() { return ids(__cb_children(this.__id)).map(wrap); }
-    get childNodes() { return ids(__cb_child_nodes(this.__id)).map(wrap); }
+    get outerHTML() { return __H.outer_html(this.__id); }
+    get children() { return ids(__H.children(this.__id)).map(wrap); }
+    get childNodes() { return ids(__H.child_nodes(this.__id)).map(wrap); }
     get childElementCount() { return this.children.length; }
     get firstElementChild() { return this.children[0] || null; }
     get lastElementChild() { const c = this.children; return c[c.length - 1] || null; }
-    get parentNode() { const p = __cb_parent(this.__id); return p < 0 ? null : wrap(p); }
+    get parentNode() { const p = __H.parent(this.__id); return p < 0 ? null : wrap(p); }
     get parentElement() { return this.parentNode; }
     get nextElementSibling() { const p = this.parentNode; if (!p) return null; const s = p.children; const i = s.findIndex(e => e.__id === this.__id); return s[i + 1] || null; }
     get previousElementSibling() { const p = this.parentNode; if (!p) return null; const s = p.children; const i = s.findIndex(e => e.__id === this.__id); return s[i - 1] || null; }
     get attributes() {
-      const raw = __cb_attrs(this.__id);
+      const raw = __H.attrs(this.__id);
       const list = raw === "" ? [] : raw.split("\u0002").map(pair => {
         const i = pair.indexOf("\u0001");
         return { name: pair.slice(0, i), value: pair.slice(i + 1), localName: pair.slice(0, i), namespaceURI: null, prefix: null };
@@ -360,42 +365,42 @@
       if (want) this.setAttribute(name, ""); else this.removeAttribute(name);
       return want;
     }
-    getAttribute(n) { return __cb_attr(this.__id, String(n)); }
+    getAttribute(n) { return __H.attr(this.__id, String(n)); }
     setAttribute(n, v) { setAttrObserved(this, String(n).toLowerCase(), v); }
     removeAttribute(n) { removeAttrObserved(this, String(n).toLowerCase()); }
-    hasAttribute(n) { return __cb_has_attr(this.__id, String(n)); }
+    hasAttribute(n) { return __H.has_attr(this.__id, String(n)); }
     appendChild(child) {
       if (child && child.__id !== undefined) {
         const wasConnected = child.isConnected;
         const moved = child.nodeType === 11 ? child.childNodes.slice() : [child];
-        __cb_append(this.__id, child.__id);
+        __H.append(this.__id, child.__id);
         recordMutation({ type: "childList", target: this, addedNodes: moved, removedNodes: [] });
         if (this.isConnected) for (const m of moved) notifyLifecycle(m, true);
         else if (wasConnected) for (const m of moved) notifyLifecycle(m, false);
       }
       return child;
     }
-    append(...nodes) { for (const nd of nodes) { if (typeof nd === "string") { const t = __cb_create_text(nd); __cb_append(this.__id, t); } else this.appendChild(nd); } }
-    prepend(...nodes) { const first = this.children[0]; for (const nd of nodes) { if (typeof nd === "string") { const t = __cb_create_text(nd); __cb_insert_before(this.__id, t, first ? first.__id : -1); } else __cb_insert_before(this.__id, nd.__id, first ? first.__id : -1); } }
+    append(...nodes) { for (const nd of nodes) { if (typeof nd === "string") { const t = __H.create_text(nd); __H.append(this.__id, t); } else this.appendChild(nd); } }
+    prepend(...nodes) { const first = this.children[0]; for (const nd of nodes) { if (typeof nd === "string") { const t = __H.create_text(nd); __H.insert_before(this.__id, t, first ? first.__id : -1); } else __H.insert_before(this.__id, nd.__id, first ? first.__id : -1); } }
     insertBefore(child, before) {
       const moved = child.nodeType === 11 ? child.childNodes.slice() : [child];
-      __cb_insert_before(this.__id, child.__id, before ? before.__id : -1);
+      __H.insert_before(this.__id, child.__id, before ? before.__id : -1);
       recordMutation({ type: "childList", target: this, addedNodes: moved, removedNodes: [] });
       if (this.isConnected) for (const m of moved) notifyLifecycle(m, true);
       return child;
     }
-    removeChild(child) { notifyLifecycle(child, false); __cb_remove(child.__id); return child; }
+    removeChild(child) { notifyLifecycle(child, false); __H.remove(child.__id); return child; }
     replaceChild(nw, old) { this.insertBefore(nw, old); this.removeChild(old); return old; }
-    remove() { notifyLifecycle(this, false); __cb_remove(this.__id); recordMutation({ type: "childList", target: this.parentNode, addedNodes: [], removedNodes: [this] }); }
-    querySelector(sel) { const r = ids(__cb_query(this.__id, String(sel))); return r.length ? wrap(r[0]) : null; }
-    querySelectorAll(sel) { return ids(__cb_query(this.__id, String(sel))).map(wrap); }
-    getElementsByTagName(tag) { return ids(__cb_by_tag(this.__id, String(tag))).map(wrap); }
-    getElementsByClassName(c) { return ids(__cb_by_class(this.__id, String(c))).map(wrap); }
+    remove() { notifyLifecycle(this, false); __H.remove(this.__id); recordMutation({ type: "childList", target: this.parentNode, addedNodes: [], removedNodes: [this] }); }
+    querySelector(sel) { const r = ids(__H.query(this.__id, String(sel))); return r.length ? wrap(r[0]) : null; }
+    querySelectorAll(sel) { return ids(__H.query(this.__id, String(sel))).map(wrap); }
+    getElementsByTagName(tag) { return ids(__H.by_tag(this.__id, String(tag))).map(wrap); }
+    getElementsByClassName(c) { return ids(__H.by_class(this.__id, String(c))).map(wrap); }
     closest(sel) { let el = this; while (el) { if (el.matches && el.matches(sel)) return el; el = el.parentElement; } return null; }
     matches(sel) {
       const s = String(sel).trim();
       if (s.startsWith(":scope")) return true;
-      return __cb_matches(this.__id, s);
+      return __H.matches(this.__id, s);
     }
     contains(other) { if (!other) return false; let el = other; while (el) { if (el.__id === this.__id) return true; el = el.parentElement; } return false; }
     addEventListener(type, fn, opts) { addListener("el" + this.__id, type, fn, opts); }
@@ -408,7 +413,7 @@
     get clientWidth() { return 0; } get clientHeight() { return 0; }
     get scrollWidth() { return 0; } get scrollHeight() { return 0; }
     scrollIntoView() {}
-    cloneNode(deep) { return wrap(__cb_clone(this.__id, deep ? 1 : 0)); }
+    cloneNode(deep) { return wrap(__H.clone(this.__id, deep ? 1 : 0)); }
     normalize() {}
     compareDocumentPosition(other) { return this === other ? 0 : 1; }
     canPlayType() { return ""; }
@@ -432,15 +437,15 @@
   }
   class HTMLElement extends Element {}
   class HTMLTemplateElement extends HTMLElement {
-    get content() { return wrap(__cb_template_content(this.__id)); }
-    get innerHTML() { const c = this.content; return c ? __cb_inner_html(c.__id) : ""; }
-    set innerHTML(v) { const c = this.content; if (c) __cb_set_inner_html(c.__id, unwrapTrusted(v)); }
+    get content() { return wrap(__H.template_content(this.__id)); }
+    get innerHTML() { const c = this.content; return c ? __H.inner_html(c.__id) : ""; }
+    set innerHTML(v) { const c = this.content; if (c) __H.set_inner_html(c.__id, unwrapTrusted(v)); }
   }
   class HTMLSlotElement extends HTMLElement {
     get name() { return this.getAttribute("name") || ""; }
     set name(v) { this.setAttribute("name", v); }
     assignedNodes(opts) {
-      const assigned = ids(__cb_assigned_nodes(this.__id)).map(wrap);
+      const assigned = ids(__H.assigned_nodes(this.__id)).map(wrap);
       const nodes = assigned.length ? assigned : this.childNodes;
       if (opts && opts.flatten) {
         const out = [];
@@ -456,35 +461,35 @@
     assign(...nodes) { for (const n of nodes) if (n && n.setAttribute) n.setAttribute("slot", this.name); }
   }
   class DocumentFragment extends Element {
-    get host() { const h = __cb_shadow_host(this.__id); return h < 0 ? null : wrap(h); }
+    get host() { const h = __H.shadow_host(this.__id); return h < 0 ? null : wrap(h); }
   }
   class ShadowRoot extends DocumentFragment {
-    get mode() { return __cb_shadow_mode(this.__id) || "open"; }
+    get mode() { return __H.shadow_mode(this.__id) || "open"; }
     get delegatesFocus() { return !!this.__delegatesFocus; }
     get activeElement() { return null; }
     get adoptedStyleSheets() { return this.__adopted || (this.__adopted = []); }
     set adoptedStyleSheets(v) { setAdoptedStyleSheets(this, v); }
     getElementById(id) { return this.querySelectorAll("[id]").find(e => e.id === String(id)) || null; }
-    get innerHTML() { return __cb_inner_html(this.__id); }
+    get innerHTML() { return __H.inner_html(this.__id); }
     set innerHTML(v) {
-      __cb_set_inner_html(this.__id, unwrapTrusted(v));
+      __H.set_inner_html(this.__id, unwrapTrusted(v));
       notifyLifecycle(this, this.isConnected);
     }
   }
   function wrap(id) {
     if (id === null || id === undefined || id < 0) return null;
     if (wrapCache.has(id)) return wrapCache.get(id);
-    const kind = __cb_kind(id);
-    const tag = kind === 1 ? __cb_tag(id) : "";
+    const kind = __H.kind(id);
+    const tag = kind === 1 ? __H.tag(id) : "";
     let obj;
-    if (kind === 11 && __cb_shadow_host(id) >= 0) obj = new ShadowRoot(id);
+    if (kind === 11 && __H.shadow_host(id) >= 0) obj = new ShadowRoot(id);
     else if (kind === 11) obj = new DocumentFragment(id);
     else if (tag === "template") obj = new HTMLTemplateElement(id);
     else if (tag === "slot") obj = new HTMLSlotElement(id);
     else if (kind === 1 && customRegistry.has(tag)) {
       pendingElementId = id;
       try { obj = Reflect.construct(customRegistry.get(tag).ctor, []); }
-      catch (e) { __cb_log("custom element construct error: " + e); obj = new HTMLElement(id); }
+      catch (e) { __H.log("custom element construct error: " + e); obj = new HTMLElement(id); }
       if (obj.__id === undefined) obj.__id = id;
     } else if (kind === 1) obj = new HTMLElement(id);
     else obj = new Element(id);
@@ -492,9 +497,9 @@
     if (kind === 1 && customRegistry.has(tag)) {
       const def = customRegistry.get(tag);
       for (const name of def.observed) {
-        const v = __cb_attr(id, name);
+        const v = __H.attr(id, name);
         if (v !== null && typeof obj.attributeChangedCallback === "function") {
-          try { obj.attributeChangedCallback(name, null, v); } catch (e) { __cb_log("attributeChanged error: " + e); }
+          try { obj.attributeChangedCallback(name, null, v); } catch (e) { __H.log("attributeChanged error: " + e); }
         }
       }
     }
@@ -507,7 +512,7 @@
     for (const name of def.observed) {
       const v = el.getAttribute(name);
       if (v !== null && typeof el.attributeChangedCallback === "function") {
-        try { el.attributeChangedCallback(name, null, v); } catch (e) { __cb_log("attributeChanged error: " + e); }
+        try { el.attributeChangedCallback(name, null, v); } catch (e) { __H.log("attributeChanged error: " + e); }
       }
     }
     if (el.isConnected) notifyLifecycle(el, true);
@@ -520,12 +525,12 @@
       if (typeof ctor !== "function") throw new TypeError("constructor must be a function");
       const observed = (ctor.observedAttributes || []).map(String);
       const def = { ctor, observed, options: options || {} };
-      customRegistry.set(name, def);
+      customRegistry.set(name, def); __H.define_custom(name);
       const waiters = customWaiters.get(name) || [];
       customWaiters.delete(name);
       for (const resolve of waiters) resolve(ctor);
       // Upgrade parser-created elements already in the tree.
-      const root = wrap(__cb_root());
+      const root = wrap(__H.root());
       for (const el of subtreeElements(root)) {
         if (el.localName === name) upgradeElement(el, def);
       }
@@ -637,15 +642,15 @@
   // Common reflected properties
   for (const prop of ["href", "src", "value", "name", "type", "alt", "title", "placeholder", "action", "method", "rel", "target", "width", "height"]) {
     Object.defineProperty(Element.prototype, prop, {
-      get() { return __cb_attr(this.__id, prop) || ""; },
-      set(v) { __cb_set_attr(this.__id, prop, String(v)); },
+      get() { return __H.attr(this.__id, prop) || ""; },
+      set(v) { __H.set_attr(this.__id, prop, String(v)); },
       configurable: true
     });
   }
   for (const prop of ["checked", "disabled", "hidden", "selected", "readOnly", "required"]) {
     Object.defineProperty(Element.prototype, prop, {
-      get() { return __cb_has_attr(this.__id, prop.toLowerCase()); },
-      set(v) { if (v) __cb_set_attr(this.__id, prop.toLowerCase(), ""); else __cb_remove_attr(this.__id, prop.toLowerCase()); },
+      get() { return __H.has_attr(this.__id, prop.toLowerCase()); },
+      set(v) { if (v) __H.set_attr(this.__id, prop.toLowerCase(), ""); else __H.remove_attr(this.__id, prop.toLowerCase()); },
       configurable: true
     });
   }
@@ -660,7 +665,7 @@
       rounds++;
       timers.sort((a, b) => a.ms - b.ms);
       const t = timers.shift();
-      try { if (typeof t.fn === "function") t.fn(...t.args); else eval(String(t.fn)); } catch (e) { __cb_log("timer error: " + e); }
+      try { if (typeof t.fn === "function") t.fn(...t.args); else if(__CB_ALLOWS_EVAL__) eval(String(t.fn)); } catch (e) { __H.log("timer error: " + e); }
       if (t.repeat) {
         t.fires = (t.fires || 0) + 1;
         if (t.fires < 3) timers.push(t);
@@ -670,41 +675,41 @@
 
   function makeStorage(which) {
     return {
-      getItem(k) { return __cb_storage_get(which, String(k)); },
-      setItem(k, v) { __cb_storage_set(which, String(k), String(v)); },
-      removeItem(k) { __cb_storage_remove(which, String(k)); },
-      clear() { __cb_storage_clear(which); },
+      getItem(k) { return __H.storage_get(which, String(k)); },
+      setItem(k, v) { __H.storage_set(which, String(k), String(v)); },
+      removeItem(k) { __H.storage_remove(which, String(k)); },
+      clear() { __H.storage_clear(which); },
       key() { return null; }, length: 0
     };
   }
 
   const documentObj = {
-    get documentElement() { return wrap(__cb_docel()); },
-    get body() { return wrap(__cb_body()); },
-    get head() { const h = __cb_head(); return h < 0 ? null : wrap(h); },
-    get title() { return __cb_title(); },
-    set title(v) { __cb_set_title(String(v)); },
+    get documentElement() { return wrap(__H.docel()); },
+    get body() { return wrap(__H.body()); },
+    get head() { const h = __H.head(); return h < 0 ? null : wrap(h); },
+    get title() { return __H.title(); },
+    set title(v) { __H.set_title(String(v)); },
     get URL() { return __CB_URL__; },
     get documentURI() { return __CB_URL__; },
     get referrer() { return ""; },
     readyState: "complete",
-    get cookie() { return __cb_cookie_get(); },
-    set cookie(v) { __cb_cookie_set(String(v)); },
-    getElementById(id) { const r = __cb_by_id(String(id)); return r < 0 ? null : wrap(r); },
-    querySelector(sel) { const r = ids(__cb_query(__cb_root(), String(sel))); return r.length ? wrap(r[0]) : null; },
-    querySelectorAll(sel) { return ids(__cb_query(__cb_root(), String(sel))).map(wrap); },
-    getElementsByTagName(tag) { return ids(__cb_by_tag(__cb_root(), String(tag))).map(wrap); },
-    getElementsByClassName(c) { return ids(__cb_by_class(__cb_root(), String(c))).map(wrap); },
+    get cookie() { return __H.cookie_get(); },
+    set cookie(v) { __H.cookie_set(String(v)); },
+    getElementById(id) { const r = __H.by_id(String(id)); return r < 0 ? null : wrap(r); },
+    querySelector(sel) { const r = ids(__H.query(__H.root(), String(sel))); return r.length ? wrap(r[0]) : null; },
+    querySelectorAll(sel) { return ids(__H.query(__H.root(), String(sel))).map(wrap); },
+    getElementsByTagName(tag) { return ids(__H.by_tag(__H.root(), String(tag))).map(wrap); },
+    getElementsByClassName(c) { return ids(__H.by_class(__H.root(), String(c))).map(wrap); },
     createElement(tag, options) {
-      const el = wrap(__cb_create(String(tag).toLowerCase()));
+      const el = wrap(__H.create(String(tag).toLowerCase()));
       if (options && options.is) el.setAttribute("is", options.is);
       return el;
     },
-    createElementNS(ns, tag) { return wrap(__cb_create(String(tag).split(":").pop().toLowerCase())); },
-    createTextNode(t) { return wrap(__cb_create_text(String(t))); },
-    createComment(t) { return wrap(__cb_create_comment(String(t))); },
-    createDocumentFragment() { return wrap(__cb_create_fragment()); },
-    importNode(node, deep) { return node && node.__id !== undefined ? wrap(__cb_clone(node.__id, deep ? 1 : 0)) : node; },
+    createElementNS(ns, tag) { return wrap(__H.create(String(tag).split(":").pop().toLowerCase())); },
+    createTextNode(t) { return wrap(__H.create_text(String(t))); },
+    createComment(t) { return wrap(__H.create_comment(String(t))); },
+    createDocumentFragment() { return wrap(__H.create_fragment()); },
+    importNode(node, deep) { return node && node.__id !== undefined ? wrap(__H.clone(node.__id, deep ? 1 : 0)) : node; },
     adoptNode(node) { return node; },
     createRange() { return new Range(); },
     createTreeWalker(root, whatToShow, filter) { return new TreeWalker(root, whatToShow, filter); },
@@ -755,7 +760,7 @@
 
   const locationObj = {
     get href() { return __CB_URL__; },
-    set href(v) { __cb_navigate(String(v)); },
+    set href(v) { __H.navigate(String(v)); },
     get protocol() { try { return new URL(__CB_URL__).protocol; } catch (e) { return ""; } },
     get host() { try { return new URL(__CB_URL__).host; } catch (e) { return ""; } },
     get hostname() { try { return new URL(__CB_URL__).hostname; } catch (e) { return ""; } },
@@ -763,7 +768,7 @@
     get search() { try { return new URL(__CB_URL__).search; } catch (e) { return ""; } },
     get hash() { try { return new URL(__CB_URL__).hash; } catch (e) { return ""; } },
     get origin() { try { return new URL(__CB_URL__).origin; } catch (e) { return ""; } },
-    assign(v) { __cb_navigate(String(v)); }, replace(v) { __cb_navigate(String(v)); }, reload() {},
+    assign(v) { __H.navigate(String(v)); }, replace(v) { __H.navigate(String(v)); }, reload() {},
     toString() { return __CB_URL__; }
   };
 
@@ -803,11 +808,11 @@
   globalThis.localStorage = makeStorage("local");
   globalThis.sessionStorage = makeStorage("session");
   globalThis.console = {
-    log(...a) { __cb_log(a.map(String).join(" ")); },
-    info(...a) { __cb_log(a.map(String).join(" ")); },
-    warn(...a) { __cb_log("warn: " + a.map(String).join(" ")); },
-    error(...a) { __cb_log("error: " + a.map(String).join(" ")); },
-    debug(...a) { __cb_log(a.map(String).join(" ")); },
+    log(...a) { __H.log(a.map(String).join(" ")); },
+    info(...a) { __H.log(a.map(String).join(" ")); },
+    warn(...a) { __H.log("warn: " + a.map(String).join(" ")); },
+    error(...a) { __H.log("error: " + a.map(String).join(" ")); },
+    debug(...a) { __H.log(a.map(String).join(" ")); },
     trace() {}, table() {}, group() {}, groupEnd() {}, time() {}, timeEnd() {}, count() {}, assert() {}
   };
   globalThis.setTimeout = setTimeout;
@@ -853,7 +858,7 @@
   globalThis.devicePixelRatio = 1;
   globalThis.scrollX = 0; globalThis.scrollY = 0;
   globalThis.scrollTo = function () {}; globalThis.scrollBy = function () {};
-  globalThis.alert = function (m) { __cb_log("alert: " + m); };
+  globalThis.alert = function (m) { __H.log("alert: " + m); };
   globalThis.confirm = function () { return false; };
   globalThis.prompt = function () { return null; };
   globalThis.getComputedStyle = function (el) {
@@ -893,7 +898,7 @@
   globalThis.opener = null;
   globalThis.origin = locationObj.origin;
   globalThis.postMessage = function () {};
-  globalThis.queueMicrotask = function (fn) { Promise.resolve().then(() => { try { fn(); } catch (e) { __cb_log("microtask error: " + e); } }); };
+  globalThis.queueMicrotask = function (fn) { Promise.resolve().then(() => { try { fn(); } catch (e) { __H.log("microtask error: " + e); } }); };
   globalThis.structuredClone = function (v) {
     if (v === null || typeof v !== "object") return v;
     return JSON.parse(JSON.stringify(v));
@@ -928,7 +933,7 @@
           queueMicrotask(() => {
             this._scheduled = false;
             const records = this.takeRecords();
-            if (records.length) { try { this.cb(records, this); } catch (e) { __cb_log("MutationObserver error: " + e); } }
+            if (records.length) { try { this.cb(records, this); } catch (e) { __H.log("MutationObserver error: " + e); } }
           });
         }
         break;
@@ -942,7 +947,7 @@
       queueMicrotask(() => {
         try {
           this.cb([{ target, isIntersecting: true, intersectionRatio: 1, boundingClientRect: rect, intersectionRect: rect, rootBounds: null, time: Date.now() }], this);
-        } catch (e) { __cb_log("IntersectionObserver error: " + e); }
+        } catch (e) { __H.log("IntersectionObserver error: " + e); }
       });
     }
     unobserve() {} disconnect() {} takeRecords() { return []; }
@@ -953,7 +958,7 @@
       const rect = { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 };
       queueMicrotask(() => {
         try { this.cb([{ target, contentRect: rect, borderBoxSize: [{ inlineSize: 0, blockSize: 0 }], contentBoxSize: [{ inlineSize: 0, blockSize: 0 }] }], this); }
-        catch (e) { __cb_log("ResizeObserver error: " + e); }
+        catch (e) { __H.log("ResizeObserver error: " + e); }
       });
     }
     unobserve() {} disconnect() {}
@@ -1402,7 +1407,7 @@
     if (req.signal && req.signal.aborted) return Promise.reject(req.signal.reason || new Error("AbortError"));
     return Promise.resolve().then(() => {
       const { text, type } = bodyToString(req._body);
-      const raw = __cb_fetch2(req.method, req.url, text, headersToRaw(req.headers), type);
+      const raw = __H.fetch2(req.method, req.url, text, headersToRaw(req.headers), type);
       const parts = raw.split("\u0003");
       const status = parseInt(parts[0], 10) || 0;
       if (status === 0) throw new TypeError("fetch failed: " + (parts[4] || "network error"));
@@ -1448,12 +1453,12 @@
       const ev = new Event(type);
       ev.target = this;
       const handler = this["on" + type];
-      if (typeof handler === "function") { try { handler.call(this, ev); } catch (e) { __cb_log("XHR handler error: " + e); } }
-      for (const fn of this._listeners[type] || []) { try { fn.call(this, ev); } catch (e) { __cb_log("XHR listener error: " + e); } }
+      if (typeof handler === "function") { try { handler.call(this, ev); } catch (e) { __H.log("XHR handler error: " + e); } }
+      for (const fn of this._listeners[type] || []) { try { fn.call(this, ev); } catch (e) { __H.log("XHR listener error: " + e); } }
     }
     send(body) {
       const { text, type } = bodyToString(body);
-      const raw = __cb_fetch2(this.method || "GET", this.url, text, headersToRaw(this._headers), type);
+      const raw = __H.fetch2(this.method || "GET", this.url, text, headersToRaw(this._headers), type);
       const parts = raw.split("\u0003");
       this.status = parseInt(parts[0], 10) || 0;
       this.responseURL = parts[2] || this.url;
