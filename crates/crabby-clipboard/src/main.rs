@@ -42,7 +42,7 @@
 //! actions. Sensitive entries are named by their masked
 //! preview only. Not yet verified with a real screen reader.
 
-use crabby_suite_ui::chrome::{self as suite, Hits, Pal, Text};
+use crabby_suite_ui::chrome::{self as suite, parse_render_size, Hits, Pal, Text};
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, HoverFades, SuiteA11y};
 
 mod chrome;
@@ -235,25 +235,6 @@ fn ui_scale() -> f32 {
 /// truncate, but the full rate would crowd out content.
 fn grown(base: f32, scale: f32, rate: f32) -> f32 {
     base * (1.0 + (scale - 1.0).max(0.0) * rate)
-}
-
-/// Strict `CRABBY_CLIPBOARD_RENDER_SIZE` parse: exactly
-/// `<digits>x<digits>`, no spaces/signs/leading zeros,
-/// within sane window bounds. Anything else is refused,
-/// never guessed (mirrors Archive/Image/PDF).
-fn parse_render_size(v: &str) -> Option<(u32, u32)> {
-    let (w, h) = v.split_once('x')?;
-    let parse = |t: &str| -> Option<u32> {
-        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        if t.len() > 1 && t.starts_with('0') {
-            return None;
-        }
-        t.parse().ok()
-    };
-    let (w, h) = (parse(w)?, parse(h)?);
-    ((640..=5120).contains(&w) && (480..=2880).contains(&h)).then_some((w, h))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2217,9 +2198,13 @@ mod gui_wiring_tests {
 
     #[test]
     fn render_size_parse_is_strict() {
+        // Shared chrome::parse_render_size (byte-identical
+        // to the old local copy): 640x480..5120x2880.
         assert_eq!(parse_render_size("1280x820"), Some((1280, 820)));
         assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
         assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
+        assert_eq!(parse_render_size("640x480"), Some((640, 480)));
+        assert_eq!(parse_render_size("5120x2880"), Some((5120, 2880)));
         for junk in [
             "",
             "junk",
