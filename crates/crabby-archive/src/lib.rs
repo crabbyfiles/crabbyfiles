@@ -185,6 +185,8 @@ mod proof32;
 #[cfg(test)]
 mod proof33;
 #[cfg(test)]
+mod proof34;
+#[cfg(test)]
 mod proof4;
 #[cfg(test)]
 mod proof5;
@@ -3425,6 +3427,84 @@ fn sevenzip_streams_walk(
                 }
                 Some(std::borrow::Cow::Owned(out))
             }
+            [0x03, 0x03, 0x01, 0x03] => {
+                // BCJ x86: E8/E9 operands store the
+                // absolute target little-endian, but only
+                // when its top byte is 0x00/0xff (the
+                // filter's false-positive guard); other
+                // operands pass through unconverted. A
+                // converted operand is skipped whole.
+                let mut out = bytes.to_vec();
+                let mut i = 0usize;
+                while i + 5 <= out.len() {
+                    if out[i] & 0xfe == 0xe8 {
+                        let dest = u32::from_le_bytes(out[i + 1..i + 5].try_into().unwrap());
+                        if dest >> 24 == 0 || dest >> 24 == 0xff {
+                            let rel = dest.wrapping_sub(i as u32 + 5);
+                            out[i + 1..i + 5].copy_from_slice(&rel.to_le_bytes());
+                            i += 5;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                Some(std::borrow::Cow::Owned(out))
+            }
+            [0x03, 0x03, 0x07, 0x01] => {
+                // ARMT: Thumb BL halfwords store the
+                // absolute target (pc+4 base) split across
+                // the two immediate fields.
+                let mut out = bytes.to_vec();
+                for (i, pair) in out.chunks_exact_mut(4).enumerate() {
+                    if pair[1] & 0xf8 == 0xf0 && pair[3] & 0xf8 == 0xf8 {
+                        let pc = (i * 4) as u32;
+                        let src = (((pair[1] & 0x07) as u32) << 19)
+                            | ((pair[0] as u32) << 11)
+                            | (((pair[3] & 0x07) as u32) << 8)
+                            | pair[2] as u32;
+                        let dest = (src << 1).wrapping_sub(pc.wrapping_add(4)) >> 1;
+                        pair[0] = (dest >> 11) as u8;
+                        pair[1] = 0xf0 | ((dest >> 19) as u8 & 0x07);
+                        pair[2] = dest as u8;
+                        pair[3] = 0xf8 | ((dest >> 8) as u8 & 0x07);
+                    }
+                }
+                Some(std::borrow::Cow::Owned(out))
+            }
+            [0x03, 0x03, 0x04, 0x01] => {
+                // IA64: 16-byte bundles; B-slot branch
+                // instructions (opcode 5, bits 9-11 clear)
+                // in branch templates store the absolute
+                // target in the 20-bit immediate at bits
+                // 13..32, in bundle units.
+                let mut out = bytes.to_vec();
+                for (i, bundle) in out.chunks_exact_mut(16).enumerate() {
+                    let template = bundle[0] & 0x1f;
+                    let b_slots: &[usize] = match template {
+                        0x10 | 0x11 | 0x18 | 0x19 | 0x1c | 0x1d => &[2],
+                        0x12 | 0x13 => &[1, 2],
+                        0x16 | 0x17 => &[0, 1, 2],
+                        _ => &[],
+                    };
+                    if b_slots.is_empty() {
+                        continue;
+                    }
+                    let mut value = u128::from_le_bytes(bundle.try_into().unwrap());
+                    for &slot_index in b_slots {
+                        let shift = 5 + 41 * slot_index;
+                        let slot = ((value >> shift) & ((1u128 << 41) - 1)) as u64;
+                        if slot >> 37 == 5 && slot & 0x0e00 == 0 {
+                            let imm = ((slot >> 13) & 0x000f_ffff) as u32;
+                            let decoded = imm.wrapping_sub(i as u32) & 0x000f_ffff;
+                            let slot = (slot & !(0x000f_ffffu64 << 13)) | ((decoded as u64) << 13);
+                            value = (value & !(((1u128 << 41) - 1) << shift))
+                                | ((slot as u128) << shift);
+                        }
+                    }
+                    bundle.copy_from_slice(&value.to_le_bytes());
+                }
+                Some(std::borrow::Cow::Owned(out))
+            }
             _ => None,
         }
     }
@@ -3461,6 +3541,7 @@ fn sevenzip_streams_walk(
     let mut folder_crcs: Vec<Option<u32>> = Vec::new();
     let mut folder_coders: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut folder_coder_props: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut folder_binds: Vec<Vec<(u64, u64)>> = Vec::new();
     let mut folder_packed_counts: Vec<usize> = Vec::new();
     let mut substream_sizes: Vec<Vec<u64>> = Vec::new();
     let mut substream_crcs: Vec<Option<u32>> = Vec::new();
@@ -3562,25 +3643,75 @@ fn sevenzip_streams_walk(
                     } else {
                         sub_count
                     };
-                    let decoded = if coders.len() == 1 {
-                        archive
+                    // A size-preserving coder chain decodes
+                    // in bind-pair order: the coder whose
+                    // input is the packed stream first, then
+                    // each coder fed by the previous output.
+                    // Every coder must be size-preserving
+                    // decodable and visited exactly once.
+                    let decoded = (|| {
+                        if count != 1 || coders.is_empty() {
+                            return None;
+                        }
+                        let binds = folder_binds.get(folder)?;
+                        let mut order: Vec<usize> = Vec::new();
+                        let mut current = (0..coders.len())
+                            .find(|i| !binds.iter().any(|(input, _)| *input == *i as u64))?;
+                        loop {
+                            if order.contains(&current) {
+                                return None;
+                            }
+                            order.push(current);
+                            match binds.iter().find(|(_, output)| *output == current as u64) {
+                                Some((input, _)) => {
+                                    current = usize::try_from(*input).ok()?;
+                                    if current >= coders.len() {
+                                        return None;
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
+                        if order.len() != coders.len() {
+                            return None;
+                        }
+                        // Only copy the packed bytes when
+                        // every coder in the chain is one
+                        // the size-preserving decoder knows.
+                        if !coders.iter().all(|id| {
+                            matches!(
+                                id.as_slice(),
+                                [0x00]
+                                    | [0x03]
+                                    | [0x03, 0x03, 0x01, 0x03]
+                                    | [0x03, 0x03, 0x02, 0x05]
+                                    | [0x03, 0x03, 0x04, 0x01]
+                                    | [0x03, 0x03, 0x05, 0x01]
+                                    | [0x03, 0x03, 0x07, 0x01]
+                                    | [0x03, 0x03, 0x08, 0x05]
+                            )
+                        }) {
+                            return None;
+                        }
+                        let mut bytes = archive
                             .get(
                                 folder_at as usize..folder_at.saturating_add(packed_total) as usize,
-                            )
-                            .and_then(|bytes| {
-                                decode_size_preserving(
-                                    &coders[0],
-                                    folder_coder_props
-                                        .get(folder)
-                                        .and_then(|props| props.first())
-                                        .map(|props| props.as_slice())
-                                        .unwrap_or(&[]),
-                                    bytes,
-                                )
-                            })
-                    } else {
-                        None
-                    };
+                            )?
+                            .to_vec();
+                        for coder_index in order {
+                            bytes = decode_size_preserving(
+                                &coders[coder_index],
+                                folder_coder_props
+                                    .get(folder)
+                                    .and_then(|props| props.get(coder_index))
+                                    .map(|props| props.as_slice())
+                                    .unwrap_or(&[]),
+                                &bytes,
+                            )?
+                            .into_owned();
+                        }
+                        Some(bytes)
+                    })();
                     if let Some(bytes) = decoded.as_deref() {
                         {
                             if let Some(Some(crc)) = folder_crcs.get(folder) {
@@ -3984,6 +4115,13 @@ fn sevenzip_streams_walk(
                     folder_packed_counts.push((total_in - bind_pairs) as usize);
                     folder_coders.push(coders);
                     folder_coder_props.push(coder_props);
+                    folder_binds.push(
+                        bound_in
+                            .iter()
+                            .copied()
+                            .zip(bound_out.iter().copied())
+                            .collect(),
+                    );
                     folder_outs.push(total_out);
                 }
                 if next_header.get(at) != Some(&0x0c) {
@@ -4877,6 +5015,46 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
         }
         None
     }
+    // Quick-open data is a sequence of header-copy
+    // records tiling the area: a vint size covering the
+    // record body (header type, header flags, then the
+    // extra/data sizes the flags claim, then the header
+    // fields). Only file/service headers are copied.
+    fn qo_records_bad(bytes: &[u8], noncanonical: &mut bool) -> bool {
+        let mut at = 0usize;
+        if bytes.is_empty() {
+            return true;
+        }
+        while at < bytes.len() {
+            let Some(size) = vint(bytes, &mut at, noncanonical) else {
+                return true;
+            };
+            let record_end = at.saturating_add(size as usize);
+            if size < 2 || record_end > bytes.len() {
+                return true;
+            }
+            let mut fields = at;
+            let Some(header_type) = vint(bytes, &mut fields, noncanonical) else {
+                return true;
+            };
+            let Some(flags) = vint(bytes, &mut fields, noncanonical) else {
+                return true;
+            };
+            if !matches!(header_type, 1..=3) || flags & !0x007f != 0 || fields > record_end {
+                return true;
+            }
+            for bit in [0x0001u64, 0x0002] {
+                if flags & bit != 0 {
+                    match vint(bytes, &mut fields, noncanonical) {
+                        Some(_) if fields <= record_end => {}
+                        _ => return true,
+                    }
+                }
+            }
+            at = record_end;
+        }
+        false
+    }
     if data.starts_with(b"Rar!\x1a\x07\x01\x00") {
         let mut at = 8usize;
         let mut saw_end = false;
@@ -5552,6 +5730,13 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                                     "RAR comment service-data record is not valid UTF-8"
                                         .to_string(),
                                 );
+                            } else if service == Some(b"QO".as_slice())
+                                && qo_records_bad(payload, &mut noncanonical)
+                            {
+                                warnings.push(
+                                    "RAR quick-open service-data record is not a sequence of header-copy records"
+                                        .to_string(),
+                                );
                             }
                         }
                         match service {
@@ -5583,6 +5768,18 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                                 "RAR quick-open service header carries no quick-open data"
                                     .to_string(),
                             ),
+                            Some(b"QO") if method == 0 && file_flags & 0x08 == 0 => {
+                                if let Some(bytes) =
+                                    data.get(header_end..header_end.saturating_add(data_size))
+                                {
+                                    if qo_records_bad(bytes, &mut noncanonical) {
+                                        warnings.push(
+                                            "RAR quick-open data is not a sequence of header-copy records"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                            }
                             Some(b"RR") if data_size == 0 => warnings.push(
                                 "RAR recovery service header carries no recovery data".to_string(),
                             ),
@@ -6082,6 +6279,38 @@ pub(crate) fn rar_shape_warnings(data: &[u8]) -> Vec<String> {
                     warnings.push(
                         "RAR subblock header carries no data area (empty subblock)".to_string(),
                     );
+                }
+                // Subblock data contents per subtype: the
+                // owner subblock carries NUL-terminated
+                // user/group names, the stream subblock a
+                // NUL-terminated stream name before its
+                // data. An empty or unterminated name
+                // describes no owner/stream.
+                if let Some(bytes) = data.get(at + size..at + size + add_size as usize) {
+                    let nul_name = |bytes: &[u8]| -> Option<usize> {
+                        bytes.iter().position(|&b| b == 0).filter(|&pos| pos > 0)
+                    };
+                    match subtype {
+                        0x0101 => {
+                            let valid = nul_name(bytes)
+                                .is_some_and(|user_end| nul_name(&bytes[user_end + 1..]).is_some());
+                            if !valid {
+                                warnings.push(
+                                    "RAR owner subblock data is not NUL-terminated user/group names"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        0x0103 => {
+                            if nul_name(bytes).is_none() {
+                                warnings.push(
+                                    "RAR stream subblock data carries no NUL-terminated stream name"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             match header_type {
@@ -7097,6 +7326,9 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
     if optional_path_loc_m != 0 && optional_path_loc_m != optional_path_loc {
         path_tables.push(("optional type-M path table", optional_path_loc_m, true));
     }
+    // The type-L table's records, for the
+    // path-table/directory agreement check below the root.
+    let mut primary_pt_records: Vec<(Vec<u8>, u64, u64)> = Vec::new();
     for (label, loc, big_endian) in path_tables {
         if loc == 0 || path_table_size == 0 {
             continue;
@@ -7148,6 +7380,13 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                         "ISO {label} padding byte after an odd-length name is non-zero"
                     ));
                 }
+                if label == "path table" {
+                    primary_pt_records.push((
+                        table[pos + 8..pos + 8 + name_len].to_vec(),
+                        extent,
+                        parent,
+                    ));
+                }
                 pos += record_len;
                 if records > 1_000_000 {
                     break;
@@ -7159,213 +7398,308 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
             ));
         }
     }
-    // Root directory record walk: "." and ".." first,
-    // then records tiling each block of the root extent;
-    // a zero length byte ends a block and the rest of
-    // that block is zero padding.
+    // Primary directory walk, root and subdirectories:
+    // "." and ".." first (dot names the directory itself,
+    // dot-dot its parent), then records tiling each block
+    // of the directory extent; a zero length byte ends a
+    // block and the rest of that block is zero padding. A
+    // subdirectory extent naming an already-walked
+    // directory is a cycle.
     if data[at + 156] == 34 {
         let root = at + 156;
-        let extent = u32::from_le_bytes(data[root + 2..root + 6].try_into().unwrap()) as usize;
-        let length = u32::from_le_bytes(data[root + 10..root + 14].try_into().unwrap()) as usize;
-        let dir_start = extent.saturating_mul(SECTOR);
-        if let Some(dir) = data.get(dir_start..dir_start.saturating_add(length.min(64 * SECTOR))) {
-            let mut pos = 0usize;
-            let mut index = 0usize;
-            let mut seen_dir_names: HashSet<Vec<u8>> = HashSet::new();
-            // Name of a multi-extent record awaiting its
-            // continuation record of the same name.
-            let mut prev_multi: Option<Vec<u8>> = None;
-            while pos < dir.len() {
-                let block_end = (pos / SECTOR + 1) * SECTOR;
-                let record_len = dir[pos] as usize;
-                if record_len == 0 {
-                    if prev_multi.is_some() {
-                        warnings.push(
-                            "ISO multi-extent directory record has no continuation record"
-                                .to_string(),
-                        );
-                        prev_multi = None;
-                    }
-                    if dir[pos..block_end.min(dir.len())].iter().any(|&b| b != 0) {
-                        warnings.push(
+        let root_extent = u32::from_le_bytes(data[root + 2..root + 6].try_into().unwrap()) as usize;
+        let root_length =
+            u32::from_le_bytes(data[root + 10..root + 14].try_into().unwrap()) as usize;
+        let mut queue: Vec<(usize, usize, usize)> = vec![(root_extent, root_length, root_extent)];
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut tree_dirs: Vec<(Vec<u8>, u64, u64)> = Vec::new();
+        while let Some((extent, length, parent)) = queue.pop() {
+            if !visited.insert(extent) {
+                warnings.push(
+                    "ISO directory extent repeats an already-walked directory (directory cycle)"
+                        .to_string(),
+                );
+                continue;
+            }
+            if visited.len() > 10_000 {
+                warnings.push("ISO directory tree carries too many directories".to_string());
+                break;
+            }
+            let dir_start = extent.saturating_mul(SECTOR);
+            if let Some(dir) =
+                data.get(dir_start..dir_start.saturating_add(length.min(64 * SECTOR)))
+            {
+                let mut pos = 0usize;
+                let mut index = 0usize;
+                let mut seen_dir_names: HashSet<Vec<u8>> = HashSet::new();
+                // Name of a multi-extent record awaiting its
+                // continuation record of the same name.
+                let mut prev_multi: Option<Vec<u8>> = None;
+                while pos < dir.len() {
+                    let block_end = (pos / SECTOR + 1) * SECTOR;
+                    let record_len = dir[pos] as usize;
+                    if record_len == 0 {
+                        if prev_multi.is_some() {
+                            warnings.push(
+                                "ISO multi-extent directory record has no continuation record"
+                                    .to_string(),
+                            );
+                            prev_multi = None;
+                        }
+                        if dir[pos..block_end.min(dir.len())].iter().any(|&b| b != 0) {
+                            warnings.push(
                             "ISO directory padding after the last record in a block is non-zero (hidden bytes)"
                                 .to_string(),
                         );
+                        }
+                        pos = block_end;
+                        continue;
                     }
-                    pos = block_end;
-                    continue;
-                }
-                if record_len < 34
-                    || record_len % 2 == 1
-                    || pos + record_len > block_end.min(dir.len())
-                {
-                    warnings.push(format!(
+                    if record_len < 34
+                        || record_len % 2 == 1
+                        || pos + record_len > block_end.min(dir.len())
+                    {
+                        warnings.push(format!(
                         "ISO directory record length {record_len} does not tile its directory block"
                     ));
-                    break;
-                }
-                let record = &dir[pos..pos + record_len];
-                if record[1] != 0 {
-                    warnings.push(
-                        "ISO directory record extended attribute length is non-zero".to_string(),
-                    );
-                }
-                let name_len = record[32] as usize;
-                if name_len == 0 || 33 + name_len > record_len {
-                    warnings.push(
-                        "ISO directory record name length does not fit the record".to_string(),
-                    );
-                }
-                let rec_extent = u32::from_le_bytes(record[2..6].try_into().unwrap()) as u64;
-                let rec_extent_be = u32::from_be_bytes(record[6..10].try_into().unwrap()) as u64;
-                if rec_extent != rec_extent_be {
-                    warnings.push(
-                        "ISO directory record extent little/big-endian fields disagree".to_string(),
-                    );
-                }
-                if volume_blocks > 0 && rec_extent >= volume_blocks {
-                    warnings.push(format!(
-                        "ISO directory record extent {rec_extent} is outside the declared volume"
-                    ));
-                }
-                if record[25] & 0x60 != 0 {
-                    warnings
-                        .push("ISO directory record flags set reserved file flag bits".to_string());
-                }
-                let rec_length = u32::from_le_bytes(record[10..14].try_into().unwrap());
-                let rec_length_be = u32::from_be_bytes(record[14..18].try_into().unwrap());
-                if rec_length != rec_length_be {
-                    warnings.push(
-                        "ISO directory record length little/big-endian fields disagree".to_string(),
-                    );
-                }
-                let logical_block = if block_size == 0 { 2048 } else { block_size };
-                if volume_blocks > 0
-                    && rec_length > 0
-                    && rec_extent
-                        .saturating_mul(logical_block)
-                        .saturating_add(rec_length as u64)
-                        > volume_blocks.saturating_mul(logical_block)
-                {
-                    warnings.push(format!(
-                        "ISO directory record extent and length run past the declared volume (extent {rec_extent}, length {rec_length})"
-                    ));
-                }
-                if record[25] & 0x02 != 0 && (rec_length as u64) % logical_block != 0 {
-                    warnings.push(format!(
-                        "ISO directory data length {rec_length} is not a whole number of logical blocks"
-                    ));
-                }
-                let rec_seq = u16::from_le_bytes(record[28..30].try_into().unwrap());
-                let rec_seq_be = u16::from_be_bytes(record[30..32].try_into().unwrap());
-                if rec_seq != rec_seq_be {
-                    warnings.push(
-                        "ISO directory record volume sequence little/big-endian fields disagree"
-                            .to_string(),
-                    );
-                }
-                if record[26] != 0 || record[27] != 0 {
-                    warnings.push(
-                        "ISO directory record interleave unit/gap size is non-zero".to_string(),
-                    );
-                }
-                let rec_date = &record[18..25];
-                if rec_date.iter().any(|&b| b != 0)
-                    && (!(1..=12).contains(&rec_date[1])
-                        || !(1..=31).contains(&rec_date[2])
-                        || rec_date[3] > 23
-                        || rec_date[4] > 59
-                        || rec_date[5] > 60
-                        || (rec_date[6] > 52 && rec_date[6] < 208))
-                {
-                    warnings.push("ISO directory record recording date is invalid".to_string());
-                }
-                if index >= 2 && name_len > 0 && 33 + name_len <= record_len {
-                    let name_bytes = record[33..33 + name_len].to_vec();
-                    // A multi-extent continuation repeats
-                    // the name by design; any other repeat
-                    // is a duplicate.
-                    let continuation = prev_multi.as_deref() == Some(name_bytes.as_slice());
-                    if prev_multi.is_some() && !continuation {
+                        break;
+                    }
+                    let record = &dir[pos..pos + record_len];
+                    if record[1] != 0 {
                         warnings.push(
-                            "ISO multi-extent directory record continuation names a different file"
+                            "ISO directory record extended attribute length is non-zero"
                                 .to_string(),
                         );
                     }
-                    if !continuation && !seen_dir_names.insert(name_bytes.clone()) {
-                        warnings.push(format!(
-                            "ISO duplicate directory record name {:?} in one directory",
-                            String::from_utf8_lossy(&record[33..33 + name_len])
-                        ));
+                    let name_len = record[32] as usize;
+                    if name_len == 0 || 33 + name_len > record_len {
+                        warnings.push(
+                            "ISO directory record name length does not fit the record".to_string(),
+                        );
                     }
-                    prev_multi = if record[25] & 0x80 != 0 {
-                        Some(name_bytes)
-                    } else {
-                        None
-                    };
-                } else if record[25] & 0x80 != 0 {
-                    prev_multi = Some(Vec::new());
-                } else {
-                    prev_multi = None;
-                }
-                // Rock Ridge / SUSP system-use area after
-                // the name (and its padding byte): entries
-                // of signature, length, version, data must
-                // tile it exactly.
-                let system_at = 33 + name_len + usize::from(name_len % 2 == 0);
-                if name_len > 0 && system_at < record_len {
-                    let mut at = system_at;
-                    while at < record_len {
-                        let remaining = record_len - at;
-                        if remaining == 1 && record[at] == 0 {
-                            break;
-                        }
-                        let entry_len = if remaining >= 3 {
-                            record[at + 2] as usize
-                        } else {
-                            0
-                        };
-                        if remaining < 4
-                            || entry_len < 4
-                            || entry_len > remaining
-                            || !record[at].is_ascii_uppercase()
-                            || !(record[at + 1].is_ascii_uppercase()
-                                || record[at + 1].is_ascii_digit())
-                        {
+                    let rec_extent = u32::from_le_bytes(record[2..6].try_into().unwrap()) as u64;
+                    let rec_extent_be =
+                        u32::from_be_bytes(record[6..10].try_into().unwrap()) as u64;
+                    if rec_extent != rec_extent_be {
+                        warnings.push(
+                            "ISO directory record extent little/big-endian fields disagree"
+                                .to_string(),
+                        );
+                    }
+                    if volume_blocks > 0 && rec_extent >= volume_blocks {
+                        warnings.push(format!(
+                        "ISO directory record extent {rec_extent} is outside the declared volume"
+                    ));
+                    }
+                    if record[25] & 0x60 != 0 {
+                        warnings.push(
+                            "ISO directory record flags set reserved file flag bits".to_string(),
+                        );
+                    }
+                    let rec_length = u32::from_le_bytes(record[10..14].try_into().unwrap());
+                    let rec_length_be = u32::from_be_bytes(record[14..18].try_into().unwrap());
+                    if rec_length != rec_length_be {
+                        warnings.push(
+                            "ISO directory record length little/big-endian fields disagree"
+                                .to_string(),
+                        );
+                    }
+                    let logical_block = if block_size == 0 { 2048 } else { block_size };
+                    if volume_blocks > 0
+                        && rec_length > 0
+                        && rec_extent
+                            .saturating_mul(logical_block)
+                            .saturating_add(rec_length as u64)
+                            > volume_blocks.saturating_mul(logical_block)
+                    {
+                        warnings.push(format!(
+                        "ISO directory record extent and length run past the declared volume (extent {rec_extent}, length {rec_length})"
+                    ));
+                    }
+                    if record[25] & 0x02 != 0 && (rec_length as u64) % logical_block != 0 {
+                        warnings.push(format!(
+                        "ISO directory data length {rec_length} is not a whole number of logical blocks"
+                    ));
+                    }
+                    let rec_seq = u16::from_le_bytes(record[28..30].try_into().unwrap());
+                    let rec_seq_be = u16::from_be_bytes(record[30..32].try_into().unwrap());
+                    if rec_seq != rec_seq_be {
+                        warnings.push(
+                        "ISO directory record volume sequence little/big-endian fields disagree"
+                            .to_string(),
+                    );
+                    }
+                    if record[26] != 0 || record[27] != 0 {
+                        warnings.push(
+                            "ISO directory record interleave unit/gap size is non-zero".to_string(),
+                        );
+                    }
+                    let rec_date = &record[18..25];
+                    if rec_date.iter().any(|&b| b != 0)
+                        && (!(1..=12).contains(&rec_date[1])
+                            || !(1..=31).contains(&rec_date[2])
+                            || rec_date[3] > 23
+                            || rec_date[4] > 59
+                            || rec_date[5] > 60
+                            || (rec_date[6] > 52 && rec_date[6] < 208))
+                    {
+                        warnings.push("ISO directory record recording date is invalid".to_string());
+                    }
+                    let mut record_name: Vec<u8> = Vec::new();
+                    let mut continuation = false;
+                    if index >= 2 && name_len > 0 && 33 + name_len <= record_len {
+                        let name_bytes = record[33..33 + name_len].to_vec();
+                        record_name = name_bytes.clone();
+                        // A multi-extent continuation repeats
+                        // the name by design; any other repeat
+                        // is a duplicate.
+                        continuation = prev_multi.as_deref() == Some(name_bytes.as_slice());
+                        if prev_multi.is_some() && !continuation {
                             warnings.push(
+                            "ISO multi-extent directory record continuation names a different file"
+                                .to_string(),
+                        );
+                        }
+                        if !continuation && !seen_dir_names.insert(name_bytes.clone()) {
+                            warnings.push(format!(
+                                "ISO duplicate directory record name {:?} in one directory",
+                                String::from_utf8_lossy(&record[33..33 + name_len])
+                            ));
+                        }
+                        prev_multi = if record[25] & 0x80 != 0 {
+                            Some(name_bytes)
+                        } else {
+                            None
+                        };
+                    } else if record[25] & 0x80 != 0 {
+                        prev_multi = Some(Vec::new());
+                    } else {
+                        prev_multi = None;
+                    }
+                    // Rock Ridge / SUSP system-use area after
+                    // the name (and its padding byte): entries
+                    // of signature, length, version, data must
+                    // tile it exactly.
+                    let system_at = 33 + name_len + usize::from(name_len % 2 == 0);
+                    if name_len > 0 && system_at < record_len {
+                        let mut at = system_at;
+                        while at < record_len {
+                            let remaining = record_len - at;
+                            if remaining == 1 && record[at] == 0 {
+                                break;
+                            }
+                            let entry_len = if remaining >= 3 {
+                                record[at + 2] as usize
+                            } else {
+                                0
+                            };
+                            if remaining < 4
+                                || entry_len < 4
+                                || entry_len > remaining
+                                || !record[at].is_ascii_uppercase()
+                                || !(record[at + 1].is_ascii_uppercase()
+                                    || record[at + 1].is_ascii_digit())
+                            {
+                                warnings.push(
                                 "ISO directory record system-use entries do not tile the record"
                                     .to_string(),
                             );
-                            break;
+                                break;
+                            }
+                            at += entry_len;
                         }
-                        at += entry_len;
+                    }
+                    if index == 0 && !(name_len == 1 && record[33] == 0) {
+                        warnings.push(
+                            "ISO directory record set does not open with the \".\" record"
+                                .to_string(),
+                        );
+                    }
+                    if index == 1 && !(name_len == 1 && record[33] == 1) {
+                        warnings.push(
+                            "ISO directory record set lacks the \"..\" dot-dot record".to_string(),
+                        );
+                    }
+                    if index == 0 && rec_extent != extent as u64 {
+                        warnings.push(
+                            "ISO dot record extent does not name its own directory".to_string(),
+                        );
+                    }
+                    if index == 1 && rec_extent != parent as u64 {
+                        warnings.push(
+                            "ISO dot-dot record extent does not name the parent directory"
+                                .to_string(),
+                        );
+                    }
+                    if index >= 2
+                        && record[25] & 0x02 != 0
+                        && rec_length > 0
+                        && (volume_blocks == 0 || rec_extent < volume_blocks)
+                        && !continuation
+                        && !record_name.is_empty()
+                    {
+                        tree_dirs.push((record_name.clone(), rec_extent, extent as u64));
+                        queue.push((rec_extent as usize, rec_length as usize, extent));
+                    }
+                    index += 1;
+                    pos += record_len;
+                    if index > 1_000_000 {
+                        break;
                     }
                 }
-                if index == 0 && !(name_len == 1 && record[33] == 0) {
+                if prev_multi.is_some() {
                     warnings.push(
-                        "ISO directory record set does not open with the \".\" record".to_string(),
+                        "ISO multi-extent directory record has no continuation record".to_string(),
                     );
                 }
-                if index == 1 && !(name_len == 1 && record[33] == 1) {
+                if index < 2 && length > 0 {
                     warnings.push(
-                        "ISO directory record set lacks the \"..\" dot-dot record".to_string(),
+                        "ISO directory record set lacks the \".\"/\"..\" dot records".to_string(),
                     );
                 }
-                index += 1;
-                pos += record_len;
-                if index > 1_000_000 {
-                    break;
+            }
+        }
+        // Path-table/directory agreement below the root:
+        // every directory in the tree is in the type-L
+        // table with the same extent and a parent naming
+        // the tree parent, and every table record past
+        // the root names a directory in the tree.
+        if !primary_pt_records.is_empty() {
+            for (name, extent, parent_extent) in &tree_dirs {
+                match primary_pt_records
+                    .iter()
+                    .find(|(pt_name, _, _)| pt_name == name)
+                {
+                    None => warnings.push(
+                        "ISO directory is missing from the path table (path table/directory disagreement)"
+                            .to_string(),
+                    ),
+                    Some((_, pt_extent, pt_parent)) => {
+                        if pt_extent != extent {
+                            warnings.push(
+                                "ISO path table extent disagrees with the directory record extent"
+                                    .to_string(),
+                            );
+                        }
+                        let parent_record_extent = primary_pt_records
+                            .get(pt_parent.saturating_sub(1) as usize)
+                            .map(|(_, e, _)| *e);
+                        if parent_record_extent != Some(*parent_extent) {
+                            warnings.push(
+                                "ISO path table parent disagrees with the directory tree parent"
+                                    .to_string(),
+                            );
+                        }
+                    }
                 }
             }
-            if prev_multi.is_some() {
-                warnings.push(
-                    "ISO multi-extent directory record has no continuation record".to_string(),
-                );
-            }
-            if index < 2 && length > 0 {
-                warnings.push(
-                    "ISO directory record set lacks the \".\"/\"..\" dot records".to_string(),
-                );
+            for (name, _, _) in primary_pt_records.iter().skip(1) {
+                if !tree_dirs.iter().any(|(tree_name, _, _)| tree_name == name) {
+                    warnings.push(
+                        "ISO path table directory is missing from the directory tree (path table/directory disagreement)"
+                            .to_string(),
+                    );
+                }
             }
         }
     }
@@ -7867,7 +8201,9 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                         // below the root: every directory
                         // in the tree is in the type-L
                         // table with the same extent and a
-                        // parent naming the tree parent.
+                        // parent naming the tree parent, and
+                        // every table record past the root
+                        // names a directory in the tree.
                         if !joliet_pt_records.is_empty() {
                             for (name, extent, parent_extent) in &joliet_tree_dirs {
                                 match joliet_pt_records
@@ -7895,6 +8231,17 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                             );
                                         }
                                     }
+                                }
+                            }
+                            for (name, _, _) in joliet_pt_records.iter().skip(1) {
+                                if !joliet_tree_dirs
+                                    .iter()
+                                    .any(|(tree_name, _, _)| tree_name == name)
+                                {
+                                    warnings.push(
+                                        "ISO joliet path table directory is missing from the joliet directory tree (path table/directory disagreement)"
+                                            .to_string(),
+                                    );
                                 }
                             }
                         }
@@ -8026,6 +8373,12 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                             let mut pending_more = false;
                             let mut terminated = false;
                             let mut seen_section_platforms: Vec<u8> = Vec::new();
+                            // Bootability: the catalog as a
+                            // whole, and each section for its
+                            // platform, must carry at least
+                            // one bootable (0x88) entry.
+                            let mut any_bootable = cat[32] == 0x88;
+                            let mut section_bootable = 0usize;
                             while entry_at + 32 <= cat.len() {
                                 let entry = &cat[entry_at..entry_at + 32];
                                 if entry.iter().all(|&b| b == 0) {
@@ -8042,12 +8395,24 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                                 .to_string(),
                                         );
                                     }
+                                    if in_section && section_entries > 0 && section_bootable == 0 {
+                                        warnings.push(
+                                            "ISO boot catalog section carries no bootable entry for its platform"
+                                                .to_string(),
+                                        );
+                                    }
                                     break;
                                 }
                                 if matches!(entry[0], 0x90 | 0x91) {
                                     if in_section && section_entries == 0 {
                                         warnings.push(
                                             "ISO boot catalog section header carries no section entries"
+                                                .to_string(),
+                                        );
+                                    }
+                                    if in_section && section_entries > 0 && section_bootable == 0 {
+                                        warnings.push(
+                                            "ISO boot catalog section carries no bootable entry for its platform"
                                                 .to_string(),
                                         );
                                     }
@@ -8087,6 +8452,7 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                     pending_more = entry[0] == 0x91;
                                     in_section = true;
                                     section_entries = 0;
+                                    section_bootable = 0;
                                 } else {
                                     if !in_section {
                                         warnings.push(
@@ -8095,6 +8461,10 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                                         );
                                     }
                                     section_entries += 1;
+                                    if entry[0] == 0x88 {
+                                        section_bootable += 1;
+                                        any_bootable = true;
+                                    }
                                     if boot_entry_bad(entry) {
                                         warnings.push(
                                             "ISO boot catalog section entry is not the boot-indicator/media/sector-count/load-LBA shape"
@@ -8107,6 +8477,12 @@ pub(crate) fn iso_shape_warnings(data: &[u8]) -> Vec<String> {
                             if !terminated && cat.len() >= 2048 {
                                 warnings.push(
                                     "ISO boot catalog carries no terminator entry inside the catalog sector"
+                                        .to_string(),
+                                );
+                            }
+                            if !any_bootable {
+                                warnings.push(
+                                    "ISO boot catalog carries no bootable entry (nothing boots)"
                                         .to_string(),
                                 );
                             }
@@ -8501,7 +8877,10 @@ pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &
                         | "xbox" | "ms-screenclip" | "webex" | "gotomeeting"
                         | "ringcentral" | "h323" | "ms-outlook" | "ms-project"
                         | "onedrive" | "sharepoint" | "googlechrome" | "firefox"
-                        | "safari" | "tidal" | "twitch" | "github"
+                        | "safari" | "tidal" | "twitch" | "github" | "instagram" | "youtube"
+                        | "netflix" | "audible" | "kindle" | "viber" | "weixin" | "snapchat"
+                        | "ms-lync" | "bluejeans" | "jitsi" | "calculator" | "music" | "podcasts"
+                        | "maps" | "wallet"
                 )
             })
         || (target.starts_with('%')
@@ -13242,6 +13621,10 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
             ".lottie",
             ".skp",
             ".amf",
+            ".npz",
+            ".kepub",
+            ".xcf",
+            ".als",
         ] {
             if lower.ends_with(ext) && stem.len() > ext.len() {
                 next = Some(&stem[..stem.len() - ext.len()]);
