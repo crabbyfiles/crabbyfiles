@@ -2930,6 +2930,40 @@ fn print_once(snap: &Snapshot, json: bool) {
     println!("{} rules", snap.rules.len());
 }
 
+/// Redraw requests pending the next pacer-due present.
+///
+/// Lives outside the event loop: `damage`/`pacer` persist
+/// across iterations, so these flags must too. Reinitialising
+/// them per iteration lost a full redraw when a click/key
+/// coalesced with pending hover damage inside one frame
+/// interval — the pacer then presented only the clipped hover
+/// region and the click's effect (e.g. an opened confirmation
+/// dialog) stayed invisible until the 1s tick (Glint review
+/// on #1396). Cleared only after a present.
+#[derive(Default)]
+struct PendingRedraw {
+    dirty: bool,
+    full: bool,
+}
+
+impl PendingRedraw {
+    /// Hover damage only: clipped present is enough.
+    fn request_damage(&mut self) {
+        self.dirty = true;
+    }
+    /// State changed: next present must be a full frame, even
+    /// if hover damage is already pending and the pacer is
+    /// not due yet this iteration.
+    fn request_full(&mut self) {
+        self.dirty = true;
+        self.full = true;
+    }
+    fn clear_after_present(&mut self) {
+        self.dirty = false;
+        self.full = false;
+    }
+}
+
 fn main() {
     let argv = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
@@ -3254,6 +3288,7 @@ fn main() {
     let mut pacer = suite::motion::frame_pacer();
     pacer.request_redraw();
     let mut damage = DamageSet::new();
+    let mut pending = PendingRedraw::default();
     let mut retained: Option<Framebuffer> = None;
     let mut last_tick = Instant::now();
     loop {
@@ -3261,16 +3296,13 @@ fn main() {
             .wait_duration(Instant::now())
             .unwrap_or(Duration::from_millis(250))
             .min(Duration::from_millis(250));
-        let mut dirty = false;
-        let mut full = false;
         match window.next_event(wait) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
                 retained = None;
-                dirty = true;
-                full = true;
+                pending.request_full();
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 let old = app.hover;
@@ -3284,7 +3316,7 @@ fn main() {
                             80,
                         ));
                     }
-                    dirty = true;
+                    pending.request_damage();
                 }
             }
             Some(Event::MouseDown {
@@ -3294,12 +3326,10 @@ fn main() {
                 ..
             }) => {
                 click(&mut app, &text, x as f32, y as f32, w as f32, h as f32);
-                dirty = true;
-                full = true;
+                pending.request_full();
             }
             Some(Event::Wheel { delta_y, .. }) => {
-                dirty = true;
-                full = true;
+                pending.request_full();
                 if app.dialog.is_none() {
                     let page = visible_count(&layout(w as f32, h as f32));
                     let n = app.visible().len();
@@ -3309,8 +3339,7 @@ fn main() {
                 }
             }
             Some(Event::Text(s)) => {
-                dirty = true;
-                full = true;
+                pending.request_full();
                 // Over-cap or control/format input is rejected
                 // whole and visibly: silently truncating a paste
                 // would leave a different rule/search than typed.
@@ -3351,8 +3380,7 @@ fn main() {
                 pressed: true,
                 modifiers,
             }) => {
-                dirty = true;
-                full = true;
+                pending.request_full();
                 let page = visible_count(&layout(w as f32, h as f32));
                 match key {
                     Key::Escape => {
@@ -3428,15 +3456,13 @@ fn main() {
         let had_dialog = app.dialog.is_some();
         app.expire_confirmation();
         if had_dialog && app.dialog.is_none() {
-            dirty = true;
-            full = true;
+            pending.request_full();
         }
         if last_tick.elapsed() >= Duration::from_secs(1) {
             last_tick = Instant::now();
-            dirty = true;
-            full = true;
+            pending.request_full();
         }
-        if dirty {
+        if pending.dirty {
             pacer.request_redraw();
         }
         if pacer.take_due(Instant::now()) {
@@ -3453,9 +3479,9 @@ fn main() {
             let fb = retained.get_or_insert_with(|| Framebuffer::new(pw.max(1), ph.max(1)));
             if fb.width() != pw || fb.height() != ph {
                 *fb = Framebuffer::new(pw.max(1), ph.max(1));
-                full = true;
+                pending.request_full();
             }
-            if full || damage.is_empty() {
+            if pending.full || damage.is_empty() {
                 draw(&app, &text, fb, w as f32, h as f32, scale);
                 window.present(fb.pixels(), pw, ph);
             } else if let Some(b) = damage.bounding_rect() {
@@ -3478,6 +3504,7 @@ fn main() {
                 }
             }
             damage.clear();
+            pending.clear_after_present();
         }
     }
 }
@@ -3603,6 +3630,31 @@ mod firewall_ui_tests {
         }
         // Desktop content is capped, not stretched edge to edge.
         assert!(layout(2560.0, 1440.0).content.width() <= 1720.0);
+    }
+
+    #[test]
+    fn full_redraw_survives_coalesced_hover_damage() {
+        // Glint #1396: hover damage pending, pacer not due;
+        // a click in the same frame interval requests full;
+        // pacer still not due. The flags must persist across
+        // iterations so the eventual present is full, not
+        // clipped to the hover rect.
+        let mut pending = PendingRedraw::default();
+        pending.request_damage(); // MouseMove, not due: no clear
+        assert!(pending.dirty && !pending.full);
+        pending.request_full(); // click, not due: no clear
+        assert!(pending.dirty && pending.full);
+        // Pacer due: full wins over pending hover damage.
+        assert!(pending.full);
+        pending.clear_after_present();
+        assert!(!pending.dirty && !pending.full);
+        // After a present, hover alone is clipped again.
+        pending.request_damage();
+        assert!(pending.dirty && !pending.full);
+        pending.clear_after_present();
+        // Full alone (key/wheel/tick) also persists.
+        pending.request_full();
+        assert!(pending.dirty && pending.full);
     }
 
     #[test]
