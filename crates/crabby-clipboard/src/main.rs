@@ -1861,7 +1861,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
     let list_y = cy + 56.0;
     let list_h = ch - 56.0;
-    let list_w = (main_w * 0.52).min(520.0);
+    // List grows sub-linearly on wide windows so the detail
+    // pane does not become a vast empty sheet at 2560.
+    let list_w = (main_w * 0.52)
+        .min(520.0 + (main_w - 998.0).max(0.0) * 0.25)
+        .min(820.0);
     draw_list(
         app, text, &mut p, main_x, list_y, list_w, list_h, &cp, glass,
     );
@@ -2425,11 +2429,11 @@ fn draw_detail(
     let panel = Rect::new(x, y, w, h);
     // Detail content surface (near-opaque in Glass so entry
     // text stays readable over the glow).
-    if glass {
-        p.glass_panel(panel, 14.0, cp.content, 7.0);
-    } else {
-        p.rounded_rect(panel, 14.0, cp.content);
-    }
+    // Flat fill even in Glass: content is near-opaque
+    // (alpha 228), so a blur pass would cost a full-pane
+    // frost for no visible gain.
+    let _ = glass;
+    p.rounded_rect(panel, 14.0, cp.content);
     p.border(panel, 14.0, 1.0, cp.line);
     let Some(entry) = app.selected.and_then(|id| app.history.get(id).cloned()) else {
         text.draw(p, t("select_entry"), x + 20.0, y + 40.0, 14.0, cp.muted);
@@ -2823,11 +2827,8 @@ fn draw_insights(
     let pw = 540.0f32.min(w - 300.0);
     let r = Rect::new(w - 16.0 - pw, cy + 56.0, pw, ch - 56.0);
     p.shadow(r, 14.0, Point::new(0.0, 5.0), 14.0, cp.shadow);
-    if glass {
-        p.glass_panel(r, 14.0, cp.content, 7.0);
-    } else {
-        p.rounded_rect(r, 14.0, cp.content);
-    }
+    let _ = glass;
+    p.rounded_rect(r, 14.0, cp.content);
     p.border(r, 14.0, 1.2, cp.line);
     // Background hit first; overlay buttons pushed later win
     // (Hits::hit is topmost-last), clicks never fall through.
