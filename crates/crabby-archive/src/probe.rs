@@ -13,6 +13,8 @@
 //! looks clean does not make an archive extractable, and encrypted /
 //! split / multi-disk findings are reported, not worked around.
 
+use crabby_core::crc32;
+
 /// A split-archive volume identified from the file name alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitVolume {
@@ -1323,23 +1325,6 @@ pub struct GzipProbe {
     /// (the strings above are lossy renderings).
     pub name_encoding_unknown: bool,
     pub comment_encoding_unknown: bool,
-}
-
-/// Bitwise CRC-32 (IEEE), bounded by the header sizes probed
-/// here; no table allocation on hostile input.
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
 }
 
 pub fn probe_gzip(data: &[u8]) -> Option<GzipProbe> {
