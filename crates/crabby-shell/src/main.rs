@@ -1216,6 +1216,11 @@ impl Shell {
                 .unwrap_or(Point::new(-100.0, -100.0)),
             hover_fades: crabby_suite_ui::HoverFades::new(false),
         };
+        // Reduce-motion from the loaded a11y settings from
+        // the first frame (the main loop re-syncs per frame;
+        // non-loop renders rely on this + refresh_a11y_input).
+        s.hover_fades
+            .set_reduced_motion(a11y_input::presentation(&s.a11y).reduce_motion);
         s.refresh_procs();
         s.refresh_desktop();
         s.refresh_sys();
@@ -1741,6 +1746,8 @@ impl Shell {
         self.a11y = settings_registry::build_accessibility(&cfg);
         self.input = settings_registry::build_input(&cfg);
         self.a11y_rt.sync_settings(&self.a11y);
+        self.hover_fades
+            .set_reduced_motion(a11y_input::presentation(&self.a11y).reduce_motion);
     }
 
     /// Announce through narrator/captions/visual-alert wiring.
