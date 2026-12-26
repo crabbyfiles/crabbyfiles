@@ -299,6 +299,7 @@ struct App {
 impl App {
     fn new(theme: Theme) -> Self {
         let a11y = SuiteA11y::load();
+        let reduced_motion = a11y.reduced_motion();
         // Accessibility settings (high contrast, reduced
         // transparency) resolve through SuiteA11y, not beside it.
         let theme = a11y.theme(theme.kind);
@@ -346,7 +347,7 @@ impl App {
             return_focus: None,
             pending_focus: None,
             accent: theme::load_accent(),
-            hover_fades: HoverFades::new(SuiteA11y::load().reduced_motion()),
+            hover_fades: HoverFades::new(reduced_motion),
         }
     }
     fn persist_prefs(&mut self) {
