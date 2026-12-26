@@ -77,11 +77,11 @@ mod design;
 
 /// Density-scaled (was const 52.0 at 100%).
 fn title_h() -> f32 {
-    52.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
+    suite::density_scaled(52.0, 56.0, crabby_suite_ui::density_metrics().title_h)
 }
 /// Density-scaled (was const 30.0 at 100%).
 fn status_h() -> f32 {
-    30.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
+    suite::density_scaled(30.0, 32.0, crabby_suite_ui::density_metrics().status_h)
 }
 const SIDEBAR_W: f32 = 230.0;
 const LIST_W: f32 = 338.0;
@@ -91,7 +91,7 @@ fn control_h() -> f32 {
 }
 /// Density-scaled sidebar/nav row height (34px at 100%).
 fn nav_row_h() -> f32 {
-    34.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    suite::density_scaled(34.0, 40.0, crabby_suite_ui::density_metrics().row_h)
 }
 /// Density-scaled note-card height (104px at 100%): grows with
 /// text scale so title/excerpt/meta never overlap.
