@@ -74532,4 +74532,158 @@ mod proof223b_tests {
         ];
         proof351_run(&cases, "TransferFunction InterColorProfile placement");
     }
+
+    fn proof366_range(values: [u16; 6]) -> (u16, u16, Vec<u8>) {
+        let mut value = Vec::new();
+        for v in values {
+            value.extend_from_slice(&v.to_le_bytes());
+        }
+        (0x0156, 3, value)
+    }
+
+    #[test]
+    fn proof366_png_exif_transfer_range_intercolor_profile() {
+        // TransferRange states the black/white pair
+        // expanding the TransferFunction range for
+        // each of the three colour components the
+        // sample-count gate above states, and
+        // InterColorProfile in the same IFD states
+        // that image's ICC profile, whose data
+        // colour space states its samples' colour
+        // model, so beside three stated pairs the
+        // profile states neither GRAY, whose one
+        // component states one pair, nor CMYK,
+        // whose four separations state four.
+        // Either tag alone, and absent, state as
+        // before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let full = [0, 255, 0, 255, 0, 255];
+        let video = [16, 235, 16, 240, 16, 240];
+        let pair = |values: [u16; 6], profile: &[u8]| {
+            proof355_case(0, &[proof366_range(values), proof355_prof(profile)], &[])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (pair(full, &rgb), true, "pin: three pairs RGB profile"),
+            (pair(video, &rgb), true, "pin: video-range pairs RGB profile"),
+            (
+                proof355_case(
+                    0,
+                    &[proof355_photo(6), proof366_range(full), proof355_prof(&rgb)],
+                    &[],
+                ),
+                true,
+                "pin: YCbCr three pairs RGB profile",
+            ),
+            (
+                proof355_case(0, &[proof366_range(full)], &[]),
+                true,
+                "pin: three pairs alone",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&rgb)], &[]),
+                true,
+                "pin: RGB profile no TransferRange",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&gray)], &[]),
+                true,
+                "pin: GRAY profile no TransferRange",
+            ),
+            (
+                proof355_case(0, &[proof355_prof(&cmyk)], &[]),
+                true,
+                "pin: CMYK profile no TransferRange",
+            ),
+            (proof355_case(0, &[], &[]), true, "pin: both absent"),
+            (pair(full, &gray), false, "three pairs GRAY profile"),
+            (pair(full, &cmyk), false, "three pairs CMYK profile"),
+            (pair(video, &gray), false, "video-range pairs GRAY profile"),
+            (
+                proof355_case(
+                    0,
+                    &[
+                        proof355_photo(6),
+                        proof366_range(full),
+                        proof355_prof(&gray),
+                    ],
+                    &[],
+                ),
+                false,
+                "YCbCr three pairs GRAY profile",
+            ),
+            (
+                proof355_case(
+                    0,
+                    &[
+                        proof355_photo(6),
+                        proof366_range(full),
+                        proof355_prof(&cmyk),
+                    ],
+                    &[],
+                ),
+                false,
+                "YCbCr three pairs CMYK profile",
+            ),
+        ];
+        proof351_run(&cases, "TransferRange InterColorProfile");
+    }
+
+    #[test]
+    fn proof366_png_exif_transfer_range_intercolor_profile_placement() {
+        // The TransferRange pairs and
+        // InterColorProfile state one image's
+        // colour components and colour model in
+        // that image's IFD, so a thumbnail (IFD1)
+        // or SubIFD image's pair answers likewise,
+        // while pairs in one IFD beside a profile
+        // in another state that other image's
+        // model and state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let full = [0, 255, 0, 255, 0, 255];
+        let pair = |place: u8, profile: &[u8]| {
+            proof355_case(place, &[], &[proof366_range(full), proof355_prof(profile)])
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof355_case(0, &[proof366_range(full), proof355_prof(&rgb)], &[]),
+                true,
+                "pin: IFD0 three pairs RGB profile",
+            ),
+            (pair(1, &rgb), true, "pin: IFD1 three pairs RGB profile"),
+            (pair(3, &rgb), true, "pin: SubIFD three pairs RGB profile"),
+            (
+                proof355_case(1, &[proof366_range(full)], &[proof355_prof(&gray)]),
+                true,
+                "pin: IFD0 three pairs beside IFD1 GRAY profile",
+            ),
+            (
+                proof355_case(1, &[proof355_prof(&gray)], &[proof366_range(full)]),
+                true,
+                "pin: IFD1 three pairs beside IFD0 GRAY profile",
+            ),
+            (
+                proof355_case(3, &[proof366_range(full)], &[proof355_prof(&cmyk)]),
+                true,
+                "pin: IFD0 three pairs beside SubIFD CMYK profile",
+            ),
+            (
+                proof355_case(
+                    1,
+                    &[proof366_range(full), proof355_prof(&rgb)],
+                    &[proof355_prof(&gray)],
+                ),
+                true,
+                "pin: IFD0 three pairs RGB beside IFD1 GRAY profile",
+            ),
+            (pair(1, &gray), false, "IFD1 three pairs GRAY profile"),
+            (pair(1, &cmyk), false, "IFD1 three pairs CMYK profile"),
+            (pair(3, &gray), false, "SubIFD three pairs GRAY profile"),
+            (pair(3, &cmyk), false, "SubIFD three pairs CMYK profile"),
+        ];
+        proof351_run(&cases, "TransferRange InterColorProfile placement");
+    }
 }
