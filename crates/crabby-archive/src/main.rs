@@ -103,110 +103,15 @@ use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
-const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
-const NAVY: Color = Color::rgb(0x12, 0x2a, 0x45);
-const NAVY_DEEP: Color = Color::rgb(0x0d, 0x1f, 0x36);
-const PAPER: Color = Color::rgb(0xf7, 0xf2, 0xe9);
-const PAPER_CARD: Color = Color::rgb(0xff, 0xfd, 0xf8);
-/// Archive's allowed per-app accent: deep teal, always blended
-/// with the suite palette's `info` token (never an
-/// Archive-only palette). Coral (`suite::palette().accent`)
-/// stays primary. Values copy Media's overhaul palette.
-const TEAL_DEEP: Color = Color::rgb(0x0b, 0x5e, 0x63);
-const TEAL_BRIGHT: Color = Color::rgb(0x2d, 0xc4, 0xb6);
+/// Shared unified-system palette (single owner: suite-ui).
+/// Archive uses it from the start; no local palette copy.
 /// Semantic danger ink on the always-dark sidebar surface.
 const DANGER_ON_DARK: Color = Color::rgb(0xff, 0xa7, 0x9c);
 
-/// Unified-system tokens for Archive surfaces, derived from
-/// `suite::palette`. Field-for-field the shared
-/// `crabby_suite_ui::app_palette(ThemeKind) -> AppPalette`
-/// shape landing in parallel: the integrator swaps
-/// `archive_palette()` for `app_palette()` and every call
-/// site below keeps reading fields only. One place computes
-/// every surface/ink so draw and contrast tests share values;
-/// `draw` computes it once per frame (the old code rebuilt
-/// the suite palette per button and per entry row).
-#[derive(Clone, Copy)]
-struct ArchivePalette {
-    bg_top: Color,
-    bg_bottom: Color,
-    chrome: Color,
-    chrome_bottom: Color,
-    sidebar: Color,
-    content: Color,
-    card: Color,
-    ink: Color,
-    muted: Color,
-    line: Color,
-    accent: Color,
-    accent_ink: Color,
-    on_accent: Color,
-    teal: Color,
-    teal_soft: Color,
-    shadow: Color,
-}
+type ArchivePalette = crabby_suite_ui::AppPalette;
 
 fn archive_palette(kind: ThemeKind) -> ArchivePalette {
-    let pal = suite::palette(kind);
-    match kind {
-        ThemeKind::Light => ArchivePalette {
-            bg_top: PAPER,
-            bg_bottom: PAPER.lerp(TEAL_DEEP, 0.06),
-            chrome: NAVY_DEEP.lerp(TEAL_DEEP, 0.22),
-            chrome_bottom: NAVY.lerp(TEAL_DEEP, 0.30),
-            sidebar: NAVY.lerp(TEAL_DEEP, 0.26),
-            content: PAPER_CARD,
-            card: Color::WHITE,
-            ink: Color::rgb(0x1c, 0x2b, 0x3a),
-            muted: Color::rgb(0x4f, 0x5f, 0x6d),
-            line: Color::rgb(0xdf, 0xd6, 0xc4),
-            accent: pal.accent,
-            accent_ink: pal.accent_ink,
-            on_accent: pal.on_accent,
-            teal: pal.info.lerp(TEAL_DEEP, 0.25),
-            teal_soft: pal.info.with_alpha(30),
-            shadow: pal.shadow,
-        },
-        ThemeKind::Dark => ArchivePalette {
-            bg_top: Color::rgb(0x0b, 0x1d, 0x29),
-            bg_bottom: Color::rgb(0x07, 0x14, 0x20),
-            chrome: Color::rgb(0x08, 0x18, 0x24),
-            chrome_bottom: Color::rgb(0x0c, 0x24, 0x31),
-            sidebar: Color::rgb(0x0d, 0x23, 0x30),
-            content: Color::rgb(0x10, 0x26, 0x33),
-            card: Color::WHITE.with_alpha(16),
-            ink: Color::WHITE,
-            muted: Color::rgb(0xb4, 0xc9, 0xd6),
-            line: Color::WHITE.with_alpha(36),
-            accent: pal.accent,
-            accent_ink: pal.accent_ink,
-            on_accent: pal.on_accent,
-            teal: TEAL_BRIGHT.lerp(pal.info, 0.30),
-            teal_soft: TEAL_BRIGHT.with_alpha(34),
-            shadow: pal.shadow,
-        },
-        ThemeKind::Glass => ArchivePalette {
-            bg_top: Color::rgb(0x0e, 0x33, 0x42),
-            bg_bottom: Color::rgb(0x05, 0x12, 0x1c),
-            chrome: Color::rgb(0x07, 0x20, 0x2c).with_alpha(205),
-            chrome_bottom: Color::rgb(0x0a, 0x2b, 0x38).with_alpha(205),
-            sidebar: Color::rgb(0x0a, 0x2a, 0x38).with_alpha(175),
-            // Content is opaque-enough by design (Glass rule):
-            // entry text contrast never depends on the glow
-            // behind it, and no full-pane blur runs per frame.
-            content: Color::rgb(0x0d, 0x24, 0x31).with_alpha(228),
-            card: Color::WHITE.with_alpha(22),
-            ink: Color::WHITE,
-            muted: Color::rgb(0xc2, 0xd8, 0xde),
-            line: Color::WHITE.with_alpha(44),
-            accent: pal.accent,
-            accent_ink: pal.accent_ink,
-            on_accent: pal.on_accent,
-            teal: TEAL_BRIGHT.lerp(pal.info, 0.22),
-            teal_soft: TEAL_BRIGHT.with_alpha(42),
-            shadow: pal.shadow,
-        },
-    }
+    crabby_suite_ui::app_palette(kind)
 }
 
 /// WCAG contrast ratio between two opaque colors.
@@ -2592,7 +2497,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             190.0,
             ap.teal.with_alpha(38),
         );
-        p.circle(Point::new(w * 0.08, h * 0.92), 140.0, CRAB.with_alpha(24));
+        p.circle(
+            Point::new(w * 0.08, h * 0.92),
+            140.0,
+            crabby_suite_ui::CRAB.with_alpha(24),
+        );
         p.circle(
             Point::new(w * 0.55, h * 0.98),
             170.0,
@@ -2622,7 +2531,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut p,
         Point::new(26.0 * scale_s(), title_h() / 2.0),
         9.5 * scale_s(),
-        CRAB,
+        crabby_suite_ui::CRAB,
     );
     text.draw(
         &mut p,
