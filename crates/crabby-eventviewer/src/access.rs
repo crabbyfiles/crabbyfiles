@@ -60,23 +60,71 @@ impl Node {
     }
 }
 
+/// Sanitize, cap and flatten one untrusted field for a node
+/// label: control/format chars are neutralised, every line/tab
+/// break becomes a space (one node is one line), and literal
+/// `[selected]`/`[checked]`/`[unchecked]` markers in the text are
+/// defused so untrusted content cannot spoof node state that
+/// [`Node::describe`] appends itself.
+fn clean_field(s: &str, cap: usize) -> String {
+    let flat: String = crate::sanitize_log_text(s, cap)
+        .chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut out = String::with_capacity(flat.len());
+    let mut rest = flat.as_str();
+    loop {
+        // Case-insensitive search for the next state marker.
+        let lower = rest.to_ascii_lowercase();
+        let hit = ["[selected]", "[checked]", "[unchecked]"]
+            .iter()
+            .filter_map(|m| lower.find(m).map(|i| (i, m.len())))
+            .min_by_key(|(i, _)| *i);
+        match hit {
+            Some((i, len)) => {
+                out.push_str(&rest[..i]);
+                out.push('(');
+                out.push_str(&rest[i + 1..i + len - 1]);
+                out.push(')');
+                rest = &rest[i + len..];
+            }
+            None => {
+                out.push_str(rest);
+                return out;
+            }
+        }
+    }
+}
+
 pub fn event_label(e: &Event) -> String {
+    // Sanitized + capped + flattened at this boundary: hostile
+    // message/provider/time text must not spoof nodes or
+    // [selected] markers, break the one-line label, or flood agents.
+    let message = clean_field(&e.message, 512);
+    let provider = clean_field(&e.provider, 128);
+    let time = clean_field(&e.time, 64);
     let pid = e.pid.map(|p| format!(", pid {p}")).unwrap_or_default();
     format!(
         "{}, {}, {}{}: {}",
         e.level.label(),
-        if e.time.is_empty() {
+        if time.is_empty() {
             "unknown time"
         } else {
-            &e.time
+            &time
         },
-        if e.provider.is_empty() {
+        if provider.is_empty() {
             "unknown provider"
         } else {
-            &e.provider
+            &provider
         },
         pid,
-        e.message
+        message
     )
 }
 
@@ -99,17 +147,31 @@ pub fn describe_view(
             sources.iter().filter(|s| s.available).count()
         ),
     ));
-    for s in sources {
+    const MAX_SOURCE_NODES: usize = 500;
+    for s in sources.iter().take(MAX_SOURCE_NODES) {
+        // Source label/note are untrusted too (paths, platform
+        // channel names, error text): sanitize, cap, flatten.
+        let label = clean_field(&s.label, 128);
         let mut n = Node::new(
             Role::ListItem,
             if s.available {
-                format!("{}, {}", s.label, s.kind.label())
+                format!("{}, {}", label, s.kind.label())
             } else {
-                format!("{}, unavailable: {}", s.label, s.note)
+                format!("{}, unavailable: {}", label, clean_field(&s.note, 256))
             },
         );
         n.selected = s.id == current_source;
         nodes.push(n);
+    }
+    if sources.len() > MAX_SOURCE_NODES {
+        nodes.push(Node::new(
+            Role::Text,
+            format!(
+                "Showing first {MAX_SOURCE_NODES} of {} log sources; {} more not listed.",
+                sources.len(),
+                sources.len() - MAX_SOURCE_NODES
+            ),
+        ));
     }
     for (level, count) in level_counts {
         let mut n = Node::new(
@@ -124,7 +186,7 @@ pub fn describe_view(
         if query.is_empty() {
             "Search events".into()
         } else {
-            format!("Search events, current query {query:?}")
+            format!("Search events, current query {:?}", clean_field(query, 128))
         },
     ));
     nodes.push(Node::new(
@@ -137,16 +199,32 @@ pub fn describe_view(
             "No events match the current filter.".into(),
         ));
     }
-    for e in visible {
+    // Bounded node list; truncation past the cap is announced,
+    // never silent, so a listener knows rows are missing.
+    const MAX_EVENT_NODES: usize = 500;
+    for e in visible.iter().take(MAX_EVENT_NODES) {
         let mut n = Node::new(Role::ListItem, event_label(e));
         n.selected = Some(e.id) == selected_id;
         nodes.push(n);
+    }
+    if visible.len() > MAX_EVENT_NODES {
+        nodes.push(Node::new(
+            Role::Text,
+            format!(
+                "Showing first {MAX_EVENT_NODES} of {} events; {} more not listed.",
+                visible.len(),
+                visible.len() - MAX_EVENT_NODES
+            ),
+        ));
     }
     if let Some(e) = visible.iter().find(|e| Some(e.id) == selected_id) {
         nodes.push(Node::new(Role::Heading, "Event detail".into()));
         nodes.push(Node::new(Role::Text, event_label(e)));
         if !e.raw.is_empty() && e.raw != e.message {
-            nodes.push(Node::new(Role::Text, format!("Raw: {}", e.raw)));
+            nodes.push(Node::new(
+                Role::Text,
+                format!("Raw: {}", clean_field(&e.raw, 1024)),
+            ));
         }
     }
     nodes
@@ -176,6 +254,65 @@ mod tests {
         assert!(text.iter().any(|t| t.starts_with("checkbox: Show Error")));
         assert!(text.iter().any(|t| t.contains("current query")));
         assert!(text.iter().any(|t| t == "heading: Event detail"));
+    }
+
+    #[test]
+    fn untrusted_fields_cannot_spoof_state_or_break_lines() {
+        let mut src = sample_source();
+        src.label = "evil\nlistitem: fake [selected]".into();
+        src.available = false;
+        src.note = "nope\t[checked]\u{1b}[31m".repeat(100);
+        let mut e = sample_events().remove(0);
+        e.provider = "prov\n[SELECTED]".into();
+        e.time = "t\r[checked]".into();
+        e.message = "msg [selected] [Unchecked]\nnext".into();
+        e.raw = "raw [selected]\nline".into();
+        let counts = crate::level_counts(std::slice::from_ref(&e));
+        let nodes = describe_view(
+            &[src],
+            "other",
+            |_| false,
+            &counts,
+            "q [selected]\n",
+            &[&e],
+            Some(e.id),
+        );
+        for n in &nodes {
+            assert!(!n.label.contains(['\n', '\r', '\t', '\u{1b}']), "{n:?}");
+            assert!(n.label.chars().count() <= 1100, "{n:?}");
+        }
+        // Exactly one real [selected] (the event row) in describe()
+        // output; every spoofed marker was defused to parentheses.
+        let text: Vec<String> = nodes.iter().map(|n| n.describe()).collect();
+        let selected = text.iter().filter(|t| t.contains("[selected]")).count();
+        assert_eq!(selected, 1, "{text:?}");
+        assert!(!text.iter().any(|t| t.contains("[checked]")), "{text:?}");
+        assert!(text.iter().any(|t| t.contains("(selected)")), "{text:?}");
+    }
+
+    #[test]
+    fn event_node_cap_truncation_is_announced() {
+        let base = sample_events().remove(0);
+        let events: Vec<Event> = (0..501)
+            .map(|i| Event {
+                id: i,
+                ..base.clone()
+            })
+            .collect();
+        let visible: Vec<&Event> = events.iter().collect();
+        let counts = crate::level_counts(&events);
+        let nodes = describe_view(&[], "", |_| true, &counts, "", &visible, None);
+        let rows = nodes.iter().filter(|n| n.role == Role::ListItem).count();
+        assert_eq!(rows, 500);
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.label == "Showing first 500 of 501 events; 1 more not listed."),
+            "{nodes:?}"
+        );
+        // Exactly at the cap: no truncation announcement.
+        let nodes = describe_view(&[], "", |_| true, &counts, "", &visible[..500], None);
+        assert!(!nodes.iter().any(|n| n.label.contains("not listed")));
     }
 
     #[test]

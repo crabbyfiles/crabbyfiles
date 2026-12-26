@@ -84,6 +84,16 @@ struct Point {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+struct MinMaxInfo {
+    reserved: Point,
+    max_size: Point,
+    max_position: Point,
+    min_track_size: Point,
+    max_track_size: Point,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 struct Rect {
     left: LONG,
     top: LONG,
@@ -181,6 +191,7 @@ struct BitmapInfo {
 // Messages
 const WM_DESTROY: UINT = 0x0002;
 const WM_SIZE: UINT = 0x0005;
+const WM_GETMINMAXINFO: UINT = 0x0024;
 const WM_SETFOCUS: UINT = 0x0007;
 const WM_KILLFOCUS: UINT = 0x0008;
 const WM_PAINT: UINT = 0x000F;
@@ -851,6 +862,8 @@ struct WindowState {
     /// WM_GETOBJECT handler (UIA root provider), registered by
     /// the app; `None` leaves the message to DefWindowProcW.
     get_object_handler: Option<GetObjectHandler>,
+    /// Minimum logical client size (`Window::set_min_size`).
+    min_size: Option<(u32, u32)>,
 }
 
 impl WindowState {
@@ -873,6 +886,7 @@ impl WindowState {
             shift_down: false,
             alt_down: false,
             get_object_handler: None,
+            min_size: None,
         }
     }
 }
@@ -993,6 +1007,38 @@ unsafe extern "system" fn wnd_proc(
                 },
                 None => DefWindowProcW(hwnd, msg, w_param, l_param),
             }
+        }
+        WM_GETMINMAXINFO => {
+            // Enforce the app's minimum client size: without
+            // this the window shrinks until only the title
+            // bar is visible and every control clips (#1333).
+            // ptMinTrackSize is the whole window, so grow the
+            // client rect by the frame, mirroring creation.
+            if let Some((min_w, min_h)) = state.min_size {
+                if l_param != 0 {
+                    let (phys_w, phys_h) = state.scale.physical_size(min_w, min_h);
+                    let mut rect = Rect {
+                        left: 0,
+                        top: 0,
+                        right: phys_w as LONG,
+                        bottom: phys_h as LONG,
+                    };
+                    match dpi_fns().adjust_rect_for_dpi {
+                        Some(adjust) => {
+                            adjust(&mut rect, WS_OVERLAPPEDWINDOW, FALSE, 0, window_dpi(hwnd));
+                        }
+                        None => {
+                            AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, FALSE, 0);
+                        }
+                    }
+                    let info = &mut *(l_param as *mut MinMaxInfo);
+                    info.min_track_size = Point {
+                        x: rect.right - rect.left,
+                        y: rect.bottom - rect.top,
+                    };
+                }
+            }
+            0
         }
         WM_SIZE => {
             let (pw, ph) = (
@@ -1596,6 +1642,9 @@ impl Window for WinWindow {
     fn set_get_object_handler(&mut self, handler: Option<GetObjectHandler>) {
         self.state().get_object_handler = handler;
     }
+    fn set_min_size(&mut self, width: u32, height: u32) {
+        self.state().min_size = Some((width, height));
+    }
     fn native_handle(&self) -> Option<crate::NativeHandle> {
         Some(crate::NativeHandle::Win32 {
             hwnd: self.hwnd,
@@ -1651,6 +1700,22 @@ impl Window for WinWindow {
         };
         let (client_w, client_h) = {
             let state = self.state();
+            // Identical-frame skip: hover repaints often produce
+            // the exact frame already on screen. Comparing is a
+            // fast memcmp; the retained-frame copy plus a
+            // full-window SetDIBitsToDevice blit it replaces are
+            // not. WM_PAINT still repaints from the retained
+            // frame after exposure, and a size/client mismatch
+            // always presents.
+            if state.frame_width == width
+                && state.frame_height == height
+                && state.phys_width == width
+                && state.phys_height == height
+                && state.frame.len() == pixels
+                && state.frame[..] == framebuffer[..pixels]
+            {
+                return;
+            }
             // Retained frame stays complete for WM_PAINT repaints.
             state.frame.clear();
             state.frame.extend_from_slice(&framebuffer[..pixels]);

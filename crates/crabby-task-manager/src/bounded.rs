@@ -164,7 +164,12 @@ const SECRET_KEY_MARKERS: &[&str] = &[
     // `MYSQL_PWD`, `--pwd=`, `PGPASSFILE` is a path, not a
     // value, and does not match (segment is `pgpassfile`).
     "pwd",
+    "pass",
     "passphrase",
+    "signature",
+    "otp",
+    "totp",
+    "pin",
     // Digest-auth `response=` hash in an Authorization header.
     "response",
 ];
@@ -186,12 +191,76 @@ fn key_is_secret(key: &str) -> bool {
         .map(|segment| segment.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
         .filter(|segment| !segment.is_empty())
         .collect();
-    SECRET_KEY_MARKERS.iter().any(|marker| {
+    if SECRET_KEY_MARKERS.iter().any(|marker| {
         let marker_segments: Vec<&str> = marker.split(['-', '_']).collect();
         segments
             .windows(marker_segments.len())
             .any(|window| window == marker_segments.as_slice())
+    }) {
+        return true;
+    }
+    // Glued names with no separator: `PGPASSWORD`,
+    // `DBPASSWD`, `clientsecret`, `accesstoken`. Suffix-only
+    // (never prefix) so `tokenizer`/`secretary` stay visible,
+    // and `pass` is excluded here so `compass`/`bypass` do
+    // not match; bare `pass` as a whole segment above does.
+    segments.iter().any(|segment| {
+        ["password", "passwd", "passphrase", "token", "secret"]
+            .iter()
+            .any(|suffix| segment.len() > suffix.len() && segment.ends_with(suffix))
     })
+}
+
+/// Bare credential values with well-known shapes, passed
+/// positionally with no key name to match on: JWTs and the
+/// prefixed token formats of common providers. Prefixes are
+/// specific enough that ordinary arguments do not collide.
+fn looks_like_bare_credential(token: &str) -> bool {
+    let token = token.trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == ';');
+    if token.starts_with("eyJ") && token.matches('.').count() == 2 {
+        return token.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+    }
+    const PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "sk-proj-",
+        "sk-ant-",
+        "AIza",
+    ];
+    if PREFIXES.iter().any(|prefix| token.starts_with(prefix)) && token.len() > 12 {
+        return true;
+    }
+    // AWS access key id: AKIA + 16 upper/digits.
+    token.len() == 20
+        && token.starts_with("AKIA")
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// Quote opened by a masked value but not yet closed:
+/// `--password "hunter 2"` splits into two tokens, and
+/// masking only the first would leak the rest.
+fn unclosed_quote(value: &str) -> Option<char> {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(q @ ('"' | '\'')) if value.len() < 2 || !value.ends_with(q) => Some(q),
+        _ => None,
+    }
 }
 
 /// Auth scheme words that precede the actual credential
@@ -259,18 +328,49 @@ pub fn redact_cmdline(cmdline: &str) -> String {
     // Inside a `Cookie:` header value: every pair's value is a
     // credential, named or not, until a token not ending in `;`.
     let mut cookie_mode = false;
+    // Inside a quoted masked value spanning several tokens.
+    let mut quote_mask: Option<char> = None;
+    // A `sshpass`/`mysql`-family program seen anywhere in
+    // this argv, for context-sensitive short flags
+    // (`sshpass -p`, `mysql -u root -p<pass>`). Sticky: the
+    // program name is not necessarily the previous token.
+    let mut pass_flag_context = false;
+    let mut sshpass_context = false;
     for token in bounded.split(' ') {
         if token.is_empty() {
             continue;
         }
-        if cookie_mode {
-            out.push(redact_semicolon_pairs(token, true));
-            cookie_mode = token.ends_with(';');
+        match token.rsplit('/').next().unwrap_or(token) {
+            "sshpass" => {
+                pass_flag_context = true;
+                sshpass_context = true;
+            }
+            "mysql" | "mariadb" | "mysqldump" | "mariadb-dump" | "mysqladmin" => {
+                pass_flag_context = true;
+            }
+            _ => {}
+        }
+        if let Some(q) = quote_mask {
+            if token.ends_with(q) {
+                quote_mask = None;
+            }
             continue;
+        }
+        if cookie_mode {
+            // Pairs may be space-separated with no `;` at all
+            // (`Cookie: a=b c=d https://…`): stay in cookie
+            // mode while tokens still look like pairs, stop
+            // at the first token that does not.
+            if token.contains('=') && !token.contains("://") && !token.starts_with('-') {
+                out.push(redact_semicolon_pairs(token, true));
+                continue;
+            }
+            cookie_mode = false;
         }
         if mask_next_user_pass {
             out.push(redact_user_pass(token));
             mask_next_user_pass = false;
+            quote_mask = unclosed_quote(token.trim_start_matches(|c| c != '"' && c != '\''));
             continue;
         }
         if mask_next {
@@ -282,6 +382,7 @@ pub fn redact_cmdline(cmdline: &str) -> String {
             }
             out.push("•••".to_string());
             mask_next = false;
+            quote_mask = unclosed_quote(token);
             continue;
         }
         let lower = token
@@ -301,7 +402,31 @@ pub fn redact_cmdline(cmdline: &str) -> String {
         }
         if let Some(value) = token.strip_prefix("--user=") {
             out.push(format!("--user={}", redact_user_pass(value)));
+            quote_mask = unclosed_quote(value.trim_start_matches(|c| c != '"' && c != '\''));
             continue;
+        }
+        // Attached curl user: `-uuser:pass` / `-u=user:pass`.
+        if let Some(value) = token
+            .strip_prefix("-u=")
+            .or_else(|| token.strip_prefix("-u").filter(|v| v.contains(':')))
+        {
+            out.push(format!("-u{}", redact_user_pass(value)));
+            continue;
+        }
+        // `sshpass -p <pass>` / `-p<pass>`, and the MySQL
+        // family's `-p<pass>`: `-p` alone is a port flag in
+        // most tools, so only these contexts mask it.
+        if pass_flag_context {
+            if token == "-p" && sshpass_context {
+                out.push(token.to_string());
+                mask_next = true;
+                continue;
+            }
+            if let Some(value) = token.strip_prefix("-p").filter(|v| !v.is_empty()) {
+                let _ = value;
+                out.push("-p•••".to_string());
+                continue;
+            }
         }
         // Semicolon connection string in one token:
         // `Server=db;User Id=x;Password=y` — the first `=` key
@@ -325,6 +450,7 @@ pub fn redact_cmdline(cmdline: &str) -> String {
                     mask_next = true;
                 } else {
                     out.push(format!("{key}=•••"));
+                    quote_mask = unclosed_quote(value);
                 }
                 continue;
             }
@@ -373,7 +499,11 @@ pub fn redact_cmdline(cmdline: &str) -> String {
             mask_next = true;
             continue;
         }
-        out.push(redact_url_userinfo(token));
+        if looks_like_bare_credential(token) {
+            out.push("•••".to_string());
+        } else {
+            out.push(redact_url_userinfo(token));
+        }
     }
     out.join(" ")
 }
@@ -390,6 +520,22 @@ pub fn redact_cmdline(cmdline: &str) -> String {
 /// for userinfo. A username with no password is kept as-is.
 fn redact_url_userinfo(token: &str) -> String {
     let Some((scheme, rest)) = token.split_once("://") else {
+        // Scheme-less `user:pass@host/db` (DSNs, rsync-style
+        // targets). The colon must precede the last `@` and
+        // no `/` may precede the colon, so scp-style
+        // `git@host:org/repo` and plain paths stay untouched.
+        if let Some(at) = token.rfind('@') {
+            let (userinfo, host) = token.split_at(at);
+            if let Some((user, _pass)) = userinfo.split_once(':') {
+                if !user.is_empty()
+                    && !user.contains('/')
+                    && host.len() > 1
+                    && !host[1..].starts_with('/')
+                {
+                    return format!("{user}:•••{host}");
+                }
+            }
+        }
         return token.to_string();
     };
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -643,6 +789,88 @@ mod tests {
             out.len()
         );
         assert!(!out.contains("hunter2"));
+    }
+
+    #[test]
+    fn resume1_redacts_glued_pass_and_attached_short_forms() {
+        // Glued env names with no separator segment.
+        assert_eq!(
+            redact_cmdline("env PGPASSWORD=hunter2 psql"),
+            "env PGPASSWORD=••• psql"
+        );
+        assert_eq!(
+            redact_cmdline("app --pass=hunter2 --db-pass hunter2 run"),
+            "app --pass=••• --db-pass ••• run"
+        );
+        // Attached curl user, both spellings.
+        assert_eq!(
+            redact_cmdline("curl -uada:hunter2 https://x.test"),
+            "curl -uada:••• https://x.test"
+        );
+        assert_eq!(
+            redact_cmdline("curl -u=ada:hunter2 https://x.test"),
+            "curl -uada:••• https://x.test"
+        );
+        // sshpass / MySQL -p forms; -p stays a port elsewhere.
+        assert_eq!(
+            redact_cmdline("sshpass -p hunter2 ssh host"),
+            "sshpass -p ••• ssh host"
+        );
+        assert_eq!(
+            redact_cmdline("mysql -u root -phunter2 db"),
+            "mysql -u root -p••• db"
+        );
+        assert_eq!(redact_cmdline("app -p 8080 serve"), "app -p 8080 serve");
+        // Lookalikes survive.
+        assert_eq!(
+            redact_cmdline("app --compass=north --tokenizer=bert"),
+            "app --compass=north --tokenizer=bert"
+        );
+    }
+
+    #[test]
+    fn resume1_redacts_quoted_cookie_and_bare_credentials() {
+        // Quoted multi-word secret: no tail leak.
+        assert_eq!(
+            redact_cmdline("app --password \"hunter 2\" run"),
+            "app --password ••• run"
+        );
+        assert_eq!(
+            redact_cmdline("app --password=\"hunter 2\" run"),
+            "app --password=••• run"
+        );
+        // Cookie pairs with no semicolons.
+        assert_eq!(
+            redact_cmdline("curl -H Cookie: session=abc theme=dark https://x.test"),
+            "curl -H Cookie: session=••• theme=••• https://x.test"
+        );
+        // Scheme-less userinfo; scp-style target untouched.
+        assert_eq!(
+            redact_cmdline("app ada:hunter2@db.internal/app"),
+            "app ada:•••@db.internal/app"
+        );
+        assert_eq!(
+            redact_cmdline("git clone git@github.com:org/repo.git"),
+            "git clone git@github.com:org/repo.git"
+        );
+        // Bare provider tokens / JWT / AWS key id.
+        assert_eq!(
+            redact_cmdline("app ghp_1234567890abcdef run"),
+            "app ••• run"
+        );
+        assert_eq!(
+            redact_cmdline("app eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart run"),
+            "app ••• run"
+        );
+        assert_eq!(
+            redact_cmdline("app AKIAIOSFODNN7EXAMPLE run"),
+            "app ••• run"
+        );
+        // Signed-URL signature parameter.
+        assert_eq!(
+            redact_cmdline("app https://host/x?signature=abc123&page=2"),
+            "app https://host/x?signature=•••&page=2"
+        );
     }
 
     #[cfg(unix)]

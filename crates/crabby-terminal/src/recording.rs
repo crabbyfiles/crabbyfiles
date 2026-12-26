@@ -38,6 +38,10 @@ pub const MAX_RECORDING_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CAST_BYTES: usize = 32 * 1024 * 1024;
 /// Characters kept in header title/command.
 pub const MAX_HEADER_CHARS: usize = 256;
+/// Most header fields accepted (proof 17: a flood of
+/// distinct tiny fields was copied whole and
+/// duplicate-scanned quadratically).
+pub const MAX_HEADER_FIELDS: usize = 64;
 /// Placeholder substituted for redacted input events.
 pub const REDACTED_INPUT: &str = "[input redacted]";
 
@@ -80,7 +84,7 @@ impl EventKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct CastEvent {
     /// Milliseconds since recording start.
     pub time_ms: u64,
@@ -88,7 +92,7 @@ pub struct CastEvent {
     pub data: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct CastHeader {
     pub width: u32,
     pub height: u32,
@@ -98,6 +102,34 @@ pub struct CastHeader {
     pub command: String,
     /// `(key, value)` pairs; hosts should keep this to TERM.
     pub env: Vec<(String, String)>,
+}
+
+/// Debug never carries recorded content (proof15):
+/// derived Debug printed event data (keystrokes under
+/// `InputPolicy::Record`), pending output, header
+/// command, and env values into any log/audit dump.
+/// Counts, kinds, and lengths only.
+impl std::fmt::Debug for CastEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CastEvent")
+            .field("time_ms", &self.time_ms)
+            .field("kind", &self.kind)
+            .field("data_len", &self.data.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for CastHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CastHeader")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("timestamp", &self.timestamp)
+            .field("title_len", &self.title.len())
+            .field("command_len", &self.command.len())
+            .field("env_entries", &self.env.len().min(1024))
+            .finish()
+    }
 }
 
 impl CastHeader {
@@ -114,10 +146,243 @@ impl CastHeader {
 }
 
 fn sanitize_header(text: &str) -> String {
+    // Examined bound: an all-stripped hostile field was
+    // scanned whole (proof 18).
     text.chars()
-        .filter(|c| !c.is_control())
+        .take(8192)
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(MAX_HEADER_CHARS)
         .collect()
+}
+
+/// Normalise C1 OSC introducer/terminator spellings
+/// (U+009D / U+009C) to their ESC forms so the VT scanner
+/// classifies them: a clipboard payload in C1 spelling was
+/// recorded verbatim (proof 20). Only inside an OSC is
+/// U+009C a terminator; elsewhere it is plain text.
+fn normalise_c1_osc(text: &str) -> String {
+    if !text.contains(['\u{9d}', '\u{9c}']) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut in_osc = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{9d}' => {
+                out.push_str("\u{1b}]");
+                in_osc = true;
+            }
+            '\u{9c}' if in_osc => {
+                out.push_str("\u{1b}\\");
+                in_osc = false;
+            }
+            '\u{1b}' => {
+                out.push(c);
+                match chars.peek() {
+                    Some(']') => {
+                        out.push(chars.next().unwrap());
+                        in_osc = true;
+                    }
+                    Some('\\') if in_osc => {
+                        out.push(chars.next().unwrap());
+                        in_osc = false;
+                    }
+                    _ => in_osc = false,
+                }
+            }
+            '\u{07}' if in_osc => {
+                out.push(c);
+                in_osc = false;
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Scrub one window (bounded: the caller windows input at
+/// 64 KiB, so scan limits and the sequence list are bounded
+/// per window instead of scaling with the whole chunk,
+/// proof 20). Returns (scrubbed, unterminated tail held
+/// for the next window, still-dropping-clipboard flag).
+/// A clipboard tail past the hold cap is dropped
+/// incrementally: only the dropping state is carried, not
+/// its payload.
+fn scrub_partial(
+    output: &str,
+    final_chunk: bool,
+    mut dropping: bool,
+) -> (String, String, bool, bool) {
+    const WINDOW: usize = 64 * 1024;
+    const HOLD_CAP: usize = 8192;
+    // proof21: an over-cap non-clipboard string tail was held
+    // whole and re-copied/rescanned every window (quadratic).
+    // Past the hold cap it streams: emitted window by window
+    // for a final chunk (scrub_osc52 pass-through), discarded
+    // window by window for the recorder (which latches
+    // truncation on the overlong flag), scanning only for the
+    // terminator/abort that ends the string.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Stream {
+        None,
+        /// Inside an OSC (bel terminates) or DCS/APC/PM/SOS.
+        String {
+            bel: bool,
+        },
+        /// Inside a CSI parameter/intermediate run.
+        Csi,
+    }
+    let mut stream = Stream::None;
+    let mut overlong = false;
+    let mut out = String::new();
+    let mut pending = String::new();
+    let mut offset = 0usize;
+    while offset < output.len() || (offset == 0 && output.is_empty()) {
+        let mut end = (offset + WINDOW).min(output.len());
+        while end > offset && !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == offset {
+            end = output.len();
+        }
+        let is_final_window = end == output.len();
+        let mut rest = &output[offset..end];
+        offset = end;
+        if dropping || stream != Stream::None {
+            // Inside a dropped clipboard string, or streaming
+            // an over-cap string/CSI: scan only for its end.
+            let bytes = rest.as_bytes();
+            let mut resume = None;
+            let mut emit_upto = 0usize;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let done = match stream {
+                    Stream::Csi => match bytes[i] {
+                        0x40..=0x7E => Some((i + 1, i + 1)),
+                        0x1B | 0x18 | 0x1A => Some((i, i)),
+                        0x00..=0x1F => Some((i, i)),
+                        _ => None,
+                    },
+                    _ => match bytes[i] {
+                        0x07 if dropping || stream == Stream::String { bel: true } => {
+                            Some((i + 1, i + 1))
+                        }
+                        0x1B => {
+                            if bytes.get(i + 1) == Some(&b'\\') {
+                                Some((i + 2, i + 2))
+                            } else if i + 1 == bytes.len() && !is_final_window {
+                                // Split terminator/abort: hold
+                                // the ESC for the next window.
+                                Some((i, i))
+                            } else {
+                                Some((i, i))
+                            }
+                        }
+                        0x18 | 0x1A => Some((i, i)),
+                        0xC2 if bytes.get(i + 1) == Some(&0x9C) => Some((i + 2, i + 2)),
+                        _ => None,
+                    },
+                };
+                match done {
+                    Some((emit, at)) => {
+                        emit_upto = emit;
+                        resume = Some(at);
+                        break;
+                    }
+                    None => i += 1,
+                }
+            }
+            match resume {
+                Some(at) => {
+                    if !dropping && final_chunk {
+                        out.push_str(&rest[..emit_upto]);
+                    }
+                    let held_esc = at < rest.len()
+                        && rest.as_bytes()[at] == 0x1B
+                        && emit_upto == at
+                        && at + 1 == rest.len()
+                        && !is_final_window;
+                    dropping = false;
+                    stream = Stream::None;
+                    if held_esc {
+                        pending = "\u{1b}".to_string();
+                        if is_final_window {
+                            break;
+                        }
+                        continue;
+                    }
+                    rest = &rest[at..];
+                }
+                None => {
+                    if !dropping && final_chunk {
+                        out.push_str(rest);
+                    }
+                    if is_final_window {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+        let combined = normalise_c1_osc(&format!("{pending}{rest}"));
+        pending = String::new();
+        let bytes = combined.as_bytes();
+        let report = crate::vt::scan_with_limits(
+            bytes,
+            crate::vt::ScanLimits {
+                max_input_bytes: bytes.len(),
+                max_string_bytes: bytes.len(),
+                max_csi_param_bytes: bytes.len(),
+                max_sequences: bytes.len().saturating_add(1),
+            },
+        );
+        for (index, sequence) in report.sequences.iter().enumerate() {
+            let is_last = index + 1 == report.sequences.len();
+            if is_last && sequence.truncated && sequence.end == bytes.len() {
+                let tail = &combined[sequence.start..];
+                if sequence.kind == crate::vt::SequenceKind::Clipboard {
+                    if tail.len() > HOLD_CAP && !(is_final_window && final_chunk) {
+                        dropping = true;
+                    } else if !(is_final_window && final_chunk) {
+                        pending = tail.to_string();
+                    }
+                    // Final chunk: unterminated clipboard is
+                    // dropped from its start.
+                } else if is_final_window && final_chunk {
+                    out.push_str(tail);
+                } else if tail.len() > HOLD_CAP && !is_final_window {
+                    // Over-cap string/CSI tail: stream it
+                    // (proof21) instead of holding it whole.
+                    let intro = tail.as_bytes().get(1).copied();
+                    stream = match intro {
+                        Some(b']') => Stream::String { bel: true },
+                        Some(b'P' | b'X' | b'^' | b'_') => Stream::String { bel: false },
+                        Some(b'[') => Stream::Csi,
+                        _ => Stream::None,
+                    };
+                    if stream == Stream::None {
+                        pending = tail.to_string();
+                    } else if final_chunk {
+                        out.push_str(tail);
+                    } else {
+                        overlong = true;
+                    }
+                } else {
+                    pending = tail.to_string();
+                }
+                continue;
+            }
+            if sequence.kind == crate::vt::SequenceKind::Clipboard {
+                continue;
+            }
+            out.push_str(&String::from_utf8_lossy(sequence.bytes(bytes)));
+        }
+        if is_final_window {
+            break;
+        }
+    }
+    (out, pending, dropping, overlong)
 }
 
 /// Remove OSC 52 sequences (clipboard set/query) from output
@@ -128,58 +393,92 @@ fn sanitize_header(text: &str) -> String {
 /// Implemented on the `crate::vt` scanner rather than a byte
 /// pattern, so variants a pattern misses — `OSC 52` with no
 /// `;Pc;Pd` body, an OSC 52 aborted by a following sequence —
-/// are still recognised as clipboard access and dropped. Scan
-/// limits are raised to the chunk size: recording caps are
-/// enforced by [`Recorder`], and scrubbing must never silently
-/// drop a tail just for being long.
+/// are still recognised as clipboard access and dropped.
+/// The scan is windowed (64 KiB) with split sequences held
+/// across windows, so a hostile chunk cannot force a
+/// sequence list proportional to its whole length, and an
+/// over-cap clipboard payload is dropped incrementally
+/// rather than buffered (proof 20).
 pub fn scrub_osc52(output: &str) -> String {
-    let bytes = output.as_bytes();
-    let report = crate::vt::scan_with_limits(
-        bytes,
-        crate::vt::ScanLimits {
-            max_input_bytes: bytes.len(),
-            max_string_bytes: bytes.len(),
-            max_csi_param_bytes: bytes.len(),
-            max_sequences: bytes.len().saturating_add(1),
-        },
-    );
-    let mut out = String::with_capacity(output.len());
-    for sequence in &report.sequences {
-        if sequence.kind == crate::vt::SequenceKind::Clipboard {
-            continue;
-        }
-        // Sequence boundaries are byte offsets into a &str the
-        // scanner only splits at ASCII introducers/terminators or
-        // UTF-8 boundaries, so lossy conversion is exact here; it
-        // also keeps this total if that ever changes.
-        out.push_str(&String::from_utf8_lossy(sequence.bytes(bytes)));
-    }
-    out
+    scrub_partial(output, true, false).0
 }
 
 /// A bounded in-memory recorder. Times are caller-supplied
 /// monotonic milliseconds; the recorder stores offsets from
 /// its start time and clamps non-monotonic stamps to the last
 /// event's time so the cast stays ordered.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Recorder {
     header: CastHeader,
     input_policy: InputPolicy,
     started_ms: u64,
     events: Vec<CastEvent>,
+    /// Unterminated escape/string tail held across output
+    /// chunks so a split OSC 52 cannot leak its payload tail
+    /// as plain text in the next chunk (proof round 11).
+    pending_output: String,
+    /// Inside an over-cap clipboard string whose payload is
+    /// being dropped incrementally (proof 20).
+    pending_clipboard_drop: bool,
     data_bytes: usize,
     last_time_ms: u64,
     pub truncated: bool,
     pub dropped_events: usize,
 }
 
+impl std::fmt::Debug for Recorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recorder")
+            .field("header", &self.header)
+            .field("input_policy", &self.input_policy)
+            .field("events", &self.events.len())
+            .field("pending_output_len", &self.pending_output.len())
+            .field("data_bytes", &self.data_bytes)
+            .field("truncated", &self.truncated)
+            .field("dropped_events", &self.dropped_events)
+            .finish()
+    }
+}
+
 impl Recorder {
-    pub fn new(header: CastHeader, input_policy: InputPolicy, started_ms: u64) -> Recorder {
+    pub fn new(mut header: CastHeader, input_policy: InputPolicy, started_ms: u64) -> Recorder {
+        // A forged header must still export a cast our own
+        // parser accepts: geometry in range, timestamp sane,
+        // title/command sanitised, env deduplicated/capped
+        // (export previously emitted width 0 and duplicate
+        // env keys, which parse_asciicast then rejected).
+        header.width = header.width.clamp(1, 1000);
+        header.height = header.height.clamp(1, 1000);
+        header.timestamp = header
+            .timestamp
+            .filter(|ts| (0..=253_402_300_799).contains(ts));
+        header.title = sanitize_header(&header.title);
+        header.command = sanitize_header(&header.command);
+        let mut env: Vec<(String, String)> = Vec::new();
+        // Examine a bounded prefix: a forged env vec was
+        // drained and scanned whole (proof 18).
+        header.env.truncate(64);
+        for (key, value) in header.env.drain(..) {
+            let key = sanitize_header(&key);
+            if key.is_empty()
+                || key.chars().any(|c| c.is_whitespace() || c == '=')
+                || env.iter().any(|(k, _)| *k == key)
+            {
+                continue;
+            }
+            if env.len() >= 16 {
+                break;
+            }
+            env.push((key, sanitize_header(&value)));
+        }
+        header.env = env;
         Recorder {
             header,
             input_policy,
             started_ms,
             events: Vec::new(),
+            pending_output: String::new(),
+            pending_clipboard_drop: false,
             data_bytes: 0,
             last_time_ms: 0,
             truncated: false,
@@ -195,18 +494,28 @@ impl Recorder {
     }
 
     fn push(&mut self, now_ms: u64, kind: EventKind, data: String) -> bool {
-        if self.events.len() >= MAX_EVENTS
-            || self.data_bytes.saturating_add(data.len()) > MAX_RECORDING_BYTES
-        {
-            self.truncated = true;
+        if self.truncated {
+            // Recording stopped at the cap; resuming would
+            // silently drop the middle of the cast.
             self.dropped_events = self.dropped_events.saturating_add(1);
             return false;
         }
         let offset = now_ms
             .saturating_sub(self.started_ms)
             .max(self.last_time_ms);
+        // The parser refuses event times past seven days;
+        // recording one exports an unparseable cast
+        // (proof25). Latch truncation like the byte cap.
+        if offset > 7 * 24 * 60 * 60 * 1000
+            || self.events.len() >= MAX_EVENTS
+            || self.data_bytes.saturating_add(json_escaped_len(&data)) > MAX_RECORDING_BYTES
+        {
+            self.truncated = true;
+            self.dropped_events = self.dropped_events.saturating_add(1);
+            return false;
+        }
         self.last_time_ms = offset;
-        self.data_bytes += data.len();
+        self.data_bytes += json_escaped_len(&data);
         self.events.push(CastEvent {
             time_ms: offset,
             kind,
@@ -218,10 +527,57 @@ impl Recorder {
     /// Record program output. OSC 52 is scrubbed; empty output
     /// is not an event.
     pub fn record_output(&mut self, now_ms: u64, output: &str) -> bool {
-        if output.is_empty() {
+        if output.is_empty() && self.pending_output.is_empty() && !self.pending_clipboard_drop {
             return false;
         }
-        let scrubbed = scrub_osc52(output);
+        if self.truncated {
+            self.dropped_events = self.dropped_events.saturating_add(1);
+            return false;
+        }
+        // Scrub first (windowed, proof 20), cap on what
+        // would actually be recorded: a huge chunk that
+        // scrubs to nothing previously latched truncation on
+        // its raw length and poisoned the rest of the cast.
+        // A split sequence is reassembled via the held tail
+        // so its payload cannot leak as text (proof 11).
+        let mut combined = std::mem::take(&mut self.pending_output);
+        combined.push_str(output);
+        let (scrubbed, tail, dropping, overlong) =
+            scrub_partial(&combined, false, self.pending_clipboard_drop);
+        self.pending_clipboard_drop = dropping;
+        if overlong || tail.len() > 8192 {
+            // A non-clipboard string that never terminates
+            // cannot be held forever; stop recording rather
+            // than leak or grow — but keep the complete
+            // ready prefix already scrubbed (proof 20; it
+            // was discarded with the tail).
+            self.truncated = true;
+            self.dropped_events = self.dropped_events.saturating_add(1);
+            self.pending_output = String::new();
+            if scrubbed.is_empty() {
+                return false;
+            }
+            // push() refuses once truncated, so record the
+            // ready prefix directly under the byte cap.
+            let offset = now_ms
+                .saturating_sub(self.started_ms)
+                .max(self.last_time_ms);
+            if offset > 7 * 24 * 60 * 60 * 1000
+                || self.data_bytes.saturating_add(json_escaped_len(&scrubbed)) > MAX_RECORDING_BYTES
+                || self.events.len() >= MAX_EVENTS
+            {
+                return false;
+            }
+            self.last_time_ms = offset;
+            self.data_bytes += json_escaped_len(&scrubbed);
+            self.events.push(CastEvent {
+                time_ms: offset,
+                kind: EventKind::Output,
+                data: scrubbed,
+            });
+            return true;
+        }
+        self.pending_output = tail;
         if scrubbed.is_empty() {
             return false;
         }
@@ -236,27 +592,74 @@ impl Recorder {
         match self.input_policy {
             InputPolicy::Omit => false,
             InputPolicy::Redact => self.push(now_ms, EventKind::Input, REDACTED_INPUT.into()),
-            InputPolicy::Record => self.push(now_ms, EventKind::Input, input.to_string()),
+            InputPolicy::Record => {
+                if self.truncated
+                    || self.data_bytes.saturating_add(json_escaped_len(input)) > MAX_RECORDING_BYTES
+                {
+                    // Refuse before cloning the whole input.
+                    self.truncated = true;
+                    self.dropped_events = self.dropped_events.saturating_add(1);
+                    false
+                } else {
+                    self.push(now_ms, EventKind::Input, input.to_string())
+                }
+            }
         }
     }
 
     /// Record a resize as asciicast `r` data (`"colsxrows"`).
     pub fn record_resize(&mut self, now_ms: u64, cols: u32, rows: u32) -> bool {
-        let cols = cols.clamp(1, 1000);
-        let rows = rows.clamp(1, 1000);
+        // Refuse out-of-domain geometry instead of clamping
+        // it into a different size (proof 18).
+        if !(1..=1000).contains(&cols) || !(1..=1000).contains(&rows) {
+            return false;
+        }
         self.push(now_ms, EventKind::Resize, format!("{cols}x{rows}"))
     }
 
     /// Record a named marker (asciicast `m`), e.g. a command
     /// boundary from shell integration.
     pub fn record_marker(&mut self, now_ms: u64, label: &str) -> bool {
-        self.push(now_ms, EventKind::Marker, sanitize_header(label))
+        let label = sanitize_header(label);
+        if label.is_empty() {
+            return false;
+        }
+        self.push(now_ms, EventKind::Marker, label)
     }
 
-    /// Serialize as asciicast v2 (JSON lines).
+    /// Serialize as asciicast v2 (JSON lines). Truncation,
+    /// dropped events and a held unterminated tail are
+    /// signalled in the header instead of vanishing from
+    /// the export (proof 18).
     pub fn export_asciicast(&self) -> String {
         let mut out = String::new();
-        out.push_str(&header_json(&self.header));
+        let mut header = header_json(&self.header);
+        // proof21: mid-clipboard-string dropping state was
+        // invisible here and in summary(): both claimed a
+        // complete cast while output was being discarded.
+        if self.truncated
+            || self.dropped_events > 0
+            || !self.pending_output.is_empty()
+            || self.pending_clipboard_drop
+        {
+            header.pop(); // closing brace
+            header.push_str(&format!(
+                ",\"crabby_truncated\":{},\"crabby_dropped_events\":{},\"crabby_pending_bytes\":{},\"crabby_pending_clipboard_drop\":{}}}",
+                // Dropped events fold into truncated
+                // (proof33), like clipboard-drop: they
+                // only accumulate once truncation latches,
+                // so dropped>0 with truncated=false is a
+                // false-ready complete cast.
+                self.truncated
+                    || self.pending_clipboard_drop
+                    || self.dropped_events > 0
+                    || !self.pending_output.is_empty(),
+                self.dropped_events,
+                self.pending_output.len(),
+                self.pending_clipboard_drop
+            ));
+        }
+        out.push_str(&header);
         out.push('\n');
         for event in &self.events {
             out.push_str(&event_json(event));
@@ -266,8 +669,32 @@ impl Recorder {
     }
 
     pub fn summary(&self) -> CastSummary {
-        summarize(&self.events)
+        let mut summary = summarize(&self.events);
+        // A held tail is output the cast does not
+        // contain (proof34): pending folds into
+        // truncated like dropped/clipboard-drop.
+        summary.truncated = self.truncated
+            || self.pending_clipboard_drop
+            || self.dropped_events > 0
+            || !self.pending_output.is_empty();
+        summary.dropped_events = self.dropped_events;
+        summary.pending_bytes = self.pending_output.len();
+        summary
     }
+}
+
+/// Length of `text` after JSON escaping: control bytes
+/// expand to `\u00XX` (6x), so the recording cap must be
+/// charged on the escaped size or the export exceeds
+/// MAX_CAST_BYTES and our own parser refuses it (proof25).
+fn json_escaped_len(text: &str) -> usize {
+    text.chars()
+        .map(|c| match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .sum()
 }
 
 fn json_escape(text: &str) -> String {
@@ -344,12 +771,22 @@ pub struct CastSummary {
     pub output_bytes: usize,
     /// Longest gap between consecutive events (idle time).
     pub longest_idle_ms: u64,
+    /// Recording stopped at a cap; `summarize` also sets
+    /// this when the slice itself exceeds MAX_EVENTS.
+    pub truncated: bool,
+    pub dropped_events: usize,
+    /// Unterminated output tail held, not yet recorded.
+    pub pending_bytes: usize,
 }
 
 pub fn summarize(events: &[CastEvent]) -> CastSummary {
-    let mut s = CastSummary::default();
+    let mut s = CastSummary {
+        truncated: events.len() > MAX_EVENTS,
+        dropped_events: events.len().saturating_sub(MAX_EVENTS),
+        ..Default::default()
+    };
     let mut prev: Option<u64> = None;
-    for e in events {
+    for e in events.iter().take(MAX_EVENTS) {
         s.duration_ms = s.duration_ms.max(e.time_ms);
         if let Some(p) = prev {
             s.longest_idle_ms = s.longest_idle_ms.max(e.time_ms.saturating_sub(p));
@@ -372,9 +809,17 @@ pub fn summarize(events: &[CastEvent]) -> CastSummary {
 /// most `max_idle_ms` (asciinema's `--idle-time-limit`).
 /// Event order and data are unchanged; times only move earlier.
 pub fn compress_idle(events: &[CastEvent], max_idle_ms: u64) -> Vec<CastEvent> {
+    // Bounded: a forged event slice was cloned whole.
+    let events = &events[..events.len().min(MAX_EVENTS)];
     let mut out = Vec::with_capacity(events.len());
+    // Cumulative cloned-byte budget (proof27): the count
+    // cap alone let forged events clone unbounded data.
+    // Past the budget the tail is dropped (the signature
+    // has no truncation signal; chief-call).
+    let mut cloned_bytes = 0usize;
     let mut shift: u64 = 0;
     let mut prev_original: Option<u64> = None;
+    let mut prev_out: u64 = 0;
     for e in events {
         if let Some(prev) = prev_original {
             let gap = e.time_ms.saturating_sub(prev);
@@ -383,8 +828,16 @@ pub fn compress_idle(events: &[CastEvent], max_idle_ms: u64) -> Vec<CastEvent> {
             }
         }
         prev_original = Some(e.time_ms);
+        // Non-monotonic input must not produce a timeline
+        // that runs backwards (proof 18).
+        let time_ms = e.time_ms.saturating_sub(shift).max(prev_out);
+        if cloned_bytes.saturating_add(e.data.len()) > MAX_RECORDING_BYTES {
+            break;
+        }
+        cloned_bytes += e.data.len();
+        prev_out = time_ms;
         out.push(CastEvent {
-            time_ms: e.time_ms.saturating_sub(shift),
+            time_ms,
             kind: e.kind,
             data: e.data.clone(),
         });
@@ -393,12 +846,34 @@ pub fn compress_idle(events: &[CastEvent], max_idle_ms: u64) -> Vec<CastEvent> {
 }
 
 /// A parsed asciicast.
-#[derive(Clone, Debug, PartialEq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for ParsedCast {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedCast")
+            .field("header", &self.header)
+            .field("events", &self.events.len())
+            .field("skipped_events", &self.skipped_events)
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct ParsedCast {
     pub header: CastHeader,
     pub events: Vec<CastEvent>,
     /// Event lines with unknown codes, skipped.
     pub skipped_events: usize,
+    /// The export declared itself truncated
+    /// (`crabby_truncated`): reimporting it previously kept
+    /// no trace, a round-trip false-ready (proof21).
+    pub truncated: bool,
+    /// Declared dropped-event count (`crabby_dropped_events`).
+    pub dropped_events: usize,
+    /// Declared held-tail bytes (`crabby_pending_bytes`).
+    pub pending_bytes: usize,
+    /// Declared mid-clipboard-string dropping state.
+    pub pending_clipboard_drop: bool,
 }
 
 /// Parse asciicast v2 text. Hostile-input discipline: total
@@ -413,12 +888,16 @@ pub fn parse_asciicast(text: &str) -> Result<ParsedCast, String> {
     }
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let header_line = lines.next().ok_or("empty cast")?;
-    let header = parse_header(header_line)?;
+    let (header, declared) = parse_header(header_line)?;
     let mut events = Vec::new();
     let mut skipped = 0usize;
     let mut last_ms = 0u64;
     for line in lines {
-        if events.len() >= MAX_EVENTS {
+        // Unknown-code lines count toward the cap too
+        // (proof31): skipping them uncounted let a cast
+        // carry unbounded skipped lines within the byte
+        // cap, each parsed whole.
+        if events.len() + skipped >= MAX_EVENTS {
             return Err("cast exceeds event cap".into());
         }
         let (time_ms, code, data) = parse_event_line(line)?;
@@ -439,54 +918,393 @@ pub fn parse_asciicast(text: &str) -> Result<ParsedCast, String> {
         header,
         events,
         skipped_events: skipped,
+        truncated: declared.0,
+        dropped_events: declared.1,
+        pending_bytes: declared.2,
+        pending_clipboard_drop: declared.3,
     })
 }
 
-fn parse_header(line: &str) -> Result<CastHeader, String> {
-    let line = line.trim();
-    if !line.starts_with('{') || !line.ends_with('}') {
-        return Err("header is not a JSON object".into());
+/// Split a flat JSON object line into (key, raw-value)
+/// pairs, honouring string escapes so a key spelled inside
+/// a string *value* is never mistaken for a real field
+/// (proof round 6: substring search let a title spoof
+/// `version`/`width`). Nested objects/arrays are returned
+/// as raw slices for the caller to ignore.
+fn header_fields(line: &str) -> Option<Vec<(String, String)>> {
+    let bytes = line.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
     }
-    let version = json_number(line, "version").ok_or("header missing version")?;
-    if version != 2.0 {
+    let mut fields = Vec::new();
+    let mut i = 1usize;
+    let skip_ws = |mut i: usize| {
+        while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+            i += 1;
+        }
+        i
+    };
+    i = skip_ws(i);
+    if bytes.get(i) == Some(&b'}') {
+        return Some(fields);
+    }
+    loop {
+        if fields.len() >= MAX_HEADER_FIELDS {
+            return None;
+        }
+        i = skip_ws(i);
+        let (key, used) = parse_json_string(&line[i..])?;
+        if key.len() > MAX_HEADER_CHARS {
+            return None;
+        }
+        i += used;
+        i = skip_ws(i);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(i + 1);
+        // Raw value: string, or a balanced {...}/[...] run,
+        // or a bare literal up to ',' / '}'.
+        let start = i;
+        match bytes.get(i) {
+            Some(b'"') => {
+                let (_, used) = parse_json_string(&line[i..])?;
+                i += used;
+            }
+            Some(b'{') | Some(b'[') => {
+                let mut depth = 0usize;
+                let mut in_str = false;
+                let mut escaped = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match b {
+                            b'"' => in_str = true,
+                            b'{' | b'[' => depth += 1,
+                            b'}' | b']' => {
+                                depth = depth.checked_sub(1)?;
+                                if depth == 0 {
+                                    i += 1;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    i += 1;
+                }
+                if depth != 0 {
+                    return None;
+                }
+            }
+            Some(_) => {
+                while i < bytes.len() && !matches!(bytes[i], b',' | b'}') {
+                    i += 1;
+                }
+            }
+            None => return None,
+        }
+        // Every value must be well-formed JSON (proof29):
+        // unknown/nested fields were captured raw, so
+        // `"x":@@@` or `"env":{"a":]}` parsed as a valid
+        // cast despite the malformed-line contract.
+        if !valid_json_value(line[start..i].trim()) {
+            return None;
+        }
+        fields.push((key, line[start..i].trim().to_string()));
+        i = skip_ws(i);
+        match bytes.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') => {
+                if skip_ws(i + 1) == bytes.len() {
+                    return Some(fields);
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn parse_header(line: &str) -> Result<(CastHeader, (bool, usize, usize, bool)), String> {
+    let line = line.trim();
+    let fields = header_fields(line).ok_or("header is not a JSON object")?;
+    // Duplicate keys are ambiguous evidence (which copy did
+    // the recorder mean?), not last-wins.
+    {
+        let mut seen = std::collections::HashSet::new();
+        for (key, _) in &fields {
+            if !seen.insert(key.as_str()) {
+                // Length only: the key is hostile text and
+                // was echoed whole into the error (proof 17).
+                return Err(format!("duplicate header key ({} bytes)", key.len()));
+            }
+        }
+    }
+    let get = |key: &str| {
+        fields
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    // Header numbers are JSON integers in canonical spelling:
+    // `8e1`, `2.0`, `+2` and `080` are not width/version
+    // values any recorder emits, and f64 parsing saturated a
+    // `1e30` timestamp to i64::MAX instead of refusing it.
+    let integer = |key: &str| -> Option<i64> {
+        let raw = get(key)?;
+        let digits = raw.strip_prefix('-').unwrap_or(raw);
+        if digits.is_empty()
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || (digits.len() > 1 && digits.starts_with('0'))
+        {
+            return None;
+        }
+        raw.parse().ok()
+    };
+    let version = integer("version").ok_or("header missing/invalid version")?;
+    if version != 2 {
         return Err(format!("unsupported asciicast version {version}"));
     }
-    let width = json_number(line, "width").ok_or("header missing width")?;
-    let height = json_number(line, "height").ok_or("header missing height")?;
-    if !(1.0..=1000.0).contains(&width) || !(1.0..=1000.0).contains(&height) {
+    let width = integer("width").ok_or("header missing/invalid width")?;
+    let height = integer("height").ok_or("header missing/invalid height")?;
+    if !(1..=1000).contains(&width) || !(1..=1000).contains(&height) {
         return Err("header geometry out of range".into());
     }
     let mut header = CastHeader::new(width as u32, height as u32);
-    header.timestamp = json_number(line, "timestamp").map(|t| t as i64);
-    header.title = json_string(line, "title").unwrap_or_default();
-    header.command = json_string(line, "command").unwrap_or_default();
-    header.title = sanitize_header(&header.title);
-    header.command = sanitize_header(&header.command);
+    header.timestamp = match get("timestamp") {
+        None => None,
+        Some(_) => {
+            let ts = integer("timestamp").ok_or("header timestamp is not an integer")?;
+            if !(0..=253_402_300_799).contains(&ts) {
+                return Err("header timestamp out of range".into());
+            }
+            Some(ts)
+        }
+    };
+    // Wrong-typed title/command refuse, not default to "".
+    let text_field = |key: &str| -> Result<String, String> {
+        match get(key) {
+            None => Ok(String::new()),
+            Some(raw) => {
+                let (value, used) =
+                    parse_json_string(raw).ok_or(format!("header {key} is not a string"))?;
+                if used != raw.len() {
+                    return Err(format!("header {key} has trailing content"));
+                }
+                Ok(sanitize_header(&value))
+            }
+        }
+    };
+    header.title = text_field("title")?;
+    header.command = text_field("command")?;
+    // Declared truncation metadata (proof21): wrong-typed
+    // values refuse rather than defaulting to "complete".
+    let declared_bool = |key: &str| -> Result<bool, String> {
+        match get(key) {
+            None => Ok(false),
+            Some("true") => Ok(true),
+            Some("false") => Ok(false),
+            Some(_) => Err(format!("header {key} is not a boolean")),
+        }
+    };
+    let declared_count = |key: &str, cap: i64| -> Result<usize, String> {
+        match get(key) {
+            None => Ok(0),
+            Some(_) => {
+                let value = integer(key).ok_or(format!("header {key} is not an integer"))?;
+                if !(0..=cap).contains(&value) {
+                    return Err(format!("header {key} out of range"));
+                }
+                Ok(value as usize)
+            }
+        }
+    };
+    let declared = (
+        declared_bool("crabby_truncated")?,
+        // Dropped events accumulate over the whole
+        // recording and legitimately exceed the retained
+        // cap (proof31): capping the declared count at
+        // MAX_EVENTS made our own export unparseable.
+        declared_count("crabby_dropped_events", 1_000_000_000_000)?,
+        // The held tail is capped at 8192 by the
+        // producer (proof32): a larger declared tail is
+        // a state no Recorder exports.
+        declared_count("crabby_pending_bytes", 8192)?,
+        declared_bool("crabby_pending_clipboard_drop")?,
+    );
+    // Export invariants (proof32): clipboard-drop folds
+    // into truncated on export, and dropping carries no
+    // held tail. Either shape alone read as a complete
+    // cast while output was being discarded.
+    if declared.3 && !declared.0 {
+        return Err("header crabby_pending_clipboard_drop without truncation".to_string());
+    }
+    if declared.3 && declared.2 > 0 {
+        return Err("header crabby_pending_bytes while clipboard-dropping".to_string());
+    }
+    if declared.1 > 0 && !declared.0 {
+        return Err("header crabby_dropped_events without truncation".to_string());
+    }
     // Env is intentionally not imported: replay does not need
     // the recorder's environment, and echoing it back into a
     // UI invites leaking whatever the file contains.
     header.env.clear();
-    Ok(header)
+    Ok((header, declared))
 }
 
-/// Find `"key": <number>` in a flat-ish JSON object line.
-fn json_number(line: &str, key: &str) -> Option<f64> {
-    let needle = format!("\"{key}\"");
-    let at = line.find(&needle)? + needle.len();
-    let rest = line[at..].trim_start().strip_prefix(':')?.trim_start();
-    let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')))
-        .unwrap_or(rest.len());
-    let value: f64 = rest[..end].parse().ok()?;
-    value.is_finite().then_some(value)
-}
-
-fn json_string(line: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let at = line.find(&needle)? + needle.len();
-    let rest = line[at..].trim_start().strip_prefix(':')?.trim_start();
-    let (value, _) = parse_json_string(rest)?;
-    Some(value)
+/// Strict JSON value validation for header field values
+/// (proof29): strings via [`parse_json_string`], strict
+/// numbers/literals, nested objects/arrays with exact
+/// comma/colon grammar, depth-capped.
+fn valid_json_value(text: &str) -> bool {
+    fn value(bytes: &[u8], text: &str, i: &mut usize, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        while bytes.get(*i).is_some_and(|b| b.is_ascii_whitespace()) {
+            *i += 1;
+        }
+        match bytes.get(*i) {
+            Some(b'"') => match parse_json_string(&text[*i..]) {
+                Some((_, used)) => {
+                    *i += used;
+                    true
+                }
+                None => false,
+            },
+            Some(b'{') => {
+                *i += 1;
+                while bytes.get(*i).is_some_and(|b| b.is_ascii_whitespace()) {
+                    *i += 1;
+                }
+                if bytes.get(*i) == Some(&b'}') {
+                    *i += 1;
+                    return true;
+                }
+                loop {
+                    while bytes.get(*i).is_some_and(|b| b.is_ascii_whitespace()) {
+                        *i += 1;
+                    }
+                    match parse_json_string(&text[*i..]) {
+                        Some((_, used)) => *i += used,
+                        None => return false,
+                    }
+                    while bytes.get(*i).is_some_and(|b| b.is_ascii_whitespace()) {
+                        *i += 1;
+                    }
+                    if bytes.get(*i) != Some(&b':') {
+                        return false;
+                    }
+                    *i += 1;
+                    if !value(bytes, text, i, depth + 1) {
+                        return false;
+                    }
+                    while bytes.get(*i).is_some_and(|b| b.is_ascii_whitespace()) {
+                        *i += 1;
+                    }
+                    match bytes.get(*i) {
+                        Some(b',') => *i += 1,
+                        Some(b'}') => {
+                            *i += 1;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            Some(b'[') => {
+                *i += 1;
+                while bytes.get(*i).is_some_and(|b| b.is_ascii_whitespace()) {
+                    *i += 1;
+                }
+                if bytes.get(*i) == Some(&b']') {
+                    *i += 1;
+                    return true;
+                }
+                loop {
+                    if !value(bytes, text, i, depth + 1) {
+                        return false;
+                    }
+                    while bytes.get(*i).is_some_and(|b| b.is_ascii_whitespace()) {
+                        *i += 1;
+                    }
+                    match bytes.get(*i) {
+                        Some(b',') => *i += 1,
+                        Some(b']') => {
+                            *i += 1;
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            Some(_) => {
+                let rest = &text[*i..];
+                for literal in ["true", "false", "null"] {
+                    if let Some(tail) = rest.strip_prefix(literal) {
+                        if tail
+                            .chars()
+                            .next()
+                            .is_none_or(|c| c.is_ascii_whitespace() || matches!(c, ',' | '}' | ']'))
+                        {
+                            *i += literal.len();
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+                // Strict number: -?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?
+                let start = *i;
+                if bytes.get(*i) == Some(&b'-') {
+                    *i += 1;
+                }
+                match bytes.get(*i) {
+                    Some(b'0') => *i += 1,
+                    Some(b'1'..=b'9') => {
+                        while bytes.get(*i).is_some_and(|b| b.is_ascii_digit()) {
+                            *i += 1;
+                        }
+                    }
+                    _ => return false,
+                }
+                if bytes.get(*i) == Some(&b'.') {
+                    *i += 1;
+                    if !bytes.get(*i).is_some_and(|b| b.is_ascii_digit()) {
+                        return false;
+                    }
+                    while bytes.get(*i).is_some_and(|b| b.is_ascii_digit()) {
+                        *i += 1;
+                    }
+                }
+                if matches!(bytes.get(*i), Some(b'e') | Some(b'E')) {
+                    *i += 1;
+                    if matches!(bytes.get(*i), Some(b'+') | Some(b'-')) {
+                        *i += 1;
+                    }
+                    if !bytes.get(*i).is_some_and(|b| b.is_ascii_digit()) {
+                        return false;
+                    }
+                    while bytes.get(*i).is_some_and(|b| b.is_ascii_digit()) {
+                        *i += 1;
+                    }
+                }
+                *i > start
+            }
+            None => false,
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    value(bytes, text, &mut i, 0) && bytes[i..].iter().all(|b| b.is_ascii_whitespace())
 }
 
 /// Parse a JSON string at the start of `input`; returns the
@@ -559,6 +1377,46 @@ fn parse_hex4(bytes: &[u8]) -> Option<u32> {
     Some(value)
 }
 
+/// Strict JSON number grammar (no `+1`, `01`, `1.`, `.5`).
+fn is_json_number(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+                i += 1;
+            }
+        }
+        _ => return false,
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        if !bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            i += 1;
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e') | Some(b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+') | Some(b'-')) {
+            i += 1;
+        }
+        if !bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            i += 1;
+        }
+    }
+    i == bytes.len()
+}
+
 /// Parse `[time, "code", "data"]`.
 fn parse_event_line(line: &str) -> Result<(u64, char, String), String> {
     let line = line.trim();
@@ -567,10 +1425,11 @@ fn parse_event_line(line: &str) -> Result<(u64, char, String), String> {
         .ok_or("event line is not an array")?
         .trim_start();
     let comma = rest.find(',').ok_or("event missing time")?;
-    let secs: f64 = rest[..comma]
-        .trim()
-        .parse()
-        .map_err(|_| "event time is not a number")?;
+    let raw_secs = rest[..comma].trim();
+    if !is_json_number(raw_secs) {
+        return Err("event time is not a JSON number".into());
+    }
+    let secs: f64 = raw_secs.parse().map_err(|_| "event time is not a number")?;
     if !secs.is_finite() || secs < 0.0 || secs > 86_400.0 * 7.0 {
         return Err("event time out of range".into());
     }

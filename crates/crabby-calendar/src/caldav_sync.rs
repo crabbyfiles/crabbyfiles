@@ -41,9 +41,10 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 use crate::caldav::{
-    calendar_home_request, calendar_list_request, calendar_multiget_request,
-    calendar_query_request, calendar_sync_token_request, classify_status, delete_event_request,
-    first_href, parse_multistatus, plan_sync, principal_discovery_request, put_event_request_to,
+    calendar_component_query_request, calendar_home_request, calendar_list_request,
+    calendar_multiget_request, calendar_props_request, calendar_query_request,
+    calendar_sync_token_request, classify_status, delete_event_request, href_in_element,
+    parse_multistatus, plan_sync, principal_discovery_request, put_event_request_to,
     sync_collection_request, CalDavRequest, LocalState, RemoteResource, ResponseClass, ServerUrl,
     SyncAction,
 };
@@ -53,9 +54,11 @@ use crate::dav_auth::{
     DigestResponder,
 };
 use crate::ics::{parse_ics, write_ics};
+use crate::journal::{parse_journal, write_journal_ics, JournalEntry};
 use crate::model::{Calendar, CalendarStore};
 use crate::persist::CalDavMeta;
 use crate::sync_session::{SyncOutcome, SyncSession};
+use crate::tasks::{parse_tasks, write_tasks_ics, Task};
 
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -98,7 +101,18 @@ impl CalDavTransport for HttpsTransport {
         request: &CalDavRequest,
         authorization: Option<&str>,
     ) -> Result<CalDavResponse, String> {
-        let url = ServerUrl::parse(&request.url).map_err(|e| e.to_string())?;
+        // Request URLs name resources, not collections:
+        // parse_request preserves the exact path (no
+        // appended slash) and query.
+        let url = ServerUrl::parse_request(&request.url).map_err(|e| e.to_string())?;
+        if request.method.is_empty()
+            || !request
+                .method
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c == '-')
+        {
+            return Err("refusing malformed HTTP method".into());
+        }
         let host_header = match url.port {
             Some(p) => format!("{}:{p}", url.host),
             None => url.host.clone(),
@@ -114,8 +128,30 @@ impl CalDavTransport for HttpsTransport {
             raw.push_str(&format!("Authorization: {authorization}\r\n"));
         }
         for (k, v) in &request.headers {
-            if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
-                return Err("refusing header with CR/LF".into());
+            if k.is_empty()
+                || !k.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(
+                            c,
+                            '!' | '#'
+                                | '$'
+                                | '%'
+                                | '&'
+                                | '\''
+                                | '*'
+                                | '+'
+                                | '-'
+                                | '.'
+                                | '^'
+                                | '_'
+                                | '`'
+                                | '|'
+                                | '~'
+                        )
+                })
+                || v.chars().any(|c| c.is_control())
+            {
+                return Err("refusing malformed header".into());
             }
             raw.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -183,20 +219,30 @@ fn read_capped(stream: &mut impl Read, out: &mut Vec<u8>) -> Result<(), String> 
 /// Parse an HTTP/1.1 response (status, headers, body with
 /// Content-Length or chunked transfer encoding).
 pub fn parse_http_response(raw: &[u8]) -> Result<CalDavResponse, String> {
-    let text = String::from_utf8_lossy(raw);
-    let split = text
-        .find("\r\n\r\n")
+    // Parse on bytes: chunk sizes are wire byte counts, and
+    // slicing a lossy-converted &str by them panics when a
+    // chunk boundary splits a multibyte character.
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| "malformed HTTP response from CalDAV server".to_string())?;
-    let (head, body) = text.split_at(split + 4);
+    if split > 64 * 1024 {
+        return Err("CalDAV response headers exceed the size cap".into());
+    }
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let body_bytes = &raw[split + 4..];
     let mut lines = head.lines();
     let status_line = lines.next().unwrap_or("");
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| format!("malformed HTTP status line {status_line:?}"))?;
+        .ok_or_else(|| "malformed HTTP status line in CalDAV response".to_string())?;
     let mut headers = Vec::new();
     for line in lines {
+        if headers.len() >= 200 {
+            return Err("CalDAV response carries too many headers".into());
+        }
         if let Some((k, v)) = line.split_once(':') {
             headers.push((k.trim().to_string(), v.trim().to_string()));
         }
@@ -205,9 +251,18 @@ pub fn parse_http_response(raw: &[u8]) -> Result<CalDavResponse, String> {
         k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
     });
     let body = if chunked {
-        decode_chunked(body)?
+        String::from_utf8_lossy(&decode_chunked(body_bytes)?).into_owned()
     } else {
-        body.to_string()
+        if let Some(len) = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.parse::<usize>().ok())
+        {
+            if body_bytes.len() < len {
+                return Err("truncated CalDAV response body".into());
+            }
+        }
+        String::from_utf8_lossy(body_bytes).into_owned()
     };
     Ok(CalDavResponse {
         status,
@@ -216,16 +271,17 @@ pub fn parse_http_response(raw: &[u8]) -> Result<CalDavResponse, String> {
     })
 }
 
-fn decode_chunked(body: &str) -> Result<String, String> {
-    let mut out = String::new();
+fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
     let mut rest = body;
     loop {
         let line_end = rest
-            .find("\r\n")
+            .windows(2)
+            .position(|w| w == b"\r\n")
             .ok_or_else(|| "malformed chunked CalDAV response".to_string())?;
-        let size =
-            usize::from_str_radix(rest[..line_end].split(';').next().unwrap_or("").trim(), 16)
-                .map_err(|_| "malformed chunk size in CalDAV response".to_string())?;
+        let size_text = String::from_utf8_lossy(&rest[..line_end]);
+        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| "malformed chunk size in CalDAV response".to_string())?;
         rest = &rest[line_end + 2..];
         if size == 0 {
             break;
@@ -233,8 +289,8 @@ fn decode_chunked(body: &str) -> Result<String, String> {
         if rest.len() < size {
             return Err("truncated chunked CalDAV response".into());
         }
-        out.push_str(&rest[..size]);
-        rest = rest[size..].strip_prefix("\r\n").unwrap_or(&rest[size..]);
+        out.extend_from_slice(&rest[..size]);
+        rest = rest[size..].strip_prefix(b"\r\n").unwrap_or(&rest[size..]);
         if out.len() > MAX_RESPONSE_BYTES {
             return Err("CalDAV response exceeds the size cap".into());
         }
@@ -282,6 +338,19 @@ pub struct SyncReport {
     /// RFC 6578 sync token (false = initial/full listing).
     pub incremental: bool,
     pub warnings: Vec<String>,
+    /// Leap-27 VTODO/VJOURNAL component sync counts (zero
+    /// when components were not part of the round).
+    pub tasks_uploaded: usize,
+    pub tasks_downloaded: usize,
+    pub tasks_deleted: usize,
+    pub journal_uploaded: usize,
+    pub journal_downloaded: usize,
+    pub journal_deleted: usize,
+    pub component_conflicts: usize,
+    /// Server-reported supported-calendar-component-set
+    /// (empty = unreported, uploads attempted and refused
+    /// by name if the server rejects them).
+    pub supported_components: Vec<String>,
 }
 
 impl SyncReport {
@@ -299,7 +368,27 @@ impl SyncReport {
             self.deleted_local,
             self.unchanged,
             format!(
-                "{}{}",
+                "{}{}{}",
+                if self.tasks_uploaded
+                    + self.tasks_downloaded
+                    + self.tasks_deleted
+                    + self.journal_uploaded
+                    + self.journal_downloaded
+                    + self.journal_deleted
+                    > 0
+                {
+                    format!(
+                        "; tasks +{}/-{}/del {}, journal +{}/-{}/del {}",
+                        self.tasks_uploaded,
+                        self.tasks_downloaded,
+                        self.tasks_deleted,
+                        self.journal_uploaded,
+                        self.journal_downloaded,
+                        self.journal_deleted
+                    )
+                } else {
+                    String::new()
+                },
                 if self.incremental {
                     " (incremental)"
                 } else {
@@ -316,6 +405,181 @@ impl SyncReport {
             }
         )
     }
+}
+
+/// Leap-27: local VTODO/VJOURNAL lists synced alongside
+/// events in the same CalDAV collection (when the server's
+/// supported-calendar-component-set allows them).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ComponentLists {
+    pub tasks: Vec<Task>,
+    pub journal: Vec<JournalEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComponentEntry {
+    /// `VTODO` or `VJOURNAL`.
+    pub kind: String,
+    pub uid: String,
+    pub href: String,
+    pub etag: Option<String>,
+    /// Content hash of the local ICS form at last sync.
+    pub hash: String,
+}
+
+/// Persisted component sync base: per-resource href/ETag/hash
+/// plus the last server-reported supported component set.
+/// No credentials, ever.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComponentSyncState {
+    pub supported: Vec<String>,
+    pub entries: Vec<ComponentEntry>,
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::new();
+    for byte in s.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/' | b':') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn pct_decode(s: &str) -> Result<String, String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("bad percent escape in component sync state".into());
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| "bad percent escape in component sync state".to_string())?;
+            out.push(
+                u8::from_str_radix(hex, 16)
+                    .map_err(|_| "bad percent escape in component sync state".to_string())?,
+            );
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "component sync state is not UTF-8".into())
+}
+
+impl ComponentSyncState {
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("crabby-caldav-components v1\n");
+        out.push_str(&format!("supported\t{}\n", self.supported.join(",")));
+        for e in &self.entries {
+            out.push_str(&format!(
+                "entry\t{}\t{}\t{}\t{}\t{}\n",
+                e.kind,
+                pct_encode(&e.uid),
+                pct_encode(&e.href),
+                pct_encode(e.etag.as_deref().unwrap_or("")),
+                pct_encode(&e.hash)
+            ));
+        }
+        out
+    }
+
+    pub fn parse(text: &str) -> Result<ComponentSyncState, String> {
+        if text.len() > 4 * 1024 * 1024 {
+            return Err("component sync state too large".into());
+        }
+        let mut lines = text.lines();
+        match lines.next() {
+            Some("crabby-caldav-components v1") => {}
+            _ => return Err("component sync state missing v1 header".into()),
+        }
+        let mut state = ComponentSyncState::default();
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields.as_slice() {
+                ["supported", v] => {
+                    state.supported = v
+                        .split(',')
+                        .map(|c| c.trim().to_ascii_uppercase())
+                        .filter(|c| !c.is_empty() && c.len() <= 32)
+                        .take(16)
+                        .collect();
+                }
+                ["entry", kind, uid, href, etag, hash] => {
+                    if !matches!(*kind, "VTODO" | "VJOURNAL") {
+                        return Err(format!("unknown component kind {kind}"));
+                    }
+                    if state.entries.len() >= 20000 {
+                        return Err("too many component sync entries".into());
+                    }
+                    let etag = pct_decode(etag)?;
+                    state.entries.push(ComponentEntry {
+                        kind: kind.to_string(),
+                        uid: pct_decode(uid)?,
+                        href: pct_decode(href)?,
+                        etag: if etag.is_empty() { None } else { Some(etag) },
+                        hash: pct_decode(hash)?,
+                    });
+                }
+                _ => return Err("unknown record in component sync state".into()),
+            }
+        }
+        Ok(state)
+    }
+
+    pub fn entry(&self, kind: &str, uid: &str) -> Option<&ComponentEntry> {
+        self.entries.iter().find(|e| e.kind == kind && e.uid == uid)
+    }
+
+    pub fn record(&mut self, entry: ComponentEntry) {
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.kind == entry.kind && e.uid == entry.uid)
+        {
+            *existing = entry;
+        } else if self.entries.len() < 20000 {
+            self.entries.push(entry);
+        }
+    }
+
+    pub fn forget(&mut self, kind: &str, uid: &str) {
+        self.entries.retain(|e| !(e.kind == kind && e.uid == uid));
+    }
+
+    /// True when the server reported a supported set that
+    /// excludes `kind` (uploads must not be attempted).
+    pub fn excludes(&self, kind: &str) -> bool {
+        !self.supported.is_empty() && !self.supported.iter().any(|c| c == kind)
+    }
+}
+
+fn fnv_hash(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+pub fn task_sync_hash(task: &Task) -> String {
+    fnv_hash(&write_tasks_ics(std::slice::from_ref(task)))
+}
+
+pub fn journal_sync_hash(entry: &JournalEntry) -> String {
+    fnv_hash(&write_journal_ics(
+        std::slice::from_ref(entry),
+        DateTime::from_epoch_seconds_utc(0),
+    ))
 }
 
 fn scrub(text: &str, secret: &str) -> String {
@@ -469,6 +733,14 @@ fn send_following_redirects(
     // Redirects (<=4) and Digest answers (<=3, enforced in
     // AuthSession) share one bounded loop.
     for _ in 0..8 {
+        // Credentials only ever ride requests to the base
+        // origin, including the first one (a persisted or
+        // server-seeded href must not aim auth elsewhere).
+        if !base.is_same_origin_url(&request.url) {
+            return Err(format!(
+                "{what}: refusing to send credentials to a URL off the configured origin"
+            ));
+        }
         let header = auth.header_for(base, &request)?;
         let response = transport
             .send(&request, header.as_deref())
@@ -581,7 +853,7 @@ fn discover_calendar(
         }
     };
     let (base, principal) = principal;
-    let principal_href = first_href(&principal.body)
+    let principal_href = href_in_element(&principal.body, "current-user-principal")
         .ok_or_else(|| "CalDAV discovery: no current-user-principal in response".to_string())?;
     let principal_url = base
         .resolve_href(&principal_href)
@@ -593,7 +865,7 @@ fn discover_calendar(
         auth,
         "CalDAV calendar-home discovery",
     )?;
-    let home_href = first_href(&home.body)
+    let home_href = href_in_element(&home.body, "calendar-home-set")
         .ok_or_else(|| "CalDAV discovery: no calendar-home-set in response".to_string())?;
     let home_url = base.resolve_href(&home_href).map_err(|e| e.to_string())?;
     let list = send_checked(
@@ -666,7 +938,15 @@ fn well_known_base(transport: &dyn CalDavTransport, base: &ServerUrl) -> Option<
             } else {
                 return None;
             };
-            return ServerUrl::parse(&target).ok();
+            let parsed = ServerUrl::parse(&target).ok()?;
+            // A public configured server must not bounce
+            // authenticated discovery onto loopback/private
+            // services. Only a base that is itself private
+            // (LAN/test setup) may land on a private target.
+            if parsed.is_private_or_loopback() && !base.is_private_or_loopback() {
+                return None;
+            }
+            return Some(parsed);
         }
         // Landed: a 207/200/401 here means a DAV service
         // answered at this URL (401 = it wants auth, which
@@ -688,6 +968,11 @@ struct Listing {
     token: Option<String>,
     incremental: bool,
     warnings: Vec<String>,
+    /// Component kinds whose full-listing query was refused.
+    /// Absence from `resources` proves nothing for these:
+    /// component sync must skip them (and hold the token),
+    /// never read the refusal as "all deleted on server".
+    refused_component_kinds: Vec<&'static str>,
 }
 
 fn resolve_resources(
@@ -699,9 +984,10 @@ fn resolve_resources(
     parsed
         .into_iter()
         .filter_map(|mut resource| {
-            resource.href = base
-                .resolve_href(&resource.href)
-                .unwrap_or_else(|_| resource.href.clone());
+            // An href that does not resolve onto this origin
+            // is dropped, never kept verbatim: keeping it
+            // would send authenticated PUT/DELETE off-origin.
+            resource.href = base.resolve_href(&resource.href).ok()?;
             // Some servers include the collection itself in
             // sync-collection replies; it is not an event.
             if resource.is_calendar || resource.href.trim_end_matches('/') == collection {
@@ -723,6 +1009,7 @@ fn full_listing(
     base: &ServerUrl,
     calendar_url: &str,
     capture_token: bool,
+    components: bool,
     auth: &mut AuthSession,
     mut warnings: Vec<String>,
 ) -> Result<Listing, String> {
@@ -754,15 +1041,44 @@ fn full_listing(
         "CalDAV calendar query",
     )?;
     let parsed = parse_multistatus(&listing.body).map_err(|e| e.to_string())?;
+    let mut resources = resolve_resources(base, calendar_url, parsed.resources);
+    let mut refused_component_kinds = Vec::new();
+    if components {
+        // The VEVENT query cannot see tasks/journal; ask for
+        // each component type explicitly and merge by href.
+        // A refused component query is named, never silently
+        // treated as "no tasks on the server".
+        for kind in ["VTODO", "VJOURNAL"] {
+            let request = calendar_component_query_request(calendar_url.to_string(), kind)
+                .map_err(|e| e.to_string())?;
+            match send_checked(transport, base, request, auth, "CalDAV component query") {
+                Ok(resp) => {
+                    let parsed = parse_multistatus(&resp.body).map_err(|e| e.to_string())?;
+                    for resource in resolve_resources(base, calendar_url, parsed.resources) {
+                        if !resources.iter().any(|r| r.href == resource.href) {
+                            resources.push(resource);
+                        }
+                    }
+                }
+                Err(e) => {
+                    refused_component_kinds.push(kind);
+                    warnings.push(format!(
+                        "{kind} listing refused ({e}); {kind} sync skipped this round"
+                    ));
+                }
+            }
+        }
+    }
     if token.is_none() && capture_token {
         warnings
             .push("server gave no sync token; next round will list the full calendar again".into());
     }
     Ok(Listing {
-        resources: resolve_resources(base, calendar_url, parsed.resources),
+        resources,
         token,
         incremental: false,
         warnings,
+        refused_component_kinds,
     })
 }
 
@@ -790,16 +1106,33 @@ fn fetch_listing(
     base: &ServerUrl,
     calendar_url: &str,
     session: &mut SyncSession,
+    components: bool,
     auth: &mut AuthSession,
 ) -> Result<Listing, String> {
     let mut warnings = Vec::new();
     if session.sync_unsupported {
-        return full_listing(transport, base, calendar_url, false, auth, warnings);
+        return full_listing(
+            transport,
+            base,
+            calendar_url,
+            false,
+            components,
+            auth,
+            warnings,
+        );
     }
     if session.needs_full_listing {
         // A previous upload returned no ETag; only a full set
         // relearns it. Still capture a fresh token first.
-        return full_listing(transport, base, calendar_url, true, auth, warnings);
+        return full_listing(
+            transport,
+            base,
+            calendar_url,
+            true,
+            components,
+            auth,
+            warnings,
+        );
     }
     let mut token = session.sync_token.clone().unwrap_or_default();
     let mut incremental = session.sync_token.is_some();
@@ -818,7 +1151,15 @@ fn fetch_listing(
                     warnings.push(
                         "server truncated the sync-collection reply; using a full listing".into(),
                     );
-                    return full_listing(transport, base, calendar_url, true, auth, warnings);
+                    return full_listing(
+                        transport,
+                        base,
+                        calendar_url,
+                        true,
+                        components,
+                        auth,
+                        warnings,
+                    );
                 }
                 if parsed.sync_token.is_none() {
                     warnings.push(
@@ -830,6 +1171,7 @@ fn fetch_listing(
                     token: parsed.sync_token,
                     incremental,
                     warnings,
+                    refused_component_kinds: Vec::new(),
                 });
             }
             // DAV error markers win over the generic status class:
@@ -849,7 +1191,15 @@ fn fetch_listing(
                     .push("server does not support sync-collection; using full listings".into());
                 session.sync_unsupported = true;
                 session.sync_token = None;
-                return full_listing(transport, base, calendar_url, false, auth, warnings);
+                return full_listing(
+                    transport,
+                    base,
+                    calendar_url,
+                    false,
+                    components,
+                    auth,
+                    warnings,
+                );
             }
             _ => {
                 // Includes genuine 401/403 auth failures, which
@@ -874,11 +1224,11 @@ pub fn sync_once(
     password: &str,
     now_unix: i64,
 ) -> Result<SyncReport, String> {
-    let credential = DavCredential::new(
-        AuthMode::parse(&meta.auth_mode),
-        meta.username.trim(),
-        password,
-    );
+    let mode = AuthMode::try_parse(&meta.auth_mode).ok_or_else(|| {
+        "unknown CalDAV auth mode in saved settings; refusing to guess (would downgrade to Basic)"
+            .to_string()
+    })?;
+    let credential = DavCredential::new(mode, meta.username.trim(), password);
     sync_once_with_credential(transport, store, meta, session, credential, now_unix)
 }
 
@@ -891,8 +1241,57 @@ pub fn sync_once_with_credential(
     credential: DavCredential,
     now_unix: i64,
 ) -> Result<SyncReport, String> {
+    sync_with_credential_inner(transport, store, meta, session, None, credential, now_unix)
+}
+
+/// Leap-27: one round including VTODO/VJOURNAL component
+/// sync in the same collection. `lists` and `state` are
+/// updated in place; the caller persists them (state via
+/// `CalDavMeta::component_sync_state`). Component uploads
+/// are gated on the server-reported
+/// supported-calendar-component-set when it is known.
+pub fn sync_once_with_components(
+    transport: &dyn CalDavTransport,
+    store: &mut CalendarStore,
+    meta: &mut CalDavMeta,
+    session: &mut SyncSession,
+    lists: &mut ComponentLists,
+    state: &mut ComponentSyncState,
+    password: &str,
+    now_unix: i64,
+) -> Result<SyncReport, String> {
+    // Fail closed like sync_once: an unknown persisted mode
+    // must not downgrade to preemptive Basic on this (the
+    // production GUI) path either.
+    let mode = AuthMode::try_parse(&meta.auth_mode).ok_or_else(|| {
+        "unknown CalDAV auth mode in saved settings; refusing to guess (would downgrade to Basic)"
+            .to_string()
+    })?;
+    let credential = DavCredential::new(mode, meta.username.trim(), password);
+    sync_with_credential_inner(
+        transport,
+        store,
+        meta,
+        session,
+        Some((lists, state)),
+        credential,
+        now_unix,
+    )
+}
+
+fn sync_with_credential_inner(
+    transport: &dyn CalDavTransport,
+    store: &mut CalendarStore,
+    meta: &mut CalDavMeta,
+    session: &mut SyncSession,
+    components: Option<(&mut ComponentLists, &mut ComponentSyncState)>,
+    credential: DavCredential,
+    now_unix: i64,
+) -> Result<SyncReport, String> {
     let secret = credential.secret().to_string();
-    let result = sync_round(transport, store, meta, session, credential, now_unix);
+    let result = sync_round(
+        transport, store, meta, session, components, credential, now_unix,
+    );
     match &result {
         Ok(_) => {
             meta.last_sync_unix = Some(now_unix);
@@ -906,11 +1305,341 @@ pub fn sync_once_with_credential(
     result
 }
 
+/// Leap-27 component phase. Returns false when a failure or
+/// conflict means the sync token must be held for replay.
+/// Supported-set exclusion is a named terminal gate (local-
+/// only), not a failure: holding the token forever for a
+/// collection that will never accept VTODO would block event
+/// sync too.
+#[allow(clippy::too_many_arguments)]
+fn sync_components(
+    transport: &dyn CalDavTransport,
+    base: &ServerUrl,
+    calendar_url: &str,
+    auth: &mut AuthSession,
+    lists: &mut ComponentLists,
+    state: &mut ComponentSyncState,
+    remote: &[RemoteResource],
+    incremental: bool,
+    refused_kinds: &[&str],
+    calendar_id: &str,
+    stamp: DateTime,
+    report: &mut SyncReport,
+) -> Result<bool, String> {
+    struct LocalComp {
+        kind: &'static str,
+        uid: String,
+        hash: String,
+        ics: String,
+    }
+    let mut locals: Vec<LocalComp> = Vec::new();
+    for task in &lists.tasks {
+        locals.push(LocalComp {
+            kind: "VTODO",
+            uid: task.uid.clone(),
+            hash: task_sync_hash(task),
+            ics: write_tasks_ics(std::slice::from_ref(task)),
+        });
+    }
+    for entry in &lists.journal {
+        locals.push(LocalComp {
+            kind: "VJOURNAL",
+            uid: entry.uid.clone(),
+            hash: journal_sync_hash(entry),
+            ics: write_journal_ics(std::slice::from_ref(entry), stamp),
+        });
+    }
+    let remote_by_href: BTreeMap<&str, &RemoteResource> =
+        remote.iter().map(|r| (r.href.as_str(), r)).collect();
+    // A refused component listing holds the token: the round
+    // is incomplete even though that kind is skipped whole.
+    let mut complete = refused_kinds.is_empty();
+
+    // Local items (upload / download-update / delete-local /
+    // conflict / unchanged).
+    for local in &locals {
+        if refused_kinds.contains(&local.kind) {
+            continue;
+        }
+        let entry = state.entry(local.kind, &local.uid).cloned();
+        let Some(entry) = entry else {
+            // New local component: upload unless gated.
+            if state.excludes(local.kind) {
+                continue;
+            }
+            let href = format!(
+                "{}/{}",
+                calendar_url.trim_end_matches('/'),
+                crate::caldav::resource_name_for_uid(&format!(
+                    "{}:{}",
+                    local.kind.to_ascii_lowercase(),
+                    local.uid
+                ))
+            );
+            let request = put_event_request_to(href.clone(), &local.ics, None);
+            match send_following_redirects(transport, base, request, auth, "CalDAV write") {
+                Ok(resp) if matches!(classify_status(resp.status), ResponseClass::Ok) => {
+                    state.record(ComponentEntry {
+                        kind: local.kind.into(),
+                        uid: local.uid.clone(),
+                        href,
+                        etag: resp.header("etag").map(str::to_string),
+                        hash: local.hash.clone(),
+                    });
+                    if local.kind == "VTODO" {
+                        report.tasks_uploaded += 1;
+                    } else {
+                        report.journal_uploaded += 1;
+                    }
+                }
+                Ok(resp) => {
+                    complete = false;
+                    report.warnings.push(format!(
+                        "{} {} upload refused with HTTP {} (kept local, will retry)",
+                        local.kind, local.uid, resp.status
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+            continue;
+        };
+        let remote_res = remote_by_href.get(entry.href.as_str()).copied();
+        let remote_deleted = remote_res.map(|r| r.deleted).unwrap_or(false)
+            || (!incremental && remote_res.is_none());
+        let remote_changed = remote_res
+            .map(|r| !r.deleted && r.etag != entry.etag)
+            .unwrap_or(false);
+        let local_changed = local.hash != entry.hash;
+        if remote_deleted {
+            if local_changed {
+                report.conflicts += 1;
+                report.component_conflicts += 1;
+                complete = false;
+                report.warnings.push(format!(
+                    "{} {} deleted on server but edited locally; kept local (conflict)",
+                    local.kind, local.uid
+                ));
+            } else {
+                if local.kind == "VTODO" {
+                    lists.tasks.retain(|t| t.uid != local.uid);
+                    report.tasks_deleted += 1;
+                } else {
+                    lists.journal.retain(|j| j.uid != local.uid);
+                    report.journal_deleted += 1;
+                }
+                state.forget(local.kind, &local.uid);
+            }
+            continue;
+        }
+        if remote_changed && local_changed {
+            report.conflicts += 1;
+            report.component_conflicts += 1;
+            complete = false;
+            report.warnings.push(format!(
+                "{} {} edited on both sides; neither overwritten (conflict)",
+                local.kind, local.uid
+            ));
+            continue;
+        }
+        if remote_changed {
+            // Download the server copy.
+            let href_path = entry
+                .href
+                .strip_prefix(&base.origin())
+                .map(str::to_string)
+                .unwrap_or_else(|| entry.href.clone());
+            let fetched = send_checked(
+                transport,
+                base,
+                calendar_multiget_request(calendar_url.to_string(), &[href_path]),
+                auth,
+                "CalDAV component download",
+            )?;
+            let parsed = parse_multistatus(&fetched.body).map_err(|e| e.to_string())?;
+            let data = parsed
+                .resources
+                .iter()
+                .find(|r| {
+                    base.resolve_href(&r.href)
+                        .is_ok_and(|resolved| resolved == entry.href)
+                })
+                .and_then(|r| r.calendar_data.clone());
+            match data {
+                Some(data) if local.kind == "VTODO" => {
+                    let tasks = parse_tasks(&data, calendar_id);
+                    if tasks.is_empty() {
+                        complete = false;
+                        report.warnings.push(format!(
+                            "{} {}: server copy unreadable; will retry",
+                            local.kind, local.uid
+                        ));
+                    } else {
+                        for task in tasks {
+                            let hash = task_sync_hash(&task);
+                            lists.tasks.retain(|t| t.uid != task.uid);
+                            state.record(ComponentEntry {
+                                kind: "VTODO".into(),
+                                uid: task.uid.clone(),
+                                href: entry.href.clone(),
+                                etag: remote_res.and_then(|r| r.etag.clone()),
+                                hash,
+                            });
+                            lists.tasks.push(task);
+                            report.tasks_downloaded += 1;
+                        }
+                    }
+                }
+                Some(data) => {
+                    let entries = parse_journal(&data, calendar_id);
+                    if entries.is_empty() {
+                        complete = false;
+                        report.warnings.push(format!(
+                            "{} {}: server copy unreadable; will retry",
+                            local.kind, local.uid
+                        ));
+                    } else {
+                        for item in entries {
+                            let hash = journal_sync_hash(&item);
+                            lists.journal.retain(|j| j.uid != item.uid);
+                            state.record(ComponentEntry {
+                                kind: "VJOURNAL".into(),
+                                uid: item.uid.clone(),
+                                href: entry.href.clone(),
+                                etag: remote_res.and_then(|r| r.etag.clone()),
+                                hash,
+                            });
+                            lists.journal.push(item);
+                            report.journal_downloaded += 1;
+                        }
+                    }
+                }
+                None => {
+                    complete = false;
+                    report.warnings.push(format!(
+                        "{} {}: server returned no calendar data; will retry",
+                        local.kind, local.uid
+                    ));
+                }
+            }
+            continue;
+        }
+        if local_changed {
+            if state.excludes(local.kind) {
+                continue;
+            }
+            let request =
+                put_event_request_to(entry.href.clone(), &local.ics, entry.etag.as_deref());
+            match send_following_redirects(transport, base, request, auth, "CalDAV write") {
+                Ok(resp) if matches!(classify_status(resp.status), ResponseClass::Ok) => {
+                    state.record(ComponentEntry {
+                        etag: resp
+                            .header("etag")
+                            .map(str::to_string)
+                            .or(entry.etag.clone()),
+                        hash: local.hash.clone(),
+                        ..entry.clone()
+                    });
+                    if local.kind == "VTODO" {
+                        report.tasks_uploaded += 1;
+                    } else {
+                        report.journal_uploaded += 1;
+                    }
+                }
+                Ok(resp) if classify_status(resp.status) == ResponseClass::PreconditionFailed => {
+                    report.conflicts += 1;
+                    report.component_conflicts += 1;
+                    complete = false;
+                    report.warnings.push(format!(
+                        "{} {} upload lost the ETag race (412); conflict, neither overwritten",
+                        local.kind, local.uid
+                    ));
+                }
+                Ok(resp) => {
+                    complete = false;
+                    report.warnings.push(format!(
+                        "{} {} upload refused with HTTP {} (will retry)",
+                        local.kind, local.uid, resp.status
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        } else if entry.etag.is_none() {
+            // Adopt a listed ETag for an upload that returned
+            // none, when content still matches the base.
+            if let Some(etag) = remote_res.and_then(|r| r.etag.clone()) {
+                state.record(ComponentEntry {
+                    etag: Some(etag),
+                    ..entry.clone()
+                });
+            }
+        }
+    }
+
+    // Entries whose local item is gone: propagate the delete
+    // (the GUI delete was confirmed; sync is explicit), or
+    // conflict when the server copy moved meanwhile.
+    let local_keys: Vec<(&str, &str)> = locals.iter().map(|l| (l.kind, l.uid.as_str())).collect();
+    for entry in state.entries.clone() {
+        if refused_kinds.contains(&entry.kind.as_str()) {
+            continue;
+        }
+        if local_keys.contains(&(entry.kind.as_str(), entry.uid.as_str())) {
+            continue;
+        }
+        let remote_res = remote_by_href.get(entry.href.as_str()).copied();
+        let remote_deleted = remote_res.map(|r| r.deleted).unwrap_or(false)
+            || (!incremental && remote_res.is_none());
+        if remote_deleted {
+            state.forget(&entry.kind, &entry.uid);
+            continue;
+        }
+        let remote_changed = remote_res
+            .map(|r| !r.deleted && r.etag != entry.etag)
+            .unwrap_or(false);
+        if remote_changed {
+            report.conflicts += 1;
+            report.component_conflicts += 1;
+            complete = false;
+            report.warnings.push(format!(
+                "{} {} deleted locally but edited on server; server copy kept (conflict)",
+                entry.kind, entry.uid
+            ));
+            continue;
+        }
+        let request = delete_event_request(entry.href.clone(), entry.etag.as_deref());
+        match send_following_redirects(transport, base, request, auth, "CalDAV write") {
+            Ok(resp)
+                if matches!(
+                    classify_status(resp.status),
+                    ResponseClass::Ok | ResponseClass::NotFound
+                ) =>
+            {
+                state.forget(&entry.kind, &entry.uid);
+                if entry.kind == "VTODO" {
+                    report.tasks_deleted += 1;
+                } else {
+                    report.journal_deleted += 1;
+                }
+            }
+            Ok(resp) => {
+                complete = false;
+                report.warnings.push(format!(
+                    "{} {} delete refused with HTTP {} (will retry)",
+                    entry.kind, entry.uid, resp.status
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(complete)
+}
+
 fn sync_round(
     transport: &dyn CalDavTransport,
     store: &mut CalendarStore,
     meta: &mut CalDavMeta,
     session: &mut SyncSession,
+    mut components: Option<(&mut ComponentLists, &mut ComponentSyncState)>,
     credential: DavCredential,
     now_unix: i64,
 ) -> Result<SyncReport, String> {
@@ -925,14 +1654,20 @@ fn sync_round(
         });
     }
     let configured_base = ServerUrl::parse(meta.server_url.trim()).map_err(|e| e.to_string())?;
-    // A previously discovered collection may live on another
-    // origin (well-known redirect); resolve against its
-    // origin so hrefs from that host are accepted.
-    let base = if meta.calendar_url.starts_with("http") {
-        ServerUrl::parse(&meta.calendar_url).unwrap_or_else(|_| configured_base.clone())
-    } else {
-        configured_base.clone()
-    };
+    // A persisted calendar_url is only honoured on the
+    // configured origin. Well-known discovery rewrites
+    // server_url to the discovered origin, so a legitimate
+    // discovered collection is same-origin thereafter; a
+    // calendar_url on any other origin is stale (server
+    // changed) or tampered and must never receive the
+    // current credentials — drop it and rediscover from
+    // the configured server.
+    if meta.calendar_url.starts_with("http")
+        && !configured_base.is_same_origin_url(&meta.calendar_url)
+    {
+        meta.calendar_url.clear();
+    }
+    let base = configured_base.clone();
     let local_calendar = store
         .calendar(&meta.local_calendar_id)
         .cloned()
@@ -953,16 +1688,76 @@ fn sync_round(
         meta.calendar_name = calendar_name.clone();
     }
 
+    // Leap-27: learn the supported-calendar-component-set
+    // before planning component uploads (best effort; an
+    // unreported set means uploads are attempted and a
+    // refusal is named, never faked).
+    let mut pre_warnings: Vec<String> = Vec::new();
+    if let Some((_, comp_state)) = &mut components {
+        match send_checked(
+            transport,
+            &base,
+            calendar_props_request(calendar_url.clone()),
+            &mut auth,
+            "CalDAV collection properties",
+        ) {
+            Ok(resp) => {
+                if let Ok(ms) = parse_multistatus(&resp.body) {
+                    if let Some(supported) = ms
+                        .resources
+                        .iter()
+                        .find(|r| !r.supported_components.is_empty())
+                        .map(|r| r.supported_components.clone())
+                    {
+                        comp_state.supported = supported;
+                    }
+                }
+            }
+            Err(e) => pre_warnings.push(format!(
+                "supported component set unread ({e}); component uploads will be attempted and refusals named"
+            )),
+        }
+        for kind in ["VTODO", "VJOURNAL"] {
+            if comp_state.excludes(kind) {
+                pre_warnings.push(format!(
+                    "server collection does not support {kind}; {kind} stays local-only"
+                ));
+            }
+        }
+    }
+
     // RFC 6578 sync-collection when possible (incremental with
     // the stored token, initial otherwise), full calendar-query
     // listing as the fallback. See fetch_listing.
-    let listing = fetch_listing(transport, &base, &calendar_url, session, &mut auth)?;
+    let listing = fetch_listing(
+        transport,
+        &base,
+        &calendar_url,
+        session,
+        components.is_some(),
+        &mut auth,
+    )?;
     if !listing.incremental {
         // A full member set was fetched, satisfying any
         // relearn-an-ETag demand; uploads below may re-raise it.
         session.needs_full_listing = false;
     }
-    let remote_resources = listing.resources.clone();
+    // Partition known component resources out of the event
+    // planner: their hrefs belong to tasks/journal, and the
+    // event planner must never download or delete them.
+    let (_component_resources, remote_resources): (Vec<RemoteResource>, Vec<RemoteResource>) =
+        match &components {
+            Some((_, comp_state)) => {
+                let known: Vec<String> =
+                    comp_state.entries.iter().map(|e| e.href.clone()).collect();
+                listing
+                    .resources
+                    .iter()
+                    .cloned()
+                    .partition(|r| known.contains(&r.href))
+            }
+            None => (Vec::new(), listing.resources.clone()),
+        };
 
     // Reconcile local state: new events, hash-detected edits,
     // and tombstones for events deleted since the last round.
@@ -1056,7 +1851,14 @@ fn sync_round(
         auth_scheme: auth.negotiated,
         calendar_name: calendar_name.clone(),
         incremental: listing.incremental,
-        warnings: listing.warnings.clone(),
+        warnings: pre_warnings
+            .into_iter()
+            .chain(listing.warnings.iter().cloned())
+            .collect(),
+        supported_components: components
+            .as_ref()
+            .map(|(_, st)| st.supported.clone())
+            .unwrap_or_default(),
         ..SyncReport::default()
     };
     let stamp = DateTime::from_epoch_seconds_utc(now_unix);
@@ -1093,17 +1895,25 @@ fn sync_round(
         let parsed = parse_multistatus(&fetched.body).map_err(|e| e.to_string())?;
         let mut applied_hrefs: Vec<String> = Vec::new();
         for resource in &parsed.resources {
-            let href = base
-                .resolve_href(&resource.href)
-                .unwrap_or_else(|_| resource.href.clone());
+            let Ok(href) = base.resolve_href(&resource.href) else {
+                // Off-origin/unsafe href in a multiget reply:
+                // never applied, never persisted; hold the
+                // token so the round replays.
+                downloads_complete = false;
+                report.warnings.push(
+                    "server returned a resource href off the configured origin; skipped".into(),
+                );
+                continue;
+            };
             if !download_hrefs.contains(&href) {
                 continue;
             }
             let Some(data) = &resource.calendar_data else {
                 downloads_complete = false;
-                report.warnings.push(format!(
-                    "server returned no calendar data for {href}; will retry next round"
-                ));
+                report.warnings.push(
+                    "server returned no calendar data for a listed resource; will retry next round"
+                        .into(),
+                );
                 continue;
             };
             // ETag from the multiget, else the listing's: a
@@ -1122,10 +1932,67 @@ fn sync_round(
                 &local_calendar.color_hex,
             ) {
                 Ok(import) => {
-                    // Zero events with warnings is a non-VEVENT
-                    // member (VTODO/VJOURNAL, which sync-collection
-                    // cannot filter out): handled, not a failure.
                     applied_hrefs.push(href.clone());
+                    if import.events.is_empty() {
+                        // Non-VEVENT member (sync-collection
+                        // cannot filter): classify honestly.
+                        // VTODO/VJOURNAL import into the
+                        // component lists when enabled; anything
+                        // else is skipped by name, never silently
+                        // treated as synced.
+                        let tasks = parse_tasks(data, &local_calendar.id);
+                        let journal = parse_journal(data, &local_calendar.id);
+                        if !tasks.is_empty() || !journal.is_empty() {
+                            match &mut components {
+                                Some((lists, comp_state)) => {
+                                    for task in tasks {
+                                        let hash = task_sync_hash(&task);
+                                        lists.tasks.retain(|t| t.uid != task.uid);
+                                        comp_state.record(ComponentEntry {
+                                            kind: "VTODO".into(),
+                                            uid: task.uid.clone(),
+                                            href: href.clone(),
+                                            etag: etag.clone(),
+                                            hash,
+                                        });
+                                        lists.tasks.push(task);
+                                        report.tasks_downloaded += 1;
+                                    }
+                                    for entry in journal {
+                                        let hash = journal_sync_hash(&entry);
+                                        lists.journal.retain(|j| j.uid != entry.uid);
+                                        comp_state.record(ComponentEntry {
+                                            kind: "VJOURNAL".into(),
+                                            uid: entry.uid.clone(),
+                                            href: href.clone(),
+                                            etag: etag.clone(),
+                                            hash,
+                                        });
+                                        lists.journal.push(entry);
+                                        report.journal_downloaded += 1;
+                                    }
+                                }
+                                None => report.warnings.push(format!(
+                                    "{href}: VTODO/VJOURNAL member skipped (component sync not enabled this round)"
+                                )),
+                            }
+                        } else {
+                            report.warnings.push(format!(
+                                "{href}: calendar member with no VEVENT/VTODO/VJOURNAL skipped by name"
+                            ));
+                        }
+                        // The ICS importer's "skipped
+                        // unsupported component" note is
+                        // superseded by the classification
+                        // above; keep any other warnings.
+                        report.warnings.extend(
+                            import
+                                .warnings
+                                .into_iter()
+                                .filter(|w| !w.contains("skipped unsupported component")),
+                        );
+                        continue;
+                    }
                     // One resource = one series: replace every
                     // local component of each downloaded UID so
                     // stale overrides cannot survive a download.
@@ -1137,7 +2004,44 @@ fn sync_round(
                             .or_default()
                             .push(event);
                     }
+                    if by_uid.len() > 1 {
+                        // One resource = one series. A
+                        // multi-UID member would record the
+                        // same href/ETag for every UID, so a
+                        // later update/delete of one could
+                        // clobber the others: refuse it whole.
+                        downloads_complete = false;
+                        report.warnings.push(format!(
+                            "{href}: resource carries {} UIDs; refused (one series per resource)",
+                            by_uid.len()
+                        ));
+                        continue;
+                    }
                     for (uid, components) in by_uid {
+                        // A dirty (or differently-hrefed)
+                        // local series with this UID is a
+                        // conflict, never silently replaced
+                        // by the download and then uploaded
+                        // over the local edit.
+                        let local_conflict = session.local.get(&uid).is_some_and(|st| {
+                            (st.dirty || st.deleted)
+                                && store
+                                    .events
+                                    .iter()
+                                    .any(|e| e.uid() == uid && e.calendar_id == local_calendar.id)
+                                || st.href.as_deref().is_some_and(|h| h != href && !st.deleted)
+                                    && store.events.iter().any(|e| {
+                                        e.uid() == uid && e.calendar_id == local_calendar.id
+                                    })
+                        });
+                        if local_conflict {
+                            downloads_complete = false;
+                            report.conflicts += 1;
+                            report.warnings.push(format!(
+                                "{uid}: remote copy at {href} conflicts with a local edit; local copy kept"
+                            ));
+                            continue;
+                        }
                         hashes.insert(
                             uid.clone(),
                             events_content_hash(&local_calendar, &components),
@@ -1292,7 +2196,12 @@ fn sync_round(
                 }
             }
             SyncAction::DeleteLocal(uid) => {
-                store.remove_series(uid);
+                // Scoped to the synced calendar: the same
+                // UID in another local calendar is a
+                // different copy and must survive.
+                store
+                    .events
+                    .retain(|e| !(e.uid() == uid.as_str() && e.calendar_id == local_calendar.id));
                 session.apply(SyncOutcome::DeletedLocal { uid: uid.clone() }, 0, 0);
                 hashes.remove(uid);
                 report.deleted_local += 1;
@@ -1326,6 +2235,34 @@ fn sync_round(
             }
             SyncAction::Unchanged(_) => report.unchanged += 1,
             SyncAction::Download(_) | SyncAction::DownloadUpdate(_) => {}
+        }
+    }
+
+    // Leap-27 component phase: task/journal resources plan
+    // against their base entries (uploads, downloads,
+    // deletes, conflicts). The full listing is passed, not
+    // just previously-known component hrefs: a component
+    // downloaded this round must be seen as present, or the
+    // full-listing absence rule would delete it again.
+    // Failures/conflicts hold the token through
+    // downloads_complete/report.conflicts below.
+    if let Some((lists, comp_state)) = &mut components {
+        let complete = sync_components(
+            transport,
+            &base,
+            &calendar_url,
+            &mut auth,
+            lists,
+            comp_state,
+            &listing.resources,
+            listing.incremental,
+            &listing.refused_component_kinds,
+            &local_calendar.id,
+            stamp,
+            &mut report,
+        )?;
+        if !complete {
+            downloads_complete = false;
         }
     }
 
@@ -2132,5 +3069,286 @@ mod tests {
             body: String::new(),
         };
         assert!(transport.send(&request, Some("Basic x")).is_err());
+    }
+
+    fn props_with_components(comps: &[&str]) -> CalDavResponse {
+        let inner: String = comps
+            .iter()
+            .map(|c| format!("<c:comp name=\"{c}\"/>"))
+            .collect();
+        multistatus(&format!(
+            "<d:response><d:href>/cal/personal/</d:href><d:propstat><d:prop>\
+             <c:supported-calendar-component-set>{inner}</c:supported-calendar-component-set>\
+             </d:prop></d:propstat></d:response>"
+        ))
+    }
+
+    fn empty_store() -> CalendarStore {
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("personal", "Personal", "#F06423"));
+        store
+    }
+
+    #[test]
+    fn component_sync_uploads_task_and_journal() {
+        let mut store = empty_store();
+        let mut meta = meta();
+        let mut session = SyncSession::new();
+        let mut lists = ComponentLists {
+            tasks: vec![Task::new("task-1", "personal", "Buy milk")],
+            journal: vec![JournalEntry::new(
+                "note-1",
+                "personal",
+                "Dear diary",
+                DateTime::at(Date::new(2026, 12, 16).unwrap(), 8, 0),
+            )],
+        };
+        let mut state = ComponentSyncState::default();
+        let transport = MockTransport::new(vec![
+            props_with_components(&["VEVENT", "VTODO", "VJOURNAL"]),
+            multistatus("<d:sync-token>tok-1</d:sync-token>"),
+            CalDavResponse {
+                status: 201,
+                headers: vec![("ETag".into(), "\"t1\"".into())],
+                body: String::new(),
+            },
+            CalDavResponse {
+                status: 201,
+                headers: vec![("ETag".into(), "\"j1\"".into())],
+                body: String::new(),
+            },
+        ]);
+        let report = sync_once_with_components(
+            &transport,
+            &mut store,
+            &mut meta,
+            &mut session,
+            &mut lists,
+            &mut state,
+            "pw",
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(report.tasks_uploaded, 1, "warnings: {:?}", report.warnings);
+        assert_eq!(report.journal_uploaded, 1);
+        assert_eq!(
+            report.supported_components,
+            vec!["VEVENT", "VTODO", "VJOURNAL"]
+        );
+        assert_eq!(state.entries.len(), 2);
+        assert_eq!(session.sync_token.as_deref(), Some("tok-1"));
+        let requests = transport.requests.borrow();
+        assert_eq!(requests[0].method, "PROPFIND");
+        assert!(
+            requests[2].body.contains("BEGIN:VTODO"),
+            "{}",
+            requests[2].body
+        );
+        assert!(
+            requests[3].body.contains("BEGIN:VJOURNAL"),
+            "{}",
+            requests[3].body
+        );
+        // State round-trips through its strict text format.
+        let parsed = ComponentSyncState::parse(&state.serialize()).unwrap();
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.supported, state.supported);
+    }
+
+    #[test]
+    fn component_sync_excluded_kind_stays_local_and_token_advances() {
+        let mut store = empty_store();
+        let mut meta = meta();
+        let mut session = SyncSession::new();
+        let mut lists = ComponentLists {
+            tasks: vec![Task::new("task-1", "personal", "Buy milk")],
+            journal: Vec::new(),
+        };
+        let mut state = ComponentSyncState::default();
+        let transport = MockTransport::new(vec![
+            props_with_components(&["VEVENT"]),
+            multistatus("<d:sync-token>tok-1</d:sync-token>"),
+        ]);
+        let report = sync_once_with_components(
+            &transport,
+            &mut store,
+            &mut meta,
+            &mut session,
+            &mut lists,
+            &mut state,
+            "pw",
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(report.tasks_uploaded, 0);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("does not support VTODO")),
+            "warnings: {:?}",
+            report.warnings
+        );
+        assert_eq!(lists.tasks.len(), 1, "task kept local");
+        assert_eq!(
+            session.sync_token.as_deref(),
+            Some("tok-1"),
+            "exclusion is terminal, not a token-blocking failure"
+        );
+        assert_eq!(transport.requests.borrow().len(), 2, "no PUT attempted");
+    }
+
+    #[test]
+    fn unknown_auth_mode_refused_on_component_path() {
+        let mut store = empty_store();
+        let mut meta = meta();
+        meta.auth_mode = "bearer-typo".into();
+        let mut session = SyncSession::new();
+        let mut lists = ComponentLists::default();
+        let mut state = ComponentSyncState::default();
+        let transport = MockTransport::new(vec![]);
+        let err = sync_once_with_components(
+            &transport,
+            &mut store,
+            &mut meta,
+            &mut session,
+            &mut lists,
+            &mut state,
+            "token",
+            NOW,
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown CalDAV auth mode"), "{err}");
+        assert!(
+            transport.requests.borrow().is_empty(),
+            "no request may carry a downgraded credential"
+        );
+    }
+
+    #[test]
+    fn refused_vtodo_listing_skips_component_sync() {
+        let mut store = empty_store();
+        let mut meta = meta();
+        let mut session = SyncSession::new();
+        session.sync_unsupported = true;
+        session.sync_token = Some("tok-old".into());
+        let task = Task::new("task-1", "personal", "Buy milk");
+        let mut lists = ComponentLists {
+            tasks: vec![task.clone()],
+            journal: Vec::new(),
+        };
+        let mut state = ComponentSyncState::default();
+        state.record(ComponentEntry {
+            kind: "VTODO".into(),
+            uid: "task-1".into(),
+            href: "https://dav.example.com/cal/personal/task-1.ics".into(),
+            etag: Some("\"t1\"".into()),
+            hash: task_sync_hash(&task),
+        });
+        let transport = MockTransport::new(vec![
+            props_with_components(&["VEVENT", "VTODO", "VJOURNAL"]),
+            multistatus(""), // VEVENT full listing
+            CalDavResponse {
+                status: 403,
+                headers: Vec::new(),
+                body: "forbidden".into(),
+            }, // VTODO query refused
+            multistatus(""), // VJOURNAL full listing
+        ]);
+        let report = sync_once_with_components(
+            &transport,
+            &mut store,
+            &mut meta,
+            &mut session,
+            &mut lists,
+            &mut state,
+            "pw",
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(report.tasks_deleted, 0, "warnings: {:?}", report.warnings);
+        assert_eq!(
+            lists.tasks.len(),
+            1,
+            "clean local task survives a refused listing"
+        );
+        assert_eq!(state.entries.len(), 1);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("VTODO listing refused")),
+            "warnings: {:?}",
+            report.warnings
+        );
+        assert_eq!(session.sync_token.as_deref(), Some("tok-old"), "token held");
+    }
+
+    #[test]
+    fn component_sync_downloads_remote_task_and_delete_propagates() {
+        let mut store = empty_store();
+        let mut meta = meta();
+        let mut session = SyncSession::new();
+        let mut lists = ComponentLists::default();
+        let mut state = ComponentSyncState::default();
+        let vtodo = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:task-9\r\nSUMMARY:Remote task\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+        let listing = multistatus(
+            "<d:response><d:href>/cal/personal/task-9.ics</d:href><d:propstat><d:prop><d:getetag>\"t9\"</d:getetag><d:getcontenttype>text/calendar</d:getcontenttype></d:prop></d:propstat></d:response><d:sync-token>tok-1</d:sync-token>",
+        );
+        let fetched = multistatus(&format!(
+            "<d:response><d:href>/cal/personal/task-9.ics</d:href><d:propstat><d:prop><d:getetag>\"t9\"</d:getetag><c:calendar-data>{vtodo}</c:calendar-data></d:prop></d:propstat></d:response>"
+        ));
+        let transport = MockTransport::new(vec![
+            props_with_components(&["VEVENT", "VTODO"]),
+            listing,
+            fetched,
+        ]);
+        let report = sync_once_with_components(
+            &transport,
+            &mut store,
+            &mut meta,
+            &mut session,
+            &mut lists,
+            &mut state,
+            "pw",
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(
+            report.tasks_downloaded, 1,
+            "warnings: {:?}",
+            report.warnings
+        );
+        assert_eq!(lists.tasks.len(), 1);
+        assert_eq!(lists.tasks[0].summary, "Remote task");
+        assert_eq!(state.entries.len(), 1);
+        // Delete locally (GUI delete is confirmed; sync is
+        // explicit) and the next incremental round deletes
+        // the server copy.
+        lists.tasks.clear();
+        let transport = MockTransport::new(vec![
+            props_with_components(&["VEVENT", "VTODO"]),
+            multistatus("<d:sync-token>tok-2</d:sync-token>"),
+            CalDavResponse {
+                status: 204,
+                headers: Vec::new(),
+                body: String::new(),
+            },
+        ]);
+        let report = sync_once_with_components(
+            &transport,
+            &mut store,
+            &mut meta,
+            &mut session,
+            &mut lists,
+            &mut state,
+            "pw",
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(report.tasks_deleted, 1, "warnings: {:?}", report.warnings);
+        assert!(state.entries.is_empty());
+        let requests = transport.requests.borrow();
+        assert_eq!(requests[2].method, "DELETE");
     }
 }

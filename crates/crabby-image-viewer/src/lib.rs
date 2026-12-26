@@ -277,9 +277,9 @@ pub fn unsupported_bmff_brand(data: &[u8]) -> Option<&'static str> {
 /// as truncated or size-lying, and strip/embed refuse,
 /// must not render as a clean still. Each gate judges
 /// only the accounting its format makes exact; bytes
-/// after PNG IEND / JPEG EOI stay tolerated (audit
-/// warning only), and anything a gate cannot account for
-/// is left to the decoder's own verdict.
+/// after PNG IEND / JPEG EOI are refused by the render
+/// decoder (audit warning only), and anything a gate
+/// cannot account for is left to the decoder's verdict.
 ///
 /// GIF and BMP joined PNM under the full audit in
 /// proof31, SVG in proof32 (pixel-claim exempt), and
@@ -361,9 +361,9 @@ fn still_gate_refusal(data: &[u8]) -> Option<String> {
         // transparency shape and placement, IDAT
         // exactness and APNG structure refuse, while
         // metadata-payload and ICC-family errors stay
-        // exempt (see hostile::audit_png_still) and
-        // trailing bytes after IEND stay tolerated at
-        // audit-warning parity.
+        // exempt (see hostile::audit_png_still); trailing
+        // bytes after IEND are refused by the render
+        // decoder, at audit-warning parity.
         let report = hostile::audit_png_still(data);
         if report.has_errors() {
             return Some(format!("PNG: {}", report.summary()));

@@ -8,15 +8,21 @@
 //! standalone RSTn between segments, a reserved
 //! marker, redefined DQT/DRI, an unreferenced table,
 //! a misplaced DNL, JFIF/JFXX/Adobe header lies.
-//! The metadata payload itself stays exempt, as it
-//! must: bad or duplicated EXIF/XMP, an XMP
+//! The metadata payload itself stays exempt at the
+//! gate, as it must: bad EXIF/XMP payload, an XMP
 //! extension carrier, duplicated Photoshop/IRB, and
-//! the whole ICC family (short or sequence-broken
-//! APP2 ICC_PROFILE sets -- shapes real encoders
-//! produce), keep decoding while the audit names
-//! them, so IRB/ICC handling is not regressed.
-//! Trailing bytes after EOI stay tolerated at
-//! audit-warning parity (proof30).
+//! a garbage ICC profile keep decoding while the
+//! audit names them, so IRB/ICC handling is not
+//! regressed. (Main's render decoder has since
+//! hardened APPn identity/coherence itself -- JFIF
+//! APP0 first, Exif TIFF shape, no duplicate
+//! EXIF/XMP, ICC chunk sequence/completeness -- so
+//! those shapes now refuse in the decoder before
+//! the gate's exemption matters; the fixtures below
+//! pin both sides of that union.)
+//! Trailing bytes after EOI stay an audit warning
+//! (proof30 parity); the render decoder refuses
+//! them as garbage.
 
 #[cfg(test)]
 mod tests {
@@ -87,6 +93,14 @@ mod tests {
             pos += 2 + len;
         }
     }
+    /// Insert raw bytes just after the JFIF APP0
+    /// (which the render decoder requires first).
+    fn after_app0(raw: &[u8]) -> Vec<u8> {
+        let mut out = base();
+        let (_, app0_end) = find(&out, 0xE0);
+        out.splice(app0_end..app0_end, raw.iter().copied());
+        out
+    }
     /// Insert raw bytes just before SOS.
     fn before_sos(raw: &[u8]) -> Vec<u8> {
         let mut out = base();
@@ -98,12 +112,20 @@ mod tests {
     #[test]
     fn jpeg_coding_structure_refused() {
         assert_clean("jpeg clean", &base());
-        assert_clean("jpeg comment", &after_soi(&segment(0xFE, b"hello")));
-        // Warning parity (proof30): trailing bytes
-        // after EOI stay tolerated.
+        assert_clean("jpeg comment", &after_app0(&segment(0xFE, b"hello")));
+        // Trailing bytes after EOI: still only an
+        // audit warning (proof30 parity), but main's
+        // render decoder now refuses the garbage.
         let mut trailing = base();
         trailing.extend(b"trailing");
-        assert_decodes("jpeg trailing after eoi", &trailing);
+        assert!(
+            !crate::hostile::audit_image(&trailing).has_errors(),
+            "jpeg trailing after eoi: audit must not error"
+        );
+        assert!(
+            crate::decode_still(&trailing).is_err(),
+            "jpeg trailing after eoi: decoder must refuse garbage"
+        );
 
         // A second frame header redefines geometry
         // mid-stream; decoders disagree first vs last.
@@ -113,11 +135,11 @@ mod tests {
         dup_sof.splice(sof_end..sof_end, data[sof..sof_end].iter().copied());
         assert_refused("jpeg duplicate sof", &dup_sof);
         // Standalone RSTn/TEM between segments.
-        assert_refused("jpeg rst outside scan", &after_soi(&[0xFF, 0xD0]));
-        assert_refused("jpeg tem outside scan", &after_soi(&[0xFF, 0x01]));
+        assert_refused("jpeg rst outside scan", &after_app0(&[0xFF, 0xD0]));
+        assert_refused("jpeg tem outside scan", &after_app0(&[0xFF, 0x01]));
         // Reserved markers are not image data.
-        assert_refused("jpeg reserved marker", &after_soi(&segment(0xF0, b"xy")));
-        assert_refused("jpeg reserved jpg", &after_soi(&segment(0xC8, b"xy")));
+        assert_refused("jpeg reserved marker", &after_app0(&segment(0xF0, b"xy")));
+        assert_refused("jpeg reserved jpg", &after_app0(&segment(0xC8, b"xy")));
     }
 
     #[test]
@@ -137,7 +159,7 @@ mod tests {
         for _ in 0..4100 {
             many.extend(segment(0xFE, b"x"));
         }
-        assert_refused("jpeg many segments", &after_soi(&many));
+        assert_refused("jpeg many segments", &after_app0(&many));
     }
 
     #[test]
@@ -197,12 +219,12 @@ mod tests {
             body.extend([0, 100, 0, 0, 0, 0, transform]);
             segment(0xEE, &body)
         };
-        assert_clean("jpeg adobe ycbcr", &after_soi(&adobe(1)));
-        assert_refused("jpeg bad adobe", &after_soi(&adobe(9)));
+        assert_clean("jpeg adobe ycbcr", &after_app0(&adobe(1)));
+        assert_refused("jpeg bad adobe", &after_app0(&adobe(9)));
         let mut two_adobe = adobe(1);
         two_adobe.extend(adobe(1));
-        assert_refused("jpeg duplicate adobe", &after_soi(&two_adobe));
-        assert_refused("jpeg adobe mismatch", &after_soi(&adobe(2)));
+        assert_refused("jpeg duplicate adobe", &after_app0(&two_adobe));
+        assert_refused("jpeg adobe mismatch", &after_app0(&adobe(2)));
     }
 
     #[test]
@@ -210,39 +232,65 @@ mod tests {
         // Metadata payload errors keep decoding; the
         // audit (and the metadata readers) name them.
         // The refused fixture at the end is what makes
-        // this test fail pre-fix.
-        let exif = segment(0xE1, b"Exif\0\0not tiff at all......");
-        assert_exempt("jpeg exif bad", &after_soi(&exif));
+        // this test fail pre-fix. Shapes main's render
+        // decoder now refuses outright (bad Exif TIFF
+        // shape, duplicate EXIF/XMP carriers, short or
+        // sequence-broken ICC chunks) pin that side of
+        // the union instead of the exemption.
+        // Valid TIFF header, one entry of bogus type:
+        // the audit's Exif sub-audit errors, the still
+        // decoder tolerates the payload.
+        let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+        tiff.extend(1u16.to_le_bytes());
+        tiff.extend(0x010Fu16.to_le_bytes());
+        tiff.extend(99u16.to_le_bytes());
+        tiff.extend(1u32.to_le_bytes());
+        tiff.extend(0u32.to_le_bytes());
+        tiff.extend(0u32.to_le_bytes());
+        let mut exif_body = b"Exif\0\0".to_vec();
+        exif_body.extend(&tiff);
+        let exif = segment(0xE1, &exif_body);
+        assert_exempt("jpeg exif bad entry", &after_app0(&exif));
         let mut two_exif = exif.clone();
         two_exif.extend(exif.iter().copied());
-        assert_exempt("jpeg duplicate exif", &after_soi(&two_exif));
+        assert_refused("jpeg duplicate exif", &after_app0(&two_exif));
+        assert_refused(
+            "jpeg exif bad byte order",
+            &after_app0(&segment(0xE1, b"Exif\0\0not tiff at all......")),
+        );
         let mut xmp = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
         xmp.extend(b"not xml at all");
         let xmp = segment(0xE1, &xmp);
-        assert_exempt("jpeg xmp bad", &after_soi(&xmp));
+        assert_exempt("jpeg xmp bad", &after_app0(&xmp));
         let mut two_xmp = xmp.clone();
         two_xmp.extend(xmp.iter().copied());
-        assert_exempt("jpeg duplicate xmp", &after_soi(&two_xmp));
+        assert_refused("jpeg duplicate xmp", &after_app0(&two_xmp));
         let mut ext = b"http://ns.adobe.com/xmp/extension/\0".to_vec();
         ext.extend(b"extension payload");
-        assert_exempt("jpeg xmp extension", &after_soi(&segment(0xE1, &ext)));
+        assert_exempt("jpeg xmp extension", &after_app0(&segment(0xE1, &ext)));
         // Photoshop IRB: duplicated carrier exempt.
         let irb = segment(0xED, b"Photoshop 3.0\0irb payload");
-        assert_decodes("jpeg irb", &after_soi(&irb));
+        assert_decodes("jpeg irb", &after_app0(&irb));
         let mut two_irb = irb.clone();
         two_irb.extend(irb.iter().copied());
-        assert_exempt("jpeg duplicate irb", &after_soi(&two_irb));
-        // ICC family stays exempt (the colour reader
-        // owns the verdict).
+        assert_exempt("jpeg duplicate irb", &after_app0(&two_irb));
+        // ICC: a garbage profile in a well-formed
+        // 1/1 chunk stays exempt (the colour reader
+        // owns the verdict); short or sequence-broken
+        // chunks refuse in the render decoder.
         assert_exempt(
-            "jpeg icc short",
-            &after_soi(&segment(0xE2, b"ICC_PROFILE\0\x01")),
+            "jpeg icc garbage profile",
+            &after_app0(&segment(0xE2, b"ICC_PROFILE\0\x01\x01garbagegarbage")),
         );
-        assert_exempt(
+        assert_refused(
+            "jpeg icc short",
+            &after_app0(&segment(0xE2, b"ICC_PROFILE\0\x01")),
+        );
+        assert_refused(
             "jpeg icc bad sequence",
-            &after_soi(&segment(0xE2, b"ICC_PROFILE\0\x02\x01garbagegarbage")),
+            &after_app0(&segment(0xE2, b"ICC_PROFILE\0\x02\x01garbagegarbage")),
         );
         // Coding structure is not metadata payload.
-        assert_refused("jpeg rst outside scan again", &after_soi(&[0xFF, 0xD3]));
+        assert_refused("jpeg rst outside scan again", &after_app0(&[0xFF, 0xD3]));
     }
 }

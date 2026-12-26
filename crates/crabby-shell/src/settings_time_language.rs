@@ -771,7 +771,14 @@ impl SyncStatus {
         }
         match self.last_sync_unix {
             None => true,
-            Some(t) => now_unix - t > i64::from(interval_min.max(1)) * 60 * 4,
+            // A last-sync stamp in the future (beyond a small
+            // clock-skew allowance) is bogus and must not suppress
+            // the stale warning forever; saturating so a forged
+            // i64::MAX stamp cannot overflow the subtraction.
+            Some(t) => {
+                let age = now_unix.saturating_sub(t);
+                age < -300 || age > i64::from(interval_min.max(1)) * 60 * 4
+            }
         }
     }
 }
@@ -2385,6 +2392,16 @@ impl TimeLanguageSettings {
                 format!("invalid value {value:?}, using default"),
             ));
         };
+        // Duplicate keys: first value wins (proof30), so an
+        // appended duplicate cannot flip agent permissions,
+        // audit/confirm guards, speech privacy, sync/NTP, or
+        // re-seed region defaults over individual overrides.
+        // agent.permission.<action> canonicalises by action:
+        // the action parser is case-insensitive, so a case
+        // alias is the same key. A garbage first value still
+        // claims its key (fail-closed, proof29 rule).
+        let mut seen_keys: Vec<String> = Vec::new();
+        let mut dup_errs: Vec<ValidationError> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -2394,6 +2411,21 @@ impl TimeLanguageSettings {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
+            let canon = match k
+                .strip_prefix("agent.permission.")
+                .and_then(AgentAction::from_str)
+            {
+                Some(action) => format!("agent.permission.{}", action.as_str()),
+                None => k.to_string(),
+            };
+            if seen_keys.contains(&canon) {
+                dup_errs.push(ValidationError::new(
+                    "config.duplicate",
+                    format!("duplicate key {k:?} ignored; first value wins"),
+                ));
+                continue;
+            }
+            seen_keys.push(canon);
             match k {
                 "time.timezone" => {
                     if valid_timezone(v) {
@@ -2668,6 +2700,7 @@ impl TimeLanguageSettings {
         if let Some(id) = pending_active {
             s.keyboard.set_active_layout(&id);
         }
+        errs.extend(dup_errs);
         (s.normalized(), errs)
     }
 
@@ -3464,12 +3497,24 @@ pub fn apply(
 
     let gate = gating_action(id);
     if actor == Actor::Agent {
-        let decision = match gate {
+        let mut decision = match gate {
             // Permission/audit rows and unknown rows: agents may not
             // edit their own permissions or audit configuration.
             None => Decision::Denied,
             Some(a) => s.agent.authorize(a, confirmed),
         };
+        // Turning offline-only dictation OFF lets audio leave the
+        // machine (proof26): high-risk whatever the row's generic
+        // speech-settings permission says, so it always needs a
+        // fresh confirmation. Turning it back on stays low-risk.
+        if decision == Decision::Allowed
+            && id == "speech.offline_only"
+            && action == Action::Toggle
+            && s.speech.offline_only
+            && !confirmed
+        {
+            decision = Decision::NeedsConfirmation;
+        }
         if decision != Decision::Allowed {
             if s.agent.audit.include_denied {
                 audit.append(
@@ -4866,5 +4911,175 @@ mod executor_tests {
 
         let out = apply_time_language_with(&MockRunner::new(), OsKind::Other, &s);
         assert_eq!(out.status, HostStatus::Refused);
+    }
+}
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_future_last_sync_needs_attention() {
+        let status = SyncStatus {
+            last_sync_unix: Some(2_000_000_000),
+            drift_secs: 0,
+            consecutive_failures: 0,
+        };
+        assert!(
+            status.needs_attention(1_700_000_000, ClockSync::Automatic, 60),
+            "a last-sync stamp years in the future suppresses the stale-clock warning forever"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof26_tests {
+    use super::*;
+
+    #[test]
+    fn proof26_agent_cannot_silently_disable_offline_only_dictation() {
+        let mut s = TimeLanguageSettings::default();
+        assert!(s.speech.offline_only);
+        let mut audit = AuditLog::new();
+        let out = apply(
+            &mut s,
+            "speech.offline_only",
+            Action::Toggle,
+            Actor::Agent,
+            false,
+            1000,
+            &mut audit,
+        );
+        assert_eq!(
+            out.decision,
+            Decision::NeedsConfirmation,
+            "agent turned off offline-only dictation as low risk"
+        );
+        assert!(
+            s.speech.offline_only,
+            "offline_only flipped without confirmation"
+        );
+        // With confirmation the same toggle is allowed (not bricked).
+        let out = apply(
+            &mut s,
+            "speech.offline_only",
+            Action::Toggle,
+            Actor::Agent,
+            true,
+            1001,
+            &mut audit,
+        );
+        assert_eq!(out.decision, Decision::Allowed);
+        assert!(!s.speech.offline_only);
+    }
+    #[test]
+    fn proof30_duplicate_agent_permission_deny_to_allow_first_wins() {
+        // Appended duplicates (incl. case-alias spellings the
+        // action parser accepts) must not flip deny to allow.
+        let (s, errs) = TimeLanguageSettings::parse_with_errors(
+            "agent.permission.export-audit-log=deny\n\
+             agent.permission.export-audit-log=allow\n\
+             agent.permission.enable-dictation=deny\n\
+             agent.permission.ENABLE-DICTATION=allow\n",
+        );
+        assert_eq!(
+            s.agent.permissions.get(AgentAction::ExportAuditLog),
+            Permission::Deny,
+            "duplicate permission flipped deny to allow"
+        );
+        assert_eq!(
+            s.agent.permissions.get(AgentAction::EnableDictation),
+            Permission::Deny,
+            "case-alias duplicate flipped deny to allow"
+        );
+        assert_eq!(
+            s.agent.authorize(AgentAction::ExportAuditLog, true),
+            Decision::Denied
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("duplicate")),
+            "duplicates not reported: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn proof30_duplicate_audit_and_confirm_guards_first_wins() {
+        let s = TimeLanguageSettings::parse(
+            "agent.confirm_high_risk=true\nagent.confirm_high_risk=false\n\
+             agent.audit.include_denied=true\nagent.audit.include_denied=false\n\
+             agent.audit.retention_days=365\nagent.audit.retention_days=7\n\
+             agent.audit.max_entries=10000\nagent.audit.max_entries=100\n",
+        );
+        assert!(s.agent.confirm_high_risk, "duplicate disabled confirmation");
+        assert!(
+            s.agent.audit.include_denied,
+            "duplicate hid denied attempts"
+        );
+        assert_eq!(
+            s.agent.audit.retention_days, 365,
+            "duplicate shrank retention"
+        );
+        assert_eq!(
+            s.agent.audit.max_entries, 10_000,
+            "duplicate shrank audit cap"
+        );
+    }
+
+    #[test]
+    fn proof30_duplicate_speech_privacy_first_wins() {
+        let s = TimeLanguageSettings::parse(
+            "speech.offline_only=true\nspeech.offline_only=false\n\
+             speech.dictation_enabled=false\nspeech.dictation_enabled=true\n\
+             language.apply_to_login=false\nlanguage.apply_to_login=true\n",
+        );
+        assert!(s.speech.offline_only, "duplicate enabled online speech");
+        assert!(
+            !s.speech.dictation_enabled,
+            "duplicate enabled dictation mic"
+        );
+        assert!(
+            !s.language.apply_to_login,
+            "duplicate applied language to login"
+        );
+    }
+
+    #[test]
+    fn proof30_duplicate_time_sync_first_wins() {
+        let s = TimeLanguageSettings::parse(
+            "time.timezone=Europe/Berlin\ntime.timezone=America/New_York\n\
+             time.sync=manual\ntime.sync=automatic\n\
+             time.ntp_servers=pool.ntp.org\ntime.ntp_servers=evil.example.com\n\
+             time.auto_timezone=false\ntime.auto_timezone=true\n",
+        );
+        assert_eq!(s.time.timezone, "Europe/Berlin", "duplicate moved timezone");
+        assert_eq!(s.time.sync, ClockSync::Manual, "duplicate re-enabled sync");
+        assert_eq!(
+            s.time.ntp_servers,
+            vec!["pool.ntp.org".to_string()],
+            "duplicate replaced NTP servers"
+        );
+        assert!(!s.time.auto_timezone, "duplicate enabled auto timezone");
+    }
+
+    #[test]
+    fn proof30_duplicate_region_and_lists_first_wins() {
+        // A duplicated region.country re-seeds region defaults,
+        // wiping individual overrides written after the first.
+        let s = TimeLanguageSettings::parse(
+            "region.country=DE\nregion.currency=GBP\nregion.country=DE\n\
+             language.preferred=en-US\nlanguage.preferred=de-DE\n\
+             keyboard.layouts=us,de\nkeyboard.layouts=fr\n",
+        );
+        assert_eq!(s.region.country, "DE");
+        assert_eq!(s.region.currency, "GBP", "duplicate country wiped override");
+        assert_eq!(
+            s.language.preferred,
+            vec![Locale::EnUs],
+            "duplicate replaced preferred languages"
+        );
+        assert_eq!(
+            s.keyboard.layouts,
+            vec!["us".to_string(), "de".to_string()],
+            "duplicate replaced keyboard layouts"
+        );
     }
 }
