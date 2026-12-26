@@ -46,13 +46,14 @@ fn bounded_warnings(warnings: Vec<String>) -> Vec<String> {
     // Count cap too, with a truncation marker: length-only
     // bounding let a hostile producer flood the snapshot.
     let total = warnings.len();
+    let keep = if total > 64 { 63 } else { 64 };
     let mut out: Vec<String> = warnings
         .into_iter()
-        .take(64)
+        .take(keep)
         .map(|w| sanitize_excerpt(&w, 300))
         .collect();
     if total > 64 {
-        out.push(format!("…[truncated: showing 64 of {total} warnings]"));
+        out.push(format!("…[truncated: showing 63 of {total} warnings]"));
     }
     out
 }
@@ -715,6 +716,13 @@ fn parse_socketfilterfw_apps_detailed(text: &str) -> (Vec<Rule>, Vec<String>) {
                 && num.bytes().all(|b| b.is_ascii_digit())
                 && !(num.len() > 1 && num.starts_with('0'))
                 && num.parse::<u32>().is_ok_and(|n| n > 0);
+            if strict_num && rest.starts_with('/') && raw_line.ends_with(' ') {
+                // Trailing-space app identity must not be
+                // trim-repaired into a different app.
+                partial = true;
+                pending_app = None;
+                continue;
+            }
             if strict_num && rest.starts_with('/') {
                 let n: u32 = num.parse().unwrap_or(0);
                 if pending_app.take().is_some() {
@@ -1022,6 +1030,20 @@ pub fn snapshot_from_macos(
         }
         rules.extend(pf_rules_parsed);
     }
+    if listapps.is_none() {
+        warnings
+            .push("socketfilterfw app list not read; app rules may be missing (partial)".into());
+    }
+    if pf_rules.is_none() {
+        warnings.push("pf rule list not read; pf rules may be missing (partial)".into());
+    }
+    if rules.len() > crate::MAX_PARSE_RULES {
+        rules.truncate(crate::MAX_PARSE_RULES);
+        warnings.push(format!(
+            "macOS rule list exceeds the {}-rule parse cap; list truncated (partial)",
+            crate::MAX_PARSE_RULES
+        ));
+    }
     // Available only on parsed evidence: supplied-but-ununderstood
     // text is unavailable, not a readable-looking snapshot.
     let available = app_fw.is_some() || pf_on.is_some() || pf_available;
@@ -1135,7 +1157,10 @@ fn validated_netsh_path(system_root: Option<&str>) -> String {
     let valid = system_root.is_some_and(|r| {
         let b = r.as_bytes();
         b.len() == 10
-            && b[0].is_ascii_alphabetic()
+            // Only C: — a planted D:\Windows\System32\netsh.exe
+            // on a user-writable volume must not run (parity with
+            // the plan path's GetSystemDirectoryW rule).
+            && (b[0] == b'C' || b[0] == b'c')
             && &b[1..3] == b":\\"
             && b[3..].eq_ignore_ascii_case(b"windows")
     });
@@ -2017,7 +2042,7 @@ State ON
         assert!(out.len() < 260, "{}", out.len());
         assert_eq!(
             validated_netsh_path(Some(r"D:\Windows")),
-            r"D:\Windows\System32\netsh.exe"
+            r"C:\Windows\System32\netsh.exe"
         );
         for bad in [r"C:\evil", "netsh", r"C:\Windows\..\evil", ""] {
             assert_eq!(
@@ -2115,5 +2140,27 @@ Ok.
             !pf_allow.enabled,
             "pf Allow must not read enabled under block-all"
         );
+    }
+}
+
+#[cfg(test)]
+mod firewall7_winmac_tests {
+    use super::*;
+
+    #[test]
+    fn caps_missing_sources_and_trailing_space() {
+        assert_eq!(bounded_warnings(vec!["x".into(); 100]).len(), 64);
+        let snap = snapshot_from_macos(
+            Some("Firewall is enabled. (State = 1)\n"),
+            None,
+            None,
+            Some("Status: Enabled\n"),
+            Vec::new(),
+        );
+        assert!(snap.warnings.iter().any(|w| w.contains("not read")));
+        let (rules, warnings) = parse_socketfilterfw_apps_detailed(
+            "ALF: total number of apps = 1\n1 :  /Applications/Foo.app \n     ( Allow incoming connections )\n",
+        );
+        assert!(rules.is_empty() && !warnings.is_empty());
     }
 }
