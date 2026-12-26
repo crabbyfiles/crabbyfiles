@@ -3421,12 +3421,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     {
         let mut p = Painter::new(fb);
         p.set_scale(scale);
-        // Background: paper (light), teal-tinted navy (dark),
-        // deep teal-navy gradient + teal/coral glow (glass).
+        // Background: deep teal-navy gradient + teal/coral
+        // glow (glass, under translucent surfaces); flat
+        // paper/teal-navy fill otherwise.
         // Translucent glass surfaces sit over this; no
         // full-pane blur pass runs per frame.
-        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, ip.bg_top, ip.bg_bottom);
         if app.theme_kind == ThemeKind::Glass {
+            p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, ip.bg_top, ip.bg_bottom);
             p.circle(
                 Point::new(w * 0.86, h * 0.12),
                 190.0,
@@ -3442,12 +3443,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 170.0,
                 ip.teal.with_alpha(20),
             );
-        } else if app.theme_kind == ThemeKind::Dark {
-            p.circle(
-                Point::new(w * 0.90, h * 0.08),
-                150.0,
-                ip.teal.with_alpha(15),
-            );
+        } else {
+            // Light/Dark surfaces are opaque and cover the
+            // window; a flat fill is invisible under them and
+            // skips a full-screen gradient per frame.
+            p.fill_rect(Rect::new(0.0, 0.0, w, h), ip.bg_bottom);
         }
     }
     if app.tools_open {
