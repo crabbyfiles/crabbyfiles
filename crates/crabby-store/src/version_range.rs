@@ -1068,7 +1068,7 @@ pub fn signed_range_blockers(
             ));
             continue;
         }
-        match installed.iter().find(|(id, _)| id == &rel.dependency) {
+        match installed.iter().find(|(id, _)| id.eq_ignore_ascii_case(&rel.dependency)) {
             None => blockers.push(format!(
                 "{} requires {} {}, which is not installed; install it first (or resolve the set together)",
                 entry.app_id,

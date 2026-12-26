@@ -1288,7 +1288,16 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
 /// alongside Crabby Clipboard's full detector (see
 /// `clipboard_entry_is_sensitive`).
 pub fn looks_sensitive(text: &str) -> bool {
-    let t = text.trim();
+    // Format characters are stripped by display sanitisation,
+    // so judge the same canonical text the user would see:
+    // `ghp_<ZWSP>...` must not evade detection then reveal.
+    let owned: String = text
+        .chars()
+        .filter(|c| {
+            !matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        })
+        .collect();
+    let t = owned.trim();
     let lower = t.to_ascii_lowercase();
     // Prefixed credential shapes, embedded ("token: ghp_…"
     // pasted from a log line is still a credential) but at a
@@ -1322,7 +1331,11 @@ pub fn looks_sensitive(text: &str) -> bool {
         let mut from = 0;
         while let Some(off) = lower[from..].find(prefix) {
             let pos = from + off;
-            let boundary = pos == 0
+            // Distinctive prefixes are sensitive even glued
+            // to a word (`xghp_...`); only the generic `sk-`
+            // keeps the boundary rule (`task-...`).
+            let boundary = *prefix != "sk-"
+                || pos == 0
                 || !lower.as_bytes()[pos - 1].is_ascii_alphanumeric()
                     && !matches!(lower.as_bytes()[pos - 1], b'_' | b'-');
             // AKIA/ASIA keys are uppercase in the original

@@ -377,7 +377,9 @@ pub fn parse_desktop_names(bytes: &[u8]) -> Vec<String> {
 pub fn parse_wm_class(bytes: &[u8]) -> (String, String) {
     // Exactly instance\0class\0 (trailing NUL optional in
     // practice, a third segment is not WM_CLASS shape).
-    let parts: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
+    // wm7: at most 4 segments are ever inspected; a NUL flood
+    // in the 1 MiB property must not allocate a Vec per segment.
+    let parts: Vec<&[u8]> = bytes.split(|b| *b == 0).take(4).collect();
     let shape_ok = parts.len() == 2 || (parts.len() == 3 && parts[2].is_empty());
     if !shape_ok {
         return (String::new(), String::new());
@@ -408,7 +410,9 @@ pub fn parse_workareas(values: &[u32]) -> Vec<Geo> {
         ) else {
             return Vec::new();
         };
-        if w <= 0 || h <= 0 || w > 65_536 || h > 65_536 || x > 65_536 || y > 65_536 {
+        // wm7: origins are signed cardinals; extreme negative
+        // origins passed the old upper-bound-only check.
+        if w <= 0 || h <= 0 || w > 65_536 || h > 65_536 || x.abs() > 65_536 || y.abs() > 65_536 {
             return Vec::new();
         }
         out.push(Geo::new(x, y, w, h));
@@ -1038,12 +1042,9 @@ pub(crate) mod linux {
         pub(crate) fn wm_class(&self, win: Xid) -> String {
             match self.prop(win, XA_WM_CLASS) {
                 Some((8, bytes, _)) => {
-                    let (instance, class) = parse_wm_class(&bytes);
-                    if class.is_empty() {
-                        instance
-                    } else {
-                        class
-                    }
+                    // wm6: class only; instance is not identity.
+                    let (_instance, class) = parse_wm_class(&bytes);
+                    class
                 }
                 _ => String::new(),
             }
@@ -1079,7 +1080,10 @@ pub(crate) mod linux {
                 ax = attrs.x;
                 ay = attrs.y;
             }
-            Some(Geo::new(ax, ay, attrs.width, attrs.height))
+            // wm7: hostile geometry must not enter the model at
+            // i32 extremes; implausible rects are no readout.
+            let rect = Geo::new(ax, ay, attrs.width, attrs.height);
+            rect.is_plausible().then_some(rect)
         }
     }
 
@@ -2126,5 +2130,19 @@ mod wm5_tests {
         let before = wm.windows.len();
         sync_into(&mut wm, &snap);
         assert_eq!(wm.windows.len(), before);
+    }
+}
+
+#[cfg(test)]
+mod wm7_tests {
+    use super::*;
+    #[test]
+    fn wm7_workarea_extreme_negative_origin_refused() {
+        assert!(parse_workareas(&[0x8000_0001, 0, 1920, 1040]).is_empty());
+        assert!(parse_workareas(&[0, 0x8000_0001, 1920, 1040]).is_empty());
+        assert_eq!(parse_workareas(&[0, 0, 1920, 1040]).len(), 1);
+        // NUL-flood WM_CLASS is not a valid pair.
+        let flood = vec![0u8; 100_000];
+        assert_eq!(parse_wm_class(&flood), (String::new(), String::new()));
     }
 }

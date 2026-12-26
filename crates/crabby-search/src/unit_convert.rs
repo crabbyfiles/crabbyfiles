@@ -141,6 +141,10 @@ pub const UNITS: &[Unit] = &[
     u("b", "bytes", D::Data, 1.0),
     u("bit", "bits", D::Data, 0.125),
     u("kb", "kilobytes (decimal)", D::Data, 1_000.0),
+    u("kbit", "kilobits (decimal)", D::Data, 125.0),
+    u("mbit", "megabits (decimal)", D::Data, 125_000.0),
+    u("gbit", "gigabits (decimal)", D::Data, 125_000_000.0),
+    u("tbit", "terabits (decimal)", D::Data, 125_000_000_000.0),
     u("mb", "megabytes (decimal)", D::Data, 1_000_000.0),
     u("gb", "gigabytes (decimal)", D::Data, 1_000_000_000.0),
     u("tb", "terabytes (decimal)", D::Data, 1_000_000_000_000.0),
@@ -409,6 +413,15 @@ pub fn lookup_unit(raw: &str) -> Option<&'static Unit> {
     // before normalize copies the whole input several times.
     if raw.chars().take(65).count() > 64 {
         return None;
+    }
+    // Case-significant data units: Kb/Mb/Gb/Tb are bits,
+    // not bytes (8x). Resolve before case folding.
+    match raw.trim_matches([' ', '\t']) {
+        "Kb" => return UNITS.iter().find(|u| u.symbol == "kbit"),
+        "Mb" => return UNITS.iter().find(|u| u.symbol == "mbit"),
+        "Gb" => return UNITS.iter().find(|u| u.symbol == "gbit"),
+        "Tb" => return UNITS.iter().find(|u| u.symbol == "tbit"),
+        _ => {}
     }
     let key = normalize_unit(raw);
     // The degree sign belongs to Celsius/Fahrenheit only:

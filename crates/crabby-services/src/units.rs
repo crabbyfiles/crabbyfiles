@@ -296,14 +296,12 @@ pub fn instantiate_template(
     // `\` carries its secret on the next physical line, and
     // comment lines can quote credentials verbatim. Both are
     // redacted, not just exact-key physical lines.
+    // Join continuations into logical lines first: redacting
+    // physical lines leaked `ExecStart=... --password=\` +
+    // bare secret on the next line (no credential key there).
+    let joined = out.replace("\\\r\n", " ").replace("\\\n", " ");
     let mut redacted: Vec<String> = Vec::new();
-    let mut in_credential_continuation = false;
-    for line in out.lines() {
-        if in_credential_continuation {
-            redacted.push("<redacted>".to_string());
-            in_credential_continuation = line.trim_end_matches([' ', '\t']).ends_with('\\');
-            continue;
-        }
+    for line in joined.lines() {
         let trimmed = line.trim_start_matches([' ', '\t']);
         let comment_body = trimmed
             .strip_prefix('#')
@@ -315,14 +313,13 @@ pub fn instantiate_template(
             match key.trim_end_matches([' ', '\t']) {
                 "Environment"
                 | "LoadCredential"
+                | "LoadCredentialEncrypted"
                 | "SetCredential"
                 | "SetCredentialEncrypted"
                 | "ImportCredential" => {
                     replaced = Some(format!("{key}=<redacted>"));
-                    in_credential_continuation = line.trim_end_matches([' ', '\t']).ends_with('\\');
                 }
-                "ExecStart" | "ExecStartPre" | "ExecStartPost" | "ExecStop" | "ExecReload"
-                | "Description" => {
+                k if k.starts_with("Exec") || k == "Description" => {
                     replaced = Some(crate::unitfiles::redact_exec(line));
                 }
                 _ => {}
@@ -1624,6 +1621,14 @@ pub fn parse_journal_json_for_unit(text: &str, expected_unit: &str) -> Vec<Journ
 /// As [`parse_journal_json_report`], keeping only entries for
 /// `expected_unit`; other units' entries count as dropped.
 pub fn parse_journal_json_report_for_unit(text: &str, expected_unit: &str) -> JournalParseReport {
+    // Invalid expectation (incl. "") must not retain unitless
+    // entries as belonging to it.
+    if expected_unit.is_empty() || crate::validate_service_id(expected_unit).is_err() {
+        let mut report = parse_journal_json_report(text);
+        report.dropped += report.entries.len();
+        report.entries.clear();
+        return report;
+    }
     let mut report = parse_journal_json_report(text);
     let before = report.entries.len();
     report.entries.retain(|e| e.unit == expected_unit);

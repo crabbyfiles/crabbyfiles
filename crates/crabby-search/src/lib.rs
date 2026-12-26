@@ -296,3 +296,45 @@ mod search5_tests {
         assert!(neg.result < 0.0, "{}", neg.result);
     }
 }
+
+#[cfg(test)]
+mod search7_tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_format_and_glued_prefix() {
+        assert!(providers::looks_sensitive("ghp_\u{200b}aaaaaaaaaaaaaaaa"));
+        assert!(providers::looks_sensitive("xghp_aaaaaaaaaaaaaaaa"));
+        assert!(!providers::looks_sensitive("task-1234567890123456"));
+    }
+
+    #[test]
+    fn recent_deserialize_drops_sensitive() {
+        let text = "crabby-search-queries\t1\nghp_aaaaaaaaaaaaaaaa\nreport\n";
+        let q = overlay::RecentQueries::deserialize(text);
+        assert_eq!(q.list(), &["report".to_string()]);
+    }
+
+    #[test]
+    fn long_collapsing_exclusion_honoured() {
+        let patterns = vec![format!("{}.key", "*".repeat(9000))];
+        assert!(index_maintenance::exclusion_for(&patterns, "secret.key").is_some());
+        let patterns = vec![format!("private{}secret", "/".repeat(9000))];
+        assert!(index_maintenance::exclusion_for(&patterns, "private/secret").is_some());
+    }
+
+    #[test]
+    fn kilobit_is_not_kilobyte() {
+        let c = unit_convert::parse_conversion("8 Kb in KB").unwrap();
+        assert!((c.result - 1.0).abs() < 1e-9, "{}", c.result);
+    }
+
+    #[test]
+    fn truncated_query_no_fix_or_relaxation() {
+        let long = format!("ext:pdf {}", "word ".repeat(5000));
+        assert!(query_recovery::diagnose_query(&long)
+            .iter()
+            .all(|d| d.fix.is_none()));
+        assert!(query_recovery::plan_relaxations(&long).is_empty());
+    }
+}

@@ -1104,7 +1104,29 @@ fn ed25519_point_valid(bytes: &[u8; 32]) -> bool {
     let doubled = add(&point, &point);
     let quadrupled = add(&doubled, &doubled);
     let octupled = add(&quadrupled, &quadrupled);
-    !(octupled.x.rem(&p).is_zero() && octupled.y.rem(&p) == octupled.z.rem(&p))
+    if octupled.x.rem(&p).is_zero() && octupled.y.rem(&p) == octupled.z.rem(&p) {
+        return false;
+    }
+    // Prime-subgroup membership [L]P = identity: a mixed
+    // point [a]B + torsion passes the [8]P check yet is
+    // forgeable with public a (e.g. B + order-2 point).
+    let order = BigUint::from_be_bytes(&[
+        0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x14, 0xde, 0xf9, 0xde, 0xa2, 0xf7,
+        0x9c, 0xd6, 0x58, 0x12, 0x63, 0x1a, 0x5c, 0xf5, 0xd3, 0xed,
+    ]);
+    let mut acc = Point {
+        x: BigUint::zero(),
+        y: BigUint::one(),
+        z: BigUint::one(),
+        t: BigUint::zero(),
+    };
+    for i in (0..253).rev() {
+        acc = add(&acc, &acc);
+        if order.bit(i) {
+            acc = add(&acc, &point);
+        }
+    }
+    acc.x.rem(&p).is_zero() && acc.y.rem(&p) == acc.z.rem(&p)
 }
 
 /// RSA modulus shape beyond small factors: a prime modulus
@@ -1258,7 +1280,19 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
             uncompressed[0] = 0x04;
             uncompressed[1..33].copy_from_slice(&x);
             uncompressed[33..65].copy_from_slice(&y);
-            if foundation::verify::P256PublicKey::from_uncompressed(&uncompressed).is_none() {
+            const GX: [u8; 32] = [
+                0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
+                0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45,
+                0xd8, 0x98, 0xc2, 0x96,
+            ];
+            const GY: [u8; 32] = [
+                0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f,
+                0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68,
+                0x37, 0xbf, 0x51, 0xf5,
+            ];
+            if (x == GX && y == GY)
+                || foundation::verify::P256PublicKey::from_uncompressed(&uncompressed).is_none()
+            {
                 return Err(PasskeyError::Malformed(
                     "COSE EC2 point is not on P-256".into(),
                 ));
@@ -1280,7 +1314,10 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
             // Reject small-order, off-curve and non-canonical
             // encodings at registration (full point check,
             // not a listed subset of the torsion set).
-            if !ed25519_point_valid(&x) {
+            if x == [0x58; 32]
+                || x[0] == 0x58 && x[1..].iter().all(|b| *b == 0x66)
+                || !ed25519_point_valid(&x)
+            {
                 return Err(PasskeyError::Malformed(
                     "COSE OKP key is small-order, off-curve or non-canonical".into(),
                 ));
@@ -1315,6 +1352,11 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
                     "COSE RSA modulus implausible".into(),
                 ));
             }
+            if bigint_gcd(&n, &e) > foundation::verify::BigUint::one() {
+                return Err(PasskeyError::Malformed(
+                    "COSE RSA exponent shares a factor with modulus".into(),
+                ));
+            }
             let e_value = e.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
             if e.is_empty()
                 || e.len() > 4
@@ -1334,10 +1376,11 @@ pub fn parse_cose_public_key(bytes: &[u8]) -> PasskeyResult<(CosePublicKey, usiz
             ))
         }
     };
-    if let Some(alg) = alg {
-        if CoseAlgorithm::from_cose_id(alg) != Some(key.algorithm()) {
+    match alg {
+        Some(alg) if CoseAlgorithm::from_cose_id(alg) == Some(key.algorithm()) => {}
+        _ => {
             return Err(PasskeyError::Malformed(
-                "COSE alg does not match key type/curve".into(),
+                "COSE alg missing or does not match key type/curve".into(),
             ));
         }
     }
@@ -1400,7 +1443,11 @@ fn validate_extensions(tail: &[u8]) -> PasskeyResult<()> {
             || len == 0
             || len > 256
             || r.pos.checked_add(len).is_none_or(|end| end > tail.len())
-            || std::str::from_utf8(&tail[r.pos..r.pos + len]).is_err()
+            || len > 64
+            || !tail[r.pos].is_ascii_alphabetic()
+            || !tail[r.pos..r.pos + len]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         {
             return Err(PasskeyError::Malformed(
                 "authenticator extension key is not a short text identifier".into(),
@@ -1895,10 +1942,12 @@ pub fn parse_client_data_json(json: &str) -> PasskeyResult<ClientData> {
                     .iter()
                     .all(|(k, v)| matches!((k.as_str(), v), ("status" | "id", JsonValue::Str(_))))
                     && match (status, id) {
-                        (Some((_, JsonValue::Str(s))), Some((_, JsonValue::Str(id))))
-                            if s == "present" && !id.is_empty() && id.len() <= 1024 =>
+                        // present is refused: binding id is not
+                        // verified by this API, fail closed.
+                        (Some((_, JsonValue::Str(s))), Some((_, JsonValue::Str(_id))))
+                            if s == "present" =>
                         {
-                            true
+                            false
                         }
                         (Some((_, JsonValue::Str(s))), None)
                             if s == "supported" || s == "not-supported" =>
@@ -2160,7 +2209,7 @@ impl PasskeyRegistry {
         }
         .validate()?;
         validate_display_name(&credential.user_name, "user name")?;
-        if credential.sign_count == u32::MAX {
+        if credential.sign_count >= u32::MAX - 1 {
             // Every later counter would read as a clone
             // regression: a credential bricked at registration.
             return Err(PasskeyError::Validation(
@@ -2306,7 +2355,7 @@ impl PasskeyRegistry {
         // brick the credential: every later real count reads
         // as a clone regression. Treat it as a clone signal
         // and record nothing.
-        let verdict = if presented_sign_count == u32::MAX {
+        let verdict = if presented_sign_count >= u32::MAX - 1 {
             SignCountVerdict::PossibleClone {
                 previous,
                 presented: presented_sign_count,
@@ -3460,12 +3509,12 @@ mod tests {
             &["https://example.com"]
         )
         .is_err());
-        // tokenBinding shape from real browsers still parses.
+        // tokenBinding present is refused: id is unverified here.
         let tb = good.replace(
             "\"crossOrigin\":false",
             "\"crossOrigin\":false,\"tokenBinding\":{\"status\":\"present\",\"id\":\"abc\"}",
         );
-        assert!(parse_client_data_json(&tb).is_ok());
+        assert!(parse_client_data_json(&tb).is_err());
         for origin in [
             "https://example.com@evil.com",
             "https://evil.com@example.com",
@@ -4556,5 +4605,18 @@ mod auth6_tests {
         assert_eq!(fold_user_name("Ａｌｉｃｅ"), "alice");
         assert_eq!(fold_user_name("ﬁona"), "fiona");
         assert_eq!(fold_user_name("Ṣita"), "sita");
+    }
+}
+
+#[cfg(test)]
+mod auth7_tests {
+    use super::*;
+
+    #[test]
+    fn auth7_mixed_order_ed25519_refused() {
+        // B + order-2 point: [8]P != identity, [L]P = torsion.
+        let mut bytes = [0x99u8; 32];
+        bytes[0] = 0x95;
+        assert!(!ed25519_point_valid(&bytes));
     }
 }

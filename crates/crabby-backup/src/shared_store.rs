@@ -788,6 +788,29 @@ fn load_job_manifests(job_dir: &Path) -> Result<Vec<(PathBuf, SnapshotManifest)>
     Ok(out)
 }
 
+/// Canonical form resolving the longest existing prefix, so
+/// path aliases (`/alias -> /data`) cannot hide containment.
+fn canonical_prefix(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = fs::canonicalize(&existing) {
+            let mut out = canon;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match existing.file_name() {
+            Some(name) => {
+                rest.push(name.to_os_string());
+                existing.pop();
+            }
+            None => return path.to_path_buf(),
+        }
+    }
+}
+
 fn check_job_set(jobs: &[BackupJob], shared_store: &Path) -> Result<()> {
     if jobs.len() < 2 {
         return invalid("shared store needs at least two jobs");
@@ -805,7 +828,7 @@ fn check_job_set(jobs: &[BackupJob], shared_store: &Path) -> Result<()> {
             return invalid(format!("duplicate job id {:?}", job.id));
         }
         let dir = job.job_dir();
-        if !dirs.insert(dir.clone()) {
+        if !dirs.insert(canonical_prefix(&dir)) {
             return invalid(format!("jobs share the folder {}", dir.display()));
         }
         match fs::symlink_metadata(&dir) {
@@ -817,7 +840,9 @@ fn check_job_set(jobs: &[BackupJob], shared_store: &Path) -> Result<()> {
                 ))
             }
         }
-        if shared_store.starts_with(&dir) || dir.starts_with(shared_store) {
+        let canon_store = canonical_prefix(shared_store);
+        let canon_dir = canonical_prefix(&dir);
+        if canon_store.starts_with(&canon_dir) || canon_dir.starts_with(&canon_store) {
             return invalid(format!(
                 "shared store {} must not be inside, or contain, job folder {}",
                 shared_store.display(),

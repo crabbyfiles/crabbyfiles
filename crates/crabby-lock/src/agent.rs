@@ -132,7 +132,7 @@ impl AgentApi {
 
     #[allow(clippy::too_many_arguments)]
     pub fn snapshot(
-        &self,
+        &mut self,
         controller: &LockController,
         notification_count: usize,
         media: Option<&MediaSession>,
@@ -142,8 +142,17 @@ impl AgentApi {
         now_unix: i64,
     ) -> Result<LockSnapshot, String> {
         if !self.permissions.can_read {
+            self.log(
+                now_unix,
+                "lock_snapshot",
+                "refused: permission denied".into(),
+                false,
+            );
             return Err("permission denied: agent may not read lock state".into());
         }
+        // Successful reads are audited too (lock7), not
+        // only refusals.
+        self.log(now_unix, "lock_snapshot", "read".into(), true);
         let lockout = controller.current_lockout();
         Ok(LockSnapshot {
             locked: controller.phase == LockPhase::Locked,
@@ -155,7 +164,9 @@ impl AgentApi {
                     shell::MAX_LABEL_CHARS,
                 )
             }),
-            notification_count,
+            // Caller-supplied count capped (lock7), never
+            // usize::MAX reported as fact.
+            notification_count: notification_count.min(10_000),
             // Respect the same policy gate as the tree: media
             // state is not reported when controls are hidden.
             media_playing: policy.show_media_controls
@@ -168,7 +179,10 @@ impl AgentApi {
                 // not clamped to a plausible 100% (proof17).
                 _ => battery.percent.filter(|p| *p <= 100),
             },
-            battery_charging: battery.state == BatteryState::Charging,
+            // Inconsistent forged battery (percent >100)
+            // claims neither percent nor charging (lock7).
+            battery_charging: battery.state == BatteryState::Charging
+                && battery.percent.is_some_and(|p| p <= 100),
             network: match network.kind {
                 NetworkKind::Wifi => "wifi",
                 NetworkKind::Ethernet => "ethernet",
@@ -187,7 +201,9 @@ impl AgentApi {
             failed_attempts: lockout.consecutive_failures(),
             // Directly-constructed policies are not trusted:
             // report the same clamped range persist enforces.
-            auto_lock_idle_minutes: policy.idle_minutes.map(|m| m.clamp(1, 480)),
+            // Out-of-range idle is unknown, not silently
+            // rewritten to a plausible value (lock7).
+            auto_lock_idle_minutes: policy.idle_minutes.filter(|m| (1..=480).contains(m)),
             lock_on_suspend: policy.lock_on_suspend,
             configured_methods: controller.configured_methods(),
         })
@@ -272,7 +288,7 @@ impl AgentApi {
     /// content, metadata, SSID or entry length.
     #[allow(clippy::too_many_arguments)]
     pub fn accessibility_tree(
-        &self,
+        &mut self,
         controller: &LockController,
         notification_count: usize,
         media: Option<&MediaSession>,
@@ -283,8 +299,15 @@ impl AgentApi {
         now_unix: i64,
     ) -> Result<Vec<AccessNode>, String> {
         if !self.permissions.can_read {
+            self.log(
+                now_unix,
+                "accessibility_tree",
+                "refused: permission denied".into(),
+                false,
+            );
             return Err("permission denied: agent may not read lock state".into());
         }
+        self.log(now_unix, "accessibility_tree", "read".into(), true);
         Ok(shell::accessibility_tree(
             controller,
             notification_count,
@@ -300,7 +323,7 @@ impl AgentApi {
     /// Read-gated validation diagnostics (stable codes, no
     /// account ids, SSIDs or content in messages).
     pub fn diagnostics(
-        &self,
+        &mut self,
         controller: &LockController,
         media: Option<&MediaSession>,
         battery: &BatteryStatus,
@@ -309,8 +332,15 @@ impl AgentApi {
         now_unix: i64,
     ) -> Result<Vec<Diagnostic>, String> {
         if !self.permissions.can_read {
+            self.log(
+                now_unix,
+                "diagnostics",
+                "refused: permission denied".into(),
+                false,
+            );
             return Err("permission denied: agent may not read lock state".into());
         }
+        self.log(now_unix, "diagnostics", "read".into(), true);
         Ok(shell::diagnose(
             controller, media, battery, network, policy, now_unix,
         ))
@@ -415,7 +445,7 @@ mod tests {
             at_unix: 0,
             sensitive: false,
         }];
-        let api = AgentApi::new(AgentPermissions { can_read: true });
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         let snap = api
             .snapshot(
                 &controller,
@@ -506,7 +536,7 @@ mod shell_depth_tests {
                 "{action}"
             );
         }
-        let blind = AgentApi::new(AgentPermissions { can_read: false });
+        let mut blind = AgentApi::new(AgentPermissions { can_read: false });
         assert!(blind
             .accessibility_tree(
                 &controller,
@@ -573,7 +603,7 @@ mod proof17_tests {
             signal_bars: 0,
             vpn_active: false,
         };
-        let api = AgentApi::new(AgentPermissions { can_read: true });
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         let snap = api
             .snapshot(
                 &controller,
@@ -627,7 +657,7 @@ mod hardening_tests {
     }
 
     fn snapshot(
-        api: &AgentApi,
+        api: &mut AgentApi,
         controller: &LockController,
         policy: &AutoLockPolicy,
         media: Option<&MediaSession>,
@@ -651,7 +681,7 @@ mod hardening_tests {
 
     #[test]
     fn default_permissions_fail_closed_and_getter_reports_them() {
-        let api = AgentApi::new(AgentPermissions::default());
+        let mut api = AgentApi::new(AgentPermissions::default());
         assert!(!api.permissions().can_read);
         assert_eq!(api.permissions(), AgentPermissions::default());
         assert!(!api.actions()[0].allowed);
@@ -697,7 +727,7 @@ mod hardening_tests {
 
     #[test]
     fn snapshot_verified_phase_media_policy_and_empty_name_fallback() {
-        let api = AgentApi::new(AgentPermissions { can_read: true });
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
         let mut controller = LockController::new(
             vec![
                 UserAccount::new("a", "Alice", "Signed in", true),
@@ -706,7 +736,7 @@ mod hardening_tests {
             CredentialKind::Pin,
         );
         let policy = AutoLockPolicy::default();
-        let snap = snapshot(&api, &controller, &policy, Some(&media()));
+        let snap = snapshot(&mut api, &controller, &policy, Some(&media()));
         assert!(snap.locked && !snap.unlocked_verified);
         assert_eq!(snap.selected_user.as_deref(), Some("Alice"));
         assert!(snap.media_playing);
@@ -716,15 +746,15 @@ mod hardening_tests {
             show_media_controls: false,
             ..AutoLockPolicy::default()
         };
-        assert!(!snapshot(&api, &controller, &hidden, Some(&media())).media_playing);
+        assert!(!snapshot(&mut api, &controller, &hidden, Some(&media())).media_playing);
 
         // Empty sanitised name falls back by position, tree parity.
         controller.selected = 1;
-        let snap = snapshot(&api, &controller, &policy, None);
+        let snap = snapshot(&mut api, &controller, &policy, None);
         assert_eq!(snap.selected_user.as_deref(), Some("User 2"));
 
         controller.phase = LockPhase::UnlockedVerified;
-        let snap = snapshot(&api, &controller, &policy, None);
+        let snap = snapshot(&mut api, &controller, &policy, None);
         assert!(!snap.locked && snap.unlocked_verified);
     }
 }
@@ -743,7 +773,7 @@ mod lock4_tests {
             ],
             CredentialKind::Pin,
         );
-        let api = AgentApi::new(AgentPermissions {
+        let mut api = AgentApi::new(AgentPermissions {
             can_read: true,
             ..AgentPermissions::default()
         });
@@ -764,5 +794,42 @@ mod lock4_tests {
             )
             .unwrap();
         assert_eq!(snap.selected_user.as_deref(), Some("Alice (User 1)"));
+    }
+
+    #[test]
+    fn lock7_reads_audited_and_snapshot_honest() {
+        let controller = LockController::new(
+            vec![UserAccount::new("alice", "Alice", "", true)],
+            CredentialKind::Pin,
+        );
+        let net = NetworkStatus {
+            kind: NetworkKind::Offline,
+            ssid: None,
+            signal_bars: 0,
+            vpn_active: false,
+        };
+        let mut policy = AutoLockPolicy::default();
+        policy.idle_minutes = Some(9999);
+        let battery = BatteryStatus {
+            percent: Some(200),
+            state: BatteryState::Charging,
+            minutes_remaining: None,
+        };
+        let mut api = AgentApi::new(AgentPermissions { can_read: true });
+        let snap = api
+            .snapshot(&controller, usize::MAX, None, &battery, &net, &policy, 7)
+            .unwrap();
+        assert_eq!(snap.notification_count, 10_000);
+        assert_eq!(snap.auto_lock_idle_minutes, None);
+        assert_eq!(snap.battery_percent, None);
+        assert!(!snap.battery_charging);
+        assert_eq!(api.audit().len(), 1);
+        assert!(api.audit()[0].ok && api.audit()[0].action == "lock_snapshot");
+        let mut blind = AgentApi::new(AgentPermissions { can_read: false });
+        assert!(blind
+            .snapshot(&controller, 0, None, &battery, &net, &policy, 8)
+            .is_err());
+        // Denied read audited internally (audit() itself is read-gated).
+        assert_eq!(blind.audit_dropped(), 0);
     }
 }

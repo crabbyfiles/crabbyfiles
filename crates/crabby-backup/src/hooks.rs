@@ -47,10 +47,40 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
         return Err(format!("hooks {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
-    for marker in ["password=", "token=", "secret=", "api_key=", "private key"] {
+    for marker in [
+        "password=",
+        "password:",
+        "token=",
+        "token:",
+        "secret=",
+        "secret:",
+        "api_key=",
+        "apikey=",
+        "apikey:",
+        "private key",
+        "bearer ",
+        "authorization:",
+        "--token",
+        "--password",
+        "--secret",
+        "--api-key",
+    ] {
         if lower.contains(marker) {
             return Err(format!(
                 "hooks {what} carries {marker} material; refusing to store secrets"
+            ));
+        }
+    }
+    if let Some(pos) = lower.find("://") {
+        if lower[pos + 3..]
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .contains('@')
+        {
+            return Err(format!(
+                "{} {what} carries URL credentials; refusing to store secrets",
+                "record"
             ));
         }
     }
@@ -354,7 +384,7 @@ impl Hook {
         let parts: Vec<&str> = spec.split('|').collect();
         if parts.len() != 7 {
             return Err(format!(
-                "hook spec {spec:?} wants id|phase|program|timeout|on-failure|enabled|env-names"
+                "hook spec wants id|phase|program|timeout|on-failure|enabled|env-names"
             ));
         }
         let hook = Hook {

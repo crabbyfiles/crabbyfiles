@@ -506,8 +506,15 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
         let mut map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         rules
             .iter()
-            .map(|r| {
+            .enumerate()
+            .map(|(i, r)| {
                 r.app.as_ref().map(|app| {
+                    // Never clone unbounded app strings: disabled/
+                    // incoherent/over-cap apps get a unique id
+                    // (they cover nothing) without interning.
+                    if !r.enabled || !coherent[i] || app.len() > 4096 {
+                        return usize::MAX - i;
+                    }
                     let key = if r.backend == Backend::WindowsDefender {
                         app.to_ascii_lowercase()
                     } else {

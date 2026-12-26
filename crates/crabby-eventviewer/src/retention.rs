@@ -96,32 +96,48 @@ fn counts_by<'a>(events: &'a [Event], key: impl Fn(&'a Event) -> &'a str) -> Vec
     let mut map: HashMap<String, usize> = HashMap::new();
     for e in &events[events.len().saturating_sub(200_000)..] {
         let raw = key(e);
-        let cleaned = crate::sanitize_log_text(raw, 256);
-        let identity = if raw.chars().count() > 256 {
+        if raw == "\u{0}no-provider" {
+            *map.entry("(no provider)".to_string()).or_default() += 1;
+            continue;
+        }
+        // Stream bounded collapsed identity (no collect/join
+        // of a multi-MiB key before the cap).
+        let mut cleaned = String::new();
+        let mut cleaned_len = 0usize;
+        let mut pending_space = false;
+        let mut raw_chars = 0usize;
+        for c in raw.chars() {
+            raw_chars = raw_chars.saturating_add(1).min(257);
+            if c.is_whitespace() {
+                pending_space = !cleaned.is_empty();
+                continue;
+            }
+            if pending_space && cleaned_len < 256 {
+                cleaned.push(' ');
+                cleaned_len += 1;
+            }
+            pending_space = false;
+            if cleaned_len < 256 {
+                cleaned.push(c);
+                cleaned_len += 1;
+            }
+        }
+        let cleaned = crate::sanitize_log_text(&cleaned, 256);
+        let identity = if raw_chars > 256 {
             let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
             for b in raw.bytes() {
                 hash ^= b as u64;
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
             format!("{cleaned}#{hash:016x}")
+        } else if cleaned == "(no provider)" {
+            "\"(no provider)\"".to_string()
         } else {
             cleaned
         };
         *map.entry(identity).or_default() += 1;
     }
-    let mut out: Vec<(String, usize)> = map
-        .into_iter()
-        .map(|(k, v)| {
-            (
-                if k.ends_with("no-provider") && !k.starts_with("(no") {
-                    "(no provider)".into()
-                } else {
-                    k
-                },
-                v,
-            )
-        })
-        .collect();
+    let mut out: Vec<(String, usize)> = map.into_iter().collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     out
 }
@@ -166,6 +182,12 @@ pub fn time_histogram(events: &[Event], bucket_secs: i64) -> (Vec<(i64, usize)>,
     }
     let mut out: Vec<(i64, usize)> = map.into_iter().collect();
     out.sort_unstable();
+    // Cap distinct buckets; events past the cap are counted
+    // excluded, never silently dropped.
+    const MAX_BUCKETS: usize = 4096;
+    if out.len() > MAX_BUCKETS {
+        untimed += out.drain(MAX_BUCKETS..).map(|(_, n)| n).sum::<usize>();
+    }
     (out, untimed)
 }
 
@@ -177,6 +199,9 @@ pub fn time_histogram(events: &[Event], bucket_secs: i64) -> (Vec<(i64, usize)>,
 /// admitted in any field, message included: a bare CR can
 /// overwrite the displayed line in terminals/log sinks.
 fn clean_import_field(s: &str, message: bool) -> bool {
+    if s.chars().take(65_537).count() > 65_536 {
+        return false;
+    }
     if !message && s.trim() != s {
         return false;
     }
@@ -215,7 +240,7 @@ fn exact_level(s: &str) -> Option<Level> {
 /// Split CSV text into rows of fields (RFC 4180 quoting: `""` inside
 /// a quoted field is a literal quote; quoted fields may contain
 /// commas and newlines).
-fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
+fn parse_csv_rows(text: &str) -> Result<Vec<(usize, Vec<String>)>, String> {
     // Caps enforced DURING parsing: checking after materialising
     // Vec<Vec<String>> let 32 MiB of commas allocate ~33M fields
     // (OOM) before the bound ever ran.
@@ -234,6 +259,8 @@ fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
     let mut in_quotes = false;
     let mut field_started = false;
     let mut after_quote = false;
+    let mut line_no = 1usize;
+    let mut row_start = 1usize;
     while let Some(c) = chars.next() {
         if rows.len() > MAX_ROWS || row.len() > MAX_FIELDS || field.len() > MAX_FIELD_CHARS * 4 {
             return Err("CSV import exceeds row/field bounds".into());
@@ -248,6 +275,9 @@ fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
                     after_quote = true;
                 }
             } else {
+                if c == '\n' {
+                    line_no += 1;
+                }
                 field.push(c);
             }
         } else {
@@ -255,6 +285,11 @@ fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
                 '"' if !field_started && !after_quote => {
                     in_quotes = true;
                     field_started = true;
+                }
+                '"' => {
+                    return Err(format!(
+                        "CSV line {line_no}: quote inside an unquoted field"
+                    ));
                 }
                 ',' => {
                     total_fields += 1;
@@ -273,7 +308,9 @@ fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
                     row.push(std::mem::take(&mut field));
                     field_started = false;
                     after_quote = false;
-                    rows.push(std::mem::take(&mut row));
+                    rows.push((row_start, std::mem::take(&mut row)));
+                    line_no += 1;
+                    row_start = line_no;
                     if rows.len() > MAX_ROWS {
                         return Err("CSV import exceeds row/field bounds".into());
                     }
@@ -298,7 +335,7 @@ fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
     }
     if field_started || !field.is_empty() || !row.is_empty() {
         row.push(field);
-        rows.push(row);
+        rows.push((row_start, row));
     }
     Ok(rows)
 }
@@ -318,12 +355,12 @@ pub fn import_events_csv(text: &str) -> Result<Vec<Event>, String> {
     if rows.len() > 100_001
         || rows
             .iter()
-            .any(|r| r.iter().any(|f| f.chars().count() > 65_536))
+            .any(|(_, r)| r.iter().any(|f| f.chars().count() > 65_536))
     {
         return Err("CSV import exceeds row/field bounds".into());
     }
     let mut rows = rows.into_iter();
-    let header = rows.next().ok_or("CSV export is empty")?;
+    let (_, header) = rows.next().ok_or("CSV export is empty")?;
     if header != ["time", "level", "source", "provider", "pid", "message"] {
         // Bounded, no echo: the header is untrusted and may be
         // megabytes of hostile text destined for a log/terminal.
@@ -333,27 +370,22 @@ pub fn import_events_csv(text: &str) -> Result<Vec<Event>, String> {
         ));
     }
     let mut out = Vec::new();
-    for (i, row) in rows.enumerate() {
-        if row.len() == 1 && row[0].is_empty() {
-            continue;
-        }
+    for (line_no, row) in rows {
         if row.len() != 6 {
             return Err(format!(
-                "CSV row {} has {} fields, expected 6",
-                i + 2,
+                "CSV row {line_no} has {} fields, expected 6",
                 row.len()
             ));
         }
         let level =
-            exact_level(&row[1]).ok_or_else(|| format!("CSV row {}: unknown level", i + 2))?;
+            exact_level(&row[1]).ok_or_else(|| format!("CSV row {line_no}: unknown level"))?;
         if !clean_import_field(&row[0], false)
             || !clean_import_field(&row[2], false)
             || !clean_import_field(&row[3], false)
             || !clean_import_field(&row[5], true)
         {
             return Err(format!(
-                "CSV row {}: control/format characters in field",
-                i + 2
+                "CSV row {line_no}: control/format characters in field"
             ));
         }
         let pid = if row[4].is_empty() {
@@ -361,7 +393,7 @@ pub fn import_events_csv(text: &str) -> Result<Vec<Event>, String> {
         } else {
             Some(
                 crate::canonical_pid(&row[4])
-                    .ok_or_else(|| format!("CSV row {}: bad pid", i + 2))?,
+                    .ok_or_else(|| format!("CSV row {line_no}: bad pid"))?,
             )
         };
         out.push(Event {
@@ -392,6 +424,9 @@ fn json_string_field<'a>(obj: &'a str, key: &str) -> Option<(String, &'a str)> {
     let mut out = String::new();
     let mut chars = rest.char_indices();
     while let Some((i, c)) = chars.next() {
+        if out.chars().count() > 65_536 {
+            return None;
+        }
         match c {
             '"' => return Some((out, &rest[i + 1..])),
             '\\' => match chars.next()?.1 {
@@ -407,7 +442,22 @@ fn json_string_field<'a>(obj: &'a str, key: &str) -> Option<(String, &'a str)> {
                         return None;
                     }
                     let code = u32::from_str_radix(&hex, 16).ok()?;
-                    out.push(char::from_u32(code)?);
+                    if (0xd800..0xdc00).contains(&code) {
+                        // Exporter escapes astral format chars
+                        // as surrogate pairs; decode them back.
+                        let mut look = chars.clone();
+                        let tail: String = look.by_ref().take(6).map(|(_, c)| c).collect();
+                        let low = tail
+                            .strip_prefix("\\u")
+                            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+                            .and_then(|h| u32::from_str_radix(h, 16).ok())
+                            .filter(|l| (0xdc00..0xe000).contains(l))?;
+                        chars = look;
+                        let cp = 0x1_0000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                        out.push(char::from_u32(cp)?);
+                    } else {
+                        out.push(char::from_u32(code)?);
+                    }
                 }
                 _ => return None,
             },

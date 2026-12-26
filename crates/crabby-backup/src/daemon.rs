@@ -1328,6 +1328,11 @@ pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
         }
         if let Some(key) = &job.signing_key_file {
             let key = path_text("signing key", key)?;
+            if key == "none" {
+                return Err(BackupError::Invalid(
+                    "signing key path 'none' collides with the no-key sentinel; refusing to save a file that would reload without signing".into(),
+                ));
+            }
             out.push_str(&format!("signing-key-file {key}\n"));
         }
         let orch = &job.orchestration;
@@ -1339,6 +1344,12 @@ pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
                 out.push_str(&format!("depends {dep}\n"));
             }
             if let Some(group) = &orch.exclusive_group {
+                if group == "none" {
+                    return Err(BackupError::Invalid(
+                        "exclusive group 'none' collides with the no-group sentinel; refusing"
+                            .into(),
+                    ));
+                }
                 out.push_str(&format!("exclusive-group {group}\n"));
             }
             if orch.cpu_units != 1 {

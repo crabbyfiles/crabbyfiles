@@ -155,6 +155,11 @@ fn usable_provider_kinds(state: &RecoveryState) -> Vec<ProviderKind> {
 /// inside the freshness window. Healthy with last=1/None
 /// or a duplicated row proves nothing.
 fn healthy_backup_confirmed(state: &RecoveryState, now_unix: i64) -> bool {
+    // Oversize fabricated backup lists prove nothing and
+    // must not turn the duplicate check quadratic.
+    if state.backups.len() > 8192 {
+        return false;
+    }
     let usable = usable_provider_kinds(state);
     state.backups.iter().any(|b| {
         b.state == BackupState::Healthy
@@ -365,40 +370,26 @@ pub struct RecoveryState {
 
 impl RecoveryState {
     pub fn provider(&self, id: &str) -> Option<&Provider> {
-        self.providers.iter().find(|p| p.id() == id)
+        // Duplicate rows are ambiguous identity: never pick
+        // the first copy as if it were the provider.
+        let mut found = self.providers.iter().filter(|p| p.id() == id);
+        match (found.next(), found.next()) {
+            (Some(p), None) => Some(p),
+            _ => None,
+        }
     }
     pub fn point(&self, id: &str) -> Option<&RestorePoint> {
-        self.points.iter().find(|p| p.id == id)
+        let mut found = self.points.iter().filter(|p| p.id == id);
+        match (found.next(), found.next()) {
+            (Some(p), None) => Some(p),
+            _ => None,
+        }
     }
     pub fn usable_providers(&self) -> usize {
-        // Distinct provider kinds only, and only when the kind
-        // belongs on this platform: duplicate rows (or a
-        // Windows-Restore row inside a Linux state) are one
-        // provider at most, never several "available" ones.
-        // A duplicated kind is ambiguous evidence (plan_create
-        // refuses it outright): it scores nothing here either,
-        // however usable one of the rows claims to be.
-        let mut seen: Vec<ProviderKind> = Vec::new();
-        let mut duplicated: Vec<ProviderKind> = Vec::new();
-        for p in &self.providers {
-            if seen.contains(&p.kind) {
-                if !duplicated.contains(&p.kind) {
-                    duplicated.push(p.kind);
-                }
-            } else {
-                seen.push(p.kind);
-            }
-        }
-        seen.iter()
-            .filter(|kind| {
-                !duplicated.contains(kind)
-                    && provider_belongs_on_platform(**kind, self.platform)
-                    && self
-                        .providers
-                        .iter()
-                        .any(|p| p.kind == **kind && p.status.is_usable())
-            })
-            .count()
+        // One verdict everywhere: sample data, duplicated
+        // kinds and off-platform rows score nothing, exactly
+        // as readiness/agent/export judge them.
+        usable_provider_kinds(self).len()
     }
     pub fn latest_point(&self) -> Option<&RestorePoint> {
         // Latest *sane* point only: a future-dated or pre-2000
@@ -406,10 +397,30 @@ impl RecoveryState {
         // point is not a fallback answer. `None` when no point
         // carries a sane date.
         let now = now_unix();
-        self.points
+        let mut best: Option<&RestorePoint> = None;
+        let mut tied = false;
+        for p in self
+            .points
             .iter()
             .filter(|p| p.created_unix.is_some_and(|t| sane_point_time(t, now)))
-            .max_by_key(|p| p.created_unix.unwrap())
+        {
+            match best {
+                None => best = Some(p),
+                Some(b) if p.created_unix > b.created_unix => {
+                    best = Some(p);
+                    tied = false;
+                }
+                Some(b) if p.created_unix == b.created_unix => tied = true,
+                _ => {}
+            }
+        }
+        // A tie for latest is ambiguous, not a licence to
+        // pick whichever copy happens to sort last.
+        if tied {
+            None
+        } else {
+            best
+        }
     }
     pub fn points_for(&self, provider_id: &str) -> usize {
         self.points
@@ -448,9 +459,16 @@ impl RecoveryState {
         // order: an unverified copy listed first must not
         // suppress a verified twin, nor vice versa. Neither
         // copy scores.
+        // Cap aggregation work on fabricated state: counts
+        // cover the first 8192 points and say so, rather
+        // than building an unbounded map before any cap.
+        let considered_points = &self.points[..self.points.len().min(8192)];
+        if self.points.len() > considered_points.len() {
+            reasons.push("Restore point list capped at 8192 entries for readiness".into());
+        }
         let mut point_counts: std::collections::BTreeMap<(&str, &str), usize> =
             std::collections::BTreeMap::new();
-        for p in &self.points {
+        for p in considered_points {
             *point_counts
                 .entry((p.provider_id.as_str(), p.id.as_str()))
                 .or_default() += 1;
@@ -458,7 +476,7 @@ impl RecoveryState {
         let mut verified_points = 0usize;
         let mut unverified_points = 0usize;
         let mut latest: Option<i64> = None;
-        for p in &self.points {
+        for p in considered_points {
             if point_counts
                 .get(&(p.provider_id.as_str(), p.id.as_str()))
                 .copied()
@@ -705,36 +723,186 @@ pub fn sanitize_text(s: &str) -> String {
 /// skew allowance). Future-dated points are never "fresh".
 /// Redact URL userinfo and common key=value secrets from
 /// retained text (audit fields, findings).
-pub(crate) fn redact_secret_text(s: &str) -> String {
-    s.split_whitespace()
-        .map(|tok| {
-            if let Some((scheme, rest)) = tok.split_once("://") {
-                if let Some((_, host)) = rest.rsplit_once('@') {
-                    return format!("{scheme}://[redacted]@{host}");
+#[doc(hidden)]
+pub fn redact_secret_text(s: &str) -> String {
+    fn secret_key(key: &str) -> bool {
+        let key: String = key
+            .chars()
+            .filter(|c| !is_format_char(*c))
+            .collect::<String>()
+            .trim_matches(|c: char| matches!(c, '-' | '"' | '\'' | '(' | '[' | '{' | '<'))
+            .to_ascii_lowercase();
+        key.split(|c: char| !c.is_ascii_alphanumeric()).any(|seg| {
+            matches!(
+                seg,
+                "password"
+                    | "passwd"
+                    | "passphrase"
+                    | "token"
+                    | "secret"
+                    | "apikey"
+                    | "credential"
+                    | "credentials"
+                    | "authorization"
+                    | "auth"
+                    | "pin"
+                    | "otp"
+                    | "passcode"
+                    | "pwd"
+                    | "cookie"
+                    | "bearer"
+                    | "basic"
+            )
+        }) || key.contains("password")
+            || key.contains("api_key")
+            || key.contains("private_key")
+            || key.contains("access_token")
+            || {
+                let squashed: String = key.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+                [
+                    "apikey",
+                    "secretkey",
+                    "accesskey",
+                    "privatekey",
+                    "clientsecret",
+                    "accesstoken",
+                    "refreshtoken",
+                    "sessionid",
+                ]
+                .iter()
+                .any(|k| squashed.contains(k))
+            }
+    }
+    fn redact_token(tok: &str) -> String {
+        // URL: drop userinfo and the whole query/fragment
+        // (credentials hide there as often as in userinfo).
+        if let Some((scheme, rest)) = tok.split_once("://") {
+            let rest = rest.split(['?', '#']).next().unwrap_or("");
+            let host = match rest.rsplit_once('@') {
+                Some((_, host)) => host.to_string(),
+                None => {
+                    // Incomplete userinfo cut by a cap:
+                    // scheme://user:partial with no '@' yet
+                    // must not retain the partial password.
+                    match rest.split_once(':') {
+                        Some((user, _)) if !rest.contains('/') => {
+                            format!("{user}:[redacted]")
+                        }
+                        _ => rest.to_string(),
+                    }
+                }
+            };
+            // Path segments can carry key=value secrets too
+            // (https://host/password=...): redact those, keep
+            // the rest of the path.
+            let host = match host.split_once('/') {
+                Some((h, path)) => {
+                    let segs: Vec<String> = path
+                        .split('/')
+                        .map(|seg| {
+                            seg.split(';')
+                                .map(|part| match part.split_once('=') {
+                                    Some((k, _)) if secret_key(k) => {
+                                        format!("{k}=[redacted]")
+                                    }
+                                    _ => part.to_string(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(";")
+                        })
+                        .collect();
+                    format!("{h}/{}", segs.join("/"))
+                }
+                None => host,
+            };
+            return format!("{scheme}://{host}");
+        }
+        // key=value, including --key=, ?key=, &key=, ;key=
+        // and compound keys (access_token, client_secret).
+        if let Some(eq) = tok.find('=') {
+            let (before, _) = tok.split_at(eq);
+            let key = before
+                .rsplit(['?', '&', ';', ',', '#'])
+                .next()
+                .unwrap_or(before);
+            if secret_key(key) {
+                let clean_key: String = tok[..eq].chars().filter(|c| !is_format_char(*c)).collect();
+                return format!("{clean_key}=[redacted]");
+            }
+        }
+        // user:pass@host without a scheme.
+        if let Some((userinfo, host)) = tok.rsplit_once('@') {
+            if let Some((user, _)) = userinfo.split_once(':') {
+                if !user.is_empty() && !host.is_empty() {
+                    return format!("{user}:[redacted]@{host}");
                 }
             }
-            if let Some((k, _)) = tok.split_once('=') {
-                let lk = k.to_ascii_lowercase();
-                if matches!(
-                    lk.as_str(),
-                    "password"
-                        | "passwd"
-                        | "passphrase"
-                        | "token"
-                        | "secret"
-                        | "api_key"
-                        | "apikey"
-                        | "credential"
-                        | "credentials"
-                        | "authorization"
-                ) {
-                    return format!("{k}=[redacted]");
-                }
+        }
+        tok.to_string()
+    }
+    // Preserve whitespace exactly (leading spaces, CR/LF
+    // that later sanitizers escape): only tokens change.
+    let mut out = String::with_capacity(s.len());
+    let mut redact_next = false;
+    let mut pending_secret_key = false;
+    let mut rest = s;
+    while !rest.is_empty() {
+        let ws_len = rest.len() - rest.trim_start().len();
+        if ws_len > 0 {
+            out.push_str(&rest[..ws_len]);
+            rest = &rest[ws_len..];
+            continue;
+        }
+        let tok_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let tok = &rest[..tok_len];
+        rest = &rest[tok_len..];
+        if redact_next {
+            out.push_str("[redacted]");
+            // "Authorization: Bearer <secret>": Bearer is
+            // itself redacted and the secret follows it.
+            redact_next = tok.eq_ignore_ascii_case("bearer") || tok.eq_ignore_ascii_case("basic");
+            continue;
+        }
+        // "password: value", "Authorization: Bearer value",
+        // bare "Bearer value": the secret is the next token.
+        if pending_secret_key {
+            pending_secret_key = false;
+            if tok == "=" {
+                out.push_str(tok);
+                redact_next = true;
+                continue;
             }
-            tok.to_string()
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+            if let Some(rest) = tok.strip_prefix('=') {
+                let _ = rest;
+                out.push_str("=[redacted]");
+                continue;
+            }
+        }
+        let bare = tok.trim_end_matches(':');
+        if (tok.ends_with(':') && secret_key(bare)) || bare.eq_ignore_ascii_case("bearer") {
+            out.push_str(tok);
+            redact_next = true;
+            continue;
+        }
+        // "password:value" colon form.
+        if let Some((key, _)) = tok.split_once(':') {
+            if secret_key(key) && !tok.contains("://") {
+                out.push_str(&format!("{key}:[redacted]"));
+                continue;
+            }
+        }
+        // "password = value" / "password= value": bare secret
+        // key, secret follows the equals sign.
+        if secret_key(tok.trim_end_matches('=')) && !tok.contains('=') {
+            pending_secret_key = true;
+        } else if tok.ends_with('=') && secret_key(tok.trim_end_matches('=')) {
+            out.push_str(tok);
+            redact_next = true;
+            continue;
+        }
+        out.push_str(&redact_token(tok));
+    }
+    out
 }
 
 pub fn sane_point_time(t: i64, now: i64) -> bool {
@@ -1192,6 +1360,9 @@ fn xml_direct_child_field(xml: &str, tag: &str) -> Option<String> {
 }
 
 fn xml_field_scan(xml: &str, tag: &str, direct_only: bool) -> Option<String> {
+    if xml.len() > 1024 * 1024 {
+        return None;
+    }
     if tag.is_empty()
         || !tag
             .bytes()
@@ -1279,6 +1450,9 @@ fn xml_field_scan(xml: &str, tag: &str, direct_only: bool) -> Option<String> {
         let self_closing = xml[lt..gt].trim_end().ends_with('/');
         if name != tag {
             if !self_closing {
+                if stack.len() >= 64 {
+                    return None;
+                }
                 stack.push(name);
             }
             i = gt + 1;
@@ -1292,6 +1466,9 @@ fn xml_field_scan(xml: &str, tag: &str, direct_only: bool) -> Option<String> {
             // Nested occurrence: not a direct child, and a
             // second (direct) one would be ambiguous above.
             if !self_closing {
+                if stack.len() >= 64 {
+                    return None;
+                }
                 stack.push(name);
             }
             i = gt + 1;
@@ -1555,22 +1732,44 @@ fn list_subdirs_capped(
 /// config and must not make the provider Available. Require
 /// a plausible SUBVOLUME assignment (every real snapper
 /// config carries one) in a bounded, regular-file read.
-fn snapper_config_content_ok(path: &Path) -> bool {
+/// The exact SUBVOLUME a snapper config names, or None when
+/// the config is not snapper grammar: exactly one
+/// `SUBVOLUME="<absolute normalized path>"` assignment.
+/// Relative/traversal/duplicate/spaced/single-quoted forms
+/// would snapshot a different target than the name implies.
+fn snapper_config_subvolume(path: &Path) -> Option<String> {
     let text = read_snapshot_info(path);
     if text.is_empty() || text.len() > 64 * 1024 {
-        return false;
+        return None;
     }
-    text.lines().any(|line| {
+    let mut found: Option<String> = None;
+    for line in text.lines() {
         let line = line.trim();
-        match line.split_once('=') {
-            Some((key, value)) => {
-                key.trim() == "SUBVOLUME"
-                    && !value.trim().trim_matches('"').is_empty()
-                    && value.len() <= 1024
-            }
-            None => false,
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "SUBVOLUME" {
+            continue;
         }
-    })
+        if key != "SUBVOLUME" || found.is_some() {
+            return None;
+        }
+        let value = value.trim();
+        let inner = value.strip_prefix('"')?.strip_suffix('"')?;
+        if inner.is_empty()
+            || inner.len() > 1024
+            || !inner.starts_with('/')
+            || inner.contains(['"', '\'', '\\'])
+            || inner.chars().any(|c| c.is_control() || is_format_char(c))
+            || inner.split('/').any(|part| part == "." || part == "..")
+            || (inner.len() > 1 && inner.ends_with('/'))
+            || inner.contains("//")
+        {
+            return None;
+        }
+        found = Some(inner.to_string());
+    }
+    found
 }
 
 fn snapper_config_names(dir: &Path) -> (Vec<String>, bool) {
@@ -1608,7 +1807,8 @@ fn snapper_config_names(dir: &Path) -> (Vec<String>, bool) {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
             && !name.starts_with('.')
             && !name.ends_with('.')
-            && snapper_config_content_ok(&entry.path())
+            && snapper_config_subvolume(&entry.path())
+                .is_some_and(|sub| name != "root" || sub == "/")
         {
             names.push(name);
         }
@@ -2534,7 +2734,10 @@ pub struct CreatePlan {
 
 impl CreatePlan {
     pub fn gates_passed(&self) -> bool {
-        self.checks.iter().all(|c| c.passed)
+        // Empty checks are not a pass: all() on an empty
+        // iterator is true, so a fabricated/cleared plan
+        // would present as gate-approved.
+        !self.checks.is_empty() && self.checks.iter().all(|c| c.passed)
     }
 }
 
@@ -2626,6 +2829,8 @@ pub const MAX_SCAN_AGE_SECS: i64 = 3600;
 /// see `is_executable_file`).
 fn revalidate_executable(exe: &str, expected_name: &str) -> bool {
     if exe.len() > 512
+        || exe.ends_with('/')
+        || exe.contains("//")
         || !exe.starts_with('/')
         || exe
             .chars()
@@ -2649,6 +2854,57 @@ fn revalidate_executable(exe: &str, expected_name: &str) -> bool {
     }
 }
 
+/// Live revalidation of the config/store a create preview
+/// will actually use, beyond the scanned state snapshot:
+/// Timeshift's config must still parse as a device choice,
+/// the bound Snapper config must still exist with a valid
+/// SUBVOLUME ("/" for root), and the Windows System32
+/// evidence file must still exist. Stale/fabricated state
+/// naming a vanished target grounds no preview.
+fn live_provider_identity_ok(provider_id: &str, provider: Option<&Provider>) -> bool {
+    match provider_id {
+        "timeshift" => timeshift_config_valid(&read_snapshot_info(Path::new(
+            "/etc/timeshift/timeshift.json",
+        ))),
+        "snapper" => {
+            let Some(provider) = provider else {
+                return false;
+            };
+            let bound = if provider.configs.iter().any(|c| c == "root") {
+                Some("root")
+            } else if provider.configs.len() == 1 {
+                Some(provider.configs[0].as_str())
+            } else {
+                None
+            };
+            let Some(bound) = bound else {
+                return false;
+            };
+            if bound.is_empty()
+                || bound.len() > 64
+                || !bound
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                || bound.starts_with('.')
+                || bound.ends_with('.')
+            {
+                return false;
+            }
+            snapper_config_subvolume(&Path::new("/etc/snapper/configs").join(bound))
+                .is_some_and(|sub| bound != "root" || sub == "/")
+        }
+        "windows-restore" => provider
+            .and_then(|p| p.executable.as_deref())
+            .is_some_and(|exe| {
+                exe.eq_ignore_ascii_case(r"C:\Windows\System32\vssadmin.exe")
+                    && Path::new(exe).is_file()
+            }),
+        // Time Machine plans already refuse on label honesty;
+        // other providers have no identity to bind.
+        _ => true,
+    }
+}
+
 pub fn plan_create_point(
     state: &RecoveryState,
     provider_id: &str,
@@ -2664,6 +2920,8 @@ pub fn plan_create_point(
         typed_phrase,
         now_unix(),
         &revalidate_executable,
+        state.platform == PlatformKind::current(),
+        &live_provider_identity_ok,
     )
 }
 
@@ -2675,6 +2933,8 @@ fn plan_create_point_inner(
     typed_phrase: Option<&str>,
     now: i64,
     exe_trusted: &dyn Fn(&str, &str) -> bool,
+    platform_is_current: bool,
+    live_identity_ok: &dyn Fn(&str, Option<&Provider>) -> bool,
 ) -> CreatePlan {
     let mut checks = Vec::new();
     let label_ok = validate_label(label);
@@ -2706,9 +2966,7 @@ fn plan_create_point_inner(
         name: "Provider available".into(),
         passed: provider_ok,
         detail: match provider {
-            Some(_) if provider_dup => {
-                "Ambiguous provider: duplicate ids, refusing to pick one.".into()
-            }
+            _ if provider_dup => "Ambiguous provider: duplicate ids, refusing to pick one.".into(),
             Some(p) if !provider_belongs_on_platform(p.kind, state.platform) => format!(
                 "{} does not belong on {}: mismatched provider/platform evidence.",
                 p.name(),
@@ -2719,6 +2977,19 @@ fn plan_create_point_inner(
                 "Unknown provider \"{}\"",
                 sanitize_text(&provider_id.chars().take(128).collect::<String>())
             ),
+        },
+    });
+    checks.push(GateCheck {
+        name: "Platform matches this machine".into(),
+        passed: platform_is_current,
+        detail: if platform_is_current {
+            format!("State platform {} is this machine.", state.platform.label())
+        } else {
+            format!(
+                "State claims {} but this machine is {}; fabricated or foreign state grounds no preview.",
+                state.platform.label(),
+                PlatformKind::current().label()
+            )
         },
     });
     checks.push(GateCheck {
@@ -2805,23 +3076,24 @@ fn plan_create_point_inner(
     } else {
         None
     };
-    let identity_ok = match provider_id {
-        "timeshift" | "time-machine" => exe_ok,
-        "snapper" => exe_ok && snapper_config.is_some(),
-        // Windows: the preview names the fully module-qualified
-        // cmdlet (a bare Checkpoint-Computer can be shadowed by
-        // a profile function/alias in the admin shell), and the
-        // scanned evidence must be exactly the System32
-        // vssadmin the detector records — any other executable
-        // string is fabricated state, not a scan result.
-        "windows-restore" => {
-            state.platform == PlatformKind::Windows
-                && exe
-                    .map(|e| e.eq_ignore_ascii_case(r"C:\Windows\System32\vssadmin.exe"))
-                    .unwrap_or(false)
-        }
-        _ => false,
-    };
+    let identity_ok = live_identity_ok(provider_id, provider)
+        && match provider_id {
+            "timeshift" | "time-machine" => exe_ok,
+            "snapper" => exe_ok && snapper_config.is_some(),
+            // Windows: the preview names the fully module-qualified
+            // cmdlet (a bare Checkpoint-Computer can be shadowed by
+            // a profile function/alias in the admin shell), and the
+            // scanned evidence must be exactly the System32
+            // vssadmin the detector records — any other executable
+            // string is fabricated state, not a scan result.
+            "windows-restore" => {
+                state.platform == PlatformKind::Windows
+                    && exe
+                        .map(|e| e.eq_ignore_ascii_case(r"C:\Windows\System32\vssadmin.exe"))
+                        .unwrap_or(false)
+            }
+            _ => false,
+        };
     checks.push(GateCheck {
         name: "Command identity bound".into(),
         passed: identity_ok,
@@ -2974,9 +3246,9 @@ pub fn gate_reset(state: &RecoveryState, reset_id: &str) -> Result<(), String> {
             "Unknown reset option \"{}\".",
             sanitize_text(&reset_id.chars().take(128).collect::<String>())
         )),
-        Some(r) if !r.enabled => Err(sanitize_text(
+        Some(r) if !r.enabled => Err(sanitize_text(&redact_secret_text(
             &r.gate_reason.chars().take(512).collect::<String>(),
-        )),
+        ))),
         Some(_) => Err("Reset is disabled.".into()),
     }
 }
@@ -3177,15 +3449,17 @@ impl AuditLog {
         // Cap before counting/cloning: only 513 chars are ever
         // walked or copied, however large the input field is.
         let cap = |v: &str| -> String {
-            let mut it = v.chars();
+            // Redact a wider head BEFORE truncating: cutting
+            // at 512 first leaked partial URL credentials
+            // whose '@' fell past the cap.
+            let head: String = v.chars().take(4096).collect();
+            let redacted = sanitize_text(&redact_secret_text(&head));
+            let mut it = redacted.chars();
             let mut t: String = it.by_ref().take(512).collect();
-            if it.next().is_some() {
+            if it.next().is_some() || v.chars().take(4097).count() > 4096 {
                 t.push_str("...[truncated]");
             }
-            // Audit fields are retained/exported: no raw
-            // control/format residue, no URL userinfo or
-            // key=value secrets.
-            redact_secret_text(&sanitize_text(&t))
+            t
         };
         let mut entry = AuditEntry {
             seq,
@@ -3407,24 +3681,27 @@ fn capped_json_str(s: &str) -> Json {
     // only past the cap must not render identical, and a
     // truncated id must not exactly match another object's
     // full id (wrong-object follow-up).
-    let mut it = s.chars();
+    // Free text (detail/label/destination) is redacted
+    // before capping, exactly like audit fields: agent
+    // JSON must not export URL/query/bearer secrets that
+    // scan data happened to carry.
+    let wide: String = s.chars().take(4096).collect();
+    let redacted = redact_secret_text(&wide);
+    let mut it = redacted.chars();
     let head: String = it.by_ref().take(1024).collect();
-    if it.next().is_some() {
+    if it.next().is_some() || s.chars().take(4097).count() > 4096 {
         Json::Str(format!("{head}...[truncated]"))
     } else {
         Json::Str(head)
     }
 }
 
-fn provider_json(state: &RecoveryState, p: &Provider) -> Json {
+fn provider_json(p: &Provider, usable: &[ProviderKind]) -> Json {
     Json::obj(vec![
         ("id", Json::str(&format!("provider:{}", p.id()))),
         ("name", Json::str(p.name())),
         ("status", Json::str(p.status.label())),
-        (
-            "usable",
-            Json::Bool(usable_provider_kinds(state).contains(&p.kind)),
-        ),
+        ("usable", Json::Bool(usable.contains(&p.kind))),
         (
             "configs",
             Json::Arr(
@@ -3482,6 +3759,7 @@ fn point_json(p: &RestorePoint) -> Json {
 }
 
 fn summary_json(state: &RecoveryState) -> Json {
+    let usable = usable_provider_kinds(state);
     let now = now_unix();
     let (score, reasons) = state.readiness(now);
     let scan_age = now.saturating_sub(state.scanned_unix);
@@ -3495,7 +3773,11 @@ fn summary_json(state: &RecoveryState) -> Json {
         ),
         (
             "truncated",
-            Json::Bool(state.providers.len() > 1024 || state.backups.len() > 1024),
+            Json::Bool(
+                state.providers.len() > 1024
+                    || state.points.len() > 8192
+                    || state.backups.len() > 1024,
+            ),
         ),
         ("readiness_score", Json::num(score as i64)),
         (
@@ -3513,7 +3795,7 @@ fn summary_json(state: &RecoveryState) -> Json {
                     .providers
                     .iter()
                     .take(1024)
-                    .map(|p| provider_json(state, p))
+                    .map(|p| provider_json(p, &usable))
                     .collect(),
             ),
         ),
@@ -3524,8 +3806,7 @@ fn summary_json(state: &RecoveryState) -> Json {
                 // double-counts duplicate rows readiness
                 // already refuses to score.
                 let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
-                state
-                    .points
+                state.points[..state.points.len().min(8192)]
                     .iter()
                     .filter(|p| seen.insert((p.provider_id.as_str(), p.id.as_str())))
                     .count() as i64
@@ -3567,10 +3848,26 @@ pub fn recommendations(state: &RecoveryState, now_unix: i64) -> Vec<String> {
         );
     }
     let usable = usable_provider_kinds(state);
-    let verified_latest = state
-        .points
+    // Duplicate (provider, id) copies are ambiguous and
+    // prove nothing here either, matching readiness.
+    let considered = &state.points[..state.points.len().min(8192)];
+    let mut counts: std::collections::BTreeMap<(&str, &str), usize> =
+        std::collections::BTreeMap::new();
+    for p in considered {
+        *counts
+            .entry((p.provider_id.as_str(), p.id.as_str()))
+            .or_default() += 1;
+    }
+    let unique = |p: &RestorePoint| {
+        counts
+            .get(&(p.provider_id.as_str(), p.id.as_str()))
+            .copied()
+            .unwrap_or(0)
+            == 1
+    };
+    let verified_latest = considered
         .iter()
-        .filter(|p| p.verified && usable.iter().any(|k| k.id() == p.provider_id))
+        .filter(|p| unique(p) && p.verified && usable.iter().any(|k| k.id() == p.provider_id))
         .filter_map(|p| p.created_unix)
         .filter(|t| sane_point_time(*t, now_unix))
         .max();
@@ -3588,7 +3885,10 @@ pub fn recommendations(state: &RecoveryState, now_unix: i64) -> Vec<String> {
             ));
         }
     }
-    let unverified = state.points.iter().filter(|p| !p.verified).count();
+    let unverified = considered
+        .iter()
+        .filter(|p| unique(p) && !p.verified)
+        .count();
     if unverified > 0 {
         out.push(format!(
             "{unverified} restore point(s) are unverified: integrity is unproven."
@@ -3617,9 +3917,13 @@ fn csv_field(raw: &str) -> String {
     // Cap before cloning/sanitizing: one fabricated multi-MB
     // field must not be copied whole into the export.
     let capped: String = {
-        let mut it = raw.chars();
+        // Redact a wider head before capping so a secret
+        // split by the 1024-char cap cannot leak its head.
+        let wide: String = raw.chars().take(4096).collect();
+        let redacted = redact_secret_text(&wide);
+        let mut it = redacted.chars();
         let head: String = it.by_ref().take(1024).collect();
-        if it.next().is_some() {
+        if it.next().is_some() || raw.chars().take(4097).count() > 4096 {
             format!("{head}...[truncated]")
         } else {
             head
@@ -3674,50 +3978,64 @@ pub fn export_inventory_csv(state: &RecoveryState) -> String {
 ",
         );
     }
-    let mut rows: Vec<String> = Vec::new();
-    for p in state.providers.iter().take(MAX_EXPORT_ROWS) {
-        rows.push(format!(
-            "provider,{},{},{},,{},{},
-",
-            csv_field(p.id()),
-            csv_field(p.id()),
-            csv_field(p.name()),
-            csv_field(p.status.label()),
-            csv_field(&p.detail)
-        ));
-    }
-    for p in state.points.iter().take(MAX_EXPORT_ROWS) {
-        rows.push(format!(
-            "point,{},{},{},{},{},{},{}
-",
-            csv_field(&p.id),
-            csv_field(&p.provider_id),
-            csv_field(&p.label),
-            p.created_unix.map(|n| n.to_string()).unwrap_or_default(),
-            csv_field(p.kind.label()),
-            csv_field(&p.description),
-            p.verified
-        ));
-    }
-    for b in state.backups.iter().take(MAX_EXPORT_ROWS) {
-        rows.push(format!(
-            "backup,{},{},,{},{},{},
-",
-            csv_field(&format!("backup:{}", b.provider_id)),
-            csv_field(&b.provider_id),
-            b.last_backup_unix
-                .map(|n| n.to_string())
-                .unwrap_or_default(),
-            csv_field(b.state.label()),
-            csv_field(&b.detail)
-        ));
-    }
-    for row in rows {
+    // Stream rows into the output under the byte budget:
+    // building every row first let sanitized expansion
+    // reach hundreds of MiB before the cap was checked.
+    let push_row = |out: &mut String, row: String, truncated: &mut bool| -> bool {
         if out.len() + row.len() > MAX_EXPORT_BYTES {
-            truncated = true;
-            break;
+            *truncated = true;
+            return false;
         }
         out.push_str(&row);
+        true
+    };
+    'rows: {
+        for p in state.providers.iter().take(MAX_EXPORT_ROWS) {
+            let row = format!(
+                "provider,{},{},{},,{},{},
+",
+                csv_field(p.id()),
+                csv_field(p.id()),
+                csv_field(p.name()),
+                csv_field(p.status.label()),
+                csv_field(&p.detail)
+            );
+            if !push_row(&mut out, row, &mut truncated) {
+                break 'rows;
+            }
+        }
+        for p in state.points.iter().take(MAX_EXPORT_ROWS) {
+            let row = format!(
+                "point,{},{},{},{},{},{},{}
+",
+                csv_field(&p.id),
+                csv_field(&p.provider_id),
+                csv_field(&p.label),
+                p.created_unix.map(|n| n.to_string()).unwrap_or_default(),
+                csv_field(p.kind.label()),
+                csv_field(&p.description),
+                p.verified
+            );
+            if !push_row(&mut out, row, &mut truncated) {
+                break 'rows;
+            }
+        }
+        for b in state.backups.iter().take(MAX_EXPORT_ROWS) {
+            let row = format!(
+                "backup,{},{},,{},{},{},
+",
+                csv_field(&format!("backup:{}", b.provider_id)),
+                csv_field(&b.provider_id),
+                b.last_backup_unix
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+                csv_field(b.state.label()),
+                csv_field(&b.detail)
+            );
+            if !push_row(&mut out, row, &mut truncated) {
+                break 'rows;
+            }
+        }
     }
     if truncated {
         out.push_str(
@@ -3849,7 +4167,7 @@ pub fn agent_dispatch(
                                 .providers
                                 .iter()
                                 .take(MAX_LIST_ENTRIES)
-                                .map(|p| provider_json(state, p))
+                                .map(|p| provider_json(p, &usable_provider_kinds(state)))
                                 .collect(),
                         ),
                     ),
@@ -3934,13 +4252,13 @@ pub fn agent_dispatch(
                     "ambiguous",
                     format!(
                         "Ambiguous id \"{}\": duplicate entries, refusing to pick one.",
-                        sanitize_text(&target.chars().take(128).collect::<String>())
+                        sanitize_text(&redact_secret_text(&target.chars().take(128).collect::<String>()))
                     ),
                     Json::Null,
                 );
             }
             let found: Option<Json> = if let Some(id) = target.strip_prefix("provider:") {
-                state.provider(id).map(|p| provider_json(state, p))
+                state.provider(id).map(|p| provider_json(p, &usable_provider_kinds(state)))
             } else if let Some(id) = target.strip_prefix("boot:") {
                 state.boot_options.iter().find(|b| b.id == id).map(|b| {
                     Json::obj(vec![
@@ -3992,7 +4310,7 @@ pub fn agent_dispatch(
                     "ok",
                     format!(
                         "Found {}.",
-                        sanitize_text(&target.chars().take(128).collect::<String>())
+                        sanitize_text(&redact_secret_text(&target.chars().take(128).collect::<String>()))
                     ),
                     data,
                 ),
@@ -4002,7 +4320,7 @@ pub fn agent_dispatch(
                     "not_found",
                     format!(
                         "No recovery object with id \"{}\".",
-                        sanitize_text(&target.chars().take(128).collect::<String>())
+                        sanitize_text(&redact_secret_text(&target.chars().take(128).collect::<String>()))
                     ),
                     Json::Null,
                 ),
@@ -4227,6 +4545,18 @@ pub fn agent_dispatch(
                     );
                 }
             }
+            if scoped
+                .iter()
+                .any(|p| p.id.chars().count() > 1024 || p.provider_id.chars().count() > 1024)
+            {
+                return respond(
+                    audit,
+                    false,
+                    "ambiguous",
+                    "Restore point id/provider exceeds the output cap; truncated decisions would name the wrong object, refusing to plan retention.".into(),
+                    Json::Null,
+                );
+            }
             let decisions = plan_retention(&scoped, &policy, now_unix());
             let prune = decisions.iter().filter(|d| !d.keep).count();
             let data = Json::obj(vec![
@@ -4241,9 +4571,20 @@ pub fn agent_dispatch(
                 (
                     "point_set_digest",
                     Json::str(&{
+                        // Length-prefixed: "x\ntimeshift:y"
+                        // in one id must not digest as two
+                        // points x and y.
                         let mut ids: Vec<String> = scoped
                             .iter()
-                            .map(|p| format!("{}:{}", p.provider_id, p.id))
+                            .map(|p| {
+                                format!(
+                                    "{}:{}|{}:{}",
+                                    p.provider_id.len(),
+                                    p.provider_id,
+                                    p.id.len(),
+                                    p.id
+                                )
+                            })
                             .collect();
                         ids.sort();
                         foundation::audit::to_hex(&foundation::crypto::sha256(
@@ -4263,6 +4604,11 @@ pub fn agent_dispatch(
                                     ("point_id", capped_json_str(&d.point_id)),
                                     ("provider_id", capped_json_str(&d.provider_id)),
                                     ("keep", Json::Bool(d.keep)),
+                                    (
+                                        "created_unix",
+                                        d.created_unix.map(Json::num).unwrap_or(Json::Null),
+                                    ),
+                                    ("verified", Json::Bool(d.verified)),
                                     ("reason", capped_json_str(&d.reason)),
                                 ])
                             })
@@ -5249,6 +5595,8 @@ mod tests {
             Some(CREATE_PHRASE),
             now,
             &|_, _| true,
+            true,
+            &|_, _| true,
         );
         assert!(plan.gates_passed(), "{:?}", plan.checks);
         assert!(!plan.executable);
@@ -6156,6 +6504,8 @@ mod recovery2_tests {
             Some(CREATE_PHRASE),
             now,
             &|_, _| true,
+            true,
+            &|_, _| true,
         );
         assert!(plan.gates_passed(), "{:?}", plan.checks);
         assert!(
@@ -6281,6 +6631,8 @@ mod recovery3_tests {
                 Some(CREATE_PHRASE),
                 at,
                 trust,
+                true,
+                &|_, _| true,
             );
             assert!(!plan.gates_passed(), "at={at}");
             assert!(plan.command_preview.contains("withheld"));
@@ -6304,6 +6656,8 @@ mod recovery3_tests {
             Some(CREATE_PHRASE),
             now,
             trust,
+            true,
+            &|_, _| true,
         );
         assert!(!plan.gates_passed());
         assert!(plan
@@ -6332,6 +6686,8 @@ mod recovery3_tests {
             Some(CREATE_PHRASE),
             now,
             trust,
+            true,
+            &|_, _| true,
         );
         assert!(plan.gates_passed(), "{:?}", plan.checks);
         assert!(
@@ -6349,6 +6705,8 @@ mod recovery3_tests {
             Some(CREATE_PHRASE),
             now,
             trust,
+            true,
+            &|_, _| true,
         );
         assert!(!plan.gates_passed());
         assert!(plan.command_preview.contains("withheld"));
@@ -6374,6 +6732,8 @@ mod recovery3_tests {
             Some(CREATE_PHRASE),
             now,
             trust,
+            true,
+            &|_, _| true,
         );
         assert!(!plan.gates_passed());
         assert!(plan
@@ -6654,6 +7014,8 @@ mod recovery4_tests {
             Some(CREATE_PHRASE),
             now,
             &|_, _| true,
+            true,
+            &|_, _| true,
         );
         assert!(!plan.gates_passed(), "{:?}", plan.checks);
         assert!(plan.command_preview.contains("withheld"));
@@ -6666,6 +7028,8 @@ mod recovery4_tests {
             true,
             Some(CREATE_PHRASE),
             now,
+            &|_, _| true,
+            true,
             &|_, _| true,
         );
         assert!(plan.gates_passed(), "{:?}", plan.checks);
@@ -6805,8 +7169,144 @@ mod recovery5_tests {
         // provider_json usable binds state, configs surfaced.
         let dup = state.providers[0].clone();
         state.providers.push(dup);
-        let j = provider_json(&state, &state.providers[0]).to_string();
+        let j = provider_json(&state.providers[0], &usable_provider_kinds(&state)).to_string();
         assert!(j.contains("\"usable\":false"), "{j}");
         assert!(j.contains("\"configs\""), "{j}");
+    }
+}
+
+#[cfg(test)]
+mod recovery6_tests {
+    use super::*;
+
+    #[test]
+    fn secret_redaction_spellings_and_exports() {
+        for raw in [
+            "--password=hunter2",
+            "access_token=hunter2",
+            "password: hunter2",
+            "password:hunter2",
+            "Authorization: Bearer hunter2",
+            "Bearer hunter2",
+            "https://host/x?token=hunter2",
+            "https://user:hunter2@host/x",
+            "nfs:user:hunter2@host",
+            "client_secret=hunter2",
+        ] {
+            let out = redact_secret_text(raw);
+            assert!(!out.contains("hunter2"), "{raw} -> {out}");
+        }
+        let mut state = sample_state(now_unix());
+        state.points[0].label = "https://user:hunter2@host token=hunter2".into();
+        state.providers[0].detail = "Authorization: Bearer hunter2".into();
+        assert!(!export_inventory_csv(&state).contains("hunter2"));
+        assert!(!point_json(&state.points[0]).to_string().contains("hunter2"));
+        assert!(!provider_json(&state.providers[0], &[])
+            .to_string()
+            .contains("hunter2"));
+        // Audit truncation cannot leak a partial credential.
+        let mut audit = AuditLog::new();
+        let filler = "x".repeat(500);
+        audit.record(
+            Actor::Agent,
+            "a",
+            "t",
+            "ok",
+            &format!("{filler} https://user:hunter2@host"),
+        );
+        assert!(!audit.entries()[0].detail.contains("hunter2"));
+    }
+
+    #[test]
+    fn born_state_and_identity_verdicts() {
+        let plan = CreatePlan {
+            provider_id: "timeshift".into(),
+            label: "x".into(),
+            command_preview: String::new(),
+            checks: Vec::new(),
+            executable: false,
+            blocked_reason: String::new(),
+        };
+        assert!(!plan.gates_passed());
+        let mut state = sample_state(now_unix());
+        assert_eq!(state.usable_providers(), 0);
+        state.sample_data = false;
+        let dup = state.providers[0].clone();
+        state.providers.push(dup);
+        assert!(state.provider("timeshift").is_none());
+        let dup_point = state.points[0].clone();
+        state.points.push(dup_point);
+        assert!(state.point(&state.points[0].id.clone()).is_none());
+        // Latest tie is ambiguous.
+        state.points.truncate(2);
+        state.points[1].created_unix = state.points[0].created_unix;
+        assert!(state.latest_point().is_none());
+        // Foreign-platform state grounds no public plan.
+        state.platform = if PlatformKind::current() == PlatformKind::Windows {
+            PlatformKind::Linux
+        } else {
+            PlatformKind::Windows
+        };
+        let plan = plan_create_point(&state, "windows-restore", "x", true, Some(CREATE_PHRASE));
+        assert!(!plan.gates_passed());
+        assert!(plan.command_preview.contains("withheld"));
+    }
+
+    #[test]
+    fn xml_depth_and_snapper_subvolume_strict() {
+        let deep = format!(
+            "{}<date>2026-01-01</date>{}",
+            "<a>".repeat(100),
+            "</a>".repeat(100)
+        );
+        assert_eq!(xml_field(&deep, "date"), None);
+        let dir = std::env::temp_dir().join(format!("crabby-recovery6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("root");
+        for (text, ok) in [
+            ("SUBVOLUME=\"/\"\n", true),
+            ("SUBVOLUME=\"/home\"\n", true), // valid config, but not root
+            ("SUBVOLUME=\"../../home\"\n", false),
+            ("SUBVOLUME = \"/\"\n", false),
+            ("SUBVOLUME='/'\n", false),
+            ("SUBVOLUME=\"/\"\nSUBVOLUME=\"/home\"\n", false),
+            ("SUBVOLUME=\"relative\"\n", false),
+        ] {
+            std::fs::write(&cfg, text).unwrap();
+            assert_eq!(snapper_config_subvolume(&cfg).is_some(), ok, "{text}");
+        }
+        std::fs::write(&cfg, "SUBVOLUME=\"/home\"\n").unwrap();
+        assert!(snapper_config_names(&dir).0.is_empty());
+        std::fs::write(&cfg, "SUBVOLUME=\"/\"\n").unwrap();
+        assert_eq!(snapper_config_names(&dir).0, vec!["root".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod recovery7_tests {
+    use super::*;
+    #[test]
+    fn redaction_spaced_header_path_and_format_split() {
+        for raw in [
+            "password = hunter2",
+            "password= hunter2",
+            "X-Api-Key: hunter2",
+            "x-api-key=hunter2",
+            "Authorization: Basic aHVudGVyMg==",
+            "Cookie: session=hunter2",
+            "Bearer:hunter2",
+            "https://host/password=hunter2/x",
+            "https://host/x;password=hunter2",
+            "passcode=hunter2",
+            "pwd=hunter2",
+            "secretkey=hunter2",
+            "access-key=hunter2",
+            "pass\u{200b}word=hunter2",
+        ] {
+            let out = redact_secret_text(raw);
+            assert!(!out.contains("hunter2"), "{raw} -> {out}");
+        }
     }
 }

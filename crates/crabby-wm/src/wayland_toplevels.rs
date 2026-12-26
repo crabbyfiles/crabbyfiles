@@ -2202,9 +2202,25 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
         .map(|m| m.workspace)
         .or_else(|| wm.workspaces.first().map(|w| w.id))
         .unwrap_or(0);
-    // Bound the snapshot like plan_control does: a forged
-    // oversized list must not make sync quadratic/unbounded.
-    let toplevels = &snap.toplevels[..snap.toplevels.len().min(MAX_TOPLEVELS)];
+    // wm6: over-cap or duplicate/zero handles refuse whole;
+    // truncating then deleting absent windows presented a
+    // partial prefix as truth.
+    if snap.toplevels.len() > MAX_TOPLEVELS {
+        return;
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        if snap
+            .toplevels
+            .iter()
+            // wm7: client-range handles are not toplevel identity
+            // (plan_control already required server range).
+            .any(|t| !valid_server_handle(t.handle) || !seen.insert(t.handle))
+        {
+            return;
+        }
+    }
+    let toplevels = &snap.toplevels[..];
     // Cap + sanitise app_id/title clones once, up front:
     // a forged snapshot's megabyte strings are never
     // cloned or hashed whole, and matching against model
@@ -2387,6 +2403,32 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
 pub fn sync_workspaces_into(wm: &mut Wm, snap: &WorkspaceSnapshot) {
     if snap.workspaces.is_empty() {
         return; // an empty readout creates/renames nothing
+    }
+    // wm7: duplicate/invalid handles or multiple active
+    // workspaces are ambiguous evidence; refuse whole rather
+    // than renaming/switching from a guessed prefix. (Over-cap
+    // lists still grow to the model cap without switching to
+    // a past-cap active index, per proof21.)
+    {
+        let mut seen = std::collections::HashSet::new();
+        if snap
+            .workspaces
+            .iter()
+            .take(crate::model::MAX_WORKSPACES)
+            .any(|w| !valid_server_handle(w.handle) || !seen.insert(w.handle))
+        {
+            return;
+        }
+        if snap
+            .workspaces
+            .iter()
+            .filter(|w| w.active && !w.hidden)
+            .take(2)
+            .count()
+            > 1
+        {
+            return;
+        }
     }
     // Cap every scan at the model workspace cap before
     // walking a forged snapshot: names/active flags past
@@ -4173,7 +4215,8 @@ mod proof21_tests {
         let before = wm.primary_monitor().unwrap().workspace;
         let workspaces = (0..20)
             .map(|i| WaylandWorkspace {
-                handle: i as u32 + 1,
+                // wm7: server-range handles (client-range refused).
+                handle: SERVER_ID_MIN + i as u32,
                 id: None,
                 name: format!("ws{i}"),
                 coordinates: vec![i as u32],
@@ -4650,5 +4693,72 @@ mod wm4_tests {
             )
             .is_err());
         assert!(conn.toplevels().is_err(), "stale snapshot still served");
+    }
+}
+
+#[cfg(test)]
+mod wm7_tests {
+    use super::*;
+    fn ws(handle: u32, active: bool) -> WaylandWorkspace {
+        WaylandWorkspace {
+            handle,
+            id: None,
+            name: "ws".into(),
+            coordinates: vec![0],
+            active,
+            urgent: false,
+            hidden: false,
+            capabilities: None,
+            group: None,
+        }
+    }
+    #[test]
+    fn wm7_sync_refuses_client_handles_and_ambiguous_workspaces() {
+        // Client-range toplevel handle: whole sync refused.
+        let mut wm = crate::model::demo_wm();
+        let before = wm.windows.len();
+        sync_into(
+            &mut wm,
+            &ToplevelSnapshot {
+                toplevels: vec![WaylandToplevel {
+                    handle: 2,
+                    app_id: "x".into(),
+                    title: "t".into(),
+                    maximized: false,
+                    minimized: false,
+                    activated: true,
+                    fullscreen: false,
+                    outputs: vec![],
+                }],
+                outputs: vec![],
+                seat: None,
+            },
+        );
+        assert_eq!(wm.windows.len(), before);
+        // Duplicate workspace handles / two active: no rename/switch.
+        for workspaces in [
+            vec![ws(SERVER_ID_MIN, true), ws(SERVER_ID_MIN, false)],
+            vec![ws(SERVER_ID_MIN, true), ws(SERVER_ID_MIN + 1, true)],
+            vec![ws(3, true)],
+        ] {
+            let mut wm = crate::model::demo_wm();
+            let names: Vec<String> = wm.workspaces.iter().map(|w| w.name.clone()).collect();
+            let shown = wm.primary_monitor().unwrap().workspace;
+            sync_workspaces_into(
+                &mut wm,
+                &WorkspaceSnapshot {
+                    groups: vec![],
+                    workspaces,
+                },
+            );
+            assert_eq!(
+                wm.workspaces
+                    .iter()
+                    .map(|w| w.name.clone())
+                    .collect::<Vec<_>>(),
+                names
+            );
+            assert_eq!(wm.primary_monitor().unwrap().workspace, shown);
+        }
     }
 }

@@ -268,6 +268,35 @@ impl NotificationAssembler {
         self.pending.len()
     }
 
+    /// A partial with no displayable text (proof35):
+    /// control/format-only payloads sanitise to empty
+    /// and count as empty, not as text worth a slot.
+    fn partial_is_empty(partial: &PartialNotification) -> bool {
+        sanitize_host_text(&partial.title, 1).is_empty()
+            && sanitize_host_text(&partial.body, 1).is_empty()
+    }
+
+    /// Make room for a new partial at cap. Empty
+    /// partials go first (proof34/35); an incoming
+    /// empty partial never evicts text — it is dropped
+    /// instead. Returns whether to create.
+    fn evict_for_new(&mut self, incoming_empty: bool) -> bool {
+        if self.pending.len() < MAX_ASSEMBLIES {
+            return true;
+        }
+        match self.pending.iter().position(Self::partial_is_empty) {
+            Some(idx) => {
+                self.pending.remove(idx);
+                true
+            }
+            None if incoming_empty => false,
+            None => {
+                self.pending.pop_front();
+                true
+            }
+        }
+    }
+
     /// Feed the part after `99;`. Returns the completed
     /// notification, or `None` while chunks are still coming
     /// (or the request was a query/close/empty/malformed).
@@ -401,10 +430,15 @@ impl NotificationAssembler {
                 // announced on the completing icon chunk
                 // gated as normal.
                 if !id.is_empty() {
-                    if let Some(partial) = self.pending.iter_mut().find(|p| p.id == id) {
+                    if let Some(idx) = self.pending.iter().position(|p| p.id == id) {
+                        // Recency (proof35): a touched
+                        // partial is most recently active,
+                        // not the next eviction victim.
+                        let mut partial = self.pending.remove(idx).expect("index in range");
                         if let Some(urgency) = urgency {
                             partial.urgency = urgency;
                         }
+                        self.pending.push_back(partial);
                     } else if !done {
                         // A non-final non-text chunk starts
                         // the assembly (proof33): icon-first
@@ -420,20 +454,7 @@ impl NotificationAssembler {
                         // every slot holds text, drop the
                         // icon chunk instead of a real
                         // notification.
-                        let mut create = true;
-                        if self.pending.len() >= MAX_ASSEMBLIES {
-                            match self
-                                .pending
-                                .iter()
-                                .position(|p| p.title.is_empty() && p.body.is_empty())
-                            {
-                                Some(idx) => {
-                                    self.pending.remove(idx);
-                                }
-                                None => create = false,
-                            }
-                        }
-                        if create {
+                        if self.evict_for_new(true) {
                             self.pending.push_back(PartialNotification {
                                 id: id.clone(),
                                 title: String::new(),
@@ -493,25 +514,42 @@ impl NotificationAssembler {
                 make_notification(&text, "", NotificationSource::Osc99, urgency, None)
             };
         }
-        let idx = match self.pending.iter().position(|p| p.id == id) {
-            Some(idx) => idx,
+        // A completing chunk for a new id never joins an
+        // assembly (proof35): it completes one-shot
+        // without evicting a pending partial to seat a
+        // partial it immediately removes.
+        let existing = self.pending.iter().position(|p| p.id == id);
+        if existing.is_none() && done {
+            let urgency = urgency.unwrap_or_default();
+            return if kind == "body" {
+                make_notification("", &text, NotificationSource::Osc99, urgency, Some(id))
+            } else {
+                make_notification(&text, "", NotificationSource::Osc99, urgency, Some(id))
+            };
+        }
+        let mut partial = match existing {
+            // Recency (proof35): refreshed partials move
+            // to the back, so eviction is LRU.
+            Some(idx) => self.pending.remove(idx).expect("index in range"),
             None => {
-                if self.pending.len() >= MAX_ASSEMBLIES {
-                    self.pending.pop_front();
+                // Empty incoming partials follow the
+                // icon-first rule (proof35): evict empty
+                // only, else drop the chunk.
+                let incoming_empty = sanitize_host_text(&text, 1).is_empty();
+                if !self.evict_for_new(incoming_empty) {
+                    return None;
                 }
-                self.pending.push_back(PartialNotification {
+                PartialNotification {
                     id: id.clone(),
                     title: String::new(),
                     body: String::new(),
                     title_chars: 0,
                     body_chars: 0,
                     urgency: urgency.unwrap_or_default(),
-                });
-                self.pending.len() - 1
+                }
             }
         };
         {
-            let partial = &mut self.pending[idx];
             // Only an explicit `u=` changes urgency: a final
             // chunk that omits it must not downgrade a critical
             // alert announced on an earlier chunk.
@@ -529,9 +567,9 @@ impl NotificationAssembler {
             field.push_str(&taken);
         }
         if !done {
+            self.pending.push_back(partial);
             return None;
         }
-        let partial = self.pending.remove(idx)?;
         make_notification(
             &partial.title,
             &partial.body,

@@ -839,7 +839,16 @@ impl NotificationServer {
         {
             let now = std::time::Instant::now();
             if self.notify_times.len() > 256 && !self.notify_times.contains_key(sender) {
-                self.notify_times.clear();
+                // Evict only the stalest sender: clearing all
+                // reset every flood cap at once.
+                if let Some(stalest) = self
+                    .notify_times
+                    .iter()
+                    .min_by_key(|(_, times)| times.back().copied())
+                    .map(|(k, _)| k.clone())
+                {
+                    self.notify_times.remove(&stalest);
+                }
             }
             let times = self.notify_times.entry(sender.to_string()).or_default();
             while times
@@ -873,11 +882,11 @@ impl NotificationServer {
         };
         let action_pairs: Vec<String> = match &args[5] {
             Value::Array { items, .. } => {
-                // Bounded count and per-string length: extra
-                // pairs beyond the model cap are ignored, not
-                // cloned wholesale.
+                if items.len() > MAX_NOTIFY_ACTIONS || items.len() % 2 != 0 {
+                    return invalid_args("Notify actions exceed cap or are not key/label pairs");
+                }
                 let mut out = Vec::new();
-                for item in items.iter().take(MAX_NOTIFY_ACTIONS) {
+                for item in items.iter() {
                     match as_str(item) {
                         Some(s) => out.push(crate::platform_bridge::bounded(s, 128)),
                         None => return invalid_args("Notify actions must be strings"),
@@ -938,6 +947,13 @@ impl NotificationServer {
                     return invalid_args("Notify hints contain a duplicate consumed key");
                 }
             }
+        }
+        // a{sv}: consumed values must be Variant-wrapped.
+        if consumed
+            .values()
+            .any(|v| !matches!(v, Value::Variant { .. }))
+        {
+            return invalid_args("Notify hint values must be variants");
         }
         let hint = |key: &str| match consumed.get(key).copied() {
             Some(Value::Variant { value, .. }) => Some(&**value),
@@ -1198,14 +1214,10 @@ impl NotificationServer {
             ("org.freedesktop.DBus.Introspectable", "Introspect") if args.is_empty() => {
                 Reply::Return(vec![Value::String(INTROSPECTION_XML.into())])
             }
-            ("org.freedesktop.DBus.Properties", "GetAll")
-                if matches!(args.as_slice(), [Value::String(_)]) =>
-            {
+            ("org.freedesktop.DBus.Properties", "GetAll") if matches!(args.as_slice(), [Value::String(i)] if i == DBUS_INTERFACE) => {
                 Reply::Return(vec![Value::dict("s", "v", vec![])])
             }
-            ("org.freedesktop.DBus.Properties", "Get")
-                if matches!(args.as_slice(), [Value::String(_), Value::String(_)]) =>
-            {
+            ("org.freedesktop.DBus.Properties", "Get") if matches!(args.as_slice(), [Value::String(i), Value::String(_)] if i == DBUS_INTERFACE) => {
                 Reply::Error {
                     name: "org.freedesktop.DBus.Error.InvalidArgs",
                     message: "org.freedesktop.Notifications has no properties".into(),
@@ -1418,7 +1430,7 @@ pub mod transport {
                             && as_str(&args[2]).is_some()
                             && as_str(&args[3]).is_some()
                             && as_str(&args[4]).is_some()
-                            && matches!(&args[5], Value::Array { .. })
+                            && matches!(&args[5], Value::Array { items, .. } if items.len() <= MAX_NOTIFY_ACTIONS && items.iter().all(|i| as_str(i).is_some_and(|s| s.len() <= 128)))
                             && matches!(&args[6], Value::Array { items, .. } if items.len() <= MAX_NOTIFY_HINTS)
                             && matches!(args[7], Value::Int32(v) if v >= -1)
                     });
@@ -1606,12 +1618,11 @@ mod tests {
         args[0] = Value::String(big.clone());
         args[3] = Value::String(format!("Secret summary {big}"));
         args[4] = Value::String(big);
+        // Oversized action array is InvalidArgs whole, not
+        // silently truncated into a different notification.
         let reply = server.handle_message(&call("Notify", args), 1000);
-        assert!(matches!(reply, Reply::Return(_)), "{reply:?}");
-        let n = &server.center.items()[0];
-        assert!(n.title.chars().count() <= 120);
-        assert!(n.body.chars().count() <= 1000);
-        assert!(n.actions.len() <= 5);
+        assert!(matches!(reply, Reply::Error { .. }), "{reply:?}");
+        assert!(server.center.items().is_empty());
         assert!(
             server
                 .event_log

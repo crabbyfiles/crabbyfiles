@@ -61,10 +61,16 @@ pub struct Diagnosis {
 /// `driver: None` there is expected, not a fault.
 fn driver_not_applicable(d: &Device) -> bool {
     matches!(d.category, Category::Processors | Category::Firmware)
-        && matches!(
-            d.bus.as_str(),
-            "cpu" | "dmi" | "system_profiler" | "windows" | "acpi" | "platform"
-        )
+        && [
+            "cpu",
+            "dmi",
+            "system_profiler",
+            "windows",
+            "acpi",
+            "platform",
+        ]
+        .iter()
+        .any(|b| d.bus.eq_ignore_ascii_case(b))
 }
 
 /// Cap on a driver/manufacturer field treated as identity evidence.
@@ -82,27 +88,14 @@ fn clean_field(v: &Option<String>) -> Option<&str> {
             && !s.eq_ignore_ascii_case("unknown")
             && !s.eq_ignore_ascii_case("none")
             && !s.eq_ignore_ascii_case("n/a")
+            && !matches!(*s, "-" | "null" | "not installed")
+            && !s.eq_ignore_ascii_case("null")
+            && !s.eq_ignore_ascii_case("not installed")
             && s.len() <= CLEAN_FIELD_MAX_CHARS * 4
             && s.chars().take(CLEAN_FIELD_MAX_CHARS + 1).count() <= CLEAN_FIELD_MAX_CHARS
             && s.trim() == *s
             && crate::sanitize_untrusted(s, CLEAN_FIELD_MAX_CHARS + 1) == *s
     })
-}
-
-/// Bounded exact property lookup (duplicate differing values are
-/// ambiguous evidence, not first-wins).
-fn prop_exact<'a>(d: &'a Device, keys: &[&str]) -> Option<&'a str> {
-    let mut found: Option<&str> = None;
-    for (k, v) in d.properties.iter().take(1024) {
-        if keys.iter().any(|w| k.eq_ignore_ascii_case(w)) {
-            match found {
-                None => found = Some(v.as_str()),
-                Some(prev) if prev == v.as_str() => {}
-                Some(_) => return None,
-            }
-        }
-    }
-    found
 }
 
 fn driver_plan(d: &Device) -> DriverUpdatePlan {
@@ -121,7 +114,7 @@ fn driver_plan(d: &Device) -> DriverUpdatePlan {
     match clean_field(&d.driver) {
         Some(driver) => steps.push(format!(
             "Currently bound driver: {}. Whether a newer one exists is unknown to Crabby.",
-            crate::inventory::redact_win_field(&d.id, driver)
+            crate::redact_device_field(d, driver)
         )),
         None => steps.push(
             "No driver is bound. Check the vendor/OS package source for this hardware ID.".into(),
@@ -130,7 +123,7 @@ fn driver_plan(d: &Device) -> DriverUpdatePlan {
     if let Some(mfr) = clean_field(&d.manufacturer) {
         steps.push(format!(
             "Vendor of record: {}.",
-            crate::inventory::redact_win_field(&d.id, mfr)
+            crate::redact_device_field(d, mfr)
         ));
     }
     DriverUpdatePlan {
@@ -141,7 +134,7 @@ fn driver_plan(d: &Device) -> DriverUpdatePlan {
 }
 
 pub fn diagnose(d: &Device) -> Diagnosis {
-    let redact = |f: &str| crate::inventory::redact_win_field(&d.id, f);
+    let redact = |f: &str| crate::redact_device_field(d, f);
     let mut evidence = vec![
         format!("status: {}", d.status.label()),
         format!("bus: {}", redact(&crate::sanitize_untrusted(&d.bus, 128))),
@@ -157,29 +150,34 @@ pub fn diagnose(d: &Device) -> Diagnosis {
     if let Some(mfr) = clean_field(&d.manufacturer) {
         evidence.push(format!("manufacturer: {}", redact(mfr)));
     }
-    if d.properties.len() > 1024 {
-        evidence.push("properties truncated: evidence past 1024 rows not examined".into());
+    if d.properties.len() > 8192 {
+        evidence.push("properties truncated: evidence past 8192 rows not examined".into());
     }
     let problem_code = crate::problem::reported_problem_code(d).filter(|c| *c != 0);
     if let Some(code) = problem_code {
         evidence.push(format!("problem code: {code}"));
     }
-    let restart_required = prop_exact(d, &["Restart required", "Needs restart", "Reboot required"])
-        .is_some_and(|v| {
-            matches!(
-                v.to_ascii_lowercase().as_str(),
-                "yes" | "true" | "1" | "required"
-            )
-        });
-    let unsigned = prop_exact(d, &["Driver signed", "Signed", "Signature"]).is_some_and(|v| {
-        matches!(
-            v.to_ascii_lowercase().as_str(),
-            "no" | "false" | "0" | "unsigned" | "not signed"
-        )
-    });
+    let ev = crate::problem::evidence(d);
+    let restart_required = ev.restart_required;
+    let unsigned = ev.unsigned;
+    if ev.uncertain {
+        evidence.push("restart/signature evidence: conflicting or unrecognized".into());
+    }
+    if ev.negative_presence {
+        evidence.push("presence evidence: not present/connected/enabled".into());
+    }
+    if ev.garbage_code {
+        evidence.push("problem code: unrecognized value".into());
+    }
     let ambiguous_code = crate::problem::problem_evidence_ambiguous(d);
     if ambiguous_code {
         evidence.push("problem code: conflicting reports".into());
+    }
+    if restart_required {
+        evidence.push("restart required: yes".into());
+    }
+    if unsigned {
+        evidence.push("driver signed: no".into());
     }
     let plan = driver_plan(d);
     let (severity, headline, detail, next_steps): (Severity, String, String, Vec<String>) =
@@ -196,7 +194,7 @@ pub fn diagnose(d: &Device) -> Diagnosis {
                 match clean_field(&d.driver) {
                     Some(driver) => format!(
                         "Driver {} is bound. Crabby cannot tell whether a newer driver exists.",
-                        crate::inventory::redact_win_field(&d.id, driver)
+                        crate::redact_device_field(d, driver)
                     ),
                     None => "Present and usable; no bound driver was reported by enumeration."
                         .into(),
@@ -262,8 +260,19 @@ pub fn diagnose(d: &Device) -> Diagnosis {
     }
     let mut next_steps = next_steps;
     let (severity, headline, detail) = if ambiguous_code {
-        next_steps =
-            vec!["Check the OS device properties / event log to resolve the conflict.".into()];
+        // Preserve status remediation (install/enable) and append
+        // conflict handling; replacing steps hid the real fault.
+        if next_steps == ["No action needed."] {
+            next_steps.clear();
+        }
+        next_steps
+            .push("Check the OS device properties / event log to resolve the conflict.".into());
+        if restart_required {
+            next_steps.push("Restart the system to finish the pending change.".into());
+        }
+        if unsigned {
+            next_steps.push("Install a signed driver from the manufacturer.".into());
+        }
         (
             severity.max(Severity::Warning),
             "Conflicting problem codes reported".into(),
@@ -288,22 +297,57 @@ pub fn diagnose(d: &Device) -> Diagnosis {
                 "{detail} Enumeration also reported problem code {code}; the contradiction is not resolved in the device's favour."
             ),
         )
-    } else if restart_required && severity < Severity::Warning {
-        next_steps = vec!["Restart the system to finish the pending change.".into()];
+    } else if restart_required || unsigned {
+        // Compose every material flag: Disabled+unsigned+restart
+        // and Unknown+restart previously hid all but one.
+        if next_steps == ["No action needed."] {
+            next_steps.clear();
+        }
+        let mut flags: Vec<&str> = Vec::new();
+        if restart_required {
+            flags.push("restart required");
+            next_steps.push("Restart the system to finish the pending change.".into());
+        }
+        if unsigned {
+            flags.push("driver unsigned");
+            next_steps.push("Install a signed driver from the manufacturer.".into());
+            next_steps.push("Do not disable signature enforcement permanently.".into());
+        }
         (
-            Severity::Warning,
-            "Restart required".into(),
-            format!("{detail} Its properties say a restart is required."),
+            severity.max(Severity::Warning),
+            if severity < Severity::Warning {
+                if restart_required && unsigned {
+                    "Restart required; driver signature not verified".into()
+                } else if restart_required {
+                    "Restart required".into()
+                } else {
+                    "Driver signature not verified".into()
+                }
+            } else {
+                format!("{headline}; {}", flags.join("; "))
+            },
+            format!("{detail} Its properties say: {}.", flags.join(", ")),
         )
-    } else if unsigned && severity < Severity::Warning {
-        next_steps = vec![
-            "Install a signed driver from the manufacturer.".into(),
-            "Do not disable signature enforcement permanently.".into(),
-        ];
+    } else if ev.negative_presence && d.status == Status::Working {
+        if next_steps == ["No action needed."] {
+            next_steps = vec!["Refresh enumeration and check the OS device properties.".into()];
+        }
         (
-            Severity::Warning,
-            "Driver signature not verified".into(),
-            format!("{detail} Its properties say the driver is unsigned."),
+            severity.max(Severity::Warning),
+            "Working status conflicts with presence evidence".into(),
+            format!(
+                "{detail} Its properties say it is not present/connected/enabled; the contradiction is not resolved in the device's favour."
+            ),
+        )
+    } else if severity == Severity::Ok
+        && (ev.uncertain || ev.garbage_code || d.properties.len() > 8192)
+    {
+        (
+            Severity::Info,
+            "Working, but problem evidence is incomplete".into(),
+            format!(
+                "{detail} Restart/signature/problem-code evidence is conflicting, unrecognized, or past the 8192-row scan bound, so this is not an unqualified working verdict."
+            ),
         )
     } else if severity == Severity::Ok && !missing.is_empty() {
         (
@@ -379,18 +423,18 @@ pub fn health_summary(devices: &[Device]) -> HealthSummary {
         total: devices.len(),
         ..Default::default()
     };
-    let mut attention: Vec<(Severity, String)> = Vec::new();
+    let mut attention: Vec<(Severity, &Device)> = Vec::new();
     for d in devices {
         match diagnose(d).severity {
             Severity::Ok => s.ok += 1,
             Severity::Info => s.info += 1,
             Severity::Warning => {
                 s.warning += 1;
-                attention.push((Severity::Warning, d.id.clone()));
+                attention.push((Severity::Warning, d));
             }
             Severity::Problem => {
                 s.problem += 1;
-                attention.push((Severity::Problem, d.id.clone()));
+                attention.push((Severity::Problem, d));
             }
         }
     }
@@ -401,8 +445,9 @@ pub fn health_summary(devices: &[Device]) -> HealthSummary {
     // first) and cap the list. Counts above remain exact.
     let mut seen: Vec<String> = Vec::new();
     let mut truncated = false;
-    for (_, id) in attention {
-        let clean = crate::sanitize_untrusted(&crate::inventory::redact_win_field(&id, &id), 256);
+    let batch = crate::devices_redactor(devices.iter());
+    for (_, d) in attention {
+        let clean = crate::sanitize_untrusted(&batch.redact_id(&d.id), 256);
         if clean.is_empty() || seen.contains(&clean) {
             truncated = true;
             continue;
@@ -699,5 +744,50 @@ mod devmgr4_tests {
         let diag = diagnose(&d);
         assert_eq!(diag.severity, Severity::Warning);
         assert!(diag.headline.contains("43"));
+    }
+}
+
+#[cfg(test)]
+mod devmgr6_tests {
+    use super::*;
+    fn dev(status: Status, bus: &str, props: Vec<(String, String)>) -> Device {
+        Device {
+            id: "pci:1".into(),
+            name: "Dev".into(),
+            category: Category::Network,
+            status,
+            manufacturer: Some("Acme".into()),
+            driver: Some("drv".into()),
+            bus: bus.into(),
+            location: "slot".into(),
+            sysfs_path: None,
+            properties: props,
+        }
+    }
+    #[test]
+    fn disabled_unsigned_restart_composes() {
+        let d = diagnose(&dev(
+            Status::Disabled,
+            "pci",
+            vec![
+                ("Restart required".into(), "yes".into()),
+                ("Driver signed".into(), "no".into()),
+            ],
+        ));
+        assert!(d.headline.contains("restart"), "{d:?}");
+        assert!(d.headline.contains("unsigned"), "{d:?}");
+        assert!(d.next_steps.iter().any(|s| s.contains("Enable")), "{d:?}");
+        assert!(d.next_steps.iter().any(|s| s.contains("Restart")), "{d:?}");
+        assert!(d.evidence.iter().any(|e| e.contains("restart")), "{d:?}");
+    }
+    #[test]
+    fn cpu_bus_case_and_placeholder_driver() {
+        let mut d = dev(Status::NoDriver, "CPU", Vec::new());
+        d.category = Category::Processors;
+        d.driver = None;
+        assert_eq!(diagnose(&d).severity, Severity::Info);
+        let mut w = dev(Status::Working, "pci", Vec::new());
+        w.driver = Some("not installed".into());
+        assert_eq!(diagnose(&w).severity, Severity::Info);
     }
 }

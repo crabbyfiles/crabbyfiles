@@ -130,7 +130,7 @@ impl DigestEntry {
         if self.notification_id == 0 || self.notification_id > MAX_NOTIFICATION_ID {
             return None;
         }
-        self.app_id = sanitize_text(&self.app_id, 128, false).to_lowercase();
+        self.app_id = crate::model::canonical_app_id(&self.app_id).ok()?;
         self.app_name = sanitize_text(&self.app_name, 60, false);
         self.title = sanitize_text(&self.title, MAX_TITLE_CHARS, false);
         if self.app_id.is_empty() || self.app_name.is_empty() || self.title.is_empty() {
@@ -307,7 +307,10 @@ impl DigestQueue {
         self.entries.is_empty()
     }
     pub fn count_for_app(&self, app_id: &str) -> usize {
-        self.entries.iter().filter(|e| e.app_id == app_id).count()
+        let Ok(key) = crate::model::canonical_app_id(app_id) else {
+            return 0;
+        };
+        self.entries.iter().filter(|e| e.app_id == key).count()
     }
 
     /// Queue one silenced notification. Re-queueing the same
@@ -323,6 +326,13 @@ impl DigestQueue {
         let Some(entry) = entry.sanitized(now_unix) else {
             return false;
         };
+        // Already aged out: do not report acceptance for an
+        // entry the next prune/flush would drop.
+        if entry.queued_unix
+            < clamp_timestamp(now_unix).saturating_sub(self.policy.effective_max_age_secs())
+        {
+            return false;
+        }
         if let Some(existing) = self
             .entries
             .iter_mut()
@@ -483,8 +493,10 @@ impl DigestQueue {
 
     pub fn remove_app(&mut self, app_id: &str) -> usize {
         let before = self.entries.len();
-        let key = app_id.to_lowercase();
-        self.entries.retain(|e| e.app_id.to_lowercase() != key);
+        let Ok(key) = crate::model::canonical_app_id(app_id) else {
+            return 0;
+        };
+        self.entries.retain(|e| e.app_id != key);
         before - self.entries.len()
     }
 
@@ -817,11 +829,10 @@ mod tests {
         assert!(!q.enqueue(entry(1, "mail", "\u{202e}\u{200b}", 1_000), 1_000));
         let mut big = entry(2, &"a".repeat(10_000), &"t".repeat(10_000), i64::MAX);
         big.app_name = "n".repeat(10_000);
-        assert!(q.enqueue(big, 1_000));
-        let stored = &q.entries()[0];
-        assert!(stored.app_id.chars().count() <= 128);
-        assert!(stored.title.chars().count() <= MAX_TITLE_CHARS);
-        assert_eq!(stored.queued_unix, 1_000, "future pinned to now");
+        // Overlong app id is non-canonical: rejected whole,
+        // never truncated onto another app's identity.
+        assert!(!q.enqueue(big, 1_000));
+        assert!(q.entries().is_empty());
         // Extreme policy fields clamp instead of overflowing.
         let wild = DigestPolicy {
             enabled: true,

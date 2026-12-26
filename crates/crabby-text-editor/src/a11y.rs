@@ -300,6 +300,7 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
     // (proof33): "100%" and "$5" keep their unit at every
     // verbosity.
     let mut last_was_number = false;
+    let mut last_number_one = false;
     // Pending currency unit (singular, plural) from a
     // leading $/€/£/¥: proof33 kept dollars, the other
     // common symbols were still dropped (proof34).
@@ -371,6 +372,7 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
                 continue;
             }
             let spoken = speak_number_token(&number);
+            last_number_one = number.replace(',', "").parse::<f64>() == Ok(1.0);
             push_word(&mut out, &spoken, &mut pending_space);
             if let Some((singular, plural)) = pending_currency.take() {
                 let one = number.replace(',', "").parse::<f64>() == Ok(1.0);
@@ -423,6 +425,27 @@ pub fn verbalize(text: &str, options: &AnnounceOptions) -> String {
                 '£' => ("pound", "pounds"),
                 _ => ("yen", "yen"),
             });
+            continue;
+        }
+        // Fraction slash between digits: "1/2" spoke as
+        // "one two", dropping the meaning (proof35). A
+        // slash between words ("and/or") stays a pause.
+        if ch == '/' && last_was_number && chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+            push_word(&mut out, "over", &mut pending_space);
+            last_was_number = false;
+            continue;
+        }
+        // Degree unit after a number: "72°F" spoke as
+        // "seventy-two F" (proof35). Singular only for
+        // exactly one, mirroring currency.
+        if ch == '\u{b0}' && last_was_number {
+            let one = last_number_one;
+            push_word(
+                &mut out,
+                if one { "degree" } else { "degrees" },
+                &mut pending_space,
+            );
+            last_was_number = false;
             continue;
         }
         if ch == '%' && last_was_number {

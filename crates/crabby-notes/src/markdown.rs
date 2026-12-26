@@ -388,6 +388,31 @@ fn parse_inline_depth(src: &str, depth: usize, refs: &ReferenceDefs) -> Vec<Span
             }
         }
     }
+    // Paren matches, indexed once with a stack: a link
+    // destination scan from each `](` rescanning to
+    // end-of-text is quadratic on `[a]([a]([a](...` (every
+    // label closes, no `)` ever arrives). The first
+    // depth-zero `)` that scan returns is exactly the stack
+    // match of the `(` after `]`, escaped parens skipped the
+    // same way in both.
+    let mut paren_match: std::collections::HashMap<usize, usize> = Default::default();
+    {
+        let mut stack: Vec<usize> = Vec::new();
+        let mut i = 0usize;
+        while i < chars.len() {
+            match chars[i] {
+                '\\' if chars.get(i + 1).is_some_and(|c| c.is_ascii_punctuation()) => i += 1,
+                '(' => stack.push(i),
+                ')' => {
+                    if let Some(open) = stack.pop() {
+                        paren_match.insert(open, i);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
     let find = |from: usize, delim: &[char]| -> Option<usize> {
         let list = match delim {
             [c] => positions.get(c)?,
@@ -432,7 +457,7 @@ fn parse_inline_depth(src: &str, depth: usize, refs: &ReferenceDefs) -> Vec<Span
         if c == '!' && chars.get(i + 1) == Some(&'[') {
             if let Some(close) = find_label_close(&chars, i + 2) {
                 if let Some((dest, _title, end)) =
-                    link_destination(&chars, close, &slice(i + 2, close), refs)
+                    link_destination(&chars, close, &slice(i + 2, close), refs, &paren_match)
                 {
                     flush(&mut spans, &mut buf);
                     let alt = unescape_punct(&slice(i + 2, close));
@@ -629,7 +654,7 @@ fn parse_inline_depth(src: &str, depth: usize, refs: &ReferenceDefs) -> Vec<Span
             if let Some(close) = find_label_close(&chars, i + 1) {
                 if close > i + 1 {
                     if let Some((dest, _title, end)) =
-                        link_destination(&chars, close, &slice(i + 1, close), refs)
+                        link_destination(&chars, close, &slice(i + 1, close), refs, &paren_match)
                     {
                         flush(&mut spans, &mut buf);
                         let label = unescape_punct(&slice(i + 1, close));
@@ -667,11 +692,40 @@ fn link_destination(
     close: usize,
     label: &str,
     refs: &ReferenceDefs,
+    paren_match: &std::collections::HashMap<usize, usize>,
 ) -> Option<(String, Option<String>, usize)> {
     let slice = |a: usize, b: usize| -> String { chars[a..b].iter().collect() };
     match chars.get(close + 1) {
         Some('(') => {
-            let end = find_link_dest_end(chars, close + 2)?;
+            let end = if chars.get(close + 2) == Some(&'<') {
+                // Angle form: cap the `>` scan. A longer
+                // angle destination is already rejected as a
+                // link target (MAX_LINK_DEST_CHARS) and no
+                // title fits inside `<>`, while an uncapped
+                // scan is quadratic on `[a](<[a](<...`.
+                let start = close + 2;
+                let mut i = start + 1;
+                let mut found = None;
+                while i < chars.len() && i - start <= MAX_LINK_DEST_CHARS + 2 {
+                    match chars[i] {
+                        '\\' if chars.get(i + 1).is_some_and(|c| c.is_ascii_punctuation()) => {
+                            i += 1
+                        }
+                        '>' => {
+                            found = (chars.get(i + 1) == Some(&')')).then_some(i + 1);
+                            break;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                found?
+            } else {
+                // Plain form: the precomputed stack match of
+                // the `(` — same `)` the rescanning
+                // find_link_dest_end returned, in O(1).
+                *paren_match.get(&(close + 1))?
+            };
             let (dest, title) = split_link_target(&slice(close + 2, end));
             Some((dest, title, end + 1))
         }
@@ -1545,6 +1599,12 @@ mod tests {
             "[".repeat(50_000),
             "[[".repeat(25_000),
             "![".repeat(25_000),
+            // Closed label + open paren, no closer anywhere:
+            // the destination scan must not rescan the suffix
+            // per attempt (plain, image, and angle forms).
+            "[a](".repeat(50_000),
+            "![a](".repeat(50_000),
+            "[a](<".repeat(50_000),
             "<".repeat(50_000),
             "`".repeat(50_000),
             "h ".repeat(25_000),

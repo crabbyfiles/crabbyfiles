@@ -242,21 +242,39 @@ fn profiler_status(props: &[(String, String)], truncated: bool) -> Status {
         }
     }
     // Negative presence rows are not Working evidence.
-    for key in ["Mounted", "Enabled", "Present"] {
+    for key in ["Mounted", "Enabled", "Present", "State", "Power"] {
         let vals: Vec<&str> = props
             .iter()
             .filter(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, v)| v.trim())
             .collect();
         if vals.len() > 1
-            || vals
-                .first()
-                .is_some_and(|v| v.eq_ignore_ascii_case("no") || v.eq_ignore_ascii_case("false"))
+            || vals.first().is_some_and(|v| {
+                ["no", "false", "off", "disabled", "offline", "not mounted"]
+                    .iter()
+                    .any(|w| v.eq_ignore_ascii_case(w))
+            })
         {
             return Status::Unknown;
         }
     }
     if let Some(v) = statuses.first() {
+        if v.eq_ignore_ascii_case("disabled") || v.eq_ignore_ascii_case("off") {
+            return if connected
+                .first()
+                .is_some_and(|c| c.eq_ignore_ascii_case("yes"))
+            {
+                Status::Unknown
+            } else {
+                Status::Disabled
+            };
+        }
+        if v.eq_ignore_ascii_case("no driver")
+            || v.eq_ignore_ascii_case("not installed")
+            || v.eq_ignore_ascii_case("driver not installed")
+        {
+            return Status::NoDriver;
+        }
         let ok = [
             "connected",
             "active",
@@ -350,12 +368,14 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
                     }
                 }
             }
+            // Any shallow malformed header (known section or
+            // not) invalidates the section: a tabbed unknown
+            // header must not leave the previous category live.
             let malformed_section = indent < 4
-                && (!line.starts_with('\t')
-                    || trimmed
-                        .strip_suffix(':')
-                        .map(|h| h.trim())
-                        .is_some_and(|h| profiler_section(h).is_some()));
+                && trimmed
+                    .strip_suffix(':')
+                    .map(|h| h.trim())
+                    .is_some_and(|h| profiler_section(h).is_some() || !h.contains(' '));
             if malformed_section {
                 // Malformed section header invalidates the section.
                 category = None;
@@ -380,6 +400,13 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
         let Some((cat, hardware_section)) = category else {
             continue;
         };
+        if entry_shaped && line != trimmed {
+            // Entry-shaped after trimming but not canonical
+            // (trailing space/tab): block its subtree instead of
+            // letting its properties poison the previous device.
+            push_blocked(&mut stack, indent.max(4));
+            continue;
+        }
         if indent % 2 != 0 || line.starts_with(|c: char| c.is_whitespace()) {
             let status_key = trimmed
                 .split(':')
@@ -486,6 +513,35 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             }
         }
         if let Some((key, value)) = line.split_once(": ") {
+            if [
+                "Connected",
+                "Status",
+                "Mounted",
+                "Enabled",
+                "Present",
+                "State",
+                "Power",
+            ]
+            .iter()
+            .any(|w| key.trim().eq_ignore_ascii_case(w))
+                && !stack
+                    .last()
+                    .is_some_and(|f| f.entry.is_some() && f.indent + 2 == indent)
+            {
+                // Status row at the wrong indent does not bind;
+                // poison the nearest open entry rather than
+                // leaving it Working on missing evidence.
+                if let Some(frame) = stack
+                    .iter()
+                    .rev()
+                    .find(|f| f.entry.is_some() && f.indent < indent)
+                {
+                    if let Some(idx) = frame.entry {
+                        entries[idx].truncated = true;
+                    }
+                }
+                continue;
+            }
             if clean(key) && !key.contains(':') && clean(value) {
                 // A property closes entries at or below its own
                 // indent, then binds only to the open entry
@@ -510,6 +566,27 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
         }
     }
 
+    // Sensitive values are global to the parse: a parent entry's
+    // serial repeated in a child must redact there too.
+    let global_sensitive: Vec<String> = entries
+        .iter()
+        .flat_map(|e| e.props.iter())
+        .filter(|(k, _)| sensitive_key(k))
+        .map(|(_, v)| v.clone())
+        .collect();
+    // One AC redactor for the whole parse: per-candidate x
+    // per-sensitive-value substring scans were quadratic with an
+    // allocation per pair (28k x 28k inside the parse caps).
+    let sensitive_redactor =
+        crate::inventory::FieldRedactor::from_values(global_sensitive.iter().map(|v| v.as_str()));
+    let sensitive_cache: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    let is_sensitive = |k: &str| {
+        *sensitive_cache
+            .borrow_mut()
+            .entry(k.to_string())
+            .or_insert_with(|| sensitive_key(k))
+    };
     let mut devices: Vec<Device> = Vec::new();
     for entry in entries {
         // Container headers with no properties and generic names
@@ -547,27 +624,7 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
         };
         // Sensitive values must not leak back through derived
         // name/location/manufacturer/driver fields.
-        let sensitive_values: Vec<String> = entry
-            .props
-            .iter()
-            .filter(|(k, _)| sensitive_key(k))
-            .map(|(_, v)| v.clone())
-            .collect();
-        let leaks = |s: &str| {
-            // Separator-transformed respellings leak too:
-            // compare alphanumeric-normalized forms.
-            let norm = |t: &str| -> String {
-                t.chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .map(|c| c.to_ascii_lowercase())
-                    .collect()
-            };
-            let ns = norm(s);
-            sensitive_values.iter().any(|v| {
-                let nv = norm(v);
-                s.eq_ignore_ascii_case(v) || (nv.len() >= 4 && ns.contains(&nv))
-            })
-        };
+        let leaks = |s: &str| sensitive_redactor.redact(s) != s;
         let status = profiler_status(&entry.props, entry.truncated || truncated);
         let mut name = entry.name.clone();
         let mut location = entry.name.clone();
@@ -593,10 +650,10 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
             if let Some(chip) = chip.filter(|c| c.chars().any(|c| c.is_alphanumeric()) && !leaks(c))
             {
                 let mut props = vec![("Chip".to_string(), chip.clone())];
-                if let Some(cores) = get("Total Number of Cores") {
+                if let Some(cores) = get("Total Number of Cores").filter(|c| !leaks(c)) {
                     props.push(("Total Number of Cores".into(), cores));
                 }
-                if let Some(speed) = get("Processor Speed") {
+                if let Some(speed) = get("Processor Speed").filter(|c| !leaks(c)) {
                     props.push(("Processor Speed".into(), speed));
                 }
                 // Manufacturer from the overview rows, else the
@@ -669,7 +726,7 @@ pub fn parse_system_profiler(text: &str) -> Vec<Device> {
                 .props
                 .into_iter()
                 .map(|(k, v)| {
-                    if sensitive_key(&k) || leaks(&v) {
+                    if is_sensitive(&k) || leaks(&v) {
                         (k, "[redacted]".into())
                     } else {
                         (k, v)
@@ -1671,5 +1728,47 @@ mod resume2_tests {
         let devs = parse_system_profiler(&text);
         assert_eq!(devs.len(), 4096);
         assert!(devs.iter().all(|d| d.status == Status::Unknown));
+    }
+}
+
+#[cfg(test)]
+mod devmgr6_tests {
+    use super::*;
+    #[test]
+    fn trailing_space_entry_does_not_poison_previous() {
+        let text = "USB:\n\n    Keyboard:\n\n      Manufacturer: Good\n\n    Mouse: \n\n      Manufacturer: Evil\n";
+        let devs = parse_system_profiler(text);
+        let kb = devs.iter().find(|d| d.name == "Keyboard").unwrap();
+        assert_eq!(kb.manufacturer.as_deref(), Some("Good"), "{devs:?}");
+        assert!(devs
+            .iter()
+            .all(|d| d.manufacturer.as_deref() != Some("Evil")));
+    }
+    #[test]
+    fn tabbed_unknown_section_invalidates() {
+        let text =
+            "USB:\n\n    Keyboard:\n\n\tSoftware:\n\n    Mouse:\n\n      Manufacturer: Evil\n";
+        let devs = parse_system_profiler(text);
+        assert!(devs.iter().all(|d| d.name != "Mouse"), "{devs:?}");
+    }
+    #[test]
+    fn status_vocabulary_and_wrong_indent() {
+        let text = "USB:\n\n    Keyboard:\n\n      Enabled: Off\n";
+        assert_eq!(parse_system_profiler(text)[0].status, Status::Unknown);
+        let text = "USB:\n\n    Keyboard:\n\n      Status: Disabled\n";
+        assert_eq!(parse_system_profiler(text)[0].status, Status::Disabled);
+        let text = "USB:\n\n    Keyboard:\n\n      Status: No Driver\n";
+        assert_eq!(parse_system_profiler(text)[0].status, Status::NoDriver);
+        // Wrong-indent Connected row poisons, not Working.
+        let text = "USB:\n\n    Keyboard:\n\n        Connected: No\n";
+        assert_eq!(parse_system_profiler(text)[0].status, Status::Unknown);
+    }
+    #[test]
+    fn cross_entry_and_cpu_derived_leaks() {
+        let text = "Hardware:\n\n    Hardware Overview:\n\n      Model Name: Mac\n      Chip: Apple M1\n      Total Number of Cores: SECRET123\n      Serial Number: SECRET123\n\nUSB:\n\n    Keyboard:\n\n      Manufacturer: SECRET123 corp\n";
+        let devs = parse_system_profiler(text);
+        for d in &devs {
+            assert!(!format!("{d:?}").contains("SECRET123"), "{d:?}");
+        }
     }
 }

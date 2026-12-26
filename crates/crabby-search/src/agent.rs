@@ -3895,8 +3895,9 @@ mod hardening_tests {
             Engine::new(vec![Box::new(Fixed(vec![item], Category::SavedSearch))]),
             exec_perms(),
         );
-        let exec = api.execute("saved:Token", true, NOW).unwrap();
-        assert!(!exec.wired);
-        assert!(exec.apply_query.is_none());
+        // Now filtered at candidate collection: the
+        // credential-shaped preview meta hides the item
+        // entirely without the sensitive permission.
+        assert!(api.execute("saved:Token", true, NOW).is_err());
     }
 }
