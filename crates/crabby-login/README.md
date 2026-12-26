@@ -175,3 +175,21 @@ info prompts, auth failure, cancel, start), secure-buffer
 wipe/cap/routing, lockout timing and per-user isolation, entry
 masking, power plan/confirm, locale cycling, a11y/xkb
 allowlists, and the agent API's no-login guarantee.
+
+## UI overhaul (shared AppPalette)
+
+Navy rail (small crab mark, no tile), command pill
+(accent dot cycles coral/teal/navy | Light/Dark/Glass),
+footer status pill, content capped at 1720 and centred at
+desktop widths. All colours resolve from the shared
+`AppPalette` (no local fork); density, `FramePacer` and
+`DamageSet` hover-damage are picked up from the shared UI
+library, with pending full redraws hoisted outside the loop
+so hover can never suppress a dialog/lockout frame.
+Render QA env (strict, exit 2): `CRABBY_LOGIN_RENDER_SIZE=WxH`
+(1000x720..3840x2160, render-only),
+`CRABBY_LOGIN_STATE=empty|error|loading|dialog` (render-only;
+dialog arms the power confirmation, never executes),
+`CRABBY_LOGIN_ACCENT=coral|teal|navy`. Screenshots in
+`screenshots/` are real `--render` frames, sample data
+labelled in-frame; loading is render-QA only.
