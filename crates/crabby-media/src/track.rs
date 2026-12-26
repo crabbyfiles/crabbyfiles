@@ -1309,7 +1309,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// GrayResponseCurve states 2^BitsPerSample SHORT
 /// densities (agreeing with a stated BitsPerSample),
 /// InterColorProfile states a structurally exact ICC
-/// profile as UNDEFINED bytes in a main IFD,
+/// profile as UNDEFINED bytes in a main IFD (its data
+/// colour space stating that image's colour model, so
+/// GRAY beside a grayscale photometric and RGB beside
+/// an RGB photometric; a palette or YCbCr photometric
+/// states no profile space here),
 /// CFARepeatPatternDim/CFAPattern state the TIFF/EP
 /// colour filter array there (two positive SHORT
 /// repeat dimensions, that many BYTE colour codes
@@ -1854,6 +1858,10 @@ fn png_exif_exact(data: &[u8]) -> bool {
         let mut subfile_value: Option<u16> = None;
         let mut ink_tag = false;
         let mut transfer_range_stated = false;
+        // InterColorProfile's data colour space in
+        // this IFD, checked below against this
+        // IFD's stated photometric.
+        let mut icc_space: Option<[u8; 4]> = None;
         let (mut pixel_width, mut pixel_height) = (None::<u64>, None::<u64>);
         let mut subject_centres: Vec<(u16, u16)> = Vec::new();
         let (mut subject_area_centre, mut subject_location_centre) =
@@ -2325,7 +2333,15 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // are a structurally exact ICC profile,
                 // as an iCCP profile states. Placement
                 // above states it in a main IFD only.
-                0x8773 => ty == 7 && icc_profile_exact(value).is_some(),
+                // Its data colour space is stated for
+                // the photometric agreement below.
+                0x8773 => {
+                    let exact = ty == 7 && icc_profile_exact(value).is_some();
+                    if exact {
+                        icc_space = value[16..20].try_into().ok();
+                    }
+                    exact
+                }
                 // CFARepeatPatternDim/CFAPattern: the
                 // TIFF/EP colour filter array split
                 // across two tags, as Exif CFAPattern
@@ -4955,6 +4971,28 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 || (refbw_tag && !matches!(photo, 2 | 6))
                 || (gray_tag && !matches!(photo, 0 | 1))
             {
+                return false;
+            }
+        }
+        // InterColorProfile's data colour space
+        // states this image's colour model, as this
+        // IFD's PhotometricInterpretation states it:
+        // a grayscale photometric (0/1) states gray
+        // samples, so its profile states GRAY, and
+        // an RGB photometric (2) states RGB samples,
+        // so its profile states RGB. A palette
+        // photometric states indices into its
+        // ColorMap and a YCbCr photometric states
+        // YCbCr samples a profile may state in RGB,
+        // so neither states the profile's space
+        // here; either tag alone states as before.
+        if let (Some(photo), Some(space)) = (photometric, icc_space) {
+            let stated = match photo {
+                0 | 1 => &space == b"GRAY",
+                2 => &space == b"RGB ",
+                _ => true,
+            };
+            if !stated {
                 return false;
             }
         }
