@@ -6,6 +6,34 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 22:41 EST: correctness fixes
+
+- Browser: duplicate singleton response headers
+  (Location, Content-Type, Content-Disposition) are
+  rejected instead of first-wins, so a redirect, media
+  type, or download disposition is never read from one
+  copy while another recipient reads the other.
+  List-valued fields stay legal in multiples, and
+  repeated Content-Encoding fields now combine in
+  order and are all unwound instead of only the first.
+- Office: ODS import clears values in plain table-cells
+  inside a merge span (only the anchor keeps its value),
+  with the same warning XLSX import already gave;
+  well-formed covered-table-cell values were already
+  dropped.
+- Apps: Browser, Mail, Calendar, Notes, Backup, Office,
+  Store, and Search now request minimum window sizes
+  (640x400 to 760x450) so their windows cannot shrink
+  to a bare title bar, joining Files' 600x400.
+- Core/Browser/Mail/Notes: Windows reserved-device
+  name sets are aligned across archive extraction,
+  name audit, batch rename, and the download/attachment
+  sanitizers -- CONIN$, CONOUT$, CLOCK$, COM0, and LPT0
+  are refused or neutralized everywhere, and the
+  Browser download sanitizer now sees through trailing
+  space/dot and superscript-digit device spellings
+  (`CON .txt`, `COM\u{b9}.txt`) like Mail and Notes.
+
 ### Chief cycle 2026-12-25 22:11 EST: correctness fixes
 
 - Core/Explorer: recursive remote downloads (FTP and the

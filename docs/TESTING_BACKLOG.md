@@ -33,8 +33,13 @@ app, the testing still owed before the app can be called done.
       compile-checked for aarch64-apple-darwin only).
       Still owed: real-Windows proof the drag stops there,
       real-compositor (Wayland) and real-Mac proof, a real
-      X11 window-manager drag test, and set_min_size
-      calls from the other 18 apps. Also still owed from
+      X11 window-manager drag test. Chief apps Browser,
+      Mail, Calendar, Notes, Backup, Office, Store, and
+      Search added set_min_size floors 2026-12-25 22:41
+      EST (compile-checked only; real drag-stop proof
+      owed per platform as above); the remaining apps
+      (Remy/Glint/Tejaswi lanes) still owe theirs. Also
+      still owed from
       #1333: sidebar collapse at very narrow
       widths (sidebar is a fixed 232px; at 400px it covers
       most of the list), list-header/Hidden-pill overlap at
@@ -42,6 +47,24 @@ app, the testing still owed before the app can be called done.
       buttons hidden below 520px (shortcuts/menus reach them
       meanwhile). Overlay dialog fields have Ctrl+V but not
       yet Ctrl+C/Ctrl+X (edit_field_key has no window).
+
+## Chief 22:41 EST header/ODS/reserved-name proof owed (2026-12-25)
+- [ ] Browser against a real server/proxy emitting
+      duplicate Location/Content-Type/Content-Disposition
+      and stacked Content-Encoding fields: duplicates
+      surface as a fetch error (not a first-wins render),
+      stacked encodings decode fully. Offline parser and
+      read-completion tests cover the logic.
+- [ ] Office: open a LibreOffice/Excel-produced ODS with
+      merged ranges plus a hand-edited ODS carrying plain
+      cells inside a span; anchor value kept, covered
+      values dropped with the warning, unmerge does not
+      resurrect them.
+- [ ] Reserved names on real Windows: archive extraction,
+      batch rename, and Browser/Mail/Notes downloads of
+      CONIN$/CONOUT$/CLOCK$/COM0/LPT0 and `CON .txt` /
+      superscript spellings are refused or neutralized,
+      never written to a device.
 
 ## Mail sidebar overlap re-capture owed (2026-12-24, chief mail-991)
 - [ ] Native X11 re-capture of the demo inbox at the default
