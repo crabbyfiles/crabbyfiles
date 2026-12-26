@@ -11062,6 +11062,11 @@ fn main() {
         || args.sign_manifest.is_some()
         || args.sign_all_manifests.is_some()
         || args.verify_signatures.is_some()
+        // backup7: rotate commands were unreachable (inner
+        // handler existed, outer dispatch omitted them) and
+        // fell through to GUI startup.
+        || args.rotate_signing_key_plan.is_some()
+        || args.rotate_signing_key.is_some()
     {
         let Some(path) = &jobs_path else {
             eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");

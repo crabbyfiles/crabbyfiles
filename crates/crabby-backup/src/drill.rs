@@ -1178,12 +1178,10 @@ impl DrillRecord {
         }
         if record.verdict == DrillOutcomeVerdict::Passed
             && (record.checksum_mismatches != Some(0)
-                || record
-                    .restored_files
-                    .is_none_or(|n| n < record.expected_files)
-                || record
-                    .restored_bytes
-                    .is_none_or(|n| n < record.expected_bytes)
+                // backup7: exact counts — extras fail assessment,
+                // so a passed record claiming extras is corrupt.
+                || record.restored_files != Some(record.expected_files)
+                || record.restored_bytes != Some(record.expected_bytes)
                 || record.sample_failed > 0
                 || (record.expected_files == 0 && record.expected_bytes == 0))
         {
@@ -1201,6 +1199,11 @@ pub fn append_drill_record(job_dir: &std::path::Path, record: &DrillRecord) -> R
     use std::io::Write as _;
     if !valid_id(&record.point_id) {
         return Err("drill record has an invalid point id".into());
+    }
+    // backup7: append must not persist a record its own loader
+    // would drop as incoherent.
+    if DrillRecord::from_line(record.to_line().trim_end()).as_ref() != Some(record) {
+        return Err("drill record is incoherent; refusing to append".into());
     }
     // Refuse a symlinked job dir before creating anything:
     // create_dir_all through a symlink to a nonexistent

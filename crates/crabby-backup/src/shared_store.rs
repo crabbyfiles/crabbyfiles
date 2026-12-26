@@ -678,6 +678,20 @@ fn read_membership(shared_store: &Path) -> Result<Option<Vec<(String, PathBuf)>>
     if members.is_empty() || members.len() > MAX_SHARED_JOBS {
         return invalid("shared store membership record names no (or too many) jobs; refusing");
     }
+    // backup7: duplicate ids/folders collapse in the BTreeMap
+    // completeness comparison, letting GC omit a recorded job
+    // folder and delete its chunks. Refuse them outright.
+    {
+        let mut ids = std::collections::BTreeSet::new();
+        let mut dirs = std::collections::BTreeSet::new();
+        for (id, dir) in &members {
+            if !ids.insert(id) || !dirs.insert(dir) {
+                return invalid(
+                    "shared store membership record has duplicate job ids/folders; refusing",
+                );
+            }
+        }
+    }
     let mut sorted = members.clone();
     sorted.sort();
     sorted.dedup();
@@ -755,10 +769,10 @@ fn load_job_manifests(job_dir: &Path) -> Result<Vec<(PathBuf, SnapshotManifest)>
             // GC/migration (backup5). Refuse; dotfiles that are
             // not directories are still ignored.
             let dir = entry.path();
-            if fs::symlink_metadata(&dir)
-                .map(|m| m.is_dir())
-                .unwrap_or(false)
-            {
+            // backup7: a hidden symlink to a directory is also an
+            // unlisted snapshot shape (symlink_metadata is_dir is
+            // false for the link itself).
+            if fs::metadata(&dir).map(|m| m.is_dir()).unwrap_or(false) {
                 return invalid(format!(
                     "hidden snapshot directory {} in {}; refusing GC/migration around an unlisted snapshot",
                     dir.display(),

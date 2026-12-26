@@ -278,6 +278,18 @@ pub fn discard_partial_snapshots(
     min_age_secs: u64,
 ) -> Result<DiscardPartialReport> {
     let _job_lock = JobLock::acquire_for_job(job, "discard-partial")?;
+    // backup7: snapshots/ itself must be a real directory; a
+    // symlinked snapshots/ would let discard delete partials in
+    // the target tree while lexical parent checks pass.
+    if fs::symlink_metadata(job.snapshots_dir())
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return crate::invalid(format!(
+            "snapshots directory {} is not a real directory; refusing to discard partials through it",
+            job.snapshots_dir().display()
+        ));
+    }
     let mut report = DiscardPartialReport::default();
     let (partials, truncated) = list_partial_snapshots_inner(job, false);
     report.truncated = truncated;
@@ -323,9 +335,12 @@ pub fn discard_partial_snapshots(
         }
         // Re-check immediately before removal: what was a real
         // directory at listing must still be one now.
-        if fs::symlink_metadata(&partial.dir)
+        if fs::symlink_metadata(job.snapshots_dir())
             .map(|m| m.file_type().is_symlink() || !m.is_dir())
             .unwrap_or(true)
+            || fs::symlink_metadata(&partial.dir)
+                .map(|m| m.file_type().is_symlink() || !m.is_dir())
+                .unwrap_or(true)
         {
             refuse(&mut report, "changed since listing; re-check");
             continue;
