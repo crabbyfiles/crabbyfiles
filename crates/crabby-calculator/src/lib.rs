@@ -286,6 +286,8 @@ mod proof34;
 #[cfg(test)]
 mod proof35;
 #[cfg(test)]
+mod proof36;
+#[cfg(test)]
 mod proof4;
 #[cfg(test)]
 mod proof5;
