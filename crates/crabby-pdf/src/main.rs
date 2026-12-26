@@ -133,7 +133,9 @@ use crabby_pdf::{
     ZoomMode, MAX_PDF_BYTES,
 };
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::chrome::{parse_render_size, DamagePresenter, PresentDecision};
+use crabby_suite_ui::chrome::{
+    parse_render_size, theme_from_str, DamagePresenter, PresentDecision,
+};
 use crabby_suite_ui::{
     app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, Hits, SuiteA11y, Text, CRAB,
 };
@@ -7237,11 +7239,12 @@ const USAGE: &str = "Crabby PDF - reader and editor-lite on the Crabby engine\n\
 /// name starts with `-` can be opened. Arguments are
 /// `OsString`s: `env::args()` panics on a non-UTF-8 path.
 fn parse_args() -> (Option<PathBuf>, Theme) {
-    let mut theme = match std::env::var("CRABBY_PDF_THEME").as_deref() {
-        Ok("dark") => suite::theme_for(ThemeKind::Dark),
-        Ok("glass") => suite::theme_for(ThemeKind::Glass),
-        _ => suite::theme_for(ThemeKind::Light),
-    };
+    let mut theme = suite::theme_for(
+        std::env::var("CRABBY_PDF_THEME")
+            .ok()
+            .and_then(|v| theme_from_str(&v))
+            .unwrap_or(ThemeKind::Light),
+    );
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     match parse_gui_args(&args) {
         Ok(parsed) => {
