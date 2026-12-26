@@ -435,15 +435,67 @@ fn group_indexed<'a>(
 }
 
 /// Collapsed-group state, persisted per folder by the app layer.
-/// Serializes as one group id per line; unknown ids are kept (a group
-/// may reappear when files change) but bounded to avoid unbounded
-/// growth from a corrupt file.
+/// Serializes as one group id per line, percent-escaping `%`, `\n`,
+/// and `\r` inside ids (as `%25`/`%0A`/`%0D`) so an id carrying a
+/// newline can never split into phantom groups on reload; plain ids
+/// serialize unchanged, so stores written before escaping still
+/// parse. Unknown ids are kept (a group may reappear when files
+/// change) but bounded to avoid unbounded growth from a corrupt file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CollapsedGroups {
     ids: BTreeSet<String>,
 }
 
 pub const MAX_COLLAPSED_GROUPS: usize = 256;
+
+/// Longest accepted group id, in bytes. Extension group ids are
+/// `ext:` plus the raw extension, and a filename component can be
+/// 255 bytes, so real ids reach ~259 bytes; 320 leaves headroom
+/// while still bounding corrupt input. Enforced identically by
+/// [`CollapsedGroups::toggle`], [`CollapsedGroups::set`],
+/// [`CollapsedGroups::parse`], and [`CollapsedGroups::from_ids`]:
+/// an empty or over-long id is refused, never truncated.
+pub const MAX_COLLAPSED_GROUP_ID_BYTES: usize = 320;
+
+fn valid_collapsed_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_COLLAPSED_GROUP_ID_BYTES
+}
+
+/// Escape the characters that would corrupt the one-id-per-line
+/// form. Everything else (including non-ASCII) passes through.
+fn escape_collapsed_id(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for c in id.chars() {
+        match c {
+            '%' | '\n' | '\r' => out.push_str(&format!("%{:02X}", c as u32)),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Strict inverse of [`escape_collapsed_id`]: only the canonical
+/// codes it emits (`%25`/`%0A`/`%0D`) decode. A stray `%`, a
+/// lowercase `%0a`, or any other escape is a line this writer did
+/// not produce, so the line is refused rather than rewritten into
+/// a different group id.
+fn unescape_collapsed_id(line: &str) -> Option<String> {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match (chars.next(), chars.next()) {
+                (Some('2'), Some('5')) => out.push('%'),
+                (Some('0'), Some('A')) => out.push('\n'),
+                (Some('0'), Some('D')) => out.push('\r'),
+                _ => return None,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
 
 impl CollapsedGroups {
     pub fn new() -> Self {
@@ -454,26 +506,41 @@ impl CollapsedGroups {
         self.ids.contains(id)
     }
 
-    /// Toggle one group; returns the new collapsed state.
+    /// Toggle one group; returns the actual collapsed state after
+    /// the attempt, so a toggle refused by the group-count cap or
+    /// the id-length cap honestly reports `false` instead of
+    /// claiming a collapse that was never recorded.
     pub fn toggle(&mut self, id: &str) -> bool {
-        if self.ids.remove(id) {
-            false
-        } else {
-            if self.ids.len() < MAX_COLLAPSED_GROUPS {
-                self.ids.insert(id.to_string());
-            }
-            true
+        if !self.ids.remove(id) {
+            self.set(id, true);
         }
+        self.is_collapsed(id)
     }
 
     pub fn set(&mut self, id: &str, collapsed: bool) {
         if collapsed {
-            if self.ids.len() < MAX_COLLAPSED_GROUPS {
+            if valid_collapsed_id(id) && self.ids.len() < MAX_COLLAPSED_GROUPS {
                 self.ids.insert(id.to_string());
             }
         } else {
             self.ids.remove(id);
         }
+    }
+
+    /// Build from raw ids (array-form stores, where each id is
+    /// already its own string and needs no escaping). Applies the
+    /// same validity and count caps as every other entry point:
+    /// empty/over-long ids and ids past the cap are refused.
+    pub fn from_ids<I, S>(ids: I) -> CollapsedGroups
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut out = CollapsedGroups::new();
+        for id in ids {
+            out.set(id.as_ref(), true);
+        }
+        out
     }
 
     pub fn collapse_all(&mut self, groups: &[EntryGroup]) {
@@ -501,15 +568,21 @@ impl CollapsedGroups {
     }
 
     pub fn serialize(&self) -> String {
-        self.ids.iter().cloned().collect::<Vec<_>>().join("\n")
+        self.ids
+            .iter()
+            .map(|id| escape_collapsed_id(id))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     pub fn parse(text: &str) -> CollapsedGroups {
         let mut out = CollapsedGroups::new();
         for line in text.lines() {
-            let id = line.trim();
-            if !id.is_empty() && id.len() <= 128 {
-                out.set(id, true);
+            // Unescape first, then let `set` apply the shared
+            // validity/cap rules to the decoded id. Lines with a
+            // non-canonical escape are refused, not guessed at.
+            if let Some(id) = unescape_collapsed_id(line.trim()) {
+                out.set(&id, true);
             }
         }
         out
@@ -2024,6 +2097,51 @@ mod tests {
         // Corrupt input is bounded, not fatal.
         let junk = "x\n".repeat(1000);
         assert!(CollapsedGroups::parse(&junk).len() <= MAX_COLLAPSED_GROUPS);
+        // A long extension id (ext: + a 253-byte extension = 257
+        // bytes, past the old 128-byte parse cap) round-trips.
+        let long_id = format!("ext:{}", "a".repeat(253));
+        assert_eq!(long_id.len(), 257);
+        let mut long = CollapsedGroups::new();
+        assert!(long.toggle(&long_id));
+        assert_eq!(CollapsedGroups::parse(&long.serialize()), long);
+        assert_eq!(CollapsedGroups::from_ids([long_id.as_str()]), long);
+        // An id carrying a newline (plus % and CR) round-trips as
+        // one id; it must not split into a phantom ext:txt group.
+        let weird_id = "ext:100%\r\next:txt";
+        let mut weird = CollapsedGroups::new();
+        weird.set(weird_id, true);
+        let restored = CollapsedGroups::parse(&weird.serialize());
+        assert_eq!(restored, weird);
+        assert!(restored.is_collapsed(weird_id));
+        assert!(!restored.is_collapsed("ext:txt"));
+        assert_eq!(restored.len(), 1);
+        // Array-form construction keeps raw ids byte-exact too.
+        assert_eq!(CollapsedGroups::from_ids([weird_id]), weird);
+        // Old stored data without escapes still parses unchanged,
+        // while non-canonical escapes are refused, not decoded.
+        let plain = CollapsedGroups::parse("ext:txt\nfolders");
+        assert!(plain.is_collapsed("ext:txt"));
+        assert!(plain.is_collapsed("folders"));
+        assert!(CollapsedGroups::parse("ext:bad%zz").is_empty());
+        assert!(CollapsedGroups::parse("ext:bad%0aext:txt").is_empty());
+        // Over-long ids are refused everywhere, never truncated.
+        let too_long = "x".repeat(MAX_COLLAPSED_GROUP_ID_BYTES + 1);
+        let mut refused = CollapsedGroups::new();
+        assert!(!refused.toggle(&too_long));
+        refused.set(&too_long, true);
+        assert!(refused.is_empty());
+        assert!(CollapsedGroups::parse(&too_long).is_empty());
+        assert!(CollapsedGroups::from_ids([too_long.as_str()]).is_empty());
+        // Toggle at the group-count cap reports the real state:
+        // the new group was not recorded, so it returns false.
+        let mut full = CollapsedGroups::new();
+        for i in 0..MAX_COLLAPSED_GROUPS {
+            full.set(&format!("ext:e{i}"), true);
+        }
+        assert_eq!(full.len(), MAX_COLLAPSED_GROUPS);
+        assert!(!full.toggle("ext:one-too-many"));
+        assert!(!full.is_collapsed("ext:one-too-many"));
+        assert_eq!(full.len(), MAX_COLLAPSED_GROUPS);
     }
 
     #[test]

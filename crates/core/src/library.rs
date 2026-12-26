@@ -1400,7 +1400,7 @@ impl FolderViewStore {
                     .unwrap_or(GroupKey::None),
                 collapsed_groups: section
                     .get_array("collapsed")
-                    .map(|ids| CollapsedGroups::parse(&ids.join("\n")))
+                    .map(|ids| CollapsedGroups::from_ids(ids))
                     .unwrap_or_default(),
                 columns: section
                     .get_string("columns")
@@ -1767,7 +1767,7 @@ impl Session {
                                     .unwrap_or(GroupKey::None),
                                 collapsed_groups: section
                                     .get_array("collapsed")
-                                    .map(|ids| CollapsedGroups::parse(&ids.join("\n")))
+                                    .map(|ids| CollapsedGroups::from_ids(ids))
                                     .unwrap_or_default(),
                                 mode: section
                                     .get_string("view")
@@ -1824,7 +1824,7 @@ impl Session {
                                 .unwrap_or(GroupKey::None),
                             collapsed_groups: section
                                 .get_array("collapsed")
-                                .map(|ids| CollapsedGroups::parse(&ids.join("\n")))
+                                .map(|ids| CollapsedGroups::from_ids(ids))
                                 .unwrap_or_default(),
                             view: section
                                 .get_string("view")
