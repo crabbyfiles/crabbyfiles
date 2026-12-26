@@ -1968,11 +1968,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         rad,
         mp.shadow,
     );
-    if glass {
-        p.glass_panel(main, rad, mp.content, 6.0);
-    } else {
-        p.rounded_rect(main, rad, mp.content);
-    }
+    // Content surface is opaque-enough by design (Glass rule);
+    // a flat fill avoids a full-pane blur pass per frame.
+    p.rounded_rect(main, rad, mp.content);
     p.border(main, rad, 1.0, line_c);
     draw_main(app, text, &mut p, main, ink, muted, line_c, dark);
 
