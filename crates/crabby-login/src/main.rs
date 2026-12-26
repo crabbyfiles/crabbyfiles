@@ -29,8 +29,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
-    shadow_alpha, stroke, wash_alpha, HoverFades,
+    content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha,
+    stroke, wash_alpha, HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -2217,11 +2217,7 @@ fn draw_clipped(
     chrome::draw_background(&mut p, w, h, app.kind, &pal);
     // Deep navy sidebar (shared sidebar token, every theme):
     // small 18px crab mark, no tile, mode + honest source.
-    let sidebar_w = if w >= breakpoint::SIDEBAR_W {
-        264.0
-    } else {
-        0.0
-    };
+    let sidebar_w = if w >= 1100.0 { 264.0 } else { 0.0 };
     if sidebar_w > 0.0 {
         let sidebar = Rect::new(0.0, 0.0, sidebar_w, h);
         if glass {
@@ -3012,11 +3008,7 @@ fn draw_side_cards(
     glass: bool,
 ) {
     // Users.
-    let users_h = if h < breakpoint::SHORT_H {
-        164.0
-    } else {
-        196.0
-    };
+    let users_h = if h < 720.0 { 164.0 } else { 196.0 };
     chrome::card(p, Rect::new(x, y, w, users_h), pal, glass);
     chrome::heading(text, p, "Users", x + 16.0, y + 28.0, pal);
     text.draw_right(
@@ -3038,12 +3030,7 @@ fn draw_side_cards(
         .skip(user_start)
         .take(3)
     {
-        let row = Rect::new(
-            x + 12.0,
-            ry,
-            w - 24.0,
-            if h < breakpoint::SHORT_H { 36.0 } else { 44.0 },
-        );
+        let row = Rect::new(x + 12.0, ry, w - 24.0, if h < 720.0 { 36.0 } else { 44.0 });
         let selected = i == app.controller.selected_user;
         if selected {
             chrome::card_selected(p, row, pal, glass);
@@ -3100,7 +3087,7 @@ fn draw_side_cards(
             );
         }
         app.hits.push(row, format!("user:{i}"));
-        ry += if h < breakpoint::SHORT_H { 40.0 } else { 50.0 };
+        ry += if h < 720.0 { 40.0 } else { 50.0 };
     }
     if app.controller.users.len() > 3 {
         text.draw(
@@ -3120,11 +3107,7 @@ fn draw_side_cards(
 
     // Sessions.
     let sy = y + users_h + 12.0;
-    let sessions_h = if h < breakpoint::SHORT_H {
-        156.0
-    } else {
-        188.0
-    };
+    let sessions_h = if h < 720.0 { 156.0 } else { 188.0 };
     chrome::card(p, Rect::new(x, sy, w, sessions_h), pal, glass);
     chrome::heading(text, p, "Desktop session", x + 16.0, sy + 28.0, pal);
     text.draw_right(
@@ -3154,12 +3137,7 @@ fn draw_side_cards(
         .skip(session_start)
         .take(3)
     {
-        let row = Rect::new(
-            x + 12.0,
-            ry,
-            w - 24.0,
-            if h < breakpoint::SHORT_H { 32.0 } else { 36.0 },
-        );
+        let row = Rect::new(x + 12.0, ry, w - 24.0, if h < 720.0 { 32.0 } else { 36.0 });
         let selected = i == app.controller.selected_session;
         if selected {
             chrome::card_selected(p, row, pal, glass);
@@ -3216,7 +3194,7 @@ fn draw_side_cards(
             false,
         );
         app.hits.push(row, format!("session:{i}"));
-        ry += if h < breakpoint::SHORT_H { 36.0 } else { 40.0 };
+        ry += if h < 720.0 { 36.0 } else { 40.0 };
     }
 
     if app.controller.sessions.len() > 3 {
@@ -3513,8 +3491,10 @@ fn dialog_button(
 }
 
 fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
-    let dw = 560.0f32.min((w - 48.0).max(200.0));
-    let r = opaque_dialog(p, w, h, dw, 300.0, pal);
+    let dw = dialog::STANDARD
+        .width
+        .min((w - dialog::EDGE_MARGIN).max(200.0));
+    let r = opaque_dialog(p, w, h, dw, dialog::STANDARD.height, pal);
     chrome::crab_mark(
         p,
         Point::new(r.x() + 52.0, r.y() + 58.0),
@@ -3568,8 +3548,10 @@ fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h:
 }
 
 fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
-    let dw = 560.0f32.min((w - 48.0).max(200.0));
-    let r = opaque_dialog(p, w, h, dw, 344.0, pal);
+    let dw = dialog::POWER
+        .width
+        .min((w - dialog::EDGE_MARGIN).max(200.0));
+    let r = opaque_dialog(p, w, h, dw, dialog::POWER.height, pal);
     let (action, confirming) = match app.power.phase {
         PowerPhase::Confirming(a) => (a, true),
         PowerPhase::PlannedNotExecuted(a) => (a, false),
@@ -5621,15 +5603,17 @@ mod content_token_tests {
 }
 
 #[cfg(test)]
-mod breakpoint_token_tests {
-    use super::breakpoint;
+mod dialog_token_tests {
+    use super::dialog;
 
     #[test]
-    fn breakpoint_levels_pinned() {
-        // Shared layout.breakpoint.* levels pin the exact
-        // thresholds this app compared against before
-        // adoption; nominal logical pixels.
-        assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
-        assert_eq!(breakpoint::SHORT_H, 720.0);
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::STANDARD.width, 560.0);
+        assert_eq!(dialog::STANDARD.height, 300.0);
+        assert_eq!(dialog::POWER.height, 344.0);
+        assert_eq!(dialog::EDGE_MARGIN, 48.0);
     }
 }
