@@ -43,6 +43,18 @@ use ui::{Theme, ThemeKind};
 // color.accent.* / space.* / radius.* / density.* — space, radius
 // and density come from the shared owner
 // (`crabby_suite_ui::density_metrics`), never a local fork.
+/// `motion.*` adoption: this app has no hover or
+/// transition animation (hover is instant), so the
+/// shared duration tokens (`ui::motion`) have no
+/// literal to replace here. The
+/// event-loop sleep cap below is a wakeup bound — how
+/// long the loop may sleep before rechecking tick/
+/// expiry state with no following event — not a
+/// transition duration, so it stays a named local
+/// constant rather than borrowing a motion token
+/// with the wrong meaning.
+const TICK_WAKEUP_CAP: Duration = Duration::from_millis(200);
+
 /// `radius.*` token-plus-offset helper: this app's corner
 /// radii sit above the shared WinUI scale (sm/md/lg/xl =
 /// 4/6/8/12 at 100% density), so a nominal radius resolves
@@ -3344,8 +3356,8 @@ fn main() {
         // expiry is still noticed with no following event).
         let wait = pacer
             .wait_duration(Instant::now())
-            .unwrap_or(Duration::from_millis(200))
-            .min(Duration::from_millis(200));
+            .unwrap_or(TICK_WAKEUP_CAP)
+            .min(TICK_WAKEUP_CAP);
         let event = window.next_event(wait);
         if event.is_some() {
             dirty = true;
