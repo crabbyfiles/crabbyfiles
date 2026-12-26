@@ -723,9 +723,13 @@ pub fn sanitize_text(s: &str) -> String {
 /// skew allowance). Future-dated points are never "fresh".
 /// Redact URL userinfo and common key=value secrets from
 /// retained text (audit fields, findings).
-pub(crate) fn redact_secret_text(s: &str) -> String {
+#[doc(hidden)]
+pub fn redact_secret_text(s: &str) -> String {
     fn secret_key(key: &str) -> bool {
-        let key = key
+        let key: String = key
+            .chars()
+            .filter(|c| !is_format_char(*c))
+            .collect::<String>()
             .trim_matches(|c: char| matches!(c, '-' | '"' | '\'' | '(' | '[' | '{' | '<'))
             .to_ascii_lowercase();
         key.split(|c: char| !c.is_ascii_alphanumeric()).any(|seg| {
@@ -743,11 +747,31 @@ pub(crate) fn redact_secret_text(s: &str) -> String {
                     | "auth"
                     | "pin"
                     | "otp"
+                    | "passcode"
+                    | "pwd"
+                    | "cookie"
+                    | "bearer"
+                    | "basic"
             )
         }) || key.contains("password")
             || key.contains("api_key")
             || key.contains("private_key")
             || key.contains("access_token")
+            || {
+                let squashed: String = key.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+                [
+                    "apikey",
+                    "secretkey",
+                    "accesskey",
+                    "privatekey",
+                    "clientsecret",
+                    "accesstoken",
+                    "refreshtoken",
+                    "sessionid",
+                ]
+                .iter()
+                .any(|k| squashed.contains(k))
+            }
     }
     fn redact_token(tok: &str) -> String {
         // URL: drop userinfo and the whole query/fragment
@@ -768,6 +792,29 @@ pub(crate) fn redact_secret_text(s: &str) -> String {
                     }
                 }
             };
+            // Path segments can carry key=value secrets too
+            // (https://host/password=...): redact those, keep
+            // the rest of the path.
+            let host = match host.split_once('/') {
+                Some((h, path)) => {
+                    let segs: Vec<String> = path
+                        .split('/')
+                        .map(|seg| {
+                            seg.split(';')
+                                .map(|part| match part.split_once('=') {
+                                    Some((k, _)) if secret_key(k) => {
+                                        format!("{k}=[redacted]")
+                                    }
+                                    _ => part.to_string(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(";")
+                        })
+                        .collect();
+                    format!("{h}/{}", segs.join("/"))
+                }
+                None => host,
+            };
             return format!("{scheme}://{host}");
         }
         // key=value, including --key=, ?key=, &key=, ;key=
@@ -779,7 +826,8 @@ pub(crate) fn redact_secret_text(s: &str) -> String {
                 .next()
                 .unwrap_or(before);
             if secret_key(key) {
-                return format!("{}=[redacted]", &tok[..eq]);
+                let clean_key: String = tok[..eq].chars().filter(|c| !is_format_char(*c)).collect();
+                return format!("{clean_key}=[redacted]");
             }
         }
         // user:pass@host without a scheme.
@@ -796,6 +844,7 @@ pub(crate) fn redact_secret_text(s: &str) -> String {
     // that later sanitizers escape): only tokens change.
     let mut out = String::with_capacity(s.len());
     let mut redact_next = false;
+    let mut pending_secret_key = false;
     let mut rest = s;
     while !rest.is_empty() {
         let ws_len = rest.len() - rest.trim_start().len();
@@ -811,11 +860,24 @@ pub(crate) fn redact_secret_text(s: &str) -> String {
             out.push_str("[redacted]");
             // "Authorization: Bearer <secret>": Bearer is
             // itself redacted and the secret follows it.
-            redact_next = tok.eq_ignore_ascii_case("bearer");
+            redact_next = tok.eq_ignore_ascii_case("bearer") || tok.eq_ignore_ascii_case("basic");
             continue;
         }
         // "password: value", "Authorization: Bearer value",
         // bare "Bearer value": the secret is the next token.
+        if pending_secret_key {
+            pending_secret_key = false;
+            if tok == "=" {
+                out.push_str(tok);
+                redact_next = true;
+                continue;
+            }
+            if let Some(rest) = tok.strip_prefix('=') {
+                let _ = rest;
+                out.push_str("=[redacted]");
+                continue;
+            }
+        }
         let bare = tok.trim_end_matches(':');
         if (tok.ends_with(':') && secret_key(bare)) || bare.eq_ignore_ascii_case("bearer") {
             out.push_str(tok);
@@ -828,6 +890,15 @@ pub(crate) fn redact_secret_text(s: &str) -> String {
                 out.push_str(&format!("{key}:[redacted]"));
                 continue;
             }
+        }
+        // "password = value" / "password= value": bare secret
+        // key, secret follows the equals sign.
+        if secret_key(tok.trim_end_matches('=')) && !tok.contains('=') {
+            pending_secret_key = true;
+        } else if tok.ends_with('=') && secret_key(tok.trim_end_matches('=')) {
+            out.push_str(tok);
+            redact_next = true;
+            continue;
         }
         out.push_str(&redact_token(tok));
     }
@@ -3175,9 +3246,9 @@ pub fn gate_reset(state: &RecoveryState, reset_id: &str) -> Result<(), String> {
             "Unknown reset option \"{}\".",
             sanitize_text(&reset_id.chars().take(128).collect::<String>())
         )),
-        Some(r) if !r.enabled => Err(sanitize_text(
+        Some(r) if !r.enabled => Err(sanitize_text(&redact_secret_text(
             &r.gate_reason.chars().take(512).collect::<String>(),
-        )),
+        ))),
         Some(_) => Err("Reset is disabled.".into()),
     }
 }
@@ -3382,7 +3453,7 @@ impl AuditLog {
             // at 512 first leaked partial URL credentials
             // whose '@' fell past the cap.
             let head: String = v.chars().take(4096).collect();
-            let redacted = redact_secret_text(&sanitize_text(&head));
+            let redacted = sanitize_text(&redact_secret_text(&head));
             let mut it = redacted.chars();
             let mut t: String = it.by_ref().take(512).collect();
             if it.next().is_some() || v.chars().take(4097).count() > 4096 {
@@ -4181,7 +4252,7 @@ pub fn agent_dispatch(
                     "ambiguous",
                     format!(
                         "Ambiguous id \"{}\": duplicate entries, refusing to pick one.",
-                        sanitize_text(&target.chars().take(128).collect::<String>())
+                        sanitize_text(&redact_secret_text(&target.chars().take(128).collect::<String>()))
                     ),
                     Json::Null,
                 );
@@ -4239,7 +4310,7 @@ pub fn agent_dispatch(
                     "ok",
                     format!(
                         "Found {}.",
-                        sanitize_text(&target.chars().take(128).collect::<String>())
+                        sanitize_text(&redact_secret_text(&target.chars().take(128).collect::<String>()))
                     ),
                     data,
                 ),
@@ -4249,7 +4320,7 @@ pub fn agent_dispatch(
                     "not_found",
                     format!(
                         "No recovery object with id \"{}\".",
-                        sanitize_text(&target.chars().take(128).collect::<String>())
+                        sanitize_text(&redact_secret_text(&target.chars().take(128).collect::<String>()))
                     ),
                     Json::Null,
                 ),
@@ -7210,5 +7281,32 @@ mod recovery6_tests {
         std::fs::write(&cfg, "SUBVOLUME=\"/\"\n").unwrap();
         assert_eq!(snapper_config_names(&dir).0, vec!["root".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod recovery7_tests {
+    use super::*;
+    #[test]
+    fn redaction_spaced_header_path_and_format_split() {
+        for raw in [
+            "password = hunter2",
+            "password= hunter2",
+            "X-Api-Key: hunter2",
+            "x-api-key=hunter2",
+            "Authorization: Basic aHVudGVyMg==",
+            "Cookie: session=hunter2",
+            "Bearer:hunter2",
+            "https://host/password=hunter2/x",
+            "https://host/x;password=hunter2",
+            "passcode=hunter2",
+            "pwd=hunter2",
+            "secretkey=hunter2",
+            "access-key=hunter2",
+            "pass\u{200b}word=hunter2",
+        ] {
+            let out = redact_secret_text(raw);
+            assert!(!out.contains("hunter2"), "{raw} -> {out}");
+        }
     }
 }
