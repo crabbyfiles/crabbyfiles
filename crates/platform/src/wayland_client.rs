@@ -418,6 +418,7 @@ mod op {
     pub const TOPLEVEL_DESTROY: u16 = 0;
     pub const TOPLEVEL_SET_TITLE: u16 = 2;
     pub const TOPLEVEL_SET_APP_ID: u16 = 3;
+    pub const TOPLEVEL_SET_MIN_SIZE: u16 = 8;
     pub const TOPLEVEL_EVENT_CONFIGURE: u16 = 0;
     pub const TOPLEVEL_EVENT_CLOSE: u16 = 1;
     pub const POINTER_EVENT_ENTER: u16 = 0;
@@ -3787,6 +3788,29 @@ impl Window for WaylandWindow {
         }
     }
 
+    fn set_min_size(&mut self, width: u32, height: u32) {
+        if self.toplevel == 0 {
+            return;
+        }
+        // xdg_toplevel.set_min_size takes surface-local
+        // (logical) coordinates and is double-buffered
+        // state: it applies on the next commit, which the
+        // configured surface gets immediately (same as
+        // set_title); before configure, the initial commit
+        // carries it.
+        let mut w = ArgWriter::new();
+        w.int(width.max(1).min(i32::MAX as u32) as i32);
+        w.int(height.max(1).min(i32::MAX as u32) as i32);
+        self.send_best_effort(&Message::new(
+            self.toplevel,
+            op::TOPLEVEL_SET_MIN_SIZE,
+            w.finish(),
+        ));
+        if self.configured {
+            self.send_best_effort(&Message::new(self.surface, op::SURFACE_COMMIT, Vec::new()));
+        }
+    }
+
     fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -4228,6 +4252,7 @@ mod tests {
         binds: HashMap<String, (u32, u32)>, // interface -> (id, version)
         title: String,
         app_id: String,
+        min_size: Option<(i32, i32)>,
         acked_serial: u32,
         ponged_serial: u32,
         attached_buffer: u32,
@@ -4533,6 +4558,10 @@ mod tests {
                 }
                 (id, op::TOPLEVEL_SET_APP_ID) if id == self.toplevel && id != 0 => {
                     self.state.lock().unwrap().app_id = r.string().unwrap().unwrap();
+                }
+                (id, op::TOPLEVEL_SET_MIN_SIZE) if id == self.toplevel && id != 0 => {
+                    let size = (r.int().unwrap(), r.int().unwrap());
+                    self.state.lock().unwrap().min_size = Some(size);
                 }
                 (id, op::SHM_CREATE_POOL) if id == id_of("wl_shm") => {
                     let pool = r.new_id().unwrap();
@@ -4951,6 +4980,7 @@ mod tests {
         assert!(win
             .create_layer_surface(LayerSurfaceConfig::taskbar(48))
             .is_err());
+        win.set_min_size(600, 400);
 
         let frame = [0xFF112233u32, 0xFF445566, 0xFF778899, 0xFFAABBCC];
         win.present(&frame, 2, 2);
@@ -5009,6 +5039,7 @@ mod tests {
         assert_eq!(state.binds["wl_seat"].1, 5);
         assert_eq!(state.title, "Mock Window");
         assert_eq!(state.app_id, "crabbyfiles");
+        assert_eq!(state.min_size, Some((600, 400)));
         assert_eq!(state.acked_serial, 42);
         assert_eq!(state.ponged_serial, 7);
         assert!(state.got_pointer && state.got_keyboard);

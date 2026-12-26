@@ -312,8 +312,10 @@ fn scope_covers(a: &Rule, b: &Rule) -> bool {
 /// well-defined packet set, so they neither cover nor are covered.
 /// Backend-expressibility: a rule the named backend cannot
 /// express matches no well-defined packet set on that plane
-/// (Windows Forward/Limit/Log, Mac Limit/Log/outbound-app/
-/// remote-scope, Linux app scope, iptables IPv6 remote).
+/// (Windows Forward/Limit/Log, Mac Limit/Log/outbound/
+/// remote-scope, Linux app scope, iptables IPv6 remote:
+/// iptables is the IPv4 tool, ip6tables is a different plane
+/// this model does not claim).
 pub(crate) fn backend_coherent(r: &Rule) -> bool {
     match r.backend {
         Backend::None => false,
@@ -325,7 +327,13 @@ pub(crate) fn backend_coherent(r: &Rule) -> bool {
                 && r.direction == Direction::Inbound
                 && r.remote.is_none()
         }
-        Backend::Ufw | Backend::Nftables | Backend::Iptables => r.app.is_none(),
+        Backend::Ufw | Backend::Nftables => r.app.is_none(),
+        Backend::Iptables => {
+            r.app.is_none()
+                && r.remote
+                    .as_deref()
+                    .is_none_or(|remote| parse_network(remote).is_some_and(|(ip, _)| ip.is_ipv4()))
+        }
     }
 }
 
@@ -438,6 +446,11 @@ pub const MAX_ANALYZE_RULES: usize = 4096;
 type ParsedRemote = Option<Option<(IpAddr, u8)>>;
 
 fn contains_parsed(outer: ParsedRemote, inner: ParsedRemote) -> bool {
+    // An unparsable inner scope is contained by nothing, not
+    // even "any" (mirrors remote_contains).
+    if inner == Some(None) {
+        return false;
+    }
     let Some(outer) = outer else { return true };
     let Some(inner) = inner else { return false };
     let (Some((onet, opfx)), Some((inet, ipfx))) = (outer, inner) else {
@@ -529,7 +542,15 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
                 (Some((a1, a2)), Some((b1, b2))) => a1 <= b2 && b1 <= a2,
                 _ => true,
             },
-            _ => true,
+            // App scope and port scope are different layers
+            // (macOS ALF app verdict vs pf port verdict): an
+            // app rule between two identical port rules does
+            // not make the later copy load-bearing, and vice
+            // versa. Claiming overlap here only suppressed
+            // valid duplicate findings. (No first-match
+            // backend in the model has app scope, so this
+            // cannot mint a false Conflict either.)
+            _ => false,
         }
     };
     let first_match_plane = |b: Backend| !matches!(b, Backend::WindowsDefender | Backend::MacPf);
@@ -540,6 +561,32 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
         }
         let mut conflict: Option<RuleFinding> = None;
         let mut covered = false;
+        // Latest intervening opposite-action rule overlapping
+        // `later`, computed once per later rule: rescanning
+        // i+1..j for every cover candidate made pf analysis
+        // cubic (Block x2047 / Allow / Block x2048).
+        let latest_pf_opposite: Option<usize> = if later.backend == Backend::MacPf {
+            rules[..j]
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(mi, mid)| {
+                    mid.enabled
+                        && coherent[*mi]
+                        && mid.backend == later.backend
+                        && mid.direction == later.direction
+                        && !matches!(mid.action, Action::Log | Action::Limit)
+                        && mid.action != later.action
+                        && profile_overlaps(mid.profile, later.profile)
+                        && protocol_overlaps(mid.protocol, later.protocol)
+                        && scope_overlaps_id(mid, *mi, later, j)
+                        && (contains_parsed(parsed[*mi], parsed[j])
+                            || contains_parsed(parsed[j], parsed[*mi]))
+                })
+                .map(|(mi, _)| mi)
+        } else {
+            None
+        };
         for (i, earlier) in rules.iter().enumerate().take(j) {
             if !earlier.enabled || earlier.action == Action::Log || !coherent[i] {
                 continue;
@@ -567,20 +614,7 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
             let pf_intervening_opposite = cover_candidate
                 && earlier.backend == Backend::MacPf
                 && earlier.action == later.action
-                && rules[i + 1..j].iter().enumerate().any(|(k, mid)| {
-                    let mi = i + 1 + k;
-                    mid.enabled
-                        && coherent[mi]
-                        && mid.backend == later.backend
-                        && mid.direction == later.direction
-                        && !matches!(mid.action, Action::Log | Action::Limit)
-                        && mid.action != later.action
-                        && profile_overlaps(mid.profile, later.profile)
-                        && protocol_overlaps(mid.protocol, later.protocol)
-                        && scope_overlaps_id(mid, mi, later, j)
-                        && (contains_parsed(parsed[mi], parsed[j])
-                            || contains_parsed(parsed[j], parsed[mi]))
-                });
+                && latest_pf_opposite.is_some_and(|mi| mi > i);
             let order_decides = (earlier.action == later.action && !pf_intervening_opposite)
                 || first_match_plane(earlier.backend);
             if order_decides && cover_candidate {
@@ -620,6 +654,10 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
             }
             if conflict.is_none()
                 && earlier.action != later.action
+                // Limit before Allow: under-rate is allowed,
+                // over-rate falls through to the Allow. The
+                // verdict is Allow either way, not a conflict.
+                && !(earlier.action == Action::Limit && later.action == Action::Allow)
                 && earlier.action != Action::Log
                 && first_match_plane(earlier.backend)
                 && earlier.backend == later.backend
@@ -1041,20 +1079,18 @@ fn mint_import_id(rule: &Rule, supplied: &str) -> String {
         hash ^= 0xff;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     };
-    // Per-process nonce (time + pid): without it the counter
-    // restarts at 1 and re-importing the same rule in a new
-    // session mints the identical id, making id-addressed
-    // operations ambiguous across sessions.
+    // Per-process 128-bit OS-CSPRNG nonce: without it the
+    // counter restarts at 1 and re-importing the same rule in
+    // a new session mints the identical id, making id-addressed
+    // operations ambiguous across sessions. Time+pid was
+    // predictable (and collides across pid namespaces at equal
+    // clock readings), letting a planted id pre-claim the
+    // import's identity; the fallback below is uniqueness-only
+    // and used only if the OS RNG is unavailable.
     {
         use std::sync::OnceLock;
-        static NONCE: OnceLock<u64> = OnceLock::new();
-        let nonce = *NONCE.get_or_init(|| {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0);
-            nanos ^ (u64::from(std::process::id()) << 32) ^ 0x9e37_79b9_7f4a_7c15
-        });
+        static NONCE: OnceLock<u128> = OnceLock::new();
+        let nonce = *NONCE.get_or_init(crate::bundle::os_random_u128);
         feed(&nonce.to_be_bytes());
     }
     feed(rule.name.as_bytes());
@@ -2136,6 +2172,112 @@ mod firewall4_tests {
             rule_from_json(ok).unwrap().id,
             rule_from_json(ok).unwrap().id
         );
+    }
+
+    #[test]
+    fn pf_partial_overlap_intervening_opposite_not_removable() {
+        // Partial port overlap: Allow 25-35 between Block 20-30
+        // copies. Removing the last Block opens 25-30.
+        let rules = vec![
+            r("b1", Action::Block, Backend::MacPf, (20, 30)),
+            r("a", Action::Allow, Backend::MacPf, (25, 35)),
+            r("b2", Action::Block, Backend::MacPf, (20, 30)),
+        ];
+        assert!(analyze_rules(&rules)
+            .iter()
+            .all(|f| f.kind != FindingKind::Duplicate));
+        // Partial protocol overlap: TcpUdp Allow between Tcp Blocks.
+        let mut mid = r("a", Action::Allow, Backend::MacPf, (22, 22));
+        mid.protocol = Protocol::TcpUdp;
+        let rules = vec![
+            r("b1", Action::Block, Backend::MacPf, (22, 22)),
+            mid,
+            r("b2", Action::Block, Backend::MacPf, (22, 22)),
+        ];
+        assert!(analyze_rules(&rules)
+            .iter()
+            .all(|f| f.kind != FindingKind::Duplicate));
+        // Partial profile overlap: Home Allow between All Blocks
+        // (later narrowed to Home so the earlier covers it).
+        let mut mid = r("a", Action::Allow, Backend::MacPf, (22, 22));
+        mid.profile = Profile::Home;
+        let mut later = r("b2", Action::Block, Backend::MacPf, (22, 22));
+        later.profile = Profile::Home;
+        let rules = vec![r("b1", Action::Block, Backend::MacPf, (22, 22)), mid, later];
+        assert!(analyze_rules(&rules)
+            .iter()
+            .all(|f| f.kind != FindingKind::Duplicate));
+        // Disjoint controls still report the duplicate:
+        // suppression is overlap-shaped, not blanket.
+        for mid in [
+            r("a", Action::Allow, Backend::MacPf, (31, 40)),
+            {
+                let mut m = r("a", Action::Allow, Backend::MacPf, (22, 22));
+                m.protocol = Protocol::Udp;
+                m
+            },
+            {
+                let mut m = r("a", Action::Allow, Backend::MacPf, (22, 22));
+                m.profile = Profile::Public;
+                m
+            },
+        ] {
+            let mut later = r("b2", Action::Block, Backend::MacPf, (22, 22));
+            let mut earlier = r("b1", Action::Block, Backend::MacPf, (22, 22));
+            if mid.profile == Profile::Public {
+                later.profile = Profile::Home;
+                earlier.profile = Profile::Home;
+            }
+            let rules = vec![earlier, mid, later];
+            assert!(
+                analyze_rules(&rules)
+                    .iter()
+                    .any(|f| f.kind == FindingKind::Duplicate),
+                "disjoint intervening rule must not suppress duplicate"
+            );
+        }
+    }
+
+    #[test]
+    fn pf_app_rule_between_port_duplicates_still_removable() {
+        // App-layer verdict does not make the later pf port
+        // copy load-bearing (and vice versa).
+        let mut app_allow = Rule::new_app(
+            "app",
+            Action::Allow,
+            Direction::Inbound,
+            "/Applications/X.app",
+            Profile::All,
+            Backend::MacPf,
+        );
+        app_allow.protocol = Protocol::Tcp;
+        let rules = vec![
+            r("b1", Action::Block, Backend::MacPf, (443, 443)),
+            app_allow,
+            r("b2", Action::Block, Backend::MacPf, (443, 443)),
+        ];
+        assert!(analyze_rules(&rules)
+            .iter()
+            .any(|f| f.kind == FindingKind::Duplicate));
+    }
+
+    #[test]
+    fn limit_before_allow_is_not_a_conflict() {
+        let rules = vec![
+            r("lim", Action::Limit, Backend::Ufw, (22, 22)),
+            r("allow", Action::Allow, Backend::Ufw, (22, 22)),
+        ];
+        assert!(analyze_rules(&rules).is_empty());
+    }
+
+    #[test]
+    fn iptables_ipv6_remote_is_incoherent() {
+        let mut rule = r("v6", Action::Block, Backend::Iptables, (22, 22));
+        rule.remote = Some("::1".into());
+        assert!(!backend_coherent(&rule));
+        rule.remote = Some("192.0.2.1".into());
+        assert!(backend_coherent(&rule));
+        assert!(!contains_parsed(None, Some(None)));
     }
 
     #[test]
