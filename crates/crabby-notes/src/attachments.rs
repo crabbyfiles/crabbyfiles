@@ -107,11 +107,10 @@ pub fn safe_file_name(raw: &str) -> String {
         .collect();
     let cleaned = if matches!(
         stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
     ) || (stem.len() == 4
         && (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && stem.as_bytes()[3].is_ascii_digit()
-        && stem.as_bytes()[3] != b'0')
+        && stem.as_bytes()[3].is_ascii_digit())
     {
         format!("_{cleaned}")
     } else {
@@ -397,6 +396,10 @@ mod tests {
         assert_eq!(safe_file_name("Com1.png"), "_Com1.png");
         assert_eq!(safe_file_name("CON .txt"), "_CON .txt");
         assert_eq!(safe_file_name("COM\u{b9}.txt"), "_COM\u{b9}.txt");
+        // `$` is already neutralized to `-`, so CLOCK$ cannot
+        // reach the stem check as a device name.
+        assert_eq!(safe_file_name("CLOCK$.txt"), "CLOCK-.txt");
+        assert_eq!(safe_file_name("COM0.txt"), "_COM0.txt");
         assert_eq!(safe_file_name("console.txt"), "console.txt");
         // Over-long names truncate in bytes, keeping the extension.
         let long = safe_file_name(&format!("{}.png", "a".repeat(300)));
