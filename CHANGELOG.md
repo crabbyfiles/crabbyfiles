@@ -6,6 +6,21 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Notes UI overhaul 2026-12-26: unified Crabby design
+
+- Floating navy command pill, navy sidebar card with coral
+  active pill, warm cream Light canvas (navy Dark, sea
+  Glass), rounded note/editor cards with teal selected ring,
+  pill search/actions/chips, status pill, small crab mark,
+  whole frame clipped to the window radius. Colours resolve
+  through the shared `app_palette` single owner (no per-app
+  copy); accessibility high-contrast/reduced-transparency
+  palettes still win verbatim. Geometry/hit-testing
+  unchanged. Search hits now resolve once per frame instead
+  of a full index search per card. Bounded
+  `CRABBY_NOTES_RENDER_SIZE` QA. Headless screenshot proof
+  only; real Windows/macOS retest owed.
+
 ### Office UI overhaul 2026-12-26: special Office UI library
 
 - New `office_ui` library layer for Writer/Sheets/Slides:
