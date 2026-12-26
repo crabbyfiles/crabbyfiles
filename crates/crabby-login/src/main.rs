@@ -29,6 +29,7 @@
 
 use crabby_suite_ui::chrome;
 
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text};
@@ -113,9 +114,13 @@ const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
 /// this app is the credential shake, whose duration is
 /// the shared `motion.duration.slow` token plus a 40ms
 /// offset (`SHAKE_DURATION_MS` in the model, exactly
-/// the previous 360ms); hover is instant, so the
-/// hover tokens have no literal to replace. The
-/// event-loop sleep cap below is a wakeup bound — how
+/// the previous 360ms); sidebar/command hover fades
+/// via the shared `ui::HoverMap` (`motion.hover-in`
+/// 120ms / `motion.hover-out` 180ms; reduced motion
+/// snaps), chrome only, and the event-loop wait is
+/// capped at `motion.frame-interval` while a fade is
+/// animating. The event-loop sleep cap below remains
+/// a wakeup bound — how
 /// long the loop may sleep before rechecking tick/
 /// expiry state with no following event — not a
 /// transition duration, so it stays a named local
@@ -150,6 +155,23 @@ fn radius_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
         (m.radius_sm, 4.0)
     };
     (token + (nominal - base) * (token / base)).max(0.0)
+}
+
+/// Register `slot`'s hover state for this frame and return its
+/// current fade factor (0.0..=1.0). Called unconditionally for
+/// every sidebar/command element so fade-out progresses after
+/// the pointer leaves; slot category 0 = sidebar elements,
+/// 1 = command-bar elements (theme buttons 0..2, other
+/// buttons 16+).
+fn hover_fade(app: &App, slot: (u8, usize), hovered: bool) -> f32 {
+    app.hover_fades.borrow_mut().set(slot, hovered)
+}
+
+/// Hover fill colour at fade factor `fade`: the existing hover
+/// colour with its alpha scaled, so a settled fade is
+/// pixel-identical to the old instant hover fill.
+fn hover_fill(color: Color, fade: f32) -> Color {
+    color.scale_alpha(fade)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -328,6 +350,11 @@ struct App {
     accent: AccentChoice,
     ui_state: UiState,
     hover: Point,
+    /// Per-element sidebar/command hover fades (shared
+    /// `ui::HoverMap`: `motion.hover-in` 120ms /
+    /// `motion.hover-out` 180ms; reduced motion snaps).
+    /// Chrome only, never content/credential surfaces.
+    hover_fades: RefCell<ui::HoverMap<(u8, usize)>>,
     hits: Hits,
     status: String,
     demo: bool,
@@ -532,6 +559,9 @@ impl App {
             accent: AccentChoice::Coral,
             ui_state: UiState::Normal,
             hover: Point::new(-10.0, -10.0),
+            hover_fades: RefCell::new(ui::HoverMap::new(
+                crabby_suite_ui::SuiteA11y::load().reduced_motion(),
+            )),
             hits: Hits::default(),
             status: if demo {
                 "Preview only: does not log you in. Demo stub accepts any entry.".into()
@@ -2256,9 +2286,26 @@ fn draw_clipped(
         ];
         for (i, label) in sections.iter().enumerate() {
             let row = Rect::new(14.0, 96.0 + i as f32 * 44.0, sidebar_w - 28.0, 36.0);
+            // No instant hover fill existed here; fade in the
+            // same white wash the active row uses (without its
+            // accent bar), gated like MouseMove damage.
+            let fade = hover_fade(
+                app,
+                (0, i),
+                i != 0
+                    && row.contains(app.hover)
+                    && app.power.phase == PowerPhase::Idle
+                    && app.controller.phase != GreeterPhase::SignedInDemo,
+            );
             if i == 0 {
                 p.rounded_rect(row, radius_token(10.0), Color::WHITE.with_alpha(26));
                 p.fill_rect(Rect::new(row.x(), row.y() + 8.0, 3.0, 20.0), pal.accent);
+            } else if fade > 0.001 {
+                p.rounded_rect(
+                    row,
+                    radius_token(10.0),
+                    hover_fill(Color::WHITE.with_alpha(26), fade),
+                );
             }
             text.draw_bold(
                 &mut p,
@@ -2403,8 +2450,24 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal
             seg_w,
             28.0,
         );
+        // As in the sidebar: no instant hover fill existed;
+        // fade in the active row's white wash on the pill.
+        let fade = hover_fade(
+            app,
+            (1, i),
+            app.kind != *kind
+                && r.contains(app.hover)
+                && app.power.phase == PowerPhase::Idle
+                && app.controller.phase != GreeterPhase::SignedInDemo,
+        );
         if app.kind == *kind {
             p.rounded_rect(r, radius_token(14.0), pal.accent);
+        } else if fade > 0.001 {
+            p.rounded_rect(
+                r,
+                radius_token(14.0),
+                hover_fill(Color::WHITE.with_alpha(26), fade),
+            );
         }
         text.draw_center(
             p,
@@ -4269,12 +4332,40 @@ fn main() {
     let mut pending = PendingRedraw::default();
     pending.request_full();
     let mut last_clock_sec = app.time.now_unix();
+    let mut hover_last_tick = Instant::now();
+    let mut hover_prev = app.hover;
     loop {
         app.tick();
-        let wait = pacer
+        // Advance hover fades; while animating damage the
+        // neighbourhood around the old/new pointer (same
+        // rect as MouseMove, same modal gate) and cap the
+        // wait at the frame interval.
+        let hover_animating = app
+            .hover_fades
+            .borrow_mut()
+            .tick(hover_last_tick.elapsed().as_secs_f32());
+        hover_last_tick = Instant::now();
+        if hover_animating
+            && app.power.phase == PowerPhase::Idle
+            && app.controller.phase != GreeterPhase::SignedInDemo
+        {
+            for pt in [hover_prev, app.hover] {
+                damage.add_rect(DamageRect::new(
+                    (pt.x - 280.0) as i32,
+                    (pt.y - 48.0) as i32,
+                    560,
+                    96,
+                ));
+            }
+            pending.invalidate_region();
+        }
+        let mut wait = pacer
             .wait_duration(Instant::now())
             .unwrap_or(TICK_WAKEUP_CAP)
             .min(TICK_WAKEUP_CAP);
+        if hover_animating {
+            wait = wait.min(chrome::motion::FRAME_INTERVAL);
+        }
         match window.next_event(wait) {
             Some(Event::Close) => {
                 // A greeter must not be closable out from under
@@ -4297,6 +4388,7 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 let old = app.hover;
+                hover_prev = old;
                 app.hover = Point::new(x as f32, y as f32);
                 if app.power.phase == PowerPhase::Idle
                     && app.controller.phase != GreeterPhase::SignedInDemo
@@ -5365,6 +5457,23 @@ mod ui_overhaul_tests {
         pending.invalidate_region();
         assert!(pending.dirty && !pending.full);
     }
+    #[test]
+    fn hover_fade_fill_alpha_and_slot_behaviour() {
+        // hover_fill scales alpha only.
+        assert_eq!(hover_fill(Color::WHITE, 1.0).a, 255);
+        assert_eq!(hover_fill(Color::WHITE, 0.5).a, 128);
+        assert_eq!(hover_fill(Color::WHITE, 0.0).a, 0);
+        // A partial tick lands strictly between rest and full.
+        let mut fades: ui::HoverMap<(u8, usize)> = ui::HoverMap::new(false);
+        assert_eq!(fades.set((0, 1), true), 0.0);
+        assert!(fades.tick(0.016));
+        let v = fades.set((0, 1), true);
+        assert!(v > 0.0 && v < 1.0, "{v}");
+        // Reduced motion snaps straight to full.
+        let mut reduced: ui::HoverMap<(u8, usize)> = ui::HoverMap::new(true);
+        assert_eq!(reduced.set((1, 0), true), 1.0);
+    }
+
     #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         let at = |radius_pct: u16| {
