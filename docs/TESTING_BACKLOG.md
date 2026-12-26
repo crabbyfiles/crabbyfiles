@@ -25,9 +25,15 @@ app, the testing still owed before the app can be called done.
 - [ ] Minimum window size: `Window::set_min_size` landed
       2026-12-25 20:41 EST chief cycle with Windows
       WM_GETMINMAXINFO enforcement; Files requests 600x400.
+      X11 `WM_NORMAL_HINTS` PMinSize, Wayland
+      `xdg_toplevel.set_min_size`, and macOS
+      `contentMinSize` backends landed 2026-12-25 21:11 EST
+      chief cycle (X11 property verified under Xvfb, Wayland
+      wire verified against the mock compositor, macOS
+      compile-checked for aarch64-apple-darwin only).
       Still owed: real-Windows proof the drag stops there,
-      X11 size hints / Wayland set_min_size / macOS minSize
-      backends (trait default is a no-op), and set_min_size
+      real-compositor (Wayland) and real-Mac proof, a real
+      X11 window-manager drag test, and set_min_size
       calls from the other 18 apps. Also still owed from
       #1333: sidebar collapse at very narrow
       widths (sidebar is a fixed 232px; at 400px it covers

@@ -64,6 +64,8 @@ const XA_ATOM: Atom = 4;
 const XA_STRING: Atom = 31;
 const XA_WM_NAME: Atom = 39;
 const XA_WM_ICON_NAME: Atom = 37;
+const XA_WM_NORMAL_HINTS: Atom = 40;
+const XA_WM_SIZE_HINTS: Atom = 41;
 const CURRENT_TIME: c_ulong = 0;
 const GRAB_SUCCESS: c_int = 0;
 const GRAB_MODE_ASYNC: c_int = 1;
@@ -766,6 +768,9 @@ pub struct X11Window {
     xim_spot: bool,
     ime_shared: Box<ImeShared>,
     text_input_rect: Option<(f32, f32, f32, f32)>,
+    /// Minimum logical client size (`Window::set_min_size`),
+    /// re-applied to `WM_NORMAL_HINTS` when the scale changes.
+    min_size: Option<(u32, u32)>,
 }
 
 // The window is used from a single thread (the UI thread).
@@ -808,6 +813,21 @@ fn read_resource_manager(display: *mut Display, root: XID) -> Option<String> {
         XFree(prop as *mut c_void);
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
+}
+
+/// `WM_SIZE_HINTS` encoding for a minimum size only (ICCCM
+/// 4.1.2.3): 18 longs -- flags, x, y, width, height,
+/// min_width, min_height, max_width, max_height,
+/// width_inc, height_inc, min_aspect (num, den), max_aspect
+/// (num, den), base_width, base_height, win_gravity -- with
+/// only the PMinSize flag (1<<4) set, so no other hint is
+/// claimed. Sizes are device pixels, as the WM sees them.
+fn wm_normal_hints_min_size(min_width: u32, min_height: u32) -> [c_long; 18] {
+    let mut hints = [0 as c_long; 18];
+    hints[0] = 1 << 4; // PMinSize
+    hints[5] = c_long::from(min_width);
+    hints[6] = c_long::from(min_height);
+    hints
 }
 
 /// Display scale: `CRABBY_SCALE` override, else `Xft.dpi` from the
@@ -927,6 +947,7 @@ impl X11Window {
                     composition: Composition::default(),
                 }),
                 text_input_rect: None,
+                min_size: None,
             };
             win.init_atoms();
             let protocols = CString::new("WM_PROTOCOLS").unwrap();
@@ -1701,6 +1722,30 @@ impl X11Window {
         }
     }
 
+    /// Publish the stored minimum size as `WM_NORMAL_HINTS`
+    /// (device pixels at the current scale). No-op until
+    /// `set_min_size` was called.
+    fn apply_min_size_hints(&self) {
+        let Some((width, height)) = self.min_size else {
+            return;
+        };
+        let (pw, ph) = self.scale.physical_size(width, height);
+        let hints = wm_normal_hints_min_size(pw, ph);
+        unsafe {
+            XChangeProperty(
+                self.display,
+                self.window,
+                XA_WM_NORMAL_HINTS,
+                XA_WM_SIZE_HINTS,
+                32,
+                PROP_MODE_REPLACE,
+                hints.as_ptr() as *const u8,
+                hints.len() as c_int,
+            );
+            XFlush(self.display);
+        }
+    }
+
     /// `Xft.dpi` changed (display scale setting): adopt the new
     /// scale, resize the X window so the *logical* size stays the
     /// same, and tell the app.
@@ -1725,6 +1770,9 @@ impl X11Window {
             XResizeWindow(self.display, self.window, pw, ph);
             XFlush(self.display);
         }
+        // The minimum-size hint is in device pixels: republish
+        // it at the new scale so the logical minimum holds.
+        self.apply_min_size_hints();
         crate::push_bounded(&mut self.queue, Event::ScaleChanged { scale: scale.get() });
         crate::push_bounded(
             &mut self.queue,
@@ -2770,6 +2818,14 @@ impl Window for X11Window {
         }
     }
 
+    fn set_min_size(&mut self, width: u32, height: u32) {
+        // ICCCM WM_NORMAL_HINTS PMinSize: the WM refuses to
+        // shrink the client below this (device pixels at the
+        // current scale; republished on scale change).
+        self.min_size = Some((width.max(1), height.max(1)));
+        self.apply_min_size_hints();
+    }
+
     fn focus(&mut self) {
         // EWMH _NET_ACTIVE_WINDOW to the root window is the
         // polite ask (the WM un-minimizes, switches workspace,
@@ -3036,6 +3092,57 @@ mod tests {
             latin1_title("caf\u{e9} \u{65e5}"),
             vec![b'c', b'a', b'f', 0xe9, b' ', b'?']
         );
+    }
+
+    #[test]
+    fn wm_normal_hints_encode_min_size_only() {
+        let hints = wm_normal_hints_min_size(600, 400);
+        assert_eq!(hints.len(), 18);
+        assert_eq!(hints[0], 1 << 4, "PMinSize only");
+        assert_eq!(hints[5], 600);
+        assert_eq!(hints[6], 400);
+        assert!(
+            hints
+                .iter()
+                .enumerate()
+                .all(|(i, v)| matches!(i, 0 | 5 | 6) || *v == 0),
+            "no other hint claimed: {hints:?}"
+        );
+    }
+
+    #[test]
+    fn xvfb_min_size_publishes_wm_normal_hints() {
+        let Some(_xvfb) = start_xvfb(192) else { return };
+        let mut win = small_window("min size");
+        win.set_min_size(600, 400);
+        unsafe {
+            let (mut ty, mut format, mut nitems, mut after) =
+                (0 as Atom, 0 as c_int, 0 as c_ulong, 0 as c_ulong);
+            let mut data: *mut u8 = ptr::null_mut();
+            let status = XGetWindowProperty(
+                win.display,
+                win.window,
+                XA_WM_NORMAL_HINTS,
+                0,
+                64,
+                0,
+                XA_WM_SIZE_HINTS,
+                &mut ty,
+                &mut format,
+                &mut nitems,
+                &mut after,
+                &mut data,
+            );
+            assert_eq!(status, 0);
+            assert_eq!(ty, XA_WM_SIZE_HINTS);
+            assert_eq!(format, 32);
+            assert_eq!(nitems, 18);
+            let hints = std::slice::from_raw_parts(data as *const c_long, 18).to_vec();
+            XFree(data as *mut c_void);
+            // Device pixels at the window's scale.
+            let (pw, ph) = win.scale.physical_size(600, 400);
+            assert_eq!(hints, wm_normal_hints_min_size(pw, ph).to_vec());
+        }
     }
 
     #[test]
