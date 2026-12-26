@@ -29,6 +29,14 @@ helper that does not exist yet. No provider commands
 - CLI: `--once`, `--json`, `--export-csv`, `--render out.png`,
   `--demo` (sample data, labelled), `--theme`, `--section`,
   `--dialog create|drive|reset`.
+- UI: shared `AppPalette` navy rail + command pill (accent
+  coral/teal/navy, Light/Dark/Glass, Refresh), shared density,
+  FramePacer/DamageSet hover damage with pending-full-redraw
+  coalescing, derived readiness/retention/drive-plan cache.
+  Render QA env: `CRABBY_RECOVERY_RENDER_SIZE`,
+  `CRABBY_RECOVERY_STATE=empty|error|loading`,
+  `CRABBY_RECOVERY_ACCENT` (strict-validated). Screenshots in
+  `screenshots/` (Light/Dark/Glass desktop, laptop, states).
 - Agent verbs: `recovery.summary/list/get/health/export`
   (Read), `recovery.plan_create/plan_drive/plan_retention`
   (Plan, plan-only). Execute/restore/reset/write are not
