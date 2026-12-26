@@ -293,7 +293,28 @@ pub fn check_from_defender_status(text: &str) -> Check {
 /// Format-List fixture culture), swapping only when the first
 /// field cannot be a month.
 fn defender_updated_epoch_days(raw: &str) -> Option<i64> {
-    let token = raw.trim().split([' ', 'T']).next()?;
+    let raw = raw.trim();
+    // A time part, when present, must be a real time:
+    // `12/14/2026 99:99:99` is malformed evidence, not a date
+    // with decoration to ignore.
+    if let Some((_, time)) = raw.split_once([' ', 'T']) {
+        let time = time
+            .trim()
+            .trim_end_matches(['A', 'P', 'M', 'a', 'p', 'm'])
+            .trim();
+        let mut parts = time.split(':');
+        let (h, m, s) = (parts.next()?, parts.next()?, parts.next().unwrap_or("0"));
+        let canon = |v: &str| v.len() == 2 && v.bytes().all(|b| b.is_ascii_digit());
+        let canon_h = (1..=2).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_digit());
+        if !canon_h || !canon(m) || !canon(s) || parts.next().is_some() {
+            return None;
+        }
+        let (h, m, s): (u32, u32, u32) = (h.parse().ok()?, m.parse().ok()?, s.parse().ok()?);
+        if h > 23 || m > 59 || s > 60 {
+            return None;
+        }
+    }
+    let token = raw.split([' ', 'T']).next()?;
     let (y, m, d) = if token.contains('-') {
         let mut parts = token.split('-');
         let (ys, ms, ds) = (parts.next()?, parts.next()?, parts.next()?);
@@ -309,18 +330,18 @@ fn defender_updated_epoch_days(raw: &str) -> Option<i64> {
         }
         (y, m, d)
     } else if token.contains('/') {
+        // Canonical MM/DD/YYYY only, month-first, never
+        // swapped: `13/02/2026` and `1/2/2026` are ambiguous
+        // or noncanonical, not dates to reinterpret.
         let mut parts = token.split('/');
-        let a: u32 = parts.next()?.parse().ok()?;
-        let b: u32 = parts.next()?.parse().ok()?;
-        let y: i64 = parts.next()?.parse().ok()?;
-        if parts.next().is_some() {
+        let (ms, ds, ys) = (parts.next()?, parts.next()?, parts.next()?);
+        if ms.len() != 2 || ds.len() != 2 || ys.len() != 4 || parts.next().is_some() {
             return None;
         }
-        if a > 12 && b <= 12 {
-            (y, b, a)
-        } else {
-            (y, a, b)
-        }
+        let m: u32 = ms.parse().ok()?;
+        let d: u32 = ds.parse().ok()?;
+        let y: i64 = ys.parse().ok()?;
+        (y, m, d)
     } else {
         return None;
     };
@@ -567,26 +588,36 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
         }
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("Volume ") {
-            if let Some((id, _)) = rest.split_once(':') {
-                let id = id.trim().to_string();
-                if !id.is_empty() && id.len() <= 32 {
-                    if volumes.iter().any(|v| v.id.eq_ignore_ascii_case(&id)) {
-                        // A repeated volume block is fake or
-                        // conflicting evidence, not a second vote.
-                        volumes.push(Volume {
-                            id,
-                            conflict: true,
-                            ..Volume::default()
-                        });
-                    } else {
-                        volumes.push(Volume {
-                            id,
-                            ..Volume::default()
-                        });
-                    }
-                    continue;
-                }
+            // Any `Volume ...` header line starts a new volume
+            // block. One whose id cannot be parsed (empty or
+            // over-long, e.g. a GUID device path) is a
+            // conflicting volume: its fields must never be
+            // attributed to the previous volume.
+            let id = rest
+                .split_once(':')
+                .map(|(id, _)| id.trim().to_string())
+                .unwrap_or_default();
+            if id.is_empty() || id.len() > 32 {
+                volumes.push(Volume {
+                    id: "(unparsable volume header)".into(),
+                    conflict: true,
+                    ..Volume::default()
+                });
+            } else if volumes.iter().any(|v| v.id.eq_ignore_ascii_case(&id)) {
+                // A repeated volume block is fake or
+                // conflicting evidence, not a second vote.
+                volumes.push(Volume {
+                    id,
+                    conflict: true,
+                    ..Volume::default()
+                });
+            } else {
+                volumes.push(Volume {
+                    id,
+                    ..Volume::default()
+                });
             }
+            continue;
         }
         let Some((key, value)) = line.split_once(':') else {
             continue;
@@ -642,6 +673,16 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
             }
         } else {
             *field = Some(value.trim().to_string());
+        }
+    }
+    // Stray field lines before a real header created an
+    // implicit volume beside named ones: that shape is not
+    // the single-volume invocation, so it cannot verify.
+    if volumes.len() > 1 {
+        for v in &mut volumes {
+            if v.id == "(unnamed volume)" {
+                v.conflict = true;
+            }
         }
     }
     // Canonical percentage: "100", "100.0", "100.00" are
@@ -843,16 +884,20 @@ pub fn latest_hotfix_epoch(text: &str) -> Option<i64> {
             let boundary = after >= bytes.len()
                 || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
             if boundary {
+                // The date must be the immediate value:
+                // `InstalledOn: unknown; warranty 2026-12-20`
+                // is not an install date.
                 let mut j = after;
-                while j + 10 <= bytes.len() {
-                    if bytes[j].is_ascii_digit() {
-                        if let Some(epoch) = date_at(bytes, j) {
-                            record(Some(epoch));
-                            break;
-                        }
-                    }
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                     j += 1;
                 }
+                if j < bytes.len() && matches!(bytes[j], b':' | b'=') {
+                    j += 1;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'"') {
+                        j += 1;
+                    }
+                }
+                record(date_at(bytes, j));
             }
         }
         // JSON form: exact quoted key anywhere on the line,
@@ -1201,7 +1246,10 @@ pub fn check_from_csrutil(text: &str) -> Check {
     // individually even beside an enabled headline.
     let feature_disabled = lower.lines().any(|line| {
         let line = line.trim().trim_end_matches('.');
-        line.ends_with(": disabled")
+        // Qualified forms (`Kext Signing: disabled (custom)`)
+        // count too: an exact-suffix check left them beside a
+        // Protected headline.
+        (line.ends_with(": disabled") || line.contains(": disabled "))
             && line.matches(':').count() == 1
             && !line.starts_with("system integrity protection status")
     });
@@ -1272,6 +1320,26 @@ pub fn check_from_spctl(text: &str) -> Check {
         );
     }
     let lower = bounded(text).to_ascii_lowercase();
+    // Qualified/contradictory lines (`assessments disabled
+    // for unsigned apps`) cap at Unknown: only the exact
+    // state lines may mint Protected/AtRisk.
+    let qualified = lower.lines().any(|line| {
+        let line = line.trim().trim_end_matches('.');
+        line.contains("assessments")
+            && line != "assessments enabled"
+            && line != "assessments disabled"
+    });
+    if qualified {
+        return Check::new(
+            "gatekeeper",
+            Category::AppPermissions,
+            "Gatekeeper",
+            Status::Unknown,
+            "Gatekeeper state is not verified: the output carries qualified assessment lines beside the headline state.",
+            "spctl --status",
+            None,
+        );
+    }
     if exact_state_line(&lower, "assessments enabled")
         && !exact_state_line(&lower, "assessments disabled")
     {
@@ -1325,6 +1393,16 @@ pub fn check_from_softwareupdate_history(text: &str, now_unix: u64) -> Check {
     for token in bounded(text)
         .lines()
         .take(10_000)
+        .filter(|line| {
+            // Only table rows count: a labelled next-check /
+            // error / uninstall line ending in a date is not
+            // an installed update.
+            let lower = line.to_ascii_lowercase();
+            line.split_whitespace().count() >= 3
+                && !["error", "next ", "scheduled", "uninstall", "failed"]
+                    .iter()
+                    .any(|w| lower.contains(w))
+        })
         .filter_map(|line| line.split_whitespace().last())
     {
         let parts: Vec<&str> = token.split('/').collect();
@@ -1472,6 +1550,19 @@ fn validated_system_root(value: Option<&str>) -> Option<String> {
     }
 }
 
+/// Windows root from a system directory path, accepting any
+/// casing of the final `System32`/`SysWOW64` component
+/// (`C:\\Windows\\SYSTEM32` is valid OS output).
+#[cfg(any(windows, test))]
+fn system_dir_root(system_dir: &str) -> Option<&str> {
+    let (root, last) = system_dir.rsplit_once('\\')?;
+    if last.eq_ignore_ascii_case("System32") || last.eq_ignore_ascii_case("SysWOW64") {
+        Some(root)
+    } else {
+        None
+    }
+}
+
 /// Absolute path of a fixed Windows system tool under the
 /// validated `SystemRoot`, or `None` (probe reports Unknown).
 #[cfg(windows)]
@@ -1495,9 +1586,7 @@ fn windows_tool_path(relative: &str) -> Option<String> {
     let system_dir = String::from_utf16(&buffer[..len as usize]).ok()?;
     // system_dir is e.g. C:\\Windows\\System32; tools are
     // addressed relative to the Windows root.
-    let root = system_dir
-        .strip_suffix("\\System32")
-        .or_else(|| system_dir.strip_suffix("\\system32"))?;
+    let root = system_dir_root(&system_dir)?;
     let root = validated_system_root(Some(root))?;
     Some(format!("{}\\{relative}", root.trim_end_matches('\\')))
 }
@@ -1903,7 +1992,8 @@ mod hostile_tests {
     #[test]
     fn hotfix_dates_validated_no_panic() {
         assert!(latest_hotfix_epoch("x 2026-02-30 y").is_none());
-        assert!(latest_hotfix_epoch("InstalledOn caf\u{e9} 2026-01-15").is_some());
+        assert!(latest_hotfix_epoch("InstalledOn: 2026-01-15 caf\u{e9}").is_some());
+        assert!(latest_hotfix_epoch("InstalledOn: unknown; warranty 2026-01-15").is_none());
         assert!(latest_hotfix_epoch("Description 2026-01-15").is_none());
         assert!(latest_hotfix_epoch(&"9".repeat(100_000)).is_none());
         assert!(latest_hotfix_epoch("9999-01-01").is_none());
@@ -2394,5 +2484,53 @@ mod security5_tests {
             check_from_defender_status_at(&bad, now).status,
             Status::Protected
         );
+    }
+}
+
+#[cfg(test)]
+mod security6_tests {
+    use super::*;
+    #[test]
+    fn bitlocker_unparsable_header_fields_not_attributed_to_prior() {
+        let text = "Volume C:\nVolume \\\\?\\Volume{12345678-1234-1234-1234-123456789abc}:\n    Conversion Status:    Fully Encrypted\n    Percentage Encrypted: 100.0%\n    Protection Status:    Protection On\n    Encryption Method:    XTS-AES-256\n";
+        assert_ne!(check_from_bitlocker_status(text).status, Status::Protected);
+    }
+    #[test]
+    fn mac_qualified_state_lines_not_protected() {
+        assert_eq!(
+            check_from_spctl("assessments enabled\nassessments disabled for unsigned apps").status,
+            Status::Unknown
+        );
+        assert_eq!(
+            check_from_csrutil(
+                "System Integrity Protection status: enabled.\nKext Signing: disabled (custom)"
+            )
+            .status,
+            Status::Attention
+        );
+    }
+    #[test]
+    fn defender_and_update_dates_bound() {
+        assert!(defender_updated_epoch_days("13/02/2026 08:00:00").is_none());
+        assert!(defender_updated_epoch_days("1/2/2026 08:00:00").is_none());
+        assert!(defender_updated_epoch_days("12/14/2026 99:99:99").is_none());
+        assert!(defender_updated_epoch_days("12/14/2026 8:00:00 AM").is_some());
+        let now = (days_from_civil(2026, 12, 15) * 86_400) as u64;
+        assert_eq!(
+            check_from_softwareupdate_history("Next scheduled check 12/14/2026", now).status,
+            Status::Unknown
+        );
+    }
+    #[test]
+    fn system_dir_root_any_casing() {
+        assert_eq!(
+            system_dir_root("C:\\Windows\\SYSTEM32"),
+            Some("C:\\Windows")
+        );
+        assert_eq!(
+            system_dir_root("C:\\Windows\\SysWOW64"),
+            Some("C:\\Windows")
+        );
+        assert_eq!(system_dir_root("C:\\Windows\\Temp"), None);
     }
 }

@@ -644,6 +644,32 @@ impl TotpAccount {
                 "period must be 1..={max_period_secs} seconds"
             )));
         }
+        // Enrollment-only gates (stored legacy entries still
+        // verify): a sub-15s period rotates codes faster than
+        // a human can type them while the drift window accepts
+        // three counters, and a degenerate secret (all-same,
+        // few distinct bytes, short-period repetition) is
+        // guessable regardless of its length.
+        if max_period_secs == MAX_ENROLL_PERIOD_SECS {
+            if period_secs < 15 {
+                refuse!(TotpError::Validation(
+                    "enrollment period must be at least 15 seconds".into(),
+                ));
+            }
+            let mut distinct = [false; 256];
+            for b in &secret {
+                distinct[*b as usize] = true;
+            }
+            let distinct_count = distinct.iter().filter(|d| **d).count();
+            let periodic = (1..=4usize).any(|p| {
+                secret.len() > p && secret.iter().enumerate().all(|(i, b)| *b == secret[i % p])
+            });
+            if distinct_count < 5 || periodic {
+                refuse!(TotpError::InvalidSecret(
+                    "secret is degenerate (too few distinct bytes or a repeated pattern); refusing predictable enrollment".into(),
+                ));
+            }
+        }
         Ok(Self {
             issuer: issuer.to_string(),
             account: account.to_string(),
@@ -1899,8 +1925,15 @@ mod tests {
     #[test]
     fn proof29_otpauth_roundtrip_encoded_keys_label_padding_format_chars() {
         // Empty-issuer account must round-trip through its own URI.
-        let acct =
-            TotpAccount::new("", "alice", vec![7u8; 20], TotpAlgorithm::Sha1, 6, 30).unwrap();
+        let acct = TotpAccount::new(
+            "",
+            "alice",
+            b"kX9$mQ2!vR7#zL4&pW8@".to_vec(),
+            TotpAlgorithm::Sha1,
+            6,
+            30,
+        )
+        .unwrap();
         let reparsed = TotpAccount::from_otpauth_uri(&acct.to_otpauth_uri()).unwrap();
         assert_eq!(reparsed.issuer, "");
         assert_eq!(reparsed.account, "alice");
@@ -2026,7 +2059,7 @@ mod period_and_lock_tests {
 
     #[test]
     fn enrollment_period_capped_at_120_but_stored_legacy_still_verifies() {
-        let secret = vec![7u8; 20];
+        let secret = b"kX9$mQ2!vR7#zL4&pW8@".to_vec();
         // New enrollment: 30s and the 120s cap itself are fine,
         // anything over the cap (including the old 3600s
         // maximum) is refused.
@@ -2218,5 +2251,42 @@ mod security5_tests {
             VerifyOutcome::Accepted { .. }
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod security6_tests {
+    use super::*;
+    #[test]
+    fn enrollment_refuses_degenerate_secret_and_tiny_period() {
+        for secret in [
+            vec![0u8; 20],
+            vec![7u8; 20],
+            b"abababababababababab".to_vec(),
+        ] {
+            assert!(
+                TotpAccount::new("Bank", "alice", secret, TotpAlgorithm::Sha256, 6, 30).is_err()
+            );
+        }
+        let good = b"kX9$mQ2!vR7#zL4&pW8@".to_vec();
+        assert!(
+            TotpAccount::new("Bank", "alice", good.clone(), TotpAlgorithm::Sha256, 6, 1).is_err()
+        );
+        assert!(
+            TotpAccount::new("Bank", "alice", good.clone(), TotpAlgorithm::Sha256, 6, 14).is_err()
+        );
+        assert!(
+            TotpAccount::new("Bank", "alice", good.clone(), TotpAlgorithm::Sha256, 6, 15).is_ok()
+        );
+        // Stored legacy entries still load.
+        assert!(TotpAccount::from_stored(
+            "Bank",
+            "alice",
+            vec![7u8; 20],
+            TotpAlgorithm::Sha256,
+            6,
+            1
+        )
+        .is_ok());
     }
 }

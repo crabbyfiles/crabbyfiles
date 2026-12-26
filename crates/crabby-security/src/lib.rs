@@ -2194,7 +2194,7 @@ fn probe_backup() -> Check {
                     format!(
                         "The Crabby Backup jobs file exists but {why}, so no backup schedule is verified here."
                     ),
-                    evidence.clone(),
+                    sanitize_evidence(&evidence),
                     Some("Check the jobs file in Crabby Backup, then re-check.".into()),
                 )
             };
@@ -3860,6 +3860,23 @@ impl QuarantineStore {
         // Validate (and if needed create) the quarantine
         // directory before reserving a name inside it.
         let dir_abs = validate_quarantine_dir(dir)?;
+        // Rebinding the store to a second directory strands
+        // held entries from the first (stored-path validation
+        // is against the one recorded directory): refuse while
+        // anything is held elsewhere.
+        if let Some(existing) = &self.quarantine_dir {
+            if *existing != dir_abs
+                && self
+                    .entries
+                    .iter()
+                    .any(|e| e.state == QuarantineState::Held)
+            {
+                return Err(
+                    "refusing to quarantine into a different directory while entries are held in the current one; restore or delete them first"
+                        .into(),
+                );
+            }
+        }
 
         // Reserve a unique stored name with create_new: a
         // collision (same content quarantined twice, or a
@@ -5746,18 +5763,42 @@ fn redact_secrets(text: &str) -> String {
             while j < text.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
                 j += 1;
             }
-            if j < text.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+            // A quoted value runs to its closing quote, spaces
+            // included: `password="correct horse"` must not
+            // leave `horse` behind. An unterminated quote runs
+            // to end of text (fail closed).
+            let quote = if j < text.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                let q = bytes[j];
                 j += 1;
-            }
+                Some(q)
+            } else {
+                None
+            };
             let value_start = j;
-            while j < text.len()
-                && !bytes[j].is_ascii_whitespace()
-                && bytes[j] != b'"'
-                && bytes[j] != b'\''
-                && bytes[j] != b'&'
-                && bytes[j] != b';'
-            {
-                j += 1;
+            if let Some(q) = quote {
+                while j < text.len() && bytes[j] != q {
+                    j += 1;
+                }
+            } else if lower[i..].starts_with("authorization:") {
+                // Whole header value: Digest parameters
+                // (`username="x", response="..."`) are one
+                // credential, not a first token plus prose.
+                while j < text.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
+                    j += 1;
+                }
+                while j > value_start && bytes[j - 1].is_ascii_whitespace() {
+                    j -= 1;
+                }
+            } else {
+                while j < text.len()
+                    && !bytes[j].is_ascii_whitespace()
+                    && bytes[j] != b'"'
+                    && bytes[j] != b'\''
+                    && bytes[j] != b'&'
+                    && bytes[j] != b';'
+                {
+                    j += 1;
+                }
             }
             // Bearer/Basic only redact token-shaped values
             // (long, base64-ish), so ordinary prose like
@@ -5770,13 +5811,26 @@ fn redact_secrets(text: &str) -> String {
             // (abc:def, %-escapes); the token-shape guard only
             // protects bare "basic/bearer" prose.
             let auth_header = lower[i..].starts_with("authorization:");
-            let token_shaped = j - value_start >= 8
-                && (auth_header
-                    || text[value_start..j].bytes().all(|b| {
+            let token_shaped = (auth_header && j > value_start)
+                || (j - value_start >= 4
+                    && text[value_start..j].bytes().any(|b| {
+                        b.is_ascii_digit()
+                            || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+                    })
+                    && text[value_start..j].bytes().all(|b| {
                         b.is_ascii_alphanumeric()
                             || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
-                    }));
+                    }))
+                || (j - value_start >= 8
+                    && (auth_header
+                        || text[value_start..j].bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+                        })));
             if j > value_start && (!auth_scheme || token_shaped) {
+                if let Some(q) = quote {
+                    out.push(q as char);
+                }
                 out.push_str("[redacted]");
                 i = j;
                 continue;
@@ -6025,6 +6079,21 @@ impl AuditLog {
                         i + 1
                     ));
                 }
+            }
+            // append() also canonicalizes the actor shape and
+            // redacts secrets from every field; a hash-valid
+            // forgery carrying `password=...` or a spaced actor
+            // was not written by append() and must not load as
+            // audit evidence (or be displayed later).
+            if actor != sanitize_actor(&actor)
+                || action != redact_secrets(&action)
+                || target != redact_secrets(&target)
+                || detail != redact_secrets(&detail)
+            {
+                return Err(format!(
+                    "audit line {}: field is not writer-canonical",
+                    i + 1
+                ));
             }
             let unix = parse_u64_canonical(f[1])
                 .ok_or_else(|| format!("line {}: bad unix time", i + 1))?;
@@ -6876,6 +6945,11 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, Strin
         };
         if v.is_empty() {
             return Err(format!("{name} needs a non-empty value"));
+        }
+        // Separate-form values bypass the per-argument cap in
+        // the main loop (only the flag token was checked).
+        if v.len() > 8192 {
+            return Err("argument is oversized".into());
         }
         Ok(v)
     }
@@ -9567,5 +9641,56 @@ mod security5_tests {
             "a".repeat(64)
         );
         assert!(QuarantineStore::parse(&text).is_err());
+    }
+}
+
+#[cfg(test)]
+mod security6_tests {
+    use super::*;
+    #[test]
+    fn audit_redaction_quoted_digest_and_short_bearer() {
+        assert_eq!(
+            redact_secrets("password=\"correct horse\" x"),
+            "password=\"[redacted]\" x"
+        );
+        let d = redact_secrets("Authorization: Digest username=\"x\", response=\"abc123\"");
+        assert!(!d.contains("abc123") && !d.contains("username"), "{d}");
+        assert!(!redact_secrets("Bearer abc123").contains("abc123"));
+        assert_eq!(redact_secrets("basic checks passed"), "basic checks passed");
+    }
+    #[test]
+    fn audit_parse_refuses_unredacted_forgery() {
+        let mut log = AuditLog::new();
+        log.append("user", "act", "tgt", &Decision::Allow, "ok");
+        let text = log.serialize();
+        assert!(AuditLog::parse(&text).is_ok());
+        // Forge a secret-bearing detail with a recomputed hash.
+        let mut forged = AuditLog::new();
+        forged.entries.push(AuditEntry {
+            seq: 1,
+            unix: now_unix(),
+            actor: "bad actor".into(),
+            action: "act".into(),
+            target: "tgt".into(),
+            decision: "allow".into(),
+            detail: "password=hunter2".into(),
+            prev_hash: "genesis".into(),
+            hash: audit_hash(
+                1,
+                now_unix(),
+                "bad actor",
+                "act",
+                "tgt",
+                "allow",
+                "password=hunter2",
+                "genesis",
+            ),
+        });
+        assert!(AuditLog::parse(&forged.serialize()).is_err());
+    }
+    #[test]
+    fn separate_form_arg_value_capped() {
+        let big = "x".repeat(8193);
+        assert!(parse_args(["--hash".to_string(), big].into_iter()).is_err());
     }
 }

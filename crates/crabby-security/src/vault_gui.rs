@@ -642,18 +642,38 @@ impl VaultForm {
         }
     }
 
+    /// Clock for the untimed wrappers: the last activity
+    /// stamp while unlocked (so simulated-time callers are
+    /// not judged against the wall clock), else wall time.
+    /// The GUI uses the `_at` forms with real time, which
+    /// enforce the idle deadline before acting.
+    fn form_now(&self) -> u64 {
+        if self.unlocked.is_some() {
+            self.last_activity_unix.unwrap_or_else(crate::now_unix)
+        } else {
+            crate::now_unix()
+        }
+    }
+
     /// Move focus to `field` if it is part of the current
     /// state (e.g. `Confirm` only while creating and locked,
     /// `Title` only while unlocked). Returns whether focus
     /// moved; an inapplicable field leaves focus unchanged.
     pub fn focus_field(&mut self, field: VaultFormField) -> bool {
+        self.focus_field_at(field, self.form_now())
+    }
+
+    pub fn focus_field_at(&mut self, field: VaultFormField, now_unix: u64) -> bool {
+        if self.enforce_idle(now_unix) {
+            return false;
+        }
         if self.fields().contains(&field) {
             // Navigating to a field re-masks any revealed
             // secret and cancels an armed delete confirmation:
             // both are looks/prompts, not modes.
             self.revealed = None;
             self.pending_delete = None;
-            self.expire_locked_secrets(crate::now_unix());
+            self.expire_locked_secrets(now_unix);
             self.focus = field;
             true
         } else {
@@ -662,18 +682,32 @@ impl VaultForm {
     }
 
     pub fn focus_next(&mut self) {
+        self.focus_next_at(self.form_now());
+    }
+
+    pub fn focus_next_at(&mut self, now_unix: u64) {
+        if self.enforce_idle(now_unix) {
+            return;
+        }
         self.revealed = None;
         self.pending_delete = None;
-        self.expire_locked_secrets(crate::now_unix());
+        self.expire_locked_secrets(now_unix);
         let fields = self.fields();
         let at = fields.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = fields[(at + 1) % fields.len()];
     }
 
     pub fn focus_prev(&mut self) {
+        self.focus_prev_at(self.form_now());
+    }
+
+    pub fn focus_prev_at(&mut self, now_unix: u64) {
+        if self.enforce_idle(now_unix) {
+            return;
+        }
         self.revealed = None;
         self.pending_delete = None;
-        self.expire_locked_secrets(crate::now_unix());
+        self.expire_locked_secrets(now_unix);
         let fields = self.fields();
         let at = fields.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = fields[(at + fields.len() - 1) % fields.len()];
@@ -685,11 +719,20 @@ impl VaultForm {
     /// title/username (the vault would reject the entry), or
     /// the field's length bound.
     pub fn type_char(&mut self, c: char) -> bool {
+        self.type_char_at(c, self.form_now())
+    }
+
+    pub fn type_char_at(&mut self, c: char, now_unix: u64) -> bool {
+        // Idle deadline first: typing after it must lock, not
+        // revive, even if no tick fired.
+        if self.enforce_idle(now_unix) {
+            return false;
+        }
         // Typing is a move away from any armed delete
         // confirmation, whatever field it lands in and even
         // if the character itself is refused.
         self.pending_delete = None;
-        let now = crate::now_unix();
+        let now = now_unix;
         self.expire_locked_secrets(now);
         if c.is_control() {
             return false;
@@ -717,6 +760,9 @@ impl VaultForm {
             return false;
         }
         field.push(c);
+        if self.unlocked.is_some() {
+            self.note_activity(now);
+        }
         if matches!(
             self.focus,
             VaultFormField::Password | VaultFormField::Confirm
@@ -727,9 +773,16 @@ impl VaultForm {
     }
 
     pub fn backspace(&mut self) {
+        self.backspace_at(self.form_now());
+    }
+
+    pub fn backspace_at(&mut self, now_unix: u64) {
+        if self.enforce_idle(now_unix) {
+            return;
+        }
         self.revealed = None;
         self.pending_delete = None;
-        let now = crate::now_unix();
+        let now = now_unix;
         self.expire_locked_secrets(now);
         if matches!(
             self.focus,

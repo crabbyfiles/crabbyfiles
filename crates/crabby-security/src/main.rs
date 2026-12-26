@@ -4035,7 +4035,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 for (field, rect) in fields {
                     if rect.contains(pt) {
                         if let Some(Dialog::Vault(form)) = &mut app.dialog {
-                            form.focus_field(field);
+                            form.focus_field_at(field, now_unix());
                         }
                         break;
                     }
@@ -4352,11 +4352,12 @@ fn read_secret_line(reader: &mut impl std::io::Read, what: &str) -> Result<Strin
             }
         }
     }
-    if bytes.is_empty() {
-        return Err(format!("{what} missing on stdin"));
-    }
     if bytes.last() == Some(&b'\r') {
         bytes.pop();
+    }
+    if bytes.is_empty() {
+        // `\r\n` is an empty line, same as `\n`.
+        return Err(format!("{what} missing on stdin"));
     }
     if bytes.len() > 4096 {
         wipe_bytes(&mut bytes);
@@ -4801,26 +4802,31 @@ fn main() {
                                 app.submit_vault_form();
                             }
                         }
-                        Key::Tab => {
+                        Key::Tab if !matches!(&app.dialog, Some(Dialog::Vault(f)) if f.pending_delete_id().is_some()) => {
                             if let Some(Dialog::Vault(form)) = &mut app.dialog {
                                 if modifiers.shift {
-                                    form.focus_prev();
+                                    form.focus_prev_at(now_unix());
                                 } else {
-                                    form.focus_next();
+                                    form.focus_next_at(now_unix());
                                 }
                             }
                         }
-                        Key::Up => {
+                        Key::Up if !matches!(&app.dialog, Some(Dialog::Vault(f)) if f.pending_delete_id().is_some()) => {
                             if let Some(Dialog::Vault(form)) = &mut app.dialog {
                                 form.select_prev(now_unix());
                             }
                         }
-                        Key::Down => {
+                        Key::Down if !matches!(&app.dialog, Some(Dialog::Vault(f)) if f.pending_delete_id().is_some()) => {
                             if let Some(Dialog::Vault(form)) = &mut app.dialog {
                                 form.select_next(now_unix());
                             }
                         }
-                        Key::Char(c) if modifiers.alt && !modifiers.ctrl && !modifiers.meta => {
+                        Key::Char(c)
+                            if modifiers.alt
+                                && !modifiers.ctrl
+                                && !modifiers.meta
+                                && !matches!(&app.dialog, Some(Dialog::Vault(f)) if f.pending_delete_id().is_some()) =>
+                        {
                             match c.to_ascii_lowercase() {
                                 'r' => app.toggle_vault_reveal(),
                                 'e' => app.begin_edit_vault_entry(),
@@ -4828,19 +4834,24 @@ fn main() {
                                 _ => {}
                             }
                         }
-                        Key::Backspace => {
+                        Key::Backspace if !matches!(&app.dialog, Some(Dialog::Vault(f)) if f.pending_delete_id().is_some()) => {
                             if let Some(Dialog::Vault(form)) = &mut app.dialog {
-                                form.backspace();
+                                form.backspace_at(now_unix());
                             }
                         }
-                        Key::Space => {
+                        Key::Space if !matches!(&app.dialog, Some(Dialog::Vault(f)) if f.pending_delete_id().is_some()) => {
                             if let Some(Dialog::Vault(form)) = &mut app.dialog {
-                                form.type_char(' ');
+                                form.type_char_at(' ', now_unix());
                             }
                         }
-                        Key::Char(c) if !modifiers.ctrl && !modifiers.alt && !modifiers.meta => {
+                        Key::Char(c)
+                            if !modifiers.ctrl
+                                && !modifiers.alt
+                                && !modifiers.meta
+                                && !matches!(&app.dialog, Some(Dialog::Vault(f)) if f.pending_delete_id().is_some()) =>
+                        {
                             if let Some(Dialog::Vault(form)) = &mut app.dialog {
-                                form.type_char(c);
+                                form.type_char_at(c, now_unix());
                             }
                         }
                         _ => {}
@@ -4888,12 +4899,40 @@ fn main() {
                     if !handled {
                         match key {
                             Key::Escape => app.dialog = None,
-                            Key::Char('1') => app.set_page(Page::Overview),
-                            Key::Char('2') => app.set_page(Page::Scan),
-                            Key::Char('3') => app.set_page(Page::Privacy),
-                            Key::Char('4') => app.set_page(Page::Agent),
-                            Key::Char('5') => app.set_page(Page::Vault),
-                            Key::Char('r') | Key::F(5) => app.refresh(),
+                            // Modified keys belong to the OS/WM:
+                            // Ctrl/Alt/Meta+digit or +R must not
+                            // switch page or refresh (refresh
+                            // disarms a pending quarantine).
+                            Key::Char('1')
+                                if !modifiers.ctrl && !modifiers.alt && !modifiers.meta =>
+                            {
+                                app.set_page(Page::Overview)
+                            }
+                            Key::Char('2')
+                                if !modifiers.ctrl && !modifiers.alt && !modifiers.meta =>
+                            {
+                                app.set_page(Page::Scan)
+                            }
+                            Key::Char('3')
+                                if !modifiers.ctrl && !modifiers.alt && !modifiers.meta =>
+                            {
+                                app.set_page(Page::Privacy)
+                            }
+                            Key::Char('4')
+                                if !modifiers.ctrl && !modifiers.alt && !modifiers.meta =>
+                            {
+                                app.set_page(Page::Agent)
+                            }
+                            Key::Char('5')
+                                if !modifiers.ctrl && !modifiers.alt && !modifiers.meta =>
+                            {
+                                app.set_page(Page::Vault)
+                            }
+                            Key::Char('r') | Key::F(5)
+                                if !modifiers.ctrl && !modifiers.alt && !modifiers.meta =>
+                            {
+                                app.refresh()
+                            }
                             _ => dirty = false,
                         }
                     }
@@ -5054,5 +5093,19 @@ mod security5_tests {
         let lines = text.wrap("one two three four five six seven eight", 13.0, 60.0, 1);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].ends_with('\u{2026}'), "{lines:?}");
+    }
+}
+
+#[cfg(test)]
+mod security6_tests {
+    use super::*;
+    #[test]
+    fn empty_crlf_secret_line_is_missing() {
+        assert!(read_secret_line(&mut &b"\r\n"[..], "password").is_err());
+        assert!(read_secret_line(&mut &b"\n"[..], "password").is_err());
+        assert_eq!(
+            read_secret_line(&mut &b"pw\r\n"[..], "password").unwrap(),
+            "pw"
+        );
     }
 }
