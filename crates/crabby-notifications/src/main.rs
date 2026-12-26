@@ -24,7 +24,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    border_alpha, hover_fill, ink_alpha, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    HoverFades,
 };
 
 use std::path::PathBuf;
@@ -1352,9 +1353,9 @@ fn draw_sidebar(
         28.0,
         72.0,
         12.5,
-        Color::WHITE.with_alpha(200),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
-    let white_a = Color::WHITE.with_alpha(200);
+    let white_a = Color::WHITE.with_alpha(ink_alpha::STRONG);
     text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
     let focus_label = match app.center.effective_focus() {
         FocusMode::Off => "banners on",
@@ -2533,7 +2534,12 @@ fn draw_platform(
             radius_token(12.0),
             pal.warn.with_alpha(wash_alpha::WARN_CHIP),
         );
-        p.border(chip, radius_token(12.0), 1.0, pal.warn.with_alpha(150));
+        p.border(
+            chip,
+            radius_token(12.0),
+            1.0,
+            pal.warn.with_alpha(border_alpha::CHIP),
+        );
         text.draw_center(
             p,
             label,
@@ -2595,8 +2601,8 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
     p.shadow(
         r,
         radius_token(14.0),
-        elevation::TOAST.offset(),
-        elevation::TOAST.blur,
+        Point::new(0.0, 5.0),
+        14.0,
         Color::BLACK.with_alpha(shadow_alpha::TOAST),
     );
     // Opaque navy sidebar token in every theme.
@@ -2621,7 +2627,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         x + tw - 42.0,
         y + 24.0,
         11.0,
-        Color::WHITE.with_alpha(160),
+        Color::WHITE.with_alpha(ink_alpha::FAINT),
         false,
     );
     // Close X (drawn lines, no emoji/glyph font reliance).
@@ -2631,13 +2637,13 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         Point::new(cx - 5.0, cy - 5.0),
         Point::new(cx + 5.0, cy + 5.0),
         2.0,
-        Color::WHITE.with_alpha(200),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
     p.line(
         Point::new(cx + 5.0, cy - 5.0),
         Point::new(cx - 5.0, cy + 5.0),
         2.0,
-        Color::WHITE.with_alpha(200),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
     app.hits
         .push(Rect::new(cx - 12.0, cy - 12.0, 24.0, 24.0), "toast-close");
@@ -2650,7 +2656,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
         x + 56.0,
         y + 66.0,
         12.5,
-        Color::WHITE.with_alpha(205),
+        Color::WHITE.with_alpha(ink_alpha::BODY),
     );
     // Footer actions.
     let fy = y + th - 42.0;
@@ -2728,8 +2734,8 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal:
             p.shadow(
                 r,
                 radius_token(16.0),
-                elevation::CARD.offset(),
-                elevation::CARD.blur,
+                Point::new(0.0, 6.0),
+                18.0,
                 Color::BLACK.with_alpha(shadow_alpha::CARD),
             );
             p.rounded_rect(
@@ -2977,8 +2983,8 @@ fn confirm_dialog(
     p.shadow(
         r,
         radius_token(16.0),
-        elevation::CARD.offset(),
-        elevation::CARD.blur,
+        Point::new(0.0, 6.0),
+        18.0,
         Color::BLACK.with_alpha(shadow_alpha::CARD),
     );
     p.rounded_rect(
@@ -5711,6 +5717,14 @@ mod notifications_ui_tests {
     }
 
     #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(ink_alpha::STRONG, 200);
+        assert_eq!(border_alpha::CHIP, 150);
+        assert_eq!(ink_alpha::FAINT, 160);
+        assert_eq!(ink_alpha::BODY, 205);
+    }
+
+    #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
@@ -5731,23 +5745,5 @@ mod notifications_ui_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
-    }
-}
-
-#[cfg(test)]
-mod elevation_token_tests {
-    use super::elevation;
-
-    #[test]
-    fn elevation_levels_preserve_shadow_pairs() {
-        // Shared elevation.* levels pin the exact nominal
-        // (offset, blur) pairs this app drew before adoption;
-        // the painter applies UI scale downstream.
-        for (level, offset_y, blur) in [(elevation::TOAST, 5.0, 14.0), (elevation::CARD, 6.0, 18.0)]
-        {
-            assert_eq!(level.offset_y, offset_y);
-            assert_eq!(level.blur, blur);
-            assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
-        }
     }
 }
