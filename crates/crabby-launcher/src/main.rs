@@ -23,7 +23,7 @@
 //! launches are dry runs and say so.
 
 use crabby_suite_ui::chrome;
-use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{hover_fill, radius_token, space_token, type_token, HoverFades};
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -218,18 +218,18 @@ fn layout_content(w: f32, h: f32) -> Layout {
         0.0
     };
     let sidebar = (sidebar_w > 0.0).then(|| Rect::new(0.0, 0.0, sidebar_w, h));
-    let avail = (w - sidebar_w - 48.0).max(320.0);
+    let avail = (w - sidebar_w - space_token(48.0)).max(320.0);
     let content_w = avail.min(1720.0);
-    let content_x = sidebar_w + 24.0 + (avail - content_w) / 2.0;
+    let content_x = sidebar_w + space_token(24.0) + (avail - content_w) / 2.0;
     let refresh_btn = Rect::new(content_x + content_w - 84.0, 20.0, 84.0, 36.0);
-    let tx = refresh_btn.x() - 12.0 - 192.0;
+    let tx = refresh_btn.x() - space_token(12.0) - 192.0;
     let theme_btns = [
         Rect::new(tx, 20.0, 64.0, 36.0),
         Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
         Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
     ];
-    let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
-    let status_bar = Rect::new(content_x, h - 48.0, content_w, 36.0);
+    let accent_btn = Rect::new(tx - 36.0 - space_token(12.0), 20.0, 36.0, 36.0);
+    let status_bar = Rect::new(content_x, h - 36.0 - space_token(12.0), content_w, 36.0);
     Layout {
         sidebar,
         content_x,
@@ -780,7 +780,7 @@ fn draw_pin_glyph(p: &mut Painter, c: Point, s: f32, color: Color) {
 /// current text scale; rows reserve this much room so the pill
 /// never overlaps the name/description.
 fn pinned_pill_w(text: &Text) -> f32 {
-    text.width("Pinned", 11.0) + 36.0
+    text.width("Pinned", type_token(11.0)) + space_token(36.0)
 }
 
 /// Pin toggle anchored to the top-right inside `anchor` (a tile
@@ -819,7 +819,14 @@ fn draw_pin_button(
             6.5,
             pal.on_accent,
         );
-        text.draw_bold(p, "Pinned", r.x() + 24.0, r.y() + 15.5, 11.0, pal.on_accent);
+        text.draw_bold(
+            p,
+            "Pinned",
+            r.x() + space_token(24.0),
+            r.y() + 15.5,
+            type_token(11.0),
+            pal.on_accent,
+        );
         r
     } else if pinned {
         // Narrow tile: filled orange badge with a white pin.
@@ -888,13 +895,20 @@ fn draw_clipped(
             app_pal.bg_top,
             app_pal.bg_bottom,
         );
-        text.draw_bold(&mut p, "Window too small", 24.0, 48.0, 16.0, app_pal.ink);
+        text.draw_bold(
+            &mut p,
+            "Window too small",
+            24.0,
+            48.0,
+            type_token(16.0),
+            app_pal.ink,
+        );
         text.draw(
             &mut p,
             "Resize to at least 720x520 to use Crabby Launcher.",
             24.0,
             76.0,
-            13.0,
+            type_token(13.0),
             app_pal.muted,
         );
         if clip.is_some() {
@@ -923,13 +937,13 @@ fn draw_clipped(
         draw_sidebar(app, text, &mut p, sidebar, &pal);
     }
     // Header: title/subtitle clamped clear of the command pill.
-    let title_max = (l.accent_btn.x() - l.content_x - 24.0).max(120.0);
+    let title_max = (l.accent_btn.x() - l.content_x - space_token(24.0)).max(120.0);
     text.draw_bold(
         &mut p,
-        &text.fit("Launcher", 24.0, title_max),
+        &text.fit("Launcher", type_token(24.0), title_max),
         l.content_x,
         40.0,
-        24.0,
+        type_token(24.0),
         app_pal.ink,
     );
     let subtitle = if app.demo {
@@ -939,10 +953,10 @@ fn draw_clipped(
     };
     text.draw(
         &mut p,
-        &text.fit(subtitle, 13.0, title_max),
+        &text.fit(subtitle, type_token(13.0), title_max),
         l.content_x,
         60.0,
-        13.0,
+        type_token(13.0),
         app_pal.muted,
     );
     draw_command_bar(app, text, &mut p, &l);
@@ -955,8 +969,8 @@ fn draw_clipped(
         draw_section_nav(app, text, &mut p, l.content_x, l.content_w, 124.0, &pal);
         170.0
     };
-    let detail_y = l.status_bar.y() - 12.0 - TASKBAR_H - 10.0 - DETAIL_H;
-    let content_h = (detail_y - 12.0 - cy).max(160.0);
+    let detail_y = l.status_bar.y() - space_token(12.0) - TASKBAR_H - space_token(10.0) - DETAIL_H;
+    let content_h = (detail_y - space_token(12.0) - cy).max(160.0);
     if app.menu_open {
         let searching = !app.query.trim().is_empty();
         if searching || app.section != Section::Home {
@@ -1045,7 +1059,7 @@ fn draw_clipped(
         &mut p,
         l.content_x,
         l.content_w,
-        detail_y + DETAIL_H + 10.0,
+        detail_y + DETAIL_H + space_token(10.0),
         &pal,
     );
     draw_status_bar(app, text, &mut p, &l, &pal);
@@ -1065,17 +1079,24 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
     let app_pal = app_palette(app.kind);
     p.rounded_rect_gradient(sidebar, 0.0, app_pal.chrome, app_pal.chrome_bottom);
     chrome::crab_mark(p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
-    text.draw(p, "Launcher", 54.0, 42.0, 17.0, Color::WHITE);
+    text.draw(p, "Launcher", 54.0, 42.0, type_token(17.0), Color::WHITE);
     text.draw(
         p,
         "Crabby Start menu",
-        28.0,
+        space_token(28.0),
         72.0,
-        12.5,
+        type_token(12.5),
         Color::WHITE.with_alpha(200),
     );
     let white_a = Color::WHITE.with_alpha(200);
-    text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
+    text.draw(
+        p,
+        "SECTIONS",
+        space_token(28.0),
+        112.0,
+        type_token(12.0),
+        white_a,
+    );
     let (total, pinned_n, recent_n, frequent_n, categories) = {
         let d = app.derived();
         (
@@ -1115,21 +1136,38 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
             },
         ),
     ];
-    let foot_base = sidebar.bottom() - 24.0 - sources.len() as f32 * 18.0 - 22.0;
+    let foot_base = sidebar.bottom() - space_token(24.0) - sources.len() as f32 * 18.0 - 22.0;
     let mut cy = 124.0;
     for (i, (section, count)) in rows.iter().enumerate() {
         if i == 4 {
             cy += 6.0;
             p.fill_rect(
-                Rect::new(28.0, cy, sidebar.width() - 56.0, 1.0),
+                Rect::new(
+                    space_token(28.0),
+                    cy,
+                    sidebar.width() - space_token(56.0),
+                    1.0,
+                ),
                 Color::WHITE.with_alpha(45),
             );
-            cy += 10.0;
-            text.draw(p, "CATEGORIES", 28.0, cy + 12.0, 10.5, white_a);
+            cy += space_token(10.0);
+            text.draw(
+                p,
+                "CATEGORIES",
+                space_token(28.0),
+                cy + 12.0,
+                type_token(10.5),
+                white_a,
+            );
             cy += 22.0;
         }
-        let r = Rect::new(16.0, cy, sidebar.width() - 32.0, 40.0);
-        if r.bottom() > foot_base - 12.0 {
+        let r = Rect::new(
+            space_token(16.0),
+            cy,
+            sidebar.width() - space_token(32.0),
+            40.0,
+        );
+        if r.bottom() > foot_base - space_token(12.0) {
             break;
         }
         let active = *section == app.section && app.query.trim().is_empty();
@@ -1150,34 +1188,49 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
         p.circle(Point::new(r.x() + 22.0, r.center().y), 4.0, fg);
         text.draw(
             p,
-            &text.fit(&section.label(), 14.0, r.width() - 84.0),
-            r.x() + 40.0,
+            &text.fit(
+                &section.label(),
+                type_token(14.0),
+                r.width() - space_token(84.0),
+            ),
+            r.x() + space_token(40.0),
             r.center().y + 5.0,
-            14.0,
+            type_token(14.0),
             fg,
         );
         text.draw_right(
             p,
             &count.to_string(),
-            r.right() - 16.0,
+            r.right() - space_token(16.0),
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if active { fg } else { white_a },
             false,
         );
         app.hits.push(r, section.id());
         cy += 44.0;
     }
-    text.draw(p, "SOURCES", 28.0, foot_base, 11.5, white_a);
+    text.draw(
+        p,
+        "SOURCES",
+        space_token(28.0),
+        foot_base,
+        type_token(11.5),
+        white_a,
+    );
     for (i, (label, source)) in sources.iter().enumerate() {
         let ry = foot_base + 20.0 + i as f32 * 18.0;
         p.circle(Point::new(34.0, ry - 4.0), 4.0, app_pal.teal);
         text.draw(
             p,
-            &text.fit(&format!("{label}: {source}"), 11.5, sidebar.width() - 56.0),
-            48.0,
+            &text.fit(
+                &format!("{label}: {source}"),
+                type_token(11.5),
+                sidebar.width() - space_token(56.0),
+            ),
+            space_token(48.0),
             ry,
-            11.5,
+            type_token(11.5),
             Color::WHITE,
         );
     }
@@ -1187,9 +1240,9 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
 fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
     let app_pal = app_palette(app.kind);
     let pill_r = Rect::new(
-        l.accent_btn.x() - 8.0,
+        l.accent_btn.x() - space_token(8.0),
         16.0,
-        l.refresh_btn.right() - l.accent_btn.x() + 16.0,
+        l.refresh_btn.right() - l.accent_btn.x() + space_token(16.0),
         44.0,
     );
     p.rounded_rect(pill_r, radius_token(22.0), app_pal.content.with_alpha(255));
@@ -1215,7 +1268,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             name,
             r.center().x,
             r.center().y + 5.0,
-            13.0,
+            type_token(13.0),
             if active {
                 app_pal.on_accent
             } else {
@@ -1238,7 +1291,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         "Refresh",
         r.center().x,
         r.center().y + 5.0,
-        13.0,
+        type_token(13.0),
         app_pal.ink,
         false,
     );
@@ -1259,28 +1312,28 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         accent_fill(app),
     );
     let hint = "Type to search  \u{b7}  Enter launch  \u{b7}  F1/F2/F3 Start style";
-    let hint_w = text.width(hint, 12.0);
+    let hint_w = text.width(hint, type_token(12.0));
     let show_hint = l.status_bar.width() > hint_w + 420.0;
     let status_max = if show_hint {
-        l.status_bar.width() - hint_w - 64.0
+        l.status_bar.width() - hint_w - space_token(64.0)
     } else {
-        l.status_bar.width() - 48.0
+        l.status_bar.width() - space_token(48.0)
     };
     text.draw(
         p,
-        &text.fit(&app.status, 12.5, status_max.max(80.0)),
-        l.status_bar.x() + 34.0,
+        &text.fit(&app.status, type_token(12.5), status_max.max(80.0)),
+        l.status_bar.x() + space_token(34.0),
         l.status_bar.center().y + 4.5,
-        12.5,
+        type_token(12.5),
         pal.muted,
     );
     if show_hint {
         text.draw_right(
             p,
             hint,
-            l.status_bar.right() - 18.0,
+            l.status_bar.right() - space_token(18.0),
             l.status_bar.center().y + 4.5,
-            12.0,
+            type_token(12.0),
             pal.faint,
             false,
         );
@@ -1328,12 +1381,12 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout, cy: f32) {
         title,
         card.center().x,
         card.y() + 104.0,
-        19.0,
+        type_token(19.0),
         app_pal.ink,
         true,
     );
     for (i, line) in text
-        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .wrap(body, type_token(13.5), card.width() - space_token(80.0), 3)
         .iter()
         .enumerate()
     {
@@ -1342,13 +1395,18 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout, cy: f32) {
             line,
             card.center().x,
             card.y() + 134.0 + i as f32 * 19.0,
-            13.5,
+            type_token(13.5),
             app_pal.muted,
             false,
         );
     }
     if app.ui_state == UiState::Loading {
-        let bar = Rect::new(card.center().x - 110.0, card.bottom() - 42.0, 220.0, 6.0);
+        let bar = Rect::new(
+            card.center().x - 110.0,
+            card.bottom() - 6.0 - space_token(36.0),
+            220.0,
+            6.0,
+        );
         p.rounded_rect(bar, 3.0, app_pal.line);
         p.rounded_rect(
             Rect::new(bar.x(), bar.y(), 88.0, 6.0),
@@ -1394,10 +1452,14 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
     };
     text.draw_bold(
         p,
-        &text.fit(&format!("Launch {name}?"), 19.0, card.width() - 110.0),
-        card.x() + 68.0,
+        &text.fit(
+            &format!("Launch {name}?"),
+            type_token(19.0),
+            card.width() - space_token(110.0),
+        ),
+        card.x() + space_token(68.0),
         card.y() + 50.0,
-        19.0,
+        type_token(19.0),
         Color::WHITE,
     );
     let body = if app.demo {
@@ -1406,40 +1468,55 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         "This spawns the exact argv below directly, never through a shell."
     };
     for (i, line) in text
-        .wrap(body, 13.5, card.width() - 64.0, 3)
+        .wrap(body, type_token(13.5), card.width() - space_token(64.0), 3)
         .iter()
         .enumerate()
     {
         text.draw(
             p,
             line,
-            card.x() + 32.0,
+            card.x() + space_token(32.0),
             card.y() + 88.0 + i as f32 * 20.0,
-            13.5,
+            type_token(13.5),
             Color::WHITE.with_alpha(210),
         );
     }
     if !cmd.is_empty() {
-        let cmd_r = Rect::new(card.x() + 32.0, card.y() + 152.0, card.width() - 64.0, 36.0);
+        let cmd_r = Rect::new(
+            card.x() + space_token(32.0),
+            card.y() + 152.0,
+            card.width() - space_token(64.0),
+            36.0,
+        );
         p.rounded_rect(cmd_r, radius_token(10.0), Color::WHITE.with_alpha(24));
         text.draw(
             p,
-            &text.fit(&cmd, 12.5, cmd_r.width() - 24.0),
-            cmd_r.x() + 12.0,
+            &text.fit(&cmd, type_token(12.5), cmd_r.width() - space_token(24.0)),
+            cmd_r.x() + space_token(12.0),
             cmd_r.y() + 23.0,
-            12.5,
+            type_token(12.5),
             Color::WHITE,
         );
     }
-    let cancel = Rect::new(card.right() - 252.0, card.bottom() - 58.0, 104.0, 38.0);
-    let confirm = Rect::new(card.right() - 136.0, card.bottom() - 58.0, 104.0, 38.0);
+    let cancel = Rect::new(
+        card.right() - space_token(32.0) - 104.0 - space_token(12.0) - 104.0,
+        card.bottom() - 38.0 - space_token(20.0),
+        104.0,
+        38.0,
+    );
+    let confirm = Rect::new(
+        card.right() - space_token(32.0) - 104.0,
+        card.bottom() - 38.0 - space_token(20.0),
+        104.0,
+        38.0,
+    );
     p.rounded_rect(cancel, radius_token(19.0), Color::WHITE.with_alpha(28));
     text.draw_center(
         p,
         "Cancel",
         cancel.center().x,
         cancel.center().y + 5.0,
-        13.5,
+        type_token(13.5),
         Color::WHITE,
         false,
     );
@@ -1449,7 +1526,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
         "Launch",
         confirm.center().x,
         confirm.center().y + 5.0,
-        13.5,
+        type_token(13.5),
         app_pal.on_accent,
         true,
     );
@@ -1473,15 +1550,31 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
         text.draw(
             p,
             "Search apps, keywords, categories",
-            field.x() + 42.0,
+            field.x() + space_token(42.0),
             y + 26.0,
-            14.0,
+            type_token(14.0),
             pal.faint,
         );
     } else {
-        let shown = text.fit(&app.query, 14.5, field.width() - 92.0);
-        text.draw(p, &shown, field.x() + 42.0, y + 26.0, 14.5, pal.ink);
-        let clear = Rect::new(field.x() + field.width() - 38.0, y + 6.0, 30.0, 28.0);
+        let shown = text.fit(
+            &app.query,
+            type_token(14.5),
+            field.width() - space_token(92.0),
+        );
+        text.draw(
+            p,
+            &shown,
+            field.x() + space_token(42.0),
+            y + 26.0,
+            type_token(14.5),
+            pal.ink,
+        );
+        let clear = Rect::new(
+            field.x() + field.width() - 30.0 - space_token(8.0),
+            y + 6.0,
+            30.0,
+            28.0,
+        );
         chrome::button(
             text,
             p,
@@ -1490,15 +1583,23 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
             Btn::Ghost,
             pal,
             clear.contains(app.hover),
-            14.0,
+            type_token(14.0),
         );
         app.hits.push(clear, "clear-query");
     }
     // Start style switcher.
     let label = "Start style";
-    let switch_w = 3.0 * 104.0 + 16.0;
+    let switch_w = 3.0 * 104.0 + space_token(16.0);
     let sx = x + w - switch_w;
-    text.draw_right(p, label, sx - 14.0, y + 26.0, 13.0, pal.muted, true);
+    text.draw_right(
+        p,
+        label,
+        sx - space_token(14.0),
+        y + 26.0,
+        type_token(13.0),
+        pal.muted,
+        true,
+    );
     for (i, style) in StartStyle::ALL.iter().enumerate() {
         let r = Rect::new(sx + i as f32 * 108.0, y, 104.0, 40.0);
         let active = *style == app.style;
@@ -1531,17 +1632,17 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
         text.draw_bold(
             p,
             style.label(),
-            r.x() + 36.0,
+            r.x() + space_token(36.0),
             y + 25.0,
-            14.0,
+            type_token(14.0),
             if active { pal.on_accent } else { pal.ink },
         );
         app.hits.push(r, format!("style:{}", style.slug()));
     }
-    let mut after_field = field.x() + field.width() + 14.0;
+    let mut after_field = field.x() + field.width() + space_token(14.0);
     if app.demo {
         let label = "DEMO DATA";
-        let cw = text.width(label, 11.0) + 18.0;
+        let cw = text.width(label, type_token(11.0)) + space_token(18.0);
         let r = Rect::new(after_field, y + 8.0, cw, 24.0);
         p.rounded_rect(r, radius_token(12.0), pal.accent.with_alpha(36));
         p.border(r, radius_token(12.0), 1.0, pal.accent.with_alpha(140));
@@ -1550,31 +1651,40 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
             label,
             r.x() + cw / 2.0,
             y + 24.0,
-            11.0,
+            type_token(11.0),
             pal.accent_ink,
             true,
         );
-        after_field += cw + 16.0;
+        after_field += cw + space_token(16.0);
     }
     // Registry count, right-aligned ahead of the style switcher
     // (it used to share the section chip row and squeeze it).
     // Falls back to the short form rather than truncating.
-    let count_right = sx - 14.0 - text.width(label, 13.0) - 20.0;
+    let count_right =
+        sx - space_token(14.0) - text.width(label, type_token(13.0)) - space_token(20.0);
     let count_full = format!(
         "{} apps \u{b7} {}",
         app.registry.apps.len(),
         app.discovered_note
     );
     let count_short = format!("{} apps", app.registry.apps.len());
-    let count = if after_field + text.width(&count_full, 12.0) <= count_right {
+    let count = if after_field + text.width(&count_full, type_token(12.0)) <= count_right {
         Some(count_full)
-    } else if after_field + text.width(&count_short, 12.0) <= count_right {
+    } else if after_field + text.width(&count_short, type_token(12.0)) <= count_right {
         Some(count_short)
     } else {
         None
     };
     if let Some(count) = count {
-        text.draw_right(p, &count, count_right, y + 25.0, 12.0, pal.faint, false);
+        text.draw_right(
+            p,
+            &count,
+            count_right,
+            y + 25.0,
+            type_token(12.0),
+            pal.faint,
+            false,
+        );
     }
 }
 
@@ -1611,7 +1721,7 @@ fn draw_section_nav(
     let mut cx = x;
     for section in sections(app) {
         let label = section.label();
-        let bw = text.width(&label, 13.0) + 36.0;
+        let bw = text.width(&label, type_token(13.0)) + space_token(36.0);
         if cx + bw > x + w {
             break;
         }
@@ -1643,12 +1753,12 @@ fn draw_section_nav(
             &label,
             r.x() + bw / 2.0,
             y + 21.5,
-            13.0,
+            type_token(13.0),
             if active { pal.on_accent } else { pal.ink },
             active,
         );
         app.hits.push(r, section.id());
-        cx += bw + 8.0;
+        cx += bw + space_token(8.0);
     }
 }
 
@@ -1699,7 +1809,7 @@ fn draw_tile(
         Point::new(r.x() + r.width() / 2.0, icon_cy),
         if r.height() >= 100.0 { 42.0 } else { 38.0 },
     );
-    let name = text.fit(&entry.name, 12.5, r.width() - 12.0);
+    let name = text.fit(&entry.name, type_token(12.5), r.width() - space_token(12.0));
     let mut name_y = (icon_cy + 40.0).min(r.y() + r.height() - 12.0);
     if !entry.launchable {
         name_y = name_y.min(r.y() + r.height() - 24.0);
@@ -1709,7 +1819,7 @@ fn draw_tile(
         &name,
         r.x() + r.width() / 2.0,
         name_y,
-        12.5,
+        type_token(12.5),
         pal.ink,
         selected,
     );
@@ -1722,7 +1832,7 @@ fn draw_tile(
             "not launchable",
             r.x() + r.width() / 2.0,
             r.y() + r.height() - 7.0,
-            10.0,
+            type_token(10.0),
             pal.warn,
             false,
         );
@@ -1751,7 +1861,7 @@ fn draw_grid(
     pal: &Pal,
     glass: bool,
 ) -> usize {
-    let gap = 12.0;
+    let gap = space_token(12.0);
     let tile_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
     // Large grids get taller, roomier tiles (fewer, bigger
     // targets like a real Start surface); small fixed-height
@@ -1807,31 +1917,31 @@ fn draw_row(
     // Reserve room for the pin pill/button so text never slides
     // underneath it.
     let pin_reserve = if app.registry.is_pinned(&entry.id) {
-        pinned_pill_w(text) + 20.0
+        pinned_pill_w(text) + space_token(20.0)
     } else {
-        44.0
+        space_token(44.0)
     };
-    let text_w = (r.width() - 48.0 - pin_reserve).max(40.0);
+    let text_w = (r.width() - space_token(48.0) - pin_reserve).max(40.0);
     text.draw_bold(
         p,
-        &text.fit(&entry.name, 13.5, text_w),
-        r.x() + 48.0,
+        &text.fit(&entry.name, type_token(13.5), text_w),
+        r.x() + space_token(48.0),
         r.y()
             + if show_desc {
                 20.0
             } else {
                 r.height() / 2.0 + 5.0
             },
-        13.5,
+        type_token(13.5),
         pal.ink,
     );
     if show_desc {
         text.draw(
             p,
-            &text.fit(&entry.description, 11.5, text_w),
-            r.x() + 48.0,
+            &text.fit(&entry.description, type_token(11.5), text_w),
+            r.x() + space_token(48.0),
             r.y() + 38.0,
-            11.5,
+            type_token(11.5),
             pal.muted,
         );
     }
@@ -1864,7 +1974,7 @@ fn more_note(text: &Text, p: &mut Painter, shown: usize, total: usize, x: f32, y
             ),
             x,
             y,
-            12.0,
+            type_token(12.0),
             pal.faint,
         );
     }
@@ -1888,7 +1998,7 @@ fn draw_filtered(
     // unless the unified navy sidebar already is that sidebar.
     let (gx, gw) = if app.style == StartStyle::Linux && !sidebar {
         draw_linux_sidebar(app, text, p, x, y, 216.0, h, pal, glass);
-        (x + 232.0, w - 232.0)
+        (x + 216.0 + space_token(16.0), w - 216.0 - space_token(16.0))
     } else {
         (x, w)
     };
@@ -1905,14 +2015,21 @@ fn draw_filtered(
     } else {
         format!("Results for \"{}\" ({})", app.query.trim(), entries.len())
     };
-    chrome::heading(text, p, &title, gx + 16.0, y + 26.0, pal);
+    chrome::heading(text, p, &title, gx + space_token(16.0), y + 26.0, pal);
     if entries.is_empty() {
         let msg = if app.query.trim().is_empty() {
             "Nothing here yet. Launch an app and it will appear in Recent and Frequent."
         } else {
             "No apps match. Try a shorter search or another category."
         };
-        text.draw(p, msg, gx + 16.0, y + 60.0, 13.5, pal.muted);
+        text.draw(
+            p,
+            msg,
+            gx + space_token(16.0),
+            y + 60.0,
+            type_token(13.5),
+            pal.muted,
+        );
         return;
     }
     // Column count from a target tile width so long names
@@ -1923,15 +2040,23 @@ fn draw_filtered(
         text,
         p,
         &entries,
-        gx + 16.0,
+        gx + space_token(16.0),
         y + 42.0,
-        gw - 32.0,
-        h - 72.0,
+        gw - space_token(32.0),
+        h - space_token(72.0),
         cols,
         pal,
         glass,
     );
-    more_note(text, p, shown, entries.len(), gx + 16.0, y + h - 12.0, pal);
+    more_note(
+        text,
+        p,
+        shown,
+        entries.len(),
+        gx + space_token(16.0),
+        y + h - 12.0,
+        pal,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1949,26 +2074,26 @@ fn draw_windows_home(
     let left_w = w * 0.60;
     let panel = Rect::new(x, y, left_w, h);
     chrome::card(p, panel, pal, glass);
-    chrome::heading(text, p, "Pinned", x + 18.0, y + 28.0, pal);
+    chrome::heading(text, p, "Pinned", x + space_token(18.0), y + 28.0, pal);
     text.draw_right(
         p,
         "All apps >",
-        x + left_w - 18.0,
+        x + left_w - space_token(18.0),
         y + 28.0,
-        12.5,
+        type_token(12.5),
         pal.muted,
         false,
     );
     let pinned: Vec<AppEntry> = app.derived().pinned.clone();
-    let grid_h = 84.0 * 2.0 + 10.0;
+    let grid_h = 84.0 * 2.0 + space_token(10.0);
     let shown = draw_grid(
         app,
         text,
         p,
         &pinned,
-        x + 18.0,
+        x + space_token(18.0),
         y + 42.0,
-        left_w - 36.0,
+        left_w - space_token(36.0),
         grid_h,
         6,
         pal,
@@ -1979,19 +2104,19 @@ fn draw_windows_home(
         p,
         shown,
         pinned.len(),
-        x + 18.0,
-        y + 42.0 + grid_h + 16.0,
+        x + space_token(18.0),
+        y + 42.0 + grid_h + space_token(16.0),
         pal,
     );
 
-    let rec_y = y + 42.0 + grid_h + 34.0;
-    chrome::heading(text, p, "Recommended", x + 18.0, rec_y, pal);
+    let rec_y = y + 42.0 + grid_h + space_token(34.0);
+    chrome::heading(text, p, "Recommended", x + space_token(18.0), rec_y, pal);
     text.draw_right(
         p,
         "By frecency (recent + frequent)",
-        x + left_w - 18.0,
+        x + left_w - space_token(18.0),
         rec_y,
-        12.0,
+        type_token(12.0),
         pal.faint,
         false,
     );
@@ -2003,18 +2128,18 @@ fn draw_windows_home(
         text.draw(
             p,
             "Apps you launch will be recommended here.",
-            x + 18.0,
+            x + space_token(18.0),
             rec_y + 30.0,
-            13.0,
+            type_token(13.0),
             pal.muted,
         );
     }
     let mut rows_bottom = rec_y + 12.0;
     for (i, entry) in recent.iter().enumerate() {
         let r = Rect::new(
-            x + 12.0,
-            rec_y + 12.0 + i as f32 * 48.0,
-            left_w - 24.0,
+            x + space_token(12.0),
+            rec_y + space_token(12.0) + i as f32 * 48.0,
+            left_w - space_token(24.0),
             46.0,
         );
         if r.y() + 46.0 > y + h - 6.0 {
@@ -2027,23 +2152,30 @@ fn draw_windows_home(
     // apps instead of leaving it blank when few apps qualify
     // as Recommended. Labelled for what they are.
     let discovered: Vec<AppEntry> = app.derived().discovered.clone();
-    let disc_y = rows_bottom + 14.0;
+    let disc_y = rows_bottom + space_token(14.0);
     if !discovered.is_empty() && disc_y + 60.0 <= y + h - 6.0 {
-        chrome::heading(text, p, "Discovered apps", x + 18.0, disc_y, pal);
+        chrome::heading(
+            text,
+            p,
+            "Discovered apps",
+            x + space_token(18.0),
+            disc_y,
+            pal,
+        );
         text.draw_right(
             p,
             &app.discovered_note.clone(),
-            x + left_w - 18.0,
+            x + left_w - space_token(18.0),
             disc_y,
-            12.0,
+            type_token(12.0),
             pal.faint,
             false,
         );
         for (i, entry) in discovered.iter().enumerate() {
             let r = Rect::new(
-                x + 12.0,
-                disc_y + 12.0 + i as f32 * 48.0,
-                left_w - 24.0,
+                x + space_token(12.0),
+                disc_y + space_token(12.0) + i as f32 * 48.0,
+                left_w - space_token(24.0),
                 46.0,
             );
             if r.y() + 46.0 > y + h - 2.0 {
@@ -2054,19 +2186,19 @@ fn draw_windows_home(
     }
 
     // All apps alphabetical list.
-    let rx = x + left_w + 16.0;
+    let rx = x + left_w + space_token(16.0);
     let rw = x + w - rx;
     let rpanel = Rect::new(rx, y, rw, h);
     chrome::card(p, rpanel, pal, glass);
-    chrome::heading(text, p, "All apps", rx + 18.0, y + 28.0, pal);
+    chrome::heading(text, p, "All apps", rx + space_token(18.0), y + 28.0, pal);
     let all: Vec<AppEntry> = app.derived().all.clone();
     let row_h = 35.0;
-    let max_rows = ((h - 96.0) / row_h).floor().max(1.0) as usize;
+    let max_rows = ((h - space_token(96.0)) / row_h).floor().max(1.0) as usize;
     for (i, entry) in all.iter().take(max_rows).enumerate() {
         let r = Rect::new(
-            rx + 10.0,
+            rx + space_token(10.0),
             y + 42.0 + i as f32 * row_h,
-            rw - 20.0,
+            rw - space_token(20.0),
             row_h - 2.0,
         );
         draw_row(app, text, p, entry, r, pal, false);
@@ -2078,8 +2210,8 @@ fn draw_windows_home(
         p,
         max_rows.min(all.len()),
         all.len(),
-        rx + 18.0,
-        (y + 42.0 + max_rows.min(all.len()) as f32 * row_h + 18.0).min(y + h - 14.0),
+        rx + space_token(18.0),
+        (y + 42.0 + max_rows.min(all.len()) as f32 * row_h + space_token(18.0)).min(y + h - 14.0),
         pal,
     );
 }
@@ -2105,7 +2237,7 @@ fn draw_linux_sidebar(
     }
     let ink = pal.on_chrome;
     let muted = pal.on_chrome_muted;
-    let mut cy = y + 14.0;
+    let mut cy = y + space_token(14.0);
     let counts: Vec<(Section, usize)> = {
         let mut v = vec![
             (Section::Home, app.registry.apps.len()),
@@ -2120,16 +2252,23 @@ fn draw_linux_sidebar(
     };
     for (i, (section, count)) in counts.iter().enumerate() {
         if i == 4 {
-            cy += 8.0;
+            cy += space_token(8.0);
             p.fill_rect(
-                Rect::new(x + 14.0, cy, w - 28.0, 1.0),
+                Rect::new(x + space_token(14.0), cy, w - space_token(28.0), 1.0),
                 Color::WHITE.with_alpha(45),
             );
-            cy += 10.0;
-            text.draw(p, "CATEGORIES", x + 16.0, cy + 12.0, 10.5, muted);
+            cy += space_token(10.0);
+            text.draw(
+                p,
+                "CATEGORIES",
+                x + space_token(16.0),
+                cy + 12.0,
+                type_token(10.5),
+                muted,
+            );
             cy += 22.0;
         }
-        let r = Rect::new(x + 8.0, cy, w - 16.0, 34.0);
+        let r = Rect::new(x + space_token(8.0), cy, w - space_token(16.0), 34.0);
         if r.y() + 34.0 > y + h - 6.0 {
             break;
         }
@@ -2142,17 +2281,17 @@ fn draw_linux_sidebar(
         text.draw_bold(
             p,
             &section.label(),
-            r.x() + 14.0,
+            r.x() + space_token(14.0),
             cy + 22.0,
-            13.5,
+            type_token(13.5),
             if active { pal.on_accent } else { ink },
         );
         text.draw_right(
             p,
             &count.to_string(),
-            r.x() + r.width() - 14.0,
+            r.x() + r.width() - space_token(14.0),
             cy + 22.0,
-            12.0,
+            type_token(12.0),
             if active {
                 pal.on_accent.with_alpha(210)
             } else {
@@ -2185,7 +2324,7 @@ fn draw_linux_home(
         (x, w)
     } else {
         draw_linux_sidebar(app, text, p, x, y, 216.0, h, pal, glass);
-        (x + 232.0, w - 232.0)
+        (x + 216.0 + space_token(16.0), w - 216.0 - space_token(16.0))
     };
     chrome::heading(text, p, "All apps", gx, y + 20.0, pal);
     text.draw_right(
@@ -2193,7 +2332,7 @@ fn draw_linux_home(
         "Orange Pinned pill = pinned to Start \u{b7} green dot = running",
         x + w,
         y + 20.0,
-        12.0,
+        type_token(12.0),
         pal.faint,
         false,
     );
@@ -2206,7 +2345,7 @@ fn draw_linux_home(
         gx,
         y + 36.0,
         gw,
-        h - 62.0,
+        h - space_token(62.0),
         6,
         pal,
         glass,
@@ -2231,7 +2370,14 @@ fn draw_crabby_home(
     p.rounded_rect_gradient(hero, radius_token(12.0), pal.chrome, pal.chrome_bottom);
     p.border(hero, radius_token(12.0), 1.0, pal.accent.with_alpha(160));
     chrome::crab_mark(p, Point::new(x + 58.0, y + 44.0), 13.0, pal.accent);
-    text.draw_bold(p, "Crabby Start", x + 92.0, y + 40.0, 24.0, Color::WHITE);
+    text.draw_bold(
+        p,
+        "Crabby Start",
+        x + space_token(92.0),
+        y + 40.0,
+        type_token(24.0),
+        Color::WHITE,
+    );
     let suite_n = app
         .registry
         .apps
@@ -2246,22 +2392,22 @@ fn draw_crabby_home(
     text.draw(
         p,
         &sub,
-        x + 92.0,
+        x + space_token(92.0),
         y + 64.0,
-        13.0,
+        type_token(13.0),
         Color::WHITE.with_alpha(190),
     );
     text.draw_right(
         p,
         "Pure Rust · own engine · no shell launches",
-        x + w - 20.0,
+        x + w - space_token(20.0),
         y + 64.0,
-        12.0,
+        type_token(12.0),
         Color::WHITE.with_alpha(150),
         false,
     );
 
-    let py = y + 100.0;
+    let py = y + 84.0 + space_token(16.0);
     chrome::heading(text, p, "Pinned", x, py + 16.0, pal);
     let pinned: Vec<AppEntry> = app.derived().pinned.clone();
     // Adaptive: shrink the pinned grid so Frequent still
@@ -2286,11 +2432,11 @@ fn draw_crabby_home(
         shown,
         pinned.len(),
         x,
-        py + 28.0 + grid_h + 16.0,
+        py + 28.0 + grid_h + space_token(16.0),
         pal,
     );
 
-    let fy = py + 28.0 + grid_h + 30.0;
+    let fy = py + 28.0 + grid_h + space_token(30.0);
     if fy + 100.0 <= y + h {
         chrome::heading(text, p, "Frequent", x, fy + 16.0, pal);
         let frequent: Vec<AppEntry> = app.derived().frequent.clone();
@@ -2300,7 +2446,7 @@ fn draw_crabby_home(
                 "Apps you launch often will gather here.",
                 x,
                 fy + 46.0,
-                13.0,
+                type_token(13.0),
                 pal.muted,
             );
         } else {
@@ -2321,7 +2467,7 @@ fn draw_crabby_home(
     }
     // Desktop heights: fill the remaining band with the full
     // registry instead of leaving it blank.
-    let ay = fy + 28.0 + 96.0 + 22.0;
+    let ay = fy + 28.0 + 96.0 + space_token(22.0);
     if y + h - ay > 170.0 {
         chrome::heading(text, p, "All apps", x, ay + 16.0, pal);
         let all: Vec<AppEntry> = app.derived().all.clone();
@@ -2333,7 +2479,7 @@ fn draw_crabby_home(
             x,
             ay + 28.0,
             w,
-            y + h - ay - 52.0,
+            y + h - ay - space_token(52.0),
             8,
             pal,
             glass,
@@ -2367,7 +2513,7 @@ fn draw_closed(
         "Start menu closed",
         x + w / 2.0,
         y + h / 2.0 + 28.0,
-        20.0,
+        type_token(20.0),
         pal.ink,
         true,
     );
@@ -2379,7 +2525,7 @@ fn draw_closed(
         ),
         x + w / 2.0,
         y + h / 2.0 + 54.0,
-        13.5,
+        type_token(13.5),
         pal.muted,
         false,
     );
@@ -2406,9 +2552,9 @@ fn draw_detail(
         text.draw(
             p,
             "Select an app to see its details.",
-            x + 18.0,
+            x + space_token(18.0),
             y + 40.0,
-            14.0,
+            type_token(14.0),
             pal.muted,
         );
         return;
@@ -2427,10 +2573,20 @@ fn draw_detail(
     // the command line below.
     let pinned = app.registry.is_pinned(&entry.id);
     let pin_label = if pinned { "Unpin" } else { "Pin to Start" };
-    let launch_w = text.width("Launch", 13.5) + 68.0;
-    let pin_w = text.width(pin_label, 13.0) + 60.0;
-    let launch_r = Rect::new(x + w - 16.0 - launch_w, y + 13.0, launch_w, 40.0);
-    let pin_r = Rect::new(launch_r.x() - 12.0 - pin_w, y + 13.0, pin_w, 40.0);
+    let launch_w = text.width("Launch", type_token(13.5)) + space_token(68.0);
+    let pin_w = text.width(pin_label, type_token(13.0)) + space_token(60.0);
+    let launch_r = Rect::new(
+        x + w - space_token(16.0) - launch_w,
+        y + 13.0,
+        launch_w,
+        40.0,
+    );
+    let pin_r = Rect::new(
+        launch_r.x() - space_token(12.0) - pin_w,
+        y + 13.0,
+        pin_w,
+        40.0,
+    );
     let cmd = if entry.argv.is_empty() {
         "no launch target".to_string()
     } else if app.demo {
@@ -2438,9 +2594,9 @@ fn draw_detail(
     } else {
         entry.command_line()
     };
-    let cmd_w = text.width(&cmd, 12.0).min(260.0);
-    let tx = x + 68.0;
-    let text_w = (pin_r.x() - 20.0 - cmd_w - 20.0 - tx).max(120.0);
+    let cmd_w = text.width(&cmd, type_token(12.0)).min(260.0);
+    let tx = x + space_token(68.0);
+    let text_w = (pin_r.x() - space_token(20.0) - cmd_w - space_token(20.0) - tx).max(120.0);
     let title = format!(
         "{}  ·  {}  ·  {}",
         entry.name,
@@ -2449,10 +2605,10 @@ fn draw_detail(
     );
     text.draw_bold(
         p,
-        &text.fit(&title, 15.0, text_w),
+        &text.fit(&title, type_token(15.0), text_w),
         tx,
         y + 27.0,
-        15.0,
+        type_token(15.0),
         pal.ink,
     );
     let detail = if entry.note.is_empty() {
@@ -2466,18 +2622,18 @@ fn draw_detail(
     };
     text.draw(
         p,
-        &text.fit(&detail, 12.5, text_w),
+        &text.fit(&detail, type_token(12.5), text_w),
         tx,
         y + 47.0,
-        12.5,
+        type_token(12.5),
         pal.muted,
     );
     text.draw_right(
         p,
-        &text.fit(&cmd, 12.0, cmd_w),
-        pin_r.x() - 20.0,
+        &text.fit(&cmd, type_token(12.0), cmd_w),
+        pin_r.x() - space_token(20.0),
         y + 40.0,
-        12.0,
+        type_token(12.0),
         pal.faint,
         false,
     );
@@ -2489,7 +2645,7 @@ fn draw_detail(
         Btn::Normal,
         pal,
         pin_r.contains(app.hover),
-        13.0,
+        type_token(13.0),
     );
     app.hits.push(pin_r, "pin-toggle");
     chrome::button(
@@ -2504,7 +2660,7 @@ fn draw_detail(
         },
         pal,
         launch_r.contains(app.hover),
-        13.5,
+        type_token(13.5),
     );
     app.hits.push(launch_r, "launch");
 }
@@ -2554,9 +2710,12 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     // accent rule on top, rounded corners clipped by radius.
     let bar = Rect::new(x, y, w, TASKBAR_H);
     p.rounded_rect_gradient(bar, radius_token(14.0), pal.chrome, pal.chrome_bottom);
-    p.fill_rect(Rect::new(x + 14.0, y, w - 28.0, 2.0), pal.accent);
+    p.fill_rect(
+        Rect::new(x + space_token(14.0), y, w - space_token(28.0), 2.0),
+        pal.accent,
+    );
     // Start button: glyph follows the chosen style.
-    let start = Rect::new(x + 12.0, y + 7.0, 132.0, TASKBAR_H - 14.0);
+    let start = Rect::new(x + space_token(12.0), y + 7.0, 132.0, TASKBAR_H - 14.0);
     p.rounded_rect(
         start,
         radius_token(9.0),
@@ -2582,9 +2741,9 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     text.draw_bold(
         p,
         "Start",
-        start.x() + 48.0,
+        start.x() + space_token(48.0),
         y + TASKBAR_H / 2.0 + 6.0,
-        15.0,
+        type_token(15.0),
         if app.menu_open {
             pal.on_accent
         } else {
@@ -2594,12 +2753,17 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     app.hits.push(start, "start-toggle");
     // Pinned mini-icons, as on a real taskbar.
     let pinned: Vec<AppEntry> = app.derived().pinned.clone();
-    let mut cx = start.x() + start.width() + 22.0;
+    let mut cx = start.x() + start.width() + space_token(22.0);
     for entry in pinned.iter().take(10) {
         if cx + 38.0 > x + w - 190.0 {
             break;
         }
-        let r = Rect::new(cx, y + 8.0, 38.0, TASKBAR_H - 16.0);
+        let r = Rect::new(
+            cx,
+            y + space_token(8.0),
+            38.0,
+            TASKBAR_H - space_token(16.0),
+        );
         if r.contains(app.hover) {
             p.rounded_rect(r, radius_token(8.0), Color::WHITE.with_alpha(30));
         }
@@ -2621,9 +2785,9 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: 
     text.draw_right(
         p,
         &right,
-        x + w - 16.0,
+        x + w - space_token(16.0),
         y + TASKBAR_H / 2.0 + 5.0,
-        12.5,
+        type_token(12.5),
         Color::WHITE.with_alpha(180),
         false,
     );
@@ -3409,5 +3573,59 @@ mod args_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+    #[test]
+    fn space_token_offset_preserves_nominal_and_scales() {
+        // Launcher call sites use the per-app copy of the
+        // shared `space.*` token-plus-offset helper.
+        assert_eq!(
+            super::space_token(16.0),
+            crabby_suite_ui::space_token_with(crabby_suite_ui::density_metrics(), 16.0)
+        );
+        // The padding slider clamps to 60..=160, so build
+        // the 200%/50% equivalents by scaling the space
+        // tokens of the default metrics directly.
+        let at = |factor: f32| {
+            let mut m = crabby_suite_ui::UiDensity::default().metrics();
+            m.space_xs *= factor;
+            m.space_sm *= factor;
+            m.space_md *= factor;
+            m.space_lg *= factor;
+            m.space_xl *= factor;
+            m
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [8.0, 12.0, 16.0, 18.0, 24.0, 28.0, 48.0] {
+            assert_eq!(crabby_suite_ui::space_token_with(at(1.0), nominal), nominal);
+        }
+        // Padding scales token and offset together.
+        assert_eq!(crabby_suite_ui::space_token_with(at(2.0), 16.0), 32.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(2.0), 18.0), 36.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(0.5), 16.0), 8.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), f32::NAN), 0.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), 0.0), 0.0);
+        assert_eq!(crabby_suite_ui::space_token_with(at(1.0), -8.0), 0.0);
+    }
+
+    #[test]
+    fn type_token_identity_and_token_equality() {
+        use crabby_suite_ui::type_scale as ts;
+        // Nominal sizes preserved exactly (token + offset).
+        for nominal in [
+            11.0, 12.0, 13.0, 13.5, 14.0, 15.0, 16.0, 17.0, 26.0, 32.0, 40.0,
+        ] {
+            assert_eq!(type_token(nominal), nominal);
+        }
+        // Exact token sizes name their token.
+        assert_eq!(type_token(11.0), ts::MICRO);
+        assert_eq!(type_token(12.0), ts::CAPTION);
+        assert_eq!(type_token(13.5), ts::BODY_SM);
+        assert_eq!(type_token(14.0), ts::BODY);
+        assert_eq!(type_token(16.0), ts::TITLE);
+        assert_eq!(type_token(32.0), ts::DISPLAY);
+        // Invalid sizes fail closed.
+        assert_eq!(type_token(f32::NAN), 0.0);
+        assert_eq!(type_token(0.0), 0.0);
+        assert_eq!(type_token(-12.0), 0.0);
     }
 }
