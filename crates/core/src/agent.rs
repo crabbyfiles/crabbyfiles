@@ -1660,10 +1660,32 @@ fn resolve_lexical(path: &Path) -> AgentResult<PathBuf> {
         match fs::canonicalize(ancestor) {
             Ok(c) => break c,
             Err(_) => {
-                let name = ancestor.file_name().ok_or_else(|| AgentError::NotFound {
-                    path: path.to_path_buf(),
-                })?;
-                rest.push(name.to_os_string());
+                // Peel by last component, not `file_name()`:
+                // `file_name()` is `None` for a trailing `..`,
+                // so a host path like `<root>/new/../audit.log`
+                // (the `new` directory not created yet) used to
+                // fail NotFound instead of folding lexically,
+                // and the exact-`..` pop below was dead code.
+                // Only an exact `..`/`.` component folds; a
+                // lookalike name (`...`, `.. `) stays a name.
+                let component =
+                    ancestor
+                        .components()
+                        .next_back()
+                        .ok_or_else(|| AgentError::NotFound {
+                            path: path.to_path_buf(),
+                        })?;
+                let name = match component {
+                    std::path::Component::Normal(name) => name.to_os_string(),
+                    std::path::Component::ParentDir => std::ffi::OsString::from(".."),
+                    std::path::Component::CurDir => std::ffi::OsString::from("."),
+                    std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                        return Err(AgentError::NotFound {
+                            path: path.to_path_buf(),
+                        });
+                    }
+                };
+                rest.push(name);
                 ancestor = ancestor.parent().ok_or_else(|| AgentError::NotFound {
                     path: path.to_path_buf(),
                 })?;
@@ -6695,6 +6717,48 @@ mod tests {
         assert!(
             validate_audit_file_outside_roots(&audit_file, std::slice::from_ref(&unrelated))
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn resolve_lexical_folds_dotdot_past_missing_components() {
+        // A host path spelled through a not-yet-created
+        // directory (`<outside>/new/../audit.jsonl`) must
+        // resolve to where it will land, not fail NotFound:
+        // `file_name()` is `None` for a trailing `..`, so
+        // peeling by file name never reached the fold. The
+        // audit validator judges the folded location, so the
+        // same spelling aimed into a granted root is refused.
+        let f = fixture("agent-resolve-lexical");
+        let outside = fs::canonicalize(&f.outside).unwrap();
+        let spelled = f.outside.join("new").join("..").join("audit.jsonl");
+        assert_eq!(
+            resolve_lexical(&spelled).unwrap(),
+            outside.join("audit.jsonl")
+        );
+        assert!(validate_audit_file_outside_roots(&spelled, std::slice::from_ref(&f.root)).is_ok());
+        let into_root = f
+            .outside
+            .join("new")
+            .join("..")
+            .join("..")
+            .join(f.root.file_name().unwrap())
+            .join("audit.jsonl");
+        assert!(
+            validate_audit_file_outside_roots(&into_root, std::slice::from_ref(&f.root)).is_err(),
+            "folded audit path inside the root must be refused"
+        );
+        // Lookalike names are names, never folds.
+        let lookalike = f.outside.join("...").join(".. ").join("audit.jsonl");
+        assert_eq!(
+            resolve_lexical(&lookalike).unwrap(),
+            outside.join("...").join(".. ").join("audit.jsonl")
+        );
+        // Trailing `..` past a missing component lands on
+        // the existing ancestor itself.
+        assert_eq!(
+            resolve_lexical(&f.outside.join("new").join("..")).unwrap(),
+            outside
         );
     }
 
