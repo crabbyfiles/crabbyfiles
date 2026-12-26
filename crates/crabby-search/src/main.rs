@@ -50,8 +50,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
-    shadow_alpha, stroke, wash_alpha, HoverFades,
+    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
+    scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -1309,7 +1309,7 @@ fn draw_clipped(
         }
     }
 
-    let list_w = (width * 0.545).min(760.0);
+    let list_w = (width * 0.545).min(panel_size::LIST_W_MAX);
     let main_h = (l.status_bar.y() - 12.0 - y).max(80.0);
     draw_list(
         app,
@@ -1585,7 +1585,12 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
 fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let app_pal = app_palette(app.kind);
     let cx = l.content_x + l.content_w / 2.0;
-    let card = Rect::new(cx - 300.0, 300.0, 600.0, 220.0);
+    let card = Rect::new(
+        cx - panel_size::STATE_W / 2.0,
+        300.0,
+        panel_size::STATE_W,
+        panel_size::STATE_H,
+    );
     p.rounded_rect(card, radius_token(18.0), app_pal.content.with_alpha(255));
     p.border(card, radius_token(18.0), stroke::HAIRLINE, app_pal.line);
     chrome::crab_mark(
@@ -4322,5 +4327,20 @@ mod dialog_token_tests {
         assert_eq!(dialog::CONFIRM_MD.width, 540.0);
         assert_eq!(dialog::CONFIRM_MD.height, 260.0);
         assert_eq!(dialog::EDGE_MARGIN, 48.0);
+    }
+}
+
+#[cfg(test)]
+mod panel_token_tests {
+    use crabby_suite_ui::panel_size;
+
+    #[test]
+    fn panel_levels_pinned() {
+        // layout.panel.size.* levels pin the exact fixed
+        // panel/card dimensions this app drew before
+        // adoption; nominal, not density-scaled.
+        assert_eq!(panel_size::LIST_W_MAX, 760.0);
+        assert_eq!(panel_size::STATE_W, 600.0);
+        assert_eq!(panel_size::STATE_H, 220.0);
     }
 }
