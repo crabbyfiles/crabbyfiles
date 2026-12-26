@@ -31,8 +31,9 @@ use std::time::{Duration, Instant};
 use crabby_devmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, row_pitch,
-    row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha, HoverFades,
+    content, control_token, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
+    row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha,
+    HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1651,27 +1652,47 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let pad = (content_w * 0.02).clamp(16.0, 32.0);
     let gap = m.card_gap.max(12.0);
     // Command pill (header right): locale | accent dot | theme | refresh.
-    let refresh_btn = Rect::new(ox + content_w - pad - 104.0, oy + 14.0, 96.0, 32.0);
+    let refresh_btn = Rect::new(
+        ox + content_w - pad - 104.0,
+        oy + 14.0,
+        96.0,
+        control_token(32.0),
+    );
     let tx = refresh_btn.x() - 8.0 - 62.0 * 3.0;
     let theme_btns = [
-        Rect::new(tx, oy + 14.0, 62.0, 32.0),
-        Rect::new(tx + 62.0, oy + 14.0, 62.0, 32.0),
-        Rect::new(tx + 124.0, oy + 14.0, 62.0, 32.0),
+        Rect::new(tx, oy + 14.0, 62.0, control_token(32.0)),
+        Rect::new(tx + 62.0, oy + 14.0, 62.0, control_token(32.0)),
+        Rect::new(tx + 124.0, oy + 14.0, 62.0, control_token(32.0)),
     ];
     let accent_btn = Rect::new(tx - 8.0 - 32.0, oy + 14.0, 32.0, 32.0);
-    let locale_btn = Rect::new(accent_btn.x() - 8.0 - 52.0, oy + 14.0, 52.0, 32.0);
+    let locale_btn = Rect::new(
+        accent_btn.x() - 8.0 - 52.0,
+        oy + 14.0,
+        52.0,
+        control_token(32.0),
+    );
     let command_bar = Rect::new(
         locale_btn.x() - 8.0,
         oy + 10.0,
         refresh_btn.right() + 8.0 - (locale_btn.x() - 8.0),
-        40.0,
+        control_token(40.0),
     );
     // Toolbar: search | problems toggle | rescan.
     let toolbar_y = oy + 64.0;
-    let rescan_btn = Rect::new(ox + content_w - pad - 196.0, toolbar_y, 196.0, 42.0);
-    let problems_btn = Rect::new(rescan_btn.x() - gap - 168.0, toolbar_y, 168.0, 42.0);
+    let rescan_btn = Rect::new(
+        ox + content_w - pad - 196.0,
+        toolbar_y,
+        196.0,
+        control_token(42.0),
+    );
+    let problems_btn = Rect::new(
+        rescan_btn.x() - gap - 168.0,
+        toolbar_y,
+        168.0,
+        control_token(42.0),
+    );
     let search_w = (problems_btn.x() - gap - (ox + pad)).clamp(220.0, 560.0);
-    let search = Rect::new(ox + pad, toolbar_y, search_w, 42.0);
+    let search = Rect::new(ox + pad, toolbar_y, search_w, control_token(42.0));
     // Stat cards.
     let card_y = toolbar_y + 42.0 + gap;
     let card_h = panel_size::STAT_H_SM;
@@ -1696,16 +1717,21 @@ fn layout_content(w: f32, h: f32) -> Layout {
         (detail.x() - gap - (sidebar.right() + gap)).max(200.0),
         body_h,
     );
-    let state_btn = Rect::new(list.center().x - 64.0, list.center().y + 44.0, 128.0, 38.0);
+    let state_btn = Rect::new(
+        list.center().x - 64.0,
+        list.center().y + 44.0,
+        128.0,
+        control_token(38.0),
+    );
     let btn_y = detail.bottom() - 16.0 - 40.0;
     let btn_w = (detail.width() - 32.0 - gap) / 2.0;
-    let enable_btn = Rect::new(detail.x() + 16.0, btn_y, btn_w, 40.0);
-    let uninstall_btn = Rect::new(enable_btn.right() + gap, btn_y, btn_w, 40.0);
+    let enable_btn = Rect::new(detail.x() + 16.0, btn_y, btn_w, control_token(40.0));
+    let uninstall_btn = Rect::new(enable_btn.right() + gap, btn_y, btn_w, control_token(40.0));
     let update_btn = Rect::new(
         detail.x() + 16.0,
         btn_y - gap - 40.0,
         detail.width() - 32.0,
-        40.0,
+        control_token(40.0),
     );
     Layout {
         command_bar,
@@ -1746,13 +1772,13 @@ fn dialog_buttons(d: Rect) -> (Rect, Rect) {
         d.right() - 16.0 - 240.0,
         d.bottom() - 16.0 - 40.0,
         112.0,
-        40.0,
+        control_token(40.0),
     );
     let confirm = Rect::new(
         d.right() - 16.0 - 112.0,
         d.bottom() - 16.0 - 40.0,
         112.0,
-        40.0,
+        control_token(40.0),
     );
     (cancel, confirm)
 }
@@ -1848,7 +1874,7 @@ fn draw_status_pill(app: &App, text: &Text, p: &mut Painter, right: f32, cy: f32
     let tk = app.tk();
     let label = status.short_label();
     let w = text.width(label, 12.0) + 26.0;
-    let r = Rect::new(right - w, cy - 11.0, w, 22.0);
+    let r = Rect::new(right - w, cy - 11.0, w, control_token(22.0));
     let c = status_color(app, status);
     p.rounded_rect(r, radius_token(11.0), c.with_alpha(wash_alpha::TINT));
     p.circle(Point::new(r.x() + 12.0, cy), 3.5, c);
@@ -2425,7 +2451,12 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
         let label_n = n.to_string();
         let pw = text.width(&label_n, 12.0) + 16.0;
-        let pill = Rect::new(r.right() - 10.0 - pw, r.center().y - 11.0, pw, 22.0);
+        let pill = Rect::new(
+            r.right() - 10.0 - pw,
+            r.center().y - 11.0,
+            pw,
+            control_token(22.0),
+        );
         p.rounded_rect(pill, radius_token(11.0), tk.surface_panel2);
         text.draw_center(
             p,
@@ -4474,5 +4505,33 @@ mod sidebar_token_tests {
             );
         }
         assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod control_token_tests {
+    #[test]
+    fn control_heights_preserve_nominal_and_scale() {
+        // Shared control.height.* bands pin the exact
+        // heights this app drew before adoption:
+        // pixel-identical at default density, scaling
+        // with the UI slider instead of freezing literals.
+        let at = |ui_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                ui_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [22.0, 32.0, 38.0, 40.0, 42.0] {
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
     }
 }
