@@ -338,23 +338,27 @@ impl Framebuffer {
     /// identical (skip the present entirely); the full frame
     /// when sizes differ or either buffer has no storage.
     ///
+    /// Types live in `render::framebuffer` (no crate-root
+    /// re-export in this bundle; that file is outside the
+    /// shared claim).
+    ///
     /// Adoption (suite apps): retain two framebuffers and swap
     /// them after each present instead of allocating a fresh
     /// buffer per frame, repaint into the back buffer, then
-    /// present only `fb.damage_vs(&prev).bounding_box()` via
+    /// present only `fb.compute_damage(&prev).bounding_rect()` via
     /// the platform `present_region`, or each rect in
     /// `damage.rects()` where the backend supports several
     /// regions. Row-slice comparison keeps the diff at memcmp
     /// speed for unchanged rows, so a hover/selection repaint
     /// presents a strip instead of the whole window.
-    pub fn damage_vs(&self, prev: &Framebuffer) -> DamageSet {
+    pub fn compute_damage(&self, prev: &Framebuffer) -> DamageSet {
         let mut damage = DamageSet::new();
         if self.width != prev.width
             || self.height != prev.height
             || self.is_empty()
             || prev.is_empty()
         {
-            damage.add(DamageRect::new(0, 0, self.width as i32, self.height as i32));
+            damage.add_rect(DamageRect::new(0, 0, self.width as i32, self.height as i32));
             return damage;
         }
         let w = self.width as usize;
@@ -383,14 +387,14 @@ impl Framebuffer {
                 }
                 (_, span) => {
                     if let Some(r) = run.take() {
-                        damage.add(r);
+                        damage.add_rect(r);
                     }
                     run = span.map(|(x, rw)| DamageRect::new(x, y as i32, rw, 1));
                 }
             }
         }
         if let Some(r) = run {
-            damage.add(r);
+            damage.add_rect(r);
         }
         damage
     }
@@ -469,7 +473,7 @@ impl DamageRect {
     }
     /// `(x, y, w, h)` in the platform `present_region` form,
     /// or `None` when empty / outside the frame.
-    pub fn present_region(&self, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    pub fn to_present_region(&self, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
         let r = self.clipped(width, height);
         if r.is_empty() {
             None
@@ -481,7 +485,7 @@ impl DamageRect {
 
 /// A bounded, coalescing set of damaged rects for one frame.
 ///
-/// `add` merges a rect into any existing rect it touches, so
+/// `add_rect` merges a rect into any existing rect it touches, so
 /// a list of per-widget invalidations (hover row, caret, status
 /// text) collapses to the few regions actually worth
 /// presenting. Storage is capped: past [`Self::MAX_RECTS`] the
@@ -489,7 +493,7 @@ impl DamageRect {
 /// invalidation floods stay O(1) memory and present as one
 /// region. Apps that know what changed add rects directly;
 /// apps that repaint everything use
-/// [`Framebuffer::damage_vs`] against the retained previous
+/// [`Framebuffer::compute_damage`] against the retained previous
 /// frame instead.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DamageSet {
@@ -513,10 +517,10 @@ impl DamageSet {
     }
     /// Take the rects out, leaving the set empty (capacity
     /// retained for the next frame).
-    pub fn take(&mut self) -> Vec<DamageRect> {
+    pub fn take_rects(&mut self) -> Vec<DamageRect> {
         std::mem::take(&mut self.rects)
     }
-    pub fn add(&mut self, rect: DamageRect) {
+    pub fn add_rect(&mut self, rect: DamageRect) {
         if rect.is_empty() {
             return;
         }
@@ -540,14 +544,14 @@ impl DamageSet {
             self.rects.push(merged);
         }
     }
-    pub fn add_all(&mut self, rects: impl IntoIterator<Item = DamageRect>) {
+    pub fn add_rects(&mut self, rects: impl IntoIterator<Item = DamageRect>) {
         for r in rects {
-            self.add(r);
+            self.add_rect(r);
         }
     }
     /// Single region covering all damage (the form the current
     /// platform `present_region` takes), `None` when clean.
-    pub fn bounding_box(&self) -> Option<DamageRect> {
+    pub fn bounding_rect(&self) -> Option<DamageRect> {
         self.rects.iter().copied().reduce(|a, b| a.union(b))
     }
     /// Total damaged pixels (rects are disjoint after merging
@@ -558,8 +562,8 @@ impl DamageSet {
     }
     /// True when the damage covers the whole frame (present
     /// fully; region bookkeeping buys nothing).
-    pub fn covers_full(&self, width: u32, height: u32) -> bool {
-        match self.bounding_box() {
+    pub fn covers_frame(&self, width: u32, height: u32) -> bool {
+        match self.bounding_rect() {
             Some(b) => {
                 b.x <= 0
                     && b.y <= 0
@@ -571,10 +575,10 @@ impl DamageSet {
         }
     }
     /// Clip every rect to the frame, dropping empties.
-    pub fn clip_to(&mut self, width: u32, height: u32) {
+    pub fn clip_to_frame(&mut self, width: u32, height: u32) {
         let mut clipped = DamageSet::new();
         for r in self.rects.drain(..) {
-            clipped.add(r.clipped(width, height));
+            clipped.add_rect(r.clipped(width, height));
         }
         *self = clipped;
     }
@@ -589,12 +593,12 @@ impl DamageSet {
 /// rate and folds bursts into one frame:
 ///
 /// ```ignore
-/// let mut pacer = FramePacer::at_fps(60.0);
+/// let mut pacer = FramePacer::with_fps(60.0);
 /// // on any state change / event that needs a repaint:
 /// pacer.request_redraw();
 /// // in the loop, before drawing:
 /// if pacer.take_due(Instant::now()) { draw_and_present(); }
-/// // event wait timeout: pacer.wait(Instant::now()) so the
+/// // event wait timeout: pacer.wait_duration(Instant::now()) so the
 /// // loop wakes exactly when the next frame is due.
 /// ```
 ///
@@ -613,7 +617,7 @@ pub struct FramePacer {
 impl FramePacer {
     /// Pacer at `fps` frames/second (clamped to 1..=1000;
     /// non-finite falls back to 60).
-    pub fn at_fps(fps: f64) -> Self {
+    pub fn with_fps(fps: f64) -> Self {
         let fps = if fps.is_finite() {
             fps.clamp(1.0, 1000.0)
         } else {
@@ -643,14 +647,14 @@ impl FramePacer {
         }
         self.pending = true;
     }
-    pub fn pending(&self) -> bool {
+    pub fn has_pending(&self) -> bool {
         self.pending
     }
     /// Requests folded into an already-pending frame (metrics).
     pub fn coalesced_requests(&self) -> u64 {
         self.coalesced
     }
-    pub fn due(&self, now: std::time::Instant) -> bool {
+    pub fn is_due(&self, now: std::time::Instant) -> bool {
         self.pending
             && match self.last_present {
                 Some(t) => now >= t + self.interval,
@@ -660,7 +664,7 @@ impl FramePacer {
     /// How long the event loop may sleep before the pending
     /// frame is due (`None` when clean: sleep until an event;
     /// zero when already due).
-    pub fn wait(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+    pub fn wait_duration(&self, now: std::time::Instant) -> Option<std::time::Duration> {
         if !self.pending {
             None
         } else {
@@ -673,7 +677,7 @@ impl FramePacer {
     /// Consume the pending frame if it is due at `now`,
     /// recording the present time. Returns whether to draw.
     pub fn take_due(&mut self, now: std::time::Instant) -> bool {
-        if self.due(now) {
+        if self.is_due(now) {
             self.pending = false;
             self.last_present = Some(now);
             true
@@ -683,7 +687,7 @@ impl FramePacer {
     }
     /// Record a present that happened outside `take_due`
     /// (forced/expose repaint), restarting the interval.
-    pub fn presented(&mut self, now: std::time::Instant) {
+    pub fn record_present(&mut self, now: std::time::Instant) {
         self.pending = false;
         self.last_present = Some(now);
     }
@@ -823,55 +827,60 @@ mod tests {
     #[test]
     fn damage_set_coalesces_caps_and_clips() {
         let mut d = DamageSet::new();
-        assert!(d.is_empty() && d.bounding_box().is_none());
-        d.add(DamageRect::new(0, 0, 10, 10));
-        d.add(DamageRect::new(10, 0, 10, 10)); // touching: merges
-        d.add(DamageRect::new(100, 100, 5, 5)); // separate
-        d.add(DamageRect::new(0, 0, 0, 9)); // empty: ignored
+        assert!(d.is_empty() && d.bounding_rect().is_none());
+        d.add_rect(DamageRect::new(0, 0, 10, 10));
+        d.add_rect(DamageRect::new(10, 0, 10, 10)); // touching: merges
+        d.add_rect(DamageRect::new(100, 100, 5, 5)); // separate
+        d.add_rect(DamageRect::new(0, 0, 0, 9)); // empty: ignored
         assert_eq!(d.rects().len(), 2);
-        assert_eq!(d.bounding_box(), Some(DamageRect::new(0, 0, 105, 105)));
+        assert_eq!(d.bounding_rect(), Some(DamageRect::new(0, 0, 105, 105)));
         assert_eq!(d.area(), 20 * 10 + 25);
-        assert!(!d.covers_full(105, 105));
+        assert!(!d.covers_frame(105, 105));
         // Flood collapses to one bounding rect, bounded storage.
         let mut flood = DamageSet::new();
         for i in 0..500 {
-            flood.add(DamageRect::new(i * 10, i * 10, 2, 2));
+            flood.add_rect(DamageRect::new(i * 10, i * 10, 2, 2));
         }
         assert!(flood.rects().len() <= DamageSet::MAX_RECTS);
-        flood.clip_to(100, 50);
+        flood.clip_to_frame(100, 50);
         assert!(flood
             .rects()
             .iter()
             .all(|r| r.x >= 0 && r.y >= 0 && r.right() <= 100 && r.bottom() <= 50));
         assert_eq!(
-            DamageRect::new(-5, 5, 20, 20).present_region(100, 100),
+            DamageRect::new(-5, 5, 20, 20).to_present_region(100, 100),
             Some((0, 5, 15, 20))
         );
-        assert_eq!(DamageRect::new(200, 0, 5, 5).present_region(100, 100), None);
+        assert_eq!(
+            DamageRect::new(200, 0, 5, 5).to_present_region(100, 100),
+            None
+        );
         let mut full = DamageSet::new();
-        full.add(DamageRect::new(0, 0, 64, 48));
-        assert!(full.covers_full(64, 48));
-        assert_eq!(full.take().len(), 1);
+        full.add_rect(DamageRect::new(0, 0, 64, 48));
+        assert!(full.covers_frame(64, 48));
+        assert_eq!(full.take_rects().len(), 1);
         assert!(full.is_empty());
     }
 
     #[test]
-    fn damage_vs_diff_rows() {
+    fn compute_damage_diff_rows() {
         let mut prev = Framebuffer::new(20, 10);
         prev.fill(Color::WHITE);
         let mut fb = prev.clone();
-        assert!(fb.damage_vs(&prev).is_empty(), "identical frames");
+        assert!(fb.compute_damage(&prev).is_empty(), "identical frames");
         fb.fill_rect(3, 2, 4, 3, Color::BLACK);
         fb.fill_rect(15, 8, 2, 1, Color::BLACK);
-        let d = fb.damage_vs(&prev);
+        let d = fb.compute_damage(&prev);
         assert_eq!(d.rects().len(), 2);
         assert!(d.rects().contains(&DamageRect::new(3, 2, 4, 3)));
         assert!(d.rects().contains(&DamageRect::new(15, 8, 2, 1)));
-        assert_eq!(d.bounding_box(), Some(DamageRect::new(3, 2, 14, 7)));
+        assert_eq!(d.bounding_rect(), Some(DamageRect::new(3, 2, 14, 7)));
         // Size change / empty prev: full damage.
         let other = Framebuffer::new(10, 10);
-        assert!(fb.damage_vs(&other).covers_full(20, 10));
-        assert!(fb.damage_vs(&Framebuffer::new(0, 0)).covers_full(20, 10));
+        assert!(fb.compute_damage(&other).covers_frame(20, 10));
+        assert!(fb
+            .compute_damage(&Framebuffer::new(0, 0))
+            .covers_frame(20, 10));
     }
 
     #[test]
@@ -879,18 +888,18 @@ mod tests {
         use std::time::{Duration, Instant};
         let t0 = Instant::now();
         let mut pacer = FramePacer::with_interval(Duration::from_millis(16));
-        assert!(!pacer.due(t0) && pacer.wait(t0).is_none());
+        assert!(!pacer.is_due(t0) && pacer.wait_duration(t0).is_none());
         pacer.request_redraw();
         pacer.request_redraw();
         pacer.request_redraw();
         assert_eq!(pacer.coalesced_requests(), 2);
-        assert!(pacer.due(t0), "first frame immediate");
+        assert!(pacer.is_due(t0), "first frame immediate");
         assert!(pacer.take_due(t0));
-        assert!(!pacer.pending());
+        assert!(!pacer.has_pending());
         pacer.request_redraw();
-        assert!(!pacer.due(t0 + Duration::from_millis(8)));
+        assert!(!pacer.is_due(t0 + Duration::from_millis(8)));
         assert_eq!(
-            pacer.wait(t0 + Duration::from_millis(8)),
+            pacer.wait_duration(t0 + Duration::from_millis(8)),
             Some(Duration::from_millis(8))
         );
         assert!(!pacer.take_due(t0 + Duration::from_millis(8)));
@@ -899,12 +908,12 @@ mod tests {
         pacer.request_redraw();
         assert!(pacer.take_due(t0 + Duration::from_millis(500)));
         pacer.request_redraw();
-        assert!(!pacer.due(t0 + Duration::from_millis(508)));
+        assert!(!pacer.is_due(t0 + Duration::from_millis(508)));
         // Hostile fps values clamp instead of panicking.
         assert_eq!(
-            FramePacer::at_fps(f64::NAN).interval(),
-            FramePacer::at_fps(60.0).interval()
+            FramePacer::with_fps(f64::NAN).interval(),
+            FramePacer::with_fps(60.0).interval()
         );
-        assert!(FramePacer::at_fps(1e9).interval() >= Duration::from_millis(1));
+        assert!(FramePacer::with_fps(1e9).interval() >= Duration::from_millis(1));
     }
 }

@@ -86,6 +86,43 @@ pub mod radius {
     }
 }
 
+/// Spacing tokens (`space.*` in the shared naming standard):
+/// density-scaled accessors over the single owner,
+/// `density::Metrics`. Non-breaking aliases; existing code
+/// reading `metrics().space_*` keeps working.
+pub mod space {
+    pub fn xs() -> f32 {
+        crate::density::metrics().space_xs
+    }
+    pub fn sm() -> f32 {
+        crate::density::metrics().space_sm
+    }
+    pub fn md() -> f32 {
+        crate::density::metrics().space_md
+    }
+    pub fn lg() -> f32 {
+        crate::density::metrics().space_lg
+    }
+    pub fn xl() -> f32 {
+        crate::density::metrics().space_xl
+    }
+}
+
+/// Motion tokens (`motion.*`): frame pacing for redraw
+/// coalescing. The pacer itself is the shared single owner in
+/// `render::framebuffer::FramePacer`; this is only the token
+/// surface suite chrome/apps read.
+pub mod motion {
+    use std::time::Duration;
+    /// Standard UI frame interval (60 fps).
+    pub const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+    /// Hover/animation frame interval (120 fps displays).
+    pub const FRAME_INTERVAL_FAST: Duration = Duration::from_micros(8_333);
+    pub fn frame_pacer() -> render::framebuffer::FramePacer {
+        render::framebuffer::FramePacer::with_interval(FRAME_INTERVAL)
+    }
+}
+
 pub fn hex(v: u32) -> Color {
     Color::from_argb_u32(0xff00_0000 | v)
 }
