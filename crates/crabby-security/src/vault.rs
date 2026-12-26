@@ -735,6 +735,26 @@ impl VaultEntry {
                 )));
             }
         }
+        // Secrets/notes are revealed and copied: ESC/BEL/bidi
+        // controls in them are terminal/display injection.
+        // Notes may legitimately span lines, so newline/tab
+        // stay allowed there; a login secret is one line.
+        if self
+            .secret
+            .chars()
+            .any(|c| c.is_control() || crate::is_invisible_format_char(c))
+        {
+            return Err(VaultError::Validation(
+                "secret contains control/format characters".into(),
+            ));
+        }
+        if self.notes.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\n' | '\t')) || crate::is_invisible_format_char(c)
+        }) {
+            return Err(VaultError::Validation(
+                "notes contain control/format characters".into(),
+            ));
+        }
         // Only web URLs belong on a login entry: javascript:/data:/
         // file: URLs are an autofill/phishing primitive when a
         // future UI makes them clickable.
@@ -3627,7 +3647,13 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
         wipe_string(&mut secret);
         // Moved, not copied: no second copy of url/notes.
         entry.url = get(&fields, url_col);
-        entry.notes = get(&fields, notes_col);
+        // Notes are preserved exactly like the password:
+        // leading/trailing whitespace can be part of a
+        // recovery code or formatted secret.
+        entry.notes = notes_col
+            .and_then(|i| fields.get(i))
+            .cloned()
+            .unwrap_or_default();
         // The entry holds its own copies; wipe the parsed
         // field strings (which include the password) instead
         // of dropping them into freed heap unwiped.
@@ -5447,5 +5473,30 @@ mod security5_tests {
         let mut entry = VaultEntry::new_login(&"x".repeat(257), "user", "pw", 1000);
         entry.totp_secret_base32 = Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into());
         assert!(vault.add(entry, 1000).is_err());
+    }
+}
+
+#[cfg(test)]
+mod security6_tests {
+    use super::*;
+    #[test]
+    fn secret_and_notes_control_chars_refused() {
+        let mut e = VaultEntry::new_login("Bank", "alice", "hunter2", 1);
+        e.secret = "hun\u{1b}ter".into();
+        assert!(e.validate().is_err());
+        let mut e = VaultEntry::new_login("Bank", "alice", "hunter2", 1);
+        e.notes = "line1\nline2\tcode".into();
+        assert!(e.validate().is_ok());
+        e.notes = "bad \u{202e} note".into();
+        assert!(e.validate().is_err());
+    }
+    #[test]
+    fn csv_notes_preserved_exactly() {
+        let report = import_csv(
+            "name,password,notes\nBank,hunter2,\"  recovery code  \"\n",
+            1,
+        )
+        .unwrap();
+        assert_eq!(report.entries[0].notes, "  recovery code  ");
     }
 }

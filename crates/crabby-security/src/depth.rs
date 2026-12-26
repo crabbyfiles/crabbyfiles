@@ -838,6 +838,10 @@ fn probe_ssh_keys() -> Check {
 struct SudoGrant {
     principal: String,
     host: String,
+    /// Normalized runas user the grant applies to (`root`
+    /// when unspecified, sudo's default). A PASSWD spec for a
+    /// different runas user must not cancel this grant.
+    runas: String,
     /// Command tokens granted without a password; `all`
     /// dominates (a later PASSWD for one command does not
     /// cancel NOPASSWD for everything else).
@@ -1050,6 +1054,7 @@ fn apply_sudo_spec(
     grants: &mut Vec<SudoGrant>,
     principal: &str,
     host: &str,
+    runas: &str,
     tag: Option<bool>,
     commands: Vec<String>,
 ) {
@@ -1061,7 +1066,7 @@ fn apply_sudo_spec(
             let all = commands.iter().any(|c| c == "ALL");
             match grants
                 .iter_mut()
-                .find(|g| g.principal == principal && g.host == host)
+                .find(|g| g.principal == principal && g.host == host && g.runas == runas)
             {
                 Some(grant) => {
                     grant.all |= all;
@@ -1074,6 +1079,7 @@ fn apply_sudo_spec(
                 None => grants.push(SudoGrant {
                     principal: principal.to_string(),
                     host: host.to_string(),
+                    runas: runas.to_string(),
                     commands,
                     all,
                 }),
@@ -1082,7 +1088,7 @@ fn apply_sudo_spec(
         Some(false) => {
             if let Some(pos) = grants
                 .iter()
-                .position(|g| g.principal == principal && g.host == host)
+                .position(|g| g.principal == principal && g.host == host && g.runas == runas)
             {
                 if commands.iter().any(|c| c == "ALL") {
                     grants.remove(pos);
@@ -1218,6 +1224,11 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
             // later PASSWD would hide the earlier NOPASSWD grant.
             let mut tag: Option<bool> = None;
             let mut cur_host = host;
+            // Sudo's default runas user is root; an explicit
+            // `(user)` / `(user:group)` list rebinds it. The
+            // binding is part of the grant identity: PASSWD
+            // for www-data does not cancel NOPASSWD for root.
+            let mut cur_runas = "root".to_string();
             let mut pending: Vec<String> = Vec::new();
             let mut collecting_host: Option<Vec<String>> = None;
             let mut bare_tag: Option<bool> = None;
@@ -1240,6 +1251,7 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                         if let Some(host_tokens) = &mut collecting_host {
                             if token == "=" {
                                 cur_host = host_tokens.join(" ");
+                                cur_runas = "root".to_string();
                                 collecting_host = None;
                             } else {
                                 host_tokens.push(token.to_string());
@@ -1253,6 +1265,7 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                                         &mut grants,
                                         principal,
                                         &cur_host,
+                                        &cur_runas,
                                         tag,
                                         std::mem::take(&mut pending),
                                     );
@@ -1263,6 +1276,7 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                                     &mut grants,
                                     principal,
                                     &cur_host,
+                                    &cur_runas,
                                     tag,
                                     std::mem::take(&mut pending),
                                 );
@@ -1278,6 +1292,7 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                                 &mut grants,
                                 principal,
                                 &cur_host,
+                                &cur_runas,
                                 tag,
                                 std::mem::take(&mut pending),
                             );
@@ -1292,6 +1307,7 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                                 &mut grants,
                                 principal,
                                 &cur_host,
+                                &cur_runas,
                                 tag,
                                 std::mem::take(&mut pending),
                             );
@@ -1342,6 +1358,7 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                                         &mut grants,
                                         principal,
                                         &cur_host,
+                                        &cur_runas,
                                         tag,
                                         std::mem::take(&mut pending),
                                     );
@@ -1360,7 +1377,42 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                             continue;
                         }
                         if token.starts_with('(') {
-                            continue; // runas list
+                            // Runas list `(user)`, `(user:group)`,
+                            // possibly with the tag attached:
+                            // `(root)NOPASSWD:` — flush pending
+                            // commands under the old binding first.
+                            if let Some(close) = token.find(')') {
+                                let inner = &token[1..close];
+                                let user = inner.split(':').next().unwrap_or("");
+                                if !user.is_empty() {
+                                    apply_sudo_spec(
+                                        &mut grants,
+                                        principal,
+                                        &cur_host,
+                                        &cur_runas,
+                                        tag,
+                                        std::mem::take(&mut pending),
+                                    );
+                                    cur_runas = user.to_string();
+                                }
+                                let rest = &token[close + 1..];
+                                if rest.is_empty() {
+                                    continue;
+                                }
+                                if let Some(cmd) = rest
+                                    .strip_prefix("NOPASSWD:")
+                                    .map(|c| (true, c))
+                                    .or_else(|| rest.strip_prefix("PASSWD:").map(|c| (false, c)))
+                                {
+                                    tag = Some(cmd.0);
+                                    if !cmd.1.is_empty() {
+                                        pending.push(cmd.1.to_string());
+                                    }
+                                    continue;
+                                }
+                                continue;
+                            }
+                            continue;
                         }
                         if token.len() > 1
                             && token.ends_with(':')
@@ -1390,6 +1442,7 @@ fn check_from_sudoers_multi(texts: &[&str], evidence: &str, includedir_resolved:
                     &mut grants,
                     principal,
                     &cur_host,
+                    &cur_runas,
                     tag,
                     std::mem::take(&mut pending),
                 );
@@ -4110,6 +4163,31 @@ mod security5_tests {
         assert_eq!(
             check_from_sudoers_multi(&refs2, "t", true).status,
             Status::Protected
+        );
+    }
+}
+
+#[cfg(test)]
+mod security6_tests {
+    use super::*;
+    #[test]
+    fn sudo_passwd_for_other_runas_does_not_cancel_root_grant() {
+        let text = "alice ALL=(root) NOPASSWD: /bin/ls\nalice ALL=(www-data) PASSWD: /bin/ls\n";
+        assert_eq!(
+            check_from_sudoers(text, "sudoers").status,
+            Status::Attention
+        );
+        // Same-runas PASSWD still cancels (last match).
+        let text = "alice ALL=(root) NOPASSWD: /bin/ls\nalice ALL=(root) PASSWD: /bin/ls\n";
+        assert_eq!(
+            check_from_sudoers(text, "sudoers").status,
+            Status::Protected
+        );
+        // Unspecified runas is root.
+        let text = "alice ALL=NOPASSWD: /bin/ls\nalice ALL=(www-data) PASSWD: ALL\n";
+        assert_eq!(
+            check_from_sudoers(text, "sudoers").status,
+            Status::Attention
         );
     }
 }
