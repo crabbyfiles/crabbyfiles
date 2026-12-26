@@ -28,9 +28,9 @@ use crabby_recovery::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
     app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
-    wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, Hits, SuiteA11y,
+    sidebar_token, wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, Hits, SuiteA11y,
 };
-use crabby_suite_ui::{elevation, hover_fill, icon_token, radius_token, stroke, HoverFades};
+use crabby_suite_ui::{elevation, hover_fill, icon_token, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -678,16 +678,18 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
-    // Deep navy sidebar (264) + content capped at 1720 and centred
+    // Deep navy sidebar (sidebar_token(264), 264 at 100%
+    // density) + content capped at 1720 and centred
     // on desktop widths; full-frame on laptop widths.
-    let sidebar = Rect::new(0.0, 0.0, 264.0, h);
+    let sidebar_w = sidebar_token(264.0);
+    let sidebar = Rect::new(0.0, 0.0, sidebar_w, h);
     let mut nav = [Rect::ZERO; 5];
     for i in 0..5 {
-        nav[i] = Rect::new(16.0, 124.0 + i as f32 * 54.0, 232.0, 48.0);
+        nav[i] = Rect::new(16.0, 124.0 + i as f32 * 54.0, sidebar_w - 32.0, 48.0);
     }
-    let avail = (w - 264.0 - 48.0).max(320.0);
+    let avail = (w - sidebar_w - 48.0).max(320.0);
     let cw = avail.min(1720.0);
-    let cx = 264.0 + 24.0 + (avail - cw) / 2.0;
+    let cx = sidebar_w + 24.0 + (avail - cw) / 2.0;
     let content = Rect::new(cx, 88.0, cw, (h - 88.0 - 60.0).max(120.0));
     let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
     let tx = refresh_btn.x() - 12.0 - 192.0;
@@ -775,7 +777,7 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
     } else {
         p.rounded_rect(r, radius, pal.card);
     }
-    p.border(r, radius, stroke::HAIRLINE, pal.line);
+    p.border(r, radius, 1.0, pal.line);
 }
 
 fn chip(
@@ -798,12 +800,7 @@ fn chip(
             wash_alpha::TINT
         }),
     );
-    p.border(
-        r,
-        radius_token(11.0),
-        stroke::HAIRLINE,
-        color.with_alpha(140),
-    );
+    p.border(r, radius_token(11.0), 1.0, color.with_alpha(140));
     text.draw_center(p, label, r.center().x, cy + 4.0, 11.5, color);
     r.x()
 }
@@ -828,7 +825,7 @@ fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, style: 
         ),
     };
     p.rounded_rect(r, r.height() / 2.0, fill);
-    p.border(r, r.height() / 2.0, stroke::HAIRLINE, pal.line);
+    p.border(r, r.height() / 2.0, 1.0, pal.line);
     text.draw_center(p, label, r.center().x, r.center().y + 5.0, 13.5, ink);
 }
 
@@ -864,17 +861,12 @@ fn draw_icon(p: &mut Painter, section: Section, cx: f32, cy: f32, color: Color) 
     match section {
         Section::Points => {
             // Clock with a rollback arrowhead.
-            p.circle_border(Point::new(cx, cy), 9.0, stroke::FOCUS, color);
-            p.line(
-                Point::new(cx, cy),
-                Point::new(cx, cy - 5.5),
-                stroke::FOCUS,
-                color,
-            );
+            p.circle_border(Point::new(cx, cy), 9.0, 2.0, color);
+            p.line(Point::new(cx, cy), Point::new(cx, cy - 5.5), 2.0, color);
             p.line(
                 Point::new(cx, cy),
                 Point::new(cx + 4.0, cy + 2.0),
-                stroke::FOCUS,
+                2.0,
                 color,
             );
             p.polygon(
@@ -902,59 +894,59 @@ fn draw_icon(p: &mut Painter, section: Section, cx: f32, cy: f32, color: Color) 
             p.line(
                 Point::new(cx - 8.0, cy - 6.0),
                 Point::new(cx, cy - 10.0),
-                stroke::FOCUS,
+                2.0,
                 color,
             );
             p.line(
                 Point::new(cx, cy - 10.0),
                 Point::new(cx + 8.0, cy - 6.0),
-                stroke::FOCUS,
+                2.0,
                 color,
             );
             p.line(
                 Point::new(cx + 8.0, cy - 6.0),
                 Point::new(cx + 8.0, cy + 2.0),
-                stroke::FOCUS,
+                2.0,
                 color,
             );
             p.line(
                 Point::new(cx + 8.0, cy + 2.0),
                 Point::new(cx, cy + 10.0),
-                stroke::FOCUS,
+                2.0,
                 color,
             );
             p.line(
                 Point::new(cx, cy + 10.0),
                 Point::new(cx - 8.0, cy + 2.0),
-                stroke::FOCUS,
+                2.0,
                 color,
             );
             p.line(
                 Point::new(cx - 8.0, cy + 2.0),
                 Point::new(cx - 8.0, cy - 6.0),
-                stroke::FOCUS,
+                2.0,
                 color,
             );
             p.line(
                 Point::new(cx - 3.5, cy),
                 Point::new(cx - 1.0, cy + 3.0),
-                stroke::FOCUS,
+                2.0,
                 color,
             );
             p.line(
                 Point::new(cx - 1.0, cy + 3.0),
                 Point::new(cx + 4.0, cy - 3.0),
-                stroke::FOCUS,
+                2.0,
                 color,
             );
         }
         Section::Startup => {
             // Power symbol.
-            p.circle_border(Point::new(cx, cy + 1.0), 8.0, stroke::FOCUS, color);
+            p.circle_border(Point::new(cx, cy + 1.0), 8.0, 2.0, color);
             p.line(
                 Point::new(cx, cy - 10.0),
                 Point::new(cx, cy - 1.0),
-                stroke::CHECK,
+                2.4,
                 color,
             );
         }
@@ -971,25 +963,25 @@ fn draw_icon(p: &mut Painter, section: Section, cx: f32, cy: f32, color: Color) 
             p.line(
                 Point::new(cx, cy - 10.0),
                 Point::new(cx + 10.0, cy + 8.0),
-                stroke::FOCUS,
+                2.0,
                 color,
             );
             p.line(
                 Point::new(cx + 10.0, cy + 8.0),
                 Point::new(cx - 10.0, cy + 8.0),
-                stroke::FOCUS,
+                2.0,
                 color,
             );
             p.line(
                 Point::new(cx - 10.0, cy + 8.0),
                 Point::new(cx, cy - 10.0),
-                stroke::FOCUS,
+                2.0,
                 color,
             );
             p.line(
                 Point::new(cx, cy - 3.0),
                 Point::new(cx, cy + 3.0),
-                stroke::GLYPH_BOLD,
+                2.2,
                 color,
             );
             p.circle(Point::new(cx, cy + 6.0), 1.4, color);
@@ -1001,18 +993,8 @@ fn draw_icon(p: &mut Painter, section: Section, cx: f32, cy: f32, color: Color) 
                 2.0,
                 color.with_alpha(wash_alpha::ICON),
             );
-            p.border(
-                Rect::new(cx - 5.0, cy - 2.0, 10.0, 12.0),
-                2.0,
-                stroke::FOCUS,
-                color,
-            );
-            p.border(
-                Rect::new(cx - 4.0, cy - 10.0, 8.0, 8.0),
-                1.0,
-                stroke::FOCUS,
-                color,
-            );
+            p.border(Rect::new(cx - 5.0, cy - 2.0, 10.0, 12.0), 2.0, 2.0, color);
+            p.border(Rect::new(cx - 4.0, cy - 10.0, 8.0, 8.0), 1.0, 2.0, color);
             p.circle(Point::new(cx, cy + 4.0), 2.0, color);
         }
     }
@@ -1023,26 +1005,26 @@ fn draw_check(p: &mut Painter, cx: f32, cy: f32, passed: bool, ok: Color, bad: C
         p.line(
             Point::new(cx - 5.0, cy),
             Point::new(cx - 1.5, cy + 4.0),
-            stroke::GLYPH_BOLD,
+            2.2,
             ok,
         );
         p.line(
             Point::new(cx - 1.5, cy + 4.0),
             Point::new(cx + 5.5, cy - 4.5),
-            stroke::GLYPH_BOLD,
+            2.2,
             ok,
         );
     } else {
         p.line(
             Point::new(cx - 4.0, cy - 4.0),
             Point::new(cx + 4.0, cy + 4.0),
-            stroke::GLYPH_BOLD,
+            2.2,
             bad,
         );
         p.line(
             Point::new(cx + 4.0, cy - 4.0),
             Point::new(cx - 4.0, cy + 4.0),
-            stroke::GLYPH_BOLD,
+            2.2,
             bad,
         );
     }
@@ -1133,12 +1115,7 @@ fn draw_clipped(
                 radius_token(11.0),
                 warn(app).with_alpha(wash_alpha::BADGE),
             );
-            p.border(
-                badge,
-                radius_token(11.0),
-                stroke::HAIRLINE,
-                warn(app).with_alpha(180),
-            );
+            p.border(badge, radius_token(11.0), 1.0, warn(app).with_alpha(180));
             text.draw_center(
                 &mut p,
                 "SAMPLE DATA",
@@ -1178,9 +1155,9 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         44.0,
     );
     p.rounded_rect(pill_r, radius_token(22.0), pal.card);
-    p.border(pill_r, radius_token(22.0), stroke::HAIRLINE, pal.line);
+    p.border(pill_r, radius_token(22.0), 1.0, pal.line);
     p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
-    p.circle_border(l.accent_btn.center(), 10.0, stroke::RING, pal.line);
+    p.circle_border(l.accent_btn.center(), 10.0, 1.5, pal.line);
     for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
         let r = l.theme_btns[i];
         let active = app.theme.kind == [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
@@ -1227,7 +1204,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // Opaque: pal.card is a translucent overlay and the table
     // behind would bleed through the state text.
     p.rounded_rect(card, radius_token(18.0), pal.content.with_alpha(255));
-    p.border(card, radius_token(18.0), stroke::HAIRLINE, pal.line);
+    p.border(card, radius_token(18.0), 1.0, pal.line);
     suite::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
@@ -1640,7 +1617,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.line(
         Point::new(table.x() + 12.0, table.y() + table_header_h()),
         Point::new(table.right() - 12.0, table.y() + table_header_h()),
-        stroke::HAIRLINE,
+        1.0,
         t.border,
     );
 
@@ -1795,7 +1772,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p.line(
                 Point::new(table.x() + 12.0, strip_y),
                 Point::new(table.right() - 12.0, strip_y),
-                stroke::HAIRLINE,
+                1.0,
                 t.border,
             );
             text.draw(
@@ -2114,12 +2091,7 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             wash_alpha::CHIP
         }),
     );
-    p.border(
-        banner,
-        t.radius_lg,
-        stroke::HAIRLINE,
-        t.danger.with_alpha(150),
-    );
+    p.border(banner, t.radius_lg, 1.0, t.danger.with_alpha(150));
     draw_icon(
         p,
         Section::Reset,
@@ -2425,7 +2397,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     let pal = app_palette(t.kind);
     p.rounded_rect(l.status_bar, radius_token(16.0), pal.card);
-    p.border(l.status_bar, radius_token(16.0), stroke::HAIRLINE, pal.line);
+    p.border(l.status_bar, radius_token(16.0), 1.0, pal.line);
     p.circle(
         Point::new(l.status_bar.x() + 18.0, l.status_bar.center().y),
         4.0,
@@ -2572,11 +2544,7 @@ fn draw_field(
     p.border(
         r,
         radius_token(9.0),
-        if focused {
-            stroke::FOCUS
-        } else {
-            stroke::HAIRLINE
-        },
+        if focused { 2.0 } else { 1.0 },
         if focused {
             accent_ink(app)
         } else {
@@ -2625,12 +2593,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         radius_token(16.0),
         app_palette(t.kind).content.with_alpha(255),
     );
-    p.border(
-        r,
-        radius_token(16.0),
-        stroke::HAIRLINE,
-        t.border.with_alpha(255),
-    );
+    p.border(r, radius_token(16.0), 1.0, t.border.with_alpha(255));
 
     match &app.dialog {
         Some(Dialog::Create) => {
@@ -2704,11 +2667,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             p.border(
                 bx,
                 radius_token(6.0),
-                if app.focus == Field::Admin {
-                    stroke::STRONG
-                } else {
-                    stroke::HAIRLINE
-                },
+                if app.focus == Field::Admin { 2.5 } else { 1.0 },
                 if app.focus == Field::Admin || app.create_admin {
                     accent_ink(app)
                 } else {
@@ -2763,12 +2722,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 radius_token(8.0),
                 app_palette(t.kind).bg_bottom.with_alpha(255),
             );
-            p.border(
-                cmd,
-                radius_token(8.0),
-                stroke::HAIRLINE,
-                t.border.with_alpha(255),
-            );
+            p.border(cmd, radius_token(8.0), 1.0, t.border.with_alpha(255));
             text.draw(
                 p,
                 &text.fit(&plan.command_preview, 12.0, cmd.width() - 24.0),
@@ -4836,19 +4790,29 @@ mod icon_token_tests {
 }
 
 #[cfg(test)]
-mod stroke_token_tests {
-    use super::stroke;
-
+mod sidebar_token_tests {
     #[test]
-    fn stroke_width_levels_pinned() {
-        // Shared stroke.width.* levels pin the exact nominal
-        // widths this app drew before adoption; the painter
-        // applies UI scale downstream.
-        assert_eq!(stroke::HAIRLINE, 1.0);
-        assert_eq!(stroke::RING, 1.5);
-        assert_eq!(stroke::FOCUS, 2.0);
-        assert_eq!(stroke::GLYPH_BOLD, 2.2);
-        assert_eq!(stroke::CHECK, 2.4);
-        assert_eq!(stroke::STRONG, 2.5);
+    fn sidebar_token_preserves_nominal_widths_and_scales() {
+        // Shared sidebar.width.* tokens pin the exact nominal
+        // widths this app drew before adoption; pixel-identical
+        // at default density, sidebar slider scales token+offset.
+        let at = |sidebar_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [264.0] {
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(150), nominal),
+                nominal * 1.5
+            );
+        }
+        assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
     }
 }
