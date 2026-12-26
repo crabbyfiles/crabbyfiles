@@ -6,6 +6,23 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Tasks UI overhaul 2026-12-26: unified Crabby design
+
+- Floating navy command pill (small crab mark, coral theme
+  segmented pill, pill Refresh), warm cream Light canvas
+  (navy Dark, sea Glass), rounded stat/table cards with
+  shadows, coral active tab/action pills, teal selected-row
+  wash with coral edge, pill search/buttons, status pill,
+  whole frame clipped to the window radius. Colours resolve
+  through the shared `app_palette` single owner (no per-app
+  copy); accessibility high-contrast/reduced-transparency
+  palettes still win verbatim. Geometry/hit-testing
+  unchanged. Perf: palette/design resolve once per frame
+  (was rebuilt per button/row), text fitting is incremental
+  instead of quadratic, descendant count computed once.
+  Bounded `CRABBY_TM_RENDER_SIZE` QA. Headless screenshot
+  proof only; real Windows/macOS retest owed.
+
 ### Calendar UI overhaul 2026-12-26: unified Crabby design
 
 - Floating navy command pill (small crab mark, pill search,
