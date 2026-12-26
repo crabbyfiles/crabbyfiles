@@ -72624,4 +72624,289 @@ mod proof223b_tests {
         ];
         proof351_run(&cases, "ColorSpace InterColorProfile placement");
     }
+
+    // Place: 0 no second IFD, 1 second entries in
+    // IFD1, 3 in a SubIFD. Main entries state in
+    // IFD0; components states ComponentsConfiguration
+    // in the Exif IFD when present. Entries state
+    // (tag, type, value bytes), sorted within each IFD.
+    fn proof357_case(
+        place: u8,
+        main: &[(u16, u16, Vec<u8>)],
+        second: &[(u16, u16, Vec<u8>)],
+        components: Option<[u8; 4]>,
+    ) -> Vec<u8> {
+        let entry = |tag: u16, ty: u16, count: u32, field: [u8; 4]| {
+            let mut e = tag.to_le_bytes().to_vec();
+            e.extend_from_slice(&ty.to_le_bytes());
+            e.extend_from_slice(&count.to_le_bytes());
+            e.extend_from_slice(&field);
+            e
+        };
+        let ifd = |entries: &[Vec<u8>], next: u32| {
+            let mut d = (entries.len() as u16).to_le_bytes().to_vec();
+            for e in entries {
+                d.extend_from_slice(e);
+            }
+            d.extend_from_slice(&next.to_le_bytes());
+            d
+        };
+        let size = |n: usize| 2 + 12 * n + 4;
+        let external_len = |entries: &[(u16, u16, Vec<u8>)]| {
+            entries
+                .iter()
+                .filter(|(_, _, value)| value.len() > 4)
+                .map(|(_, _, value)| value.len() + value.len() % 2)
+                .sum::<usize>()
+        };
+        let stated = |entries: &[(u16, u16, Vec<u8>)], at: usize| {
+            let mut value_at = at + size(entries.len());
+            let mut stated = Vec::new();
+            let mut external = Vec::new();
+            for (tag, ty, value) in entries {
+                let field = if value.len() <= 4 {
+                    let mut f = [0u8; 4];
+                    f[..value.len()].copy_from_slice(value);
+                    f
+                } else {
+                    let field = (value_at as u32).to_le_bytes();
+                    external.extend_from_slice(value);
+                    value_at += value.len();
+                    if value_at % 2 != 0 {
+                        external.push(0);
+                        value_at += 1;
+                    }
+                    field
+                };
+                let unit = match *ty {
+                    3 => 2,
+                    4 => 4,
+                    _ => 1,
+                };
+                stated.push(entry(*tag, *ty, (value.len() / unit) as u32, field));
+            }
+            (stated, external)
+        };
+        let exif_at = 8
+            + size(main.len() + usize::from(components.is_some()) + usize::from(place == 3))
+            + external_len(main);
+        let second_at = exif_at + if components.is_some() { size(1) } else { 0 };
+        let mut ifd0 = main.to_vec();
+        if components.is_some() {
+            ifd0.push((0x8769, 4, (exif_at as u32).to_le_bytes().to_vec()));
+        }
+        if place == 3 {
+            ifd0.push((0x014A, 4, (second_at as u32).to_le_bytes().to_vec()));
+        }
+        ifd0.sort_by_key(|e| e.0);
+        let mut d = b"II*\0".to_vec();
+        d.extend_from_slice(&8u32.to_le_bytes());
+        let (stated0, external0) = stated(&ifd0, 8);
+        d.extend_from_slice(&ifd(
+            &stated0,
+            if place == 1 { second_at as u32 } else { 0 },
+        ));
+        d.extend_from_slice(&external0);
+        if let Some(components) = components {
+            assert_eq!(d.len(), exif_at);
+            let exif = [(0x9101, 7, components.to_vec())];
+            let (stated_exif, _) = stated(&exif, exif_at);
+            d.extend_from_slice(&ifd(&stated_exif, 0));
+        }
+        if place != 0 {
+            assert_eq!(d.len(), second_at);
+            let (stated_second, external_second) = stated(second, second_at);
+            d.extend_from_slice(&ifd(&stated_second, 0));
+            d.extend_from_slice(&external_second);
+        }
+        p234_png(&[
+            (b"IHDR", p234_ihdr(1, 1, 8, 2)),
+            (b"eXIf", d),
+            (b"IDAT", zlib(&[0, 1, 2, 3])),
+            (b"IEND", Vec::new()),
+        ])
+    }
+
+    #[test]
+    fn proof357_png_exif_components_configuration_intercolor_profile() {
+        // ComponentsConfiguration states the primary
+        // image's component colour model: 4/5/6 are
+        // R/G/B, so a stated R, G, or B component
+        // states RGB samples, and IFD0's
+        // InterColorProfile states that image's ICC
+        // profile, whose data colour space states
+        // its samples' colour model, so beside R/G/B
+        // components the profile states RGB, never
+        // GRAY or CMYK. Y/Cb/Cr components (1/2/3)
+        // state YCbCr samples a profile may state
+        // in RGB (as a JPEG's does), so they state
+        // no profile space here and any profile
+        // states beside them; either tag alone, and
+        // absent, state as before.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let pair = |components: [u8; 4], profile: &[u8]| {
+            proof357_case(0, &[proof355_prof(profile)], &[], Some(components))
+        };
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                pair([4, 5, 6, 0], &rgb),
+                true,
+                "pin: RGB components RGB profile",
+            ),
+            (
+                pair([6, 5, 4, 0], &rgb),
+                true,
+                "pin: BGR components RGB profile",
+            ),
+            (
+                pair([4, 0, 0, 0], &rgb),
+                true,
+                "pin: R component RGB profile",
+            ),
+            (
+                pair([1, 2, 3, 0], &rgb),
+                true,
+                "pin: YCbCr components RGB profile",
+            ),
+            (
+                pair([1, 2, 3, 0], &gray),
+                true,
+                "pin: YCbCr components GRAY profile",
+            ),
+            (
+                pair([1, 2, 3, 0], &cmyk),
+                true,
+                "pin: YCbCr components CMYK profile",
+            ),
+            (
+                pair([1, 0, 0, 0], &gray),
+                true,
+                "pin: Y component GRAY profile",
+            ),
+            (
+                proof357_case(0, &[], &[], Some([4, 5, 6, 0])),
+                true,
+                "pin: RGB components alone",
+            ),
+            (
+                proof357_case(0, &[proof355_prof(&rgb)], &[], None),
+                true,
+                "pin: RGB profile no components",
+            ),
+            (
+                proof357_case(0, &[proof355_prof(&gray)], &[], None),
+                true,
+                "pin: GRAY profile no components",
+            ),
+            (
+                proof357_case(0, &[proof355_prof(&cmyk)], &[], None),
+                true,
+                "pin: CMYK profile no components",
+            ),
+            (proof357_case(0, &[], &[], None), true, "pin: both absent"),
+            (
+                pair([4, 5, 6, 0], &gray),
+                false,
+                "RGB components GRAY profile",
+            ),
+            (
+                pair([4, 5, 6, 0], &cmyk),
+                false,
+                "RGB components CMYK profile",
+            ),
+            (
+                pair([6, 5, 4, 0], &gray),
+                false,
+                "BGR components GRAY profile",
+            ),
+            (pair([4, 0, 0, 0], &cmyk), false, "R component CMYK profile"),
+            (pair([5, 0, 0, 0], &gray), false, "G component GRAY profile"),
+            (
+                pair([4, 5, 0, 0], &gray),
+                false,
+                "RG components GRAY profile",
+            ),
+        ];
+        proof351_run(&cases, "ComponentsConfiguration InterColorProfile");
+    }
+
+    #[test]
+    fn proof357_png_exif_components_configuration_intercolor_profile_placement() {
+        // ComponentsConfiguration and IFD0's
+        // InterColorProfile state the main image, so
+        // a thumbnail (IFD1) or SubIFD image's
+        // profile states that image's colour model
+        // and states as before beside the main
+        // R/G/B components, while an IFD0 profile
+        // denying those components states against
+        // them however a second image's profile
+        // states.
+        let rgb = p233_icc_profile();
+        let gray = proof355_gray_profile();
+        let cmyk = proof355_cmyk_profile();
+        let components = Some([4, 5, 6, 0]);
+        let cases: Vec<(Vec<u8>, bool, &'static str)> = vec![
+            (
+                proof357_case(1, &[], &[proof355_prof(&gray)], components),
+                true,
+                "pin: RGB components beside IFD1 GRAY profile",
+            ),
+            (
+                proof357_case(3, &[], &[proof355_prof(&gray)], components),
+                true,
+                "pin: RGB components beside SubIFD GRAY profile",
+            ),
+            (
+                proof357_case(1, &[], &[proof355_prof(&cmyk)], components),
+                true,
+                "pin: RGB components beside IFD1 CMYK profile",
+            ),
+            (
+                proof357_case(
+                    1,
+                    &[proof355_prof(&rgb)],
+                    &[proof355_prof(&gray)],
+                    components,
+                ),
+                true,
+                "pin: IFD0 RGB beside IFD1 GRAY profile",
+            ),
+            (
+                proof357_case(
+                    3,
+                    &[proof355_prof(&rgb)],
+                    &[proof355_prof(&cmyk)],
+                    components,
+                ),
+                true,
+                "pin: IFD0 RGB beside SubIFD CMYK profile",
+            ),
+            (
+                proof357_case(
+                    1,
+                    &[proof355_prof(&gray)],
+                    &[proof355_prof(&rgb)],
+                    components,
+                ),
+                false,
+                "IFD0 GRAY beside IFD1 RGB profile",
+            ),
+            (
+                proof357_case(
+                    3,
+                    &[proof355_prof(&cmyk)],
+                    &[proof355_prof(&rgb)],
+                    components,
+                ),
+                false,
+                "IFD0 CMYK beside SubIFD RGB profile",
+            ),
+        ];
+        proof351_run(
+            &cases,
+            "ComponentsConfiguration InterColorProfile placement",
+        );
+    }
 }
