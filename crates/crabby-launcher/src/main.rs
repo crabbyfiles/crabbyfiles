@@ -8,7 +8,12 @@
 //!                   [--store PATH] [--query TEXT]
 //!   crabby-launcher --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_LAUNCHER_THEME / _STYLE / _RENDER /
-//! _STORE.
+//! _STORE. CRABBY_LAUNCHER_RENDER_SIZE=2560x1440 sizes the
+//! render frame; CRABBY_LAUNCHER_STATE=empty|error|loading|
+//! dialog forces that render-only UI state for screenshot QA
+//! (never live; dialog arms the launch confirmation and never
+//! launches); CRABBY_LAUNCHER_ACCENT=coral|teal|navy picks the
+//! accent token.
 //!
 //! The Start style defaults to the host convention (Windows on
 //! Windows, Linux elsewhere); the Crabby crab style is an
@@ -20,9 +25,9 @@
 use crabby_suite_ui::chrome;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chrome::{Btn, Hits, Pal, Text, CRAB};
+use chrome::{Btn, Hits, Pal, Text};
 use crabby_launcher::discover::{
     demo_discovered_fixtures, discover_desktop_apps, discover_start_menu_apps,
 };
@@ -35,14 +40,225 @@ use crabby_launcher::persist::{
 use crabby_launcher::registry::{AppEntry, AppSource, Category, IconGlyph, Registry};
 use crabby_launcher::start::StartLayout;
 use crabby_launcher::{encode_png_argb, now_unix};
+use crabby_suite_ui::{app_palette, AppPalette};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use render::framebuffer::{DamageRect, DamageSet};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
 const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
 const TASKBAR_H: f32 = 50.0;
 const DETAIL_H: f32 = 66.0;
+
+// ---------- shared design tokens (no local palette fork) ----------
+// Every surface/ink/accent resolves from the shared
+// `AppPalette` (`color.*`, bridged into `Pal` for the chrome
+// helpers) plus suite `Pal` semantic tokens;
+// density/FramePacer/DamageSet are picked up, not forked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccentChoice {
+    Coral,
+    Teal,
+    Navy,
+}
+impl AccentChoice {
+    fn next(self) -> Self {
+        match self {
+            AccentChoice::Coral => AccentChoice::Teal,
+            AccentChoice::Teal => AccentChoice::Navy,
+            AccentChoice::Navy => AccentChoice::Coral,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            AccentChoice::Coral => "coral",
+            AccentChoice::Teal => "teal",
+            AccentChoice::Navy => "navy",
+        }
+    }
+    fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "coral" => Some(AccentChoice::Coral),
+            "teal" => Some(AccentChoice::Teal),
+            "navy" => Some(AccentChoice::Navy),
+            _ => None,
+        }
+    }
+    /// (fill, ink) from shared tokens only. Navy ink is the
+    /// palette ink, not the rail colour (invisible on the rail).
+    fn tokens(self, pal: &AppPalette) -> (Color, Color) {
+        match self {
+            AccentChoice::Coral => (pal.accent, pal.accent_ink),
+            AccentChoice::Teal => (pal.teal, pal.teal),
+            AccentChoice::Navy => (pal.sidebar, pal.ink),
+        }
+    }
+}
+
+/// Render-only forced UI state (discovery/refresh is
+/// synchronous, so loading never claims async progress in the
+/// live app; dialog arms the launch confirmation for visual
+/// QA and never launches anything).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UiState {
+    Normal,
+    Empty,
+    Error,
+    Loading,
+    Dialog,
+}
+
+/// Shared `AppPalette` bridged into `Pal`, accent choice
+/// applied to the accent roles only; semantic good/warn/
+/// danger/info stay suite tokens in every accent.
+fn launcher_pal(kind: ThemeKind, accent: AccentChoice) -> Pal {
+    let app = app_palette(kind);
+    let mut pal = Pal::from_app_palette(&app, &chrome::palette(kind));
+    let (fill, ink) = accent.tokens(&app);
+    pal.accent = fill;
+    pal.accent_ink = ink;
+    pal.focus = ink;
+    pal
+}
+
+fn accent_fill(app: &App) -> Color {
+    app.accent.tokens(&app_palette(app.kind)).0
+}
+
+/// Pending redraw flags hoisted outside the event loop: hover
+/// damage can never downgrade a pending full redraw, and a
+/// click/key coalescing inside one pacer interval cannot lose
+/// its full frame.
+#[derive(Default)]
+struct PendingRedraw {
+    dirty: bool,
+    full: bool,
+}
+impl PendingRedraw {
+    fn request_damage(&mut self) {
+        self.dirty = true;
+    }
+    fn request_full(&mut self) {
+        self.dirty = true;
+        self.full = true;
+    }
+    fn clear_after_present(&mut self) {
+        self.dirty = false;
+        self.full = false;
+    }
+}
+
+fn env_accent(raw: Option<std::ffi::OsString>) -> Result<Option<AccentChoice>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let v = v
+                .into_string()
+                .map_err(|_| "CRABBY_LAUNCHER_ACCENT is not valid UTF-8".to_string())?;
+            AccentChoice::from_name(&v)
+                .map(Some)
+                .ok_or_else(|| format!("unknown CRABBY_LAUNCHER_ACCENT {v:?} (coral|teal|navy)"))
+        }
+    }
+}
+
+fn env_ui_state(raw: Option<std::ffi::OsString>) -> Result<Option<UiState>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let v = v
+                .into_string()
+                .map_err(|_| "CRABBY_LAUNCHER_STATE is not valid UTF-8".to_string())?;
+            match v.as_str() {
+                "empty" => Ok(Some(UiState::Empty)),
+                "error" => Ok(Some(UiState::Error)),
+                "loading" => Ok(Some(UiState::Loading)),
+                "dialog" => Ok(Some(UiState::Dialog)),
+                _ => Err(format!(
+                    "unknown CRABBY_LAUNCHER_STATE {v:?} (empty|error|loading|dialog)"
+                )),
+            }
+        }
+    }
+}
+
+fn parse_render_size(s: &str) -> Option<(u32, u32)> {
+    let (w, h) = s.split_once('x')?;
+    if w.is_empty()
+        || h.is_empty()
+        || !w.bytes().all(|b| b.is_ascii_digit())
+        || !h.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let (w, h) = (w.parse().ok()?, h.parse().ok()?);
+    (1000..=3840)
+        .contains(&w)
+        .then_some(())
+        .and((720..=2160).contains(&h).then_some((w, h)))
+}
+
+fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>, String> {
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let v = v
+                .into_string()
+                .map_err(|_| "CRABBY_LAUNCHER_RENDER_SIZE is not valid UTF-8".to_string())?;
+            parse_render_size(&v).map(Some).ok_or_else(|| {
+                format!("invalid CRABBY_LAUNCHER_RENDER_SIZE {v:?} (WxH, 1000x720..3840x2160)")
+            })
+        }
+    }
+}
+
+/// Frame geometry shared by draw and tests: deep navy rail
+/// (density `sidebar_w`, 264 at 100%) on wide windows,
+/// collapsing to a section chip row below 1100px; content
+/// capped at 1720 and centred on desktop widths, full-frame
+/// on laptop widths.
+struct Layout {
+    rail: Option<Rect>,
+    content_x: f32,
+    content_w: f32,
+    accent_btn: Rect,
+    theme_btns: [Rect; 3],
+    refresh_btn: Rect,
+    footer: Rect,
+}
+
+fn layout(w: f32, h: f32) -> Layout {
+    let rail_w = if w >= 1100.0 {
+        crabby_suite_ui::density_metrics()
+            .sidebar_w
+            .clamp(232.0, 300.0)
+    } else {
+        0.0
+    };
+    let rail = (rail_w > 0.0).then(|| Rect::new(0.0, 0.0, rail_w, h));
+    let avail = (w - rail_w - 48.0).max(320.0);
+    let content_w = avail.min(1720.0);
+    let content_x = rail_w + 24.0 + (avail - content_w) / 2.0;
+    let refresh_btn = Rect::new(content_x + content_w - 84.0, 20.0, 84.0, 36.0);
+    let tx = refresh_btn.x() - 12.0 - 192.0;
+    let theme_btns = [
+        Rect::new(tx, 20.0, 64.0, 36.0),
+        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
+        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+    ];
+    let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
+    let footer = Rect::new(content_x, h - 48.0, content_w, 36.0);
+    Layout {
+        rail,
+        content_x,
+        content_w,
+        accent_btn,
+        theme_btns,
+        refresh_btn,
+        footer,
+    }
+}
 
 /// Which section of the registry the menu is showing. Search
 /// text overrides the section in every style.
@@ -100,6 +316,31 @@ struct App {
     /// startup (Linux /proc; other platforms start empty) plus
     /// everything launched from this session.
     running: std::collections::HashSet<String>,
+    accent: AccentChoice,
+    ui_state: UiState,
+    /// Bumped on every registry/query mutation; the derived
+    /// cache (sorted/pinned/recent/frequent/suggested/
+    /// discovered lists, category counts, filtered entries)
+    /// is rebuilt only when it changes, never per frame.
+    generation: u64,
+    derived: Option<Derived>,
+}
+
+/// Registry lists derived once per generation instead of
+/// re-sorting/re-searching/re-counting on every repaint
+/// (hover damage included).
+struct Derived {
+    generation: u64,
+    pinned: Vec<AppEntry>,
+    all: Vec<AppEntry>,
+    suggested: Vec<AppEntry>,
+    discovered: Vec<AppEntry>,
+    frequent: Vec<AppEntry>,
+    categories: Vec<(Category, usize)>,
+    recent_n: usize,
+    frequent_n: usize,
+    filtered_key: (String, String),
+    filtered: Vec<AppEntry>,
 }
 
 impl App {
@@ -164,6 +405,10 @@ impl App {
             discovered_note,
             visible: Vec::new(),
             running,
+            accent: AccentChoice::Coral,
+            ui_state: UiState::Normal,
+            generation: 0,
+            derived: None,
         };
         if demo {
             app.status =
@@ -223,24 +468,105 @@ impl App {
         }
     }
 
-    /// Entries for the current section / search, cloned for draw.
-    fn section_entries(&self) -> Vec<AppEntry> {
-        let rows: Vec<&AppEntry> = if !self.query.trim().is_empty() {
-            let cat = match self.section {
-                Section::Cat(c) => Some(c),
-                _ => None,
-            };
-            self.registry.search(&self.query, cat)
-        } else {
-            match self.section {
-                Section::Home => self.registry.all_sorted(),
-                Section::Pinned => self.registry.pinned_apps(),
-                Section::Recent => self.registry.recent(48),
-                Section::Frequent => self.registry.frequent(48),
-                Section::Cat(c) => self.registry.by_category(c),
-            }
+    fn invalidate_derived(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Fill the derived cache if the generation moved. The
+    /// filtered list is keyed by (query, section) inside the
+    /// generation, so typing re-searches once, not per frame.
+    fn derived(&mut self) -> &Derived {
+        let key = (self.query.clone(), self.section.id());
+        let stale = match &self.derived {
+            Some(d) => d.generation != self.generation || d.filtered_key != key,
+            None => true,
         };
-        rows.into_iter().cloned().collect()
+        if stale {
+            let now = self.now();
+            let filtered: Vec<AppEntry> = if !self.query.trim().is_empty() {
+                let cat = match self.section {
+                    Section::Cat(c) => Some(c),
+                    _ => None,
+                };
+                // Explicit clock: demo renders stay frozen and
+                // frecency ranking is deterministic.
+                self.registry
+                    .search_at(&self.query, cat, now)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            } else {
+                match self.section {
+                    Section::Home => self.registry.all_sorted(),
+                    Section::Pinned => self.registry.pinned_apps(),
+                    Section::Recent => self.registry.recent(48),
+                    Section::Frequent => self.registry.frequent(48),
+                    Section::Cat(c) => self.registry.by_category(c),
+                }
+                .into_iter()
+                .cloned()
+                .collect()
+            };
+            let mut suggested: Vec<AppEntry> = self
+                .registry
+                .suggested(4, now)
+                .into_iter()
+                .cloned()
+                .collect();
+            if suggested.is_empty() {
+                suggested = self.registry.recent(4).into_iter().cloned().collect();
+            }
+            self.derived = Some(Derived {
+                generation: self.generation,
+                pinned: self.registry.pinned_apps().into_iter().cloned().collect(),
+                all: self.registry.all_sorted().into_iter().cloned().collect(),
+                suggested,
+                discovered: self
+                    .registry
+                    .all_sorted()
+                    .into_iter()
+                    .filter(|a| a.source != AppSource::Suite)
+                    .cloned()
+                    .collect(),
+                frequent: self.registry.frequent(8).into_iter().cloned().collect(),
+                categories: self.registry.categories_present(),
+                recent_n: self.registry.recent(48).len(),
+                frequent_n: self.registry.frequent(48).len(),
+                filtered_key: key,
+                filtered,
+            });
+        }
+        self.derived.as_ref().unwrap()
+    }
+
+    /// Entries for the current section / search, cloned for draw.
+    fn section_entries(&mut self) -> Vec<AppEntry> {
+        self.derived().filtered.clone()
+    }
+
+    /// Command-pill Refresh: re-discover installed apps and
+    /// re-probe running processes. Demo data is frozen and
+    /// says so instead of pretending to refresh.
+    fn refresh(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo data is frozen; Refresh re-discovers installed apps in live mode.".into();
+            return;
+        }
+        let desktop = discover_desktop_apps();
+        let menu = discover_start_menu_apps();
+        let (dn, mn) = (desktop.len(), menu.len());
+        let added = self.registry.add_discovered(desktop) + self.registry.add_discovered(menu);
+        self.discovered_note = format!("{dn} .desktop + {mn} Start Menu discovered");
+        let probed =
+            running_ids_from_process_names(self.registry.apps.iter(), &live_process_names());
+        self.running.extend(probed);
+        self.invalidate_derived();
+        self.status = format!(
+            "Refreshed: {} apps in the registry ({added} newly discovered). {}",
+            self.registry.apps.len(),
+            self.discovered_note
+        );
     }
 
     fn click(&mut self, pt: Point) {
@@ -251,6 +577,15 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
+        if id == "accent" {
+            self.accent = self.accent.next();
+            self.status = format!("{} accent", self.accent.name());
+            return;
+        }
+        if id == "refresh" {
+            self.refresh();
+            return;
+        }
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -304,6 +639,7 @@ impl App {
                 format!("Unpinned {name} from Start.")
             };
             self.persist();
+            self.invalidate_derived();
             return;
         }
         if let Some(app_id) = id.strip_prefix("app:") {
@@ -333,6 +669,7 @@ impl App {
             }
             _ => {}
         }
+        self.invalidate_derived();
     }
 
     fn launch_selected(&mut self) {
@@ -376,9 +713,11 @@ impl App {
                 self.status = e;
             }
         }
+        self.invalidate_derived();
     }
 
     fn move_selection(&mut self, delta: i32) {
+        // (selection only; no derived invalidation)
         if self.visible.is_empty() {
             return;
         }
@@ -478,20 +817,37 @@ fn draw_pin_button(
         // Roomy tile/row: labelled pill, unmistakable at a glance.
         let w = pinned_pill_w(text);
         let r = Rect::new(right - w, top, w, 23.0);
-        p.shadow(r, 11.5, Point::new(0.0, 1.5), 4.0, CRAB.with_alpha(70));
-        p.rounded_rect(r, 11.5, CRAB);
+        p.shadow(
+            r,
+            11.5,
+            Point::new(0.0, 1.5),
+            4.0,
+            pal.accent.with_alpha(70),
+        );
+        p.rounded_rect(r, 11.5, pal.accent);
         p.border(r, 11.5, 1.0, Color::WHITE.with_alpha(90));
-        draw_pin_glyph(p, Point::new(r.x() + 14.0, r.y() + 11.5), 6.5, Color::WHITE);
-        text.draw_bold(p, "Pinned", r.x() + 24.0, r.y() + 15.5, 11.0, Color::WHITE);
+        draw_pin_glyph(
+            p,
+            Point::new(r.x() + 14.0, r.y() + 11.5),
+            6.5,
+            pal.on_accent,
+        );
+        text.draw_bold(p, "Pinned", r.x() + 24.0, r.y() + 15.5, 11.0, pal.on_accent);
         r
     } else if pinned {
         // Narrow tile: filled orange badge with a white pin.
         let r = Rect::new(right - 27.0, top, 27.0, 27.0);
         let c = Point::new(r.x() + 13.5, r.y() + 13.5);
-        p.shadow(r, 13.5, Point::new(0.0, 1.5), 4.0, CRAB.with_alpha(70));
-        p.circle(c, 13.5, CRAB);
+        p.shadow(
+            r,
+            13.5,
+            Point::new(0.0, 1.5),
+            4.0,
+            pal.accent.with_alpha(70),
+        );
+        p.circle(c, 13.5, pal.accent);
         p.circle_border(c, 13.5, 1.0, Color::WHITE.with_alpha(90));
-        draw_pin_glyph(p, c, 7.5, Color::WHITE);
+        draw_pin_glyph(p, c, 7.5, pal.on_accent);
         r
     } else {
         // Unpinned: quiet circular button, fills on hover.
@@ -517,38 +873,103 @@ fn draw_running_dot(p: &mut Painter, c: Point, pal: &Pal) {
 // ---------- drawing ----------
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let pal = chrome::palette(app.kind);
+    draw_clipped(app, text, fb, w, h, scale, None);
+}
+
+fn draw_clipped(
+    app: &mut App,
+    text: &Text,
+    fb: &mut Framebuffer,
+    w: f32,
+    h: f32,
+    scale: f32,
+    clip: Option<Rect>,
+) {
+    let app_pal = app_palette(app.kind);
+    let pal = launcher_pal(app.kind, app.accent);
+    if w < 720.0 || h < 520.0 {
+        app.hits.clear();
+        app.visible.clear();
+        let mut p = Painter::new(fb);
+        p.set_scale(scale);
+        if let Some(c) = clip {
+            p.push_clip(c);
+        }
+        p.rounded_rect_gradient(
+            Rect::new(0.0, 0.0, w, h),
+            0.0,
+            app_pal.bg_top,
+            app_pal.bg_bottom,
+        );
+        text.draw_bold(&mut p, "Window too small", 24.0, 48.0, 16.0, app_pal.ink);
+        text.draw(
+            &mut p,
+            "Resize to at least 720x520 to use Crabby Launcher.",
+            24.0,
+            76.0,
+            13.0,
+            app_pal.muted,
+        );
+        if clip.is_some() {
+            p.pop_clip();
+        }
+        return;
+    }
     let glass = app.kind == ThemeKind::Glass;
+    let l = layout(w, h);
+    // Fill derived cache before draw borrows counts/lists.
+    let _ = app.derived().all.len();
     app.hits.clear();
     app.visible.clear();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    chrome::draw_background(&mut p, w, h, app.kind, &pal);
-    chrome::draw_titlebar(
-        text,
-        &mut p,
-        w,
-        "Crabby Launcher",
-        "Suite registry, pinned, recent, frequent and search",
-        app.kind,
-        &pal,
-        &mut app.hits,
+    if let Some(c) = clip {
+        p.push_clip(c);
+    }
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, h),
+        0.0,
+        app_pal.bg_top,
+        app_pal.bg_bottom,
     );
-    draw_toolbar(app, text, &mut p, w, &pal);
-    // Section navigation: the Linux style already navigates from
-    // its category sidebar, so a chip row there would only
-    // duplicate it and steal a row from the app grid. Windows
-    // and Crabby styles have no sidebar, so they keep the pill
-    // row as their section nav (same `section:*` hits the
-    // sidebar pushes; Tab cycling is unchanged in every style).
-    let nav_y = chrome::title_h() + 64.0;
-    let cy = if app.style == StartStyle::Linux {
-        nav_y
+    if let Some(rail) = l.rail {
+        draw_rail(app, text, &mut p, rail, &pal);
+    }
+    // Header: title/subtitle clamped clear of the command pill.
+    let title_max = (l.accent_btn.x() - l.content_x - 24.0).max(120.0);
+    text.draw_bold(
+        &mut p,
+        &text.fit("Launcher", 24.0, title_max),
+        l.content_x,
+        40.0,
+        24.0,
+        app_pal.ink,
+    );
+    let subtitle = if app.demo {
+        "Demo data - seeded registry, launches are dry runs"
     } else {
-        draw_section_nav(app, text, &mut p, w, nav_y, &pal);
-        nav_y + 46.0
+        "Suite registry, pinned, recent, frequent and search"
     };
-    let content_h = h - chrome::status_h() - TASKBAR_H - DETAIL_H - cy - 18.0;
+    text.draw(
+        &mut p,
+        &text.fit(subtitle, 13.0, title_max),
+        l.content_x,
+        60.0,
+        13.0,
+        app_pal.muted,
+    );
+    draw_command_pill(app, text, &mut p, &l);
+    draw_toolbar(app, text, &mut p, l.content_x, l.content_w, 76.0, &pal);
+    // Section navigation lives in the navy rail on wide
+    // windows; collapsed windows keep the pill row.
+    let cy = if l.rail.is_some() {
+        128.0
+    } else {
+        draw_section_nav(app, text, &mut p, l.content_x, l.content_w, 124.0, &pal);
+        170.0
+    };
+    let detail_y = l.footer.y() - 12.0 - TASKBAR_H - 10.0 - DETAIL_H;
+    let content_h = (detail_y - 12.0 - cy).max(160.0);
     if app.menu_open {
         let searching = !app.query.trim().is_empty();
         if searching || app.section != Section::Home {
@@ -556,12 +977,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 app,
                 text,
                 &mut p,
-                16.0,
+                l.content_x,
                 cy,
-                w - 32.0,
+                l.content_w,
                 content_h,
                 &pal,
                 glass,
+                l.rail.is_some(),
             );
         } else {
             match app.style {
@@ -569,9 +991,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     app,
                     text,
                     &mut p,
-                    16.0,
+                    l.content_x,
                     cy,
-                    w - 32.0,
+                    l.content_w,
                     content_h,
                     &pal,
                     glass,
@@ -580,20 +1002,21 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     app,
                     text,
                     &mut p,
-                    16.0,
+                    l.content_x,
                     cy,
-                    w - 32.0,
+                    l.content_w,
                     content_h,
                     &pal,
                     glass,
+                    l.rail.is_some(),
                 ),
                 StartStyle::Crabby => draw_crabby_home(
                     app,
                     text,
                     &mut p,
-                    16.0,
+                    l.content_x,
                     cy,
-                    w - 32.0,
+                    l.content_w,
                     content_h,
                     &pal,
                     glass,
@@ -605,34 +1028,425 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             app,
             text,
             &mut p,
-            16.0,
+            l.content_x,
             cy,
-            w - 32.0,
+            l.content_w,
             content_h,
             &pal,
             glass,
         );
     }
-    draw_detail(app, text, &mut p, w, h, &pal, glass);
-    draw_taskbar(app, text, &mut p, w, h, &pal);
-    chrome::draw_statusbar(
+    if matches!(
+        app.ui_state,
+        UiState::Empty | UiState::Error | UiState::Loading
+    ) {
+        draw_state(app, text, &mut p, &l, cy);
+    }
+    draw_detail(
+        app,
         text,
         &mut p,
-        w,
-        h,
-        &app.status.clone(),
-        "Type to search  ·  Enter launch  ·  F1/F2/F3 Start style",
-        app.kind,
+        l.content_x,
+        l.content_w,
+        detail_y,
+        &pal,
+        glass,
+    );
+    draw_taskbar(
+        app,
+        text,
+        &mut p,
+        l.content_x,
+        l.content_w,
+        detail_y + DETAIL_H + 10.0,
         &pal,
     );
+    draw_footer(app, text, &mut p, &l, &pal);
+    if app.ui_state == UiState::Dialog {
+        draw_dialog(app, text, &mut p, w, h, &pal);
+    }
+    if clip.is_some() {
+        p.pop_clip();
+    }
 }
 
-fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
-    let y = chrome::title_h() + 12.0;
+/// Deep navy rail in every theme (shared chrome tokens):
+/// small 18px crab mark, no tile, coral-active sections with
+/// counts, honest source list pinned to the rail foot. This
+/// is the section navigation for all three Start styles.
+fn draw_rail(app: &mut App, text: &Text, p: &mut Painter, rail: Rect, pal: &Pal) {
+    let app_pal = app_palette(app.kind);
+    p.rounded_rect_gradient(rail, 0.0, app_pal.chrome, app_pal.chrome_bottom);
+    chrome::crab_mark(p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
+    text.draw(p, "Launcher", 54.0, 42.0, 17.0, Color::WHITE);
+    text.draw(
+        p,
+        "Crabby Start menu",
+        28.0,
+        72.0,
+        12.5,
+        Color::WHITE.with_alpha(200),
+    );
+    let white_a = Color::WHITE.with_alpha(200);
+    text.draw(p, "SECTIONS", 28.0, 112.0, 12.0, white_a);
+    let (total, pinned_n, recent_n, frequent_n, categories) = {
+        let d = app.derived();
+        (
+            d.all.len(),
+            d.pinned.len(),
+            d.recent_n,
+            d.frequent_n,
+            d.categories.clone(),
+        )
+    };
+    let mut rows: Vec<(Section, usize)> = vec![
+        (Section::Home, total),
+        (Section::Pinned, pinned_n),
+        (Section::Recent, recent_n),
+        (Section::Frequent, frequent_n),
+    ];
+    for (cat, n) in categories {
+        rows.push((Section::Cat(cat), n));
+    }
+    // Source list pinned to the foot; section rows stop above it.
+    let sources: [(&str, String); 3] = [
+        (
+            "Registry",
+            if app.demo {
+                "demo seed (sample)".into()
+            } else {
+                app.discovered_note.clone()
+            },
+        ),
+        ("Style", format!("{} Start", app.style.label())),
+        (
+            "Launch",
+            if app.demo {
+                "dry run (argv)".into()
+            } else {
+                "argv, no shell".into()
+            },
+        ),
+    ];
+    let foot_base = rail.bottom() - 24.0 - sources.len() as f32 * 18.0 - 22.0;
+    let mut cy = 124.0;
+    for (i, (section, count)) in rows.iter().enumerate() {
+        if i == 4 {
+            cy += 6.0;
+            p.fill_rect(
+                Rect::new(28.0, cy, rail.width() - 56.0, 1.0),
+                Color::WHITE.with_alpha(45),
+            );
+            cy += 10.0;
+            text.draw(p, "CATEGORIES", 28.0, cy + 12.0, 10.5, white_a);
+            cy += 22.0;
+        }
+        let r = Rect::new(16.0, cy, rail.width() - 32.0, 40.0);
+        if r.bottom() > foot_base - 12.0 {
+            break;
+        }
+        let active = *section == app.section && app.query.trim().is_empty();
+        if active {
+            p.rounded_rect(r, 12.0, accent_fill(app));
+        } else if r.contains(app.hover) && app.ui_state != UiState::Dialog {
+            p.rounded_rect(r, 12.0, app_pal.teal_soft);
+        }
+        let fg = if active {
+            app_pal.on_accent
+        } else {
+            Color::WHITE
+        };
+        p.circle(Point::new(r.x() + 22.0, r.center().y), 4.0, fg);
+        text.draw(
+            p,
+            &text.fit(&section.label(), 14.0, r.width() - 84.0),
+            r.x() + 40.0,
+            r.center().y + 5.0,
+            14.0,
+            fg,
+        );
+        text.draw_right(
+            p,
+            &count.to_string(),
+            r.right() - 16.0,
+            r.center().y + 5.0,
+            13.0,
+            if active { fg } else { white_a },
+            false,
+        );
+        app.hits.push(r, section.id());
+        cy += 44.0;
+    }
+    text.draw(p, "SOURCES", 28.0, foot_base, 11.5, white_a);
+    for (i, (label, source)) in sources.iter().enumerate() {
+        let ry = foot_base + 20.0 + i as f32 * 18.0;
+        p.circle(Point::new(34.0, ry - 4.0), 4.0, app_pal.teal);
+        text.draw(
+            p,
+            &text.fit(&format!("{label}: {source}"), 11.5, rail.width() - 56.0),
+            48.0,
+            ry,
+            11.5,
+            Color::WHITE,
+        );
+    }
+    let _ = pal;
+}
+
+fn draw_command_pill(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
+    let app_pal = app_palette(app.kind);
+    let pill_r = Rect::new(
+        l.accent_btn.x() - 8.0,
+        16.0,
+        l.refresh_btn.right() - l.accent_btn.x() + 16.0,
+        44.0,
+    );
+    p.rounded_rect(pill_r, 22.0, app_pal.content.with_alpha(255));
+    p.border(pill_r, 22.0, 1.0, app_pal.line);
+    p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
+    p.circle_border(l.accent_btn.center(), 10.0, 1.5, app_pal.line);
+    app.hits.push(l.accent_btn, "accent");
+    for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
+        let r = l.theme_btns[i];
+        let kind = [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
+        let active = app.kind == kind;
+        if active {
+            p.rounded_rect(r, r.height() / 2.0, accent_fill(app));
+        } else if r.contains(app.hover) && app.ui_state != UiState::Dialog {
+            p.rounded_rect(r, r.height() / 2.0, app_pal.teal_soft);
+        }
+        text.draw_center(
+            p,
+            name,
+            r.center().x,
+            r.center().y + 5.0,
+            13.0,
+            if active {
+                app_pal.on_accent
+            } else {
+                app_pal.ink
+            },
+            active,
+        );
+        app.hits.push(r, format!("theme:{}", name.to_lowercase()));
+    }
+    let r = l.refresh_btn;
+    if r.contains(app.hover) && app.ui_state != UiState::Dialog {
+        p.rounded_rect(r, r.height() / 2.0, app_pal.teal_soft);
+    }
+    text.draw_center(
+        p,
+        "Refresh",
+        r.center().x,
+        r.center().y + 5.0,
+        13.0,
+        app_pal.ink,
+        false,
+    );
+    app.hits.push(r, "refresh");
+}
+
+fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal) {
+    let app_pal = app_palette(app.kind);
+    p.rounded_rect(l.footer, 18.0, app_pal.content.with_alpha(255));
+    p.border(l.footer, 18.0, 1.0, app_pal.line);
+    p.circle(
+        Point::new(l.footer.x() + 20.0, l.footer.center().y),
+        4.0,
+        accent_fill(app),
+    );
+    let hint = "Type to search  \u{b7}  Enter launch  \u{b7}  F1/F2/F3 Start style";
+    let hint_w = text.width(hint, 12.0);
+    let show_hint = l.footer.width() > hint_w + 420.0;
+    let status_max = if show_hint {
+        l.footer.width() - hint_w - 64.0
+    } else {
+        l.footer.width() - 48.0
+    };
+    text.draw(
+        p,
+        &text.fit(&app.status, 12.5, status_max.max(80.0)),
+        l.footer.x() + 34.0,
+        l.footer.center().y + 4.5,
+        12.5,
+        pal.muted,
+    );
+    if show_hint {
+        text.draw_right(
+            p,
+            hint,
+            l.footer.right() - 18.0,
+            l.footer.center().y + 4.5,
+            12.0,
+            pal.faint,
+            false,
+        );
+    }
+}
+
+/// Empty/error/loading overlay card (render-only forced;
+/// discovery is synchronous so loading is never claimed live).
+fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout, cy: f32) {
+    let app_pal = app_palette(app.kind);
+    let cx = l.content_x + l.content_w / 2.0;
+    let card = Rect::new(cx - 300.0, cy + 90.0, 600.0, 220.0);
+    p.shadow(card, 18.0, Point::new(0.0, 6.0), 18.0, app_pal.shadow);
+    p.rounded_rect(card, 18.0, app_pal.content.with_alpha(255));
+    p.border(card, 18.0, 1.0, app_pal.line);
+    chrome::crab_mark(
+        p,
+        Point::new(card.center().x, card.y() + 52.0),
+        13.0,
+        accent_fill(app),
+    );
+    let (title, body) = match app.ui_state {
+        UiState::Empty => (
+            "No apps to show",
+            "The registry is empty. Press Refresh to re-discover installed apps, or clear the search.",
+        ),
+        UiState::Error => (
+            "Discovery could not be read",
+            "Installed-app discovery failed. The suite registry is kept and nothing is overwritten; press Refresh and try again.",
+        ),
+        UiState::Loading => (
+            "Discovering apps\u{2026}",
+            "Scanning installed apps and probing running processes.",
+        ),
+        UiState::Normal | UiState::Dialog => return,
+    };
+    text.draw_center(
+        p,
+        title,
+        card.center().x,
+        card.y() + 104.0,
+        19.0,
+        app_pal.ink,
+        true,
+    );
+    for (i, line) in text
+        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .iter()
+        .enumerate()
+    {
+        text.draw_center(
+            p,
+            line,
+            card.center().x,
+            card.y() + 134.0 + i as f32 * 19.0,
+            13.5,
+            app_pal.muted,
+            false,
+        );
+    }
+    if app.ui_state == UiState::Loading {
+        let bar = Rect::new(card.center().x - 110.0, card.bottom() - 42.0, 220.0, 6.0);
+        p.rounded_rect(bar, 3.0, app_pal.line);
+        p.rounded_rect(
+            Rect::new(bar.x(), bar.y(), 88.0, 6.0),
+            3.0,
+            accent_fill(app),
+        );
+    }
+}
+
+/// Launch-confirmation dialog (render-only forced for
+/// screenshot QA; it never launches). Opaque navy-tokenized
+/// card over a dimmed frame, exact argv shown.
+fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
+    let app_pal = app_palette(app.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+    let card = Rect::new(w / 2.0 - 280.0, h / 2.0 - 130.0, 560.0, 260.0);
+    p.shadow(card, 18.0, Point::new(0.0, 8.0), 22.0, app_pal.shadow);
+    p.rounded_rect(card, 18.0, app_pal.sidebar.with_alpha(255));
+    p.border(card, 18.0, 1.0, app_pal.line);
+    chrome::crab_mark(
+        p,
+        Point::new(card.x() + 42.0, card.y() + 44.0),
+        9.0,
+        accent_fill(app),
+    );
+    let entry = app.selected.as_ref().and_then(|id| app.registry.get(id));
+    let (name, cmd) = match entry {
+        Some(e) => (
+            e.name.clone(),
+            if e.argv.is_empty() {
+                "no launch target".to_string()
+            } else {
+                e.command_line()
+            },
+        ),
+        None => ("the selected app".into(), String::new()),
+    };
+    text.draw_bold(
+        p,
+        &text.fit(&format!("Launch {name}?"), 19.0, card.width() - 110.0),
+        card.x() + 68.0,
+        card.y() + 50.0,
+        19.0,
+        Color::WHITE,
+    );
+    let body = if app.demo {
+        "Demo dry run: this would spawn the exact argv below, never through a shell. Nothing is launched from this dialog."
+    } else {
+        "This spawns the exact argv below directly, never through a shell."
+    };
+    for (i, line) in text
+        .wrap(body, 13.5, card.width() - 64.0, 3)
+        .iter()
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            card.x() + 32.0,
+            card.y() + 88.0 + i as f32 * 20.0,
+            13.5,
+            Color::WHITE.with_alpha(210),
+        );
+    }
+    if !cmd.is_empty() {
+        let cmd_r = Rect::new(card.x() + 32.0, card.y() + 152.0, card.width() - 64.0, 36.0);
+        p.rounded_rect(cmd_r, 10.0, Color::WHITE.with_alpha(24));
+        text.draw(
+            p,
+            &text.fit(&cmd, 12.5, cmd_r.width() - 24.0),
+            cmd_r.x() + 12.0,
+            cmd_r.y() + 23.0,
+            12.5,
+            Color::WHITE,
+        );
+    }
+    let cancel = Rect::new(card.right() - 252.0, card.bottom() - 58.0, 104.0, 38.0);
+    let confirm = Rect::new(card.right() - 136.0, card.bottom() - 58.0, 104.0, 38.0);
+    p.rounded_rect(cancel, 19.0, Color::WHITE.with_alpha(28));
+    text.draw_center(
+        p,
+        "Cancel",
+        cancel.center().x,
+        cancel.center().y + 5.0,
+        13.5,
+        Color::WHITE,
+        false,
+    );
+    p.rounded_rect(confirm, 19.0, accent_fill(app));
+    text.draw_center(
+        p,
+        "Launch",
+        confirm.center().x,
+        confirm.center().y + 5.0,
+        13.5,
+        app_pal.on_accent,
+        true,
+    );
+    let _ = pal;
+}
+
+fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: f32, pal: &Pal) {
     // Search field (always focused: typing goes here).
-    let field = Rect::new(16.0, y, 430.0, 40.0);
+    let field_w = (w - 3.0 * 108.0 - 190.0).clamp(260.0, 520.0);
+    let field = Rect::new(x, y, field_w, 40.0);
     p.rounded_rect(field, 10.0, pal.field);
-    p.border(field, 10.0, 1.6, CRAB);
+    p.border(field, 10.0, 1.6, pal.accent_ink);
     crabby_suite_ui::icons::draw_glyph(
         p,
         IconGlyph::Search,
@@ -668,13 +1482,13 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) 
     // Start style switcher.
     let label = "Start style";
     let switch_w = 3.0 * 104.0 + 16.0;
-    let sx = w - 16.0 - switch_w;
+    let sx = x + w - switch_w;
     text.draw_right(p, label, sx - 14.0, y + 26.0, 13.0, pal.muted, true);
     for (i, style) in StartStyle::ALL.iter().enumerate() {
         let r = Rect::new(sx + i as f32 * 108.0, y, 104.0, 40.0);
         let active = *style == app.style;
         if active {
-            p.rounded_rect(r, 8.0, CRAB);
+            p.rounded_rect(r, 8.0, pal.accent);
         } else {
             p.rounded_rect(
                 r,
@@ -693,7 +1507,11 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) 
             *style,
             Point::new(r.x() + 19.0, y + 20.0),
             8.0,
-            if active { Color::WHITE } else { CRAB },
+            if active {
+                pal.on_accent
+            } else {
+                pal.accent_ink
+            },
         );
         text.draw_bold(
             p,
@@ -701,7 +1519,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) 
             r.x() + 36.0,
             y + 25.0,
             14.0,
-            if active { Color::WHITE } else { pal.ink },
+            if active { pal.on_accent } else { pal.ink },
         );
         app.hits.push(r, format!("style:{}", style.slug()));
     }
@@ -710,9 +1528,17 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) 
         let label = "DEMO DATA";
         let cw = text.width(label, 11.0) + 18.0;
         let r = Rect::new(after_field, y + 8.0, cw, 24.0);
-        p.rounded_rect(r, 12.0, CRAB.with_alpha(36));
-        p.border(r, 12.0, 1.0, CRAB.with_alpha(140));
-        text.draw_center(p, label, r.x() + cw / 2.0, y + 24.0, 11.0, CRAB, true);
+        p.rounded_rect(r, 12.0, pal.accent.with_alpha(36));
+        p.border(r, 12.0, 1.0, pal.accent.with_alpha(140));
+        text.draw_center(
+            p,
+            label,
+            r.x() + cw / 2.0,
+            y + 24.0,
+            11.0,
+            pal.accent_ink,
+            true,
+        );
         after_field += cw + 16.0;
     }
     // Registry count, right-aligned ahead of the style switcher
@@ -737,14 +1563,14 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) 
     }
 }
 
-fn sections(app: &App) -> Vec<Section> {
+fn sections(app: &mut App) -> Vec<Section> {
     let mut out = vec![
         Section::Home,
         Section::Pinned,
         Section::Recent,
         Section::Frequent,
     ];
-    for (cat, _) in app.registry.categories_present() {
+    for (cat, _) in app.derived().categories.clone() {
         out.push(Section::Cat(cat));
     }
     out
@@ -758,19 +1584,33 @@ fn sections(app: &App) -> Vec<Section> {
 /// toolbar, so the row has the full width; at narrow widths or
 /// large text scales the last categories fold away and stay
 /// reachable by Tab cycling (and search).
-fn draw_section_nav(app: &mut App, text: &Text, p: &mut Painter, w: f32, y: f32, pal: &Pal) {
-    let mut cx = 16.0;
+fn draw_section_nav(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    w: f32,
+    y: f32,
+    pal: &Pal,
+) {
+    let mut cx = x;
     for section in sections(app) {
         let label = section.label();
         let bw = text.width(&label, 13.0) + 36.0;
-        if cx + bw > w - 16.0 {
+        if cx + bw > x + w {
             break;
         }
         let r = Rect::new(cx, y, bw, 34.0);
         let active = section == app.section && app.query.trim().is_empty();
         if active {
-            p.shadow(r, 17.0, Point::new(0.0, 2.0), 5.0, CRAB.with_alpha(64));
-            p.rounded_rect(r, 17.0, CRAB);
+            p.shadow(
+                r,
+                17.0,
+                Point::new(0.0, 2.0),
+                5.0,
+                pal.accent.with_alpha(64),
+            );
+            p.rounded_rect(r, 17.0, pal.accent);
         } else {
             p.rounded_rect(
                 r,
@@ -789,7 +1629,7 @@ fn draw_section_nav(app: &mut App, text: &Text, p: &mut Painter, w: f32, y: f32,
             r.x() + bw / 2.0,
             y + 21.5,
             13.0,
-            if active { Color::WHITE } else { pal.ink },
+            if active { pal.on_accent } else { pal.ink },
             active,
         );
         app.hits.push(r, section.id());
@@ -827,7 +1667,7 @@ fn draw_tile(
         r,
         10.0,
         if selected { 1.8 } else { 1.0 },
-        if selected { CRAB } else { pal.border },
+        if selected { pal.accent_ink } else { pal.border },
     );
     // Icon sits a little low so the pin pill/badge in the
     // top-right corner never covers it.
@@ -896,7 +1736,13 @@ fn draw_grid(
     // Large grids get taller, roomier tiles (fewer, bigger
     // targets like a real Start surface); small fixed-height
     // grids (pinned/frequent bands) keep their two rows.
-    let target_h = if h > 300.0 { 104.0 } else { 94.0 };
+    let target_h = if h > 300.0 {
+        104.0
+    } else if h > 150.0 {
+        84.0
+    } else {
+        94.0
+    };
     let rows = ((h + gap) / target_h).floor().max(1.0) as usize;
     let tile_h = ((h - gap * (rows as f32 - 1.0)) / rows as f32).clamp(72.0, 112.0);
     let mut shown = 0;
@@ -1005,6 +1851,7 @@ fn more_note(text: &Text, p: &mut Painter, shown: usize, total: usize, x: f32, y
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn draw_filtered(
     app: &mut App,
     text: &Text,
@@ -1015,9 +1862,11 @@ fn draw_filtered(
     h: f32,
     pal: &Pal,
     glass: bool,
+    rail: bool,
 ) {
-    // Linux style keeps its category sidebar while filtering.
-    let (gx, gw) = if app.style == StartStyle::Linux {
+    // Linux style keeps its category sidebar while filtering,
+    // unless the unified navy rail already is that sidebar.
+    let (gx, gw) = if app.style == StartStyle::Linux && !rail {
         draw_linux_sidebar(app, text, p, x, y, 216.0, h, pal, glass);
         (x + 232.0, w - 232.0)
     } else {
@@ -1029,21 +1878,21 @@ fn draw_filtered(
     if !entries.is_empty() && !entries.iter().any(|e| Some(&e.id) == app.selected.as_ref()) {
         app.selected = Some(entries[0].id.clone());
     }
-    let panel = Rect::new(gx - 8.0, y, gw + 16.0, h);
+    let panel = Rect::new(gx, y, gw, h);
     chrome::card(p, panel, pal, glass);
     let title = if app.query.trim().is_empty() {
         format!("{} ({})", app.section.label(), entries.len())
     } else {
         format!("Results for \"{}\" ({})", app.query.trim(), entries.len())
     };
-    chrome::heading(text, p, &title, gx + 8.0, y + 26.0, pal);
+    chrome::heading(text, p, &title, gx + 16.0, y + 26.0, pal);
     if entries.is_empty() {
         let msg = if app.query.trim().is_empty() {
             "Nothing here yet. Launch an app and it will appear in Recent and Frequent."
         } else {
             "No apps match. Try a shorter search or another category."
         };
-        text.draw(p, msg, gx + 8.0, y + 60.0, 13.5, pal.muted);
+        text.draw(p, msg, gx + 16.0, y + 60.0, 13.5, pal.muted);
         return;
     }
     // Column count from a target tile width so long names
@@ -1054,15 +1903,15 @@ fn draw_filtered(
         text,
         p,
         &entries,
-        gx + 8.0,
+        gx + 16.0,
         y + 42.0,
-        gw - 16.0,
+        gw - 32.0,
         h - 72.0,
         cols,
         pal,
         glass,
     );
-    more_note(text, p, shown, entries.len(), gx + 8.0, y + h - 12.0, pal);
+    more_note(text, p, shown, entries.len(), gx + 16.0, y + h - 12.0, pal);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1090,7 +1939,7 @@ fn draw_windows_home(
         pal.muted,
         false,
     );
-    let pinned: Vec<AppEntry> = app.registry.pinned_apps().into_iter().cloned().collect();
+    let pinned: Vec<AppEntry> = app.derived().pinned.clone();
     let grid_h = 84.0 * 2.0 + 10.0;
     let shown = draw_grid(
         app,
@@ -1129,16 +1978,7 @@ fn draw_windows_home(
     // Recommended is frecency-ranked (frequency x recency decay),
     // excluding pinned apps; falls back to plain recency when the
     // user has only ever launched pinned apps.
-    let now = if app.demo { DEMO_NOW_UNIX } else { now_unix() };
-    let mut recent: Vec<AppEntry> = app
-        .registry
-        .suggested(4, now)
-        .into_iter()
-        .cloned()
-        .collect();
-    if recent.is_empty() {
-        recent = app.registry.recent(4).into_iter().cloned().collect();
-    }
+    let recent: Vec<AppEntry> = app.derived().suggested.clone();
     if recent.is_empty() {
         text.draw(
             p,
@@ -1166,13 +2006,7 @@ fn draw_windows_home(
     // Fill the rest of the panel with discovered (non-suite)
     // apps instead of leaving it blank when few apps qualify
     // as Recommended. Labelled for what they are.
-    let discovered: Vec<AppEntry> = app
-        .registry
-        .all_sorted()
-        .into_iter()
-        .filter(|a| a.source != AppSource::Suite)
-        .cloned()
-        .collect();
+    let discovered: Vec<AppEntry> = app.derived().discovered.clone();
     let disc_y = rows_bottom + 14.0;
     if !discovered.is_empty() && disc_y + 60.0 <= y + h - 6.0 {
         chrome::heading(text, p, "Discovered apps", x + 18.0, disc_y, pal);
@@ -1205,7 +2039,7 @@ fn draw_windows_home(
     let rpanel = Rect::new(rx, y, rw, h);
     chrome::card(p, rpanel, pal, glass);
     chrome::heading(text, p, "All apps", rx + 18.0, y + 28.0, pal);
-    let all: Vec<AppEntry> = app.registry.all_sorted().into_iter().cloned().collect();
+    let all: Vec<AppEntry> = app.derived().all.clone();
     let row_h = 35.0;
     let max_rows = ((h - 96.0) / row_h).floor().max(1.0) as usize;
     for (i, entry) in all.iter().take(max_rows).enumerate() {
@@ -1255,11 +2089,11 @@ fn draw_linux_sidebar(
     let counts: Vec<(Section, usize)> = {
         let mut v = vec![
             (Section::Home, app.registry.apps.len()),
-            (Section::Pinned, app.registry.pinned_apps().len()),
-            (Section::Recent, app.registry.recent(48).len()),
-            (Section::Frequent, app.registry.frequent(48).len()),
+            (Section::Pinned, app.derived().pinned.len()),
+            (Section::Recent, app.derived().recent_n),
+            (Section::Frequent, app.derived().frequent_n),
         ];
-        for (cat, n) in app.registry.categories_present() {
+        for (cat, n) in app.derived().categories.clone() {
             v.push((Section::Cat(cat), n));
         }
         v
@@ -1281,7 +2115,7 @@ fn draw_linux_sidebar(
         }
         let active = *section == app.section && app.query.trim().is_empty();
         if active {
-            p.rounded_rect(r, 9.0, CRAB);
+            p.rounded_rect(r, 9.0, pal.accent);
         } else if r.contains(app.hover) {
             p.rounded_rect(r, 9.0, Color::WHITE.with_alpha(24));
         }
@@ -1291,7 +2125,7 @@ fn draw_linux_sidebar(
             r.x() + 14.0,
             cy + 22.0,
             13.5,
-            if active { Color::WHITE } else { ink },
+            if active { pal.on_accent } else { ink },
         );
         text.draw_right(
             p,
@@ -1300,7 +2134,7 @@ fn draw_linux_sidebar(
             cy + 22.0,
             12.0,
             if active {
-                Color::WHITE.with_alpha(210)
+                pal.on_accent.with_alpha(210)
             } else {
                 muted
             },
@@ -1312,6 +2146,7 @@ fn draw_linux_sidebar(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn draw_linux_home(
     app: &mut App,
     text: &Text,
@@ -1322,10 +2157,16 @@ fn draw_linux_home(
     h: f32,
     pal: &Pal,
     glass: bool,
+    rail: bool,
 ) {
-    draw_linux_sidebar(app, text, p, x, y, 216.0, h, pal, glass);
-    let gx = x + 232.0;
-    let gw = w - 232.0;
+    // With the unified navy rail present it is the sidebar;
+    // collapsed windows keep the in-content Linux sidebar.
+    let (gx, gw) = if rail {
+        (x, w)
+    } else {
+        draw_linux_sidebar(app, text, p, x, y, 216.0, h, pal, glass);
+        (x + 232.0, w - 232.0)
+    };
     chrome::heading(text, p, "All apps", gx, y + 20.0, pal);
     text.draw_right(
         p,
@@ -1336,7 +2177,7 @@ fn draw_linux_home(
         pal.faint,
         false,
     );
-    let all: Vec<AppEntry> = app.registry.all_sorted().into_iter().cloned().collect();
+    let all: Vec<AppEntry> = app.derived().all.clone();
     let shown = draw_grid(
         app,
         text,
@@ -1367,10 +2208,10 @@ fn draw_crabby_home(
 ) {
     // Hero band: big crab mark, suite counts.
     let hero = Rect::new(x, y, w, 84.0);
-    p.rounded_rect_gradient(hero, 12.0, chrome::hex(0x1d3d63), chrome::hex(0x10243e));
-    p.border(hero, 12.0, 1.0, CRAB.with_alpha(160));
-    chrome::crab_mark(p, Point::new(x + 58.0, y + 44.0), 30.0, CRAB);
-    text.draw_bold(p, "Crabby Start", x + 112.0, y + 40.0, 24.0, Color::WHITE);
+    p.rounded_rect_gradient(hero, 12.0, pal.chrome, pal.chrome_bottom);
+    p.border(hero, 12.0, 1.0, pal.accent.with_alpha(160));
+    chrome::crab_mark(p, Point::new(x + 58.0, y + 44.0), 13.0, pal.accent);
+    text.draw_bold(p, "Crabby Start", x + 92.0, y + 40.0, 24.0, Color::WHITE);
     let suite_n = app
         .registry
         .apps
@@ -1385,7 +2226,7 @@ fn draw_crabby_home(
     text.draw(
         p,
         &sub,
-        x + 112.0,
+        x + 92.0,
         y + 64.0,
         13.0,
         Color::WHITE.with_alpha(190),
@@ -1402,8 +2243,10 @@ fn draw_crabby_home(
 
     let py = y + 100.0;
     chrome::heading(text, p, "Pinned", x, py + 16.0, pal);
-    let pinned: Vec<AppEntry> = app.registry.pinned_apps().into_iter().cloned().collect();
-    let grid_h = 196.0;
+    let pinned: Vec<AppEntry> = app.derived().pinned.clone();
+    // Adaptive: shrink the pinned grid so Frequent still
+    // fits at laptop height instead of leaving a blank band.
+    let grid_h = (h - 270.0).clamp(124.0, 196.0);
     let shown = draw_grid(
         app,
         text,
@@ -1430,7 +2273,7 @@ fn draw_crabby_home(
     let fy = py + 28.0 + grid_h + 30.0;
     if fy + 100.0 <= y + h {
         chrome::heading(text, p, "Frequent", x, fy + 16.0, pal);
-        let frequent: Vec<AppEntry> = app.registry.frequent(8).into_iter().cloned().collect();
+        let frequent: Vec<AppEntry> = app.derived().frequent.clone();
         if frequent.is_empty() {
             text.draw(
                 p,
@@ -1456,6 +2299,27 @@ fn draw_crabby_home(
             );
         }
     }
+    // Desktop heights: fill the remaining band with the full
+    // registry instead of leaving it blank.
+    let ay = fy + 28.0 + 96.0 + 22.0;
+    if y + h - ay > 170.0 {
+        chrome::heading(text, p, "All apps", x, ay + 16.0, pal);
+        let all: Vec<AppEntry> = app.derived().all.clone();
+        let shown = draw_grid(
+            app,
+            text,
+            p,
+            &all,
+            x,
+            ay + 28.0,
+            w,
+            y + h - ay - 52.0,
+            8,
+            pal,
+            glass,
+        );
+        more_note(text, p, shown, all.len(), x, y + h - 6.0, pal);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1472,7 +2336,12 @@ fn draw_closed(
 ) {
     let panel = Rect::new(x, y, w, h);
     chrome::card(p, panel, pal, glass);
-    chrome::crab_mark(p, Point::new(x + w / 2.0, y + h / 2.0 - 56.0), 44.0, CRAB);
+    chrome::crab_mark(
+        p,
+        Point::new(x + w / 2.0, y + h / 2.0 - 56.0),
+        18.0,
+        pal.accent,
+    );
     text.draw_center(
         p,
         "Start menu closed",
@@ -1496,17 +2365,18 @@ fn draw_closed(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_detail(
     app: &mut App,
     text: &Text,
     p: &mut Painter,
+    x: f32,
     w: f32,
-    h: f32,
+    y: f32,
     pal: &Pal,
     glass: bool,
 ) {
-    let y = h - chrome::status_h() - TASKBAR_H - DETAIL_H - 8.0;
-    let panel = Rect::new(16.0, y, w - 32.0, DETAIL_H);
+    let panel = Rect::new(x, y, w, DETAIL_H);
     chrome::card(p, panel, pal, glass);
     let Some(entry) = app
         .selected
@@ -1516,14 +2386,20 @@ fn draw_detail(
         text.draw(
             p,
             "Select an app to see its details.",
-            34.0,
+            x + 18.0,
             y + 40.0,
             14.0,
             pal.muted,
         );
         return;
     };
-    draw_app_icon(text, p, &entry, Point::new(48.0, y + DETAIL_H / 2.0), 44.0);
+    draw_app_icon(
+        text,
+        p,
+        &entry,
+        Point::new(x + 32.0, y + DETAIL_H / 2.0),
+        44.0,
+    );
     // Buttons are sized from their labels with roomy padding so
     // they never truncate, whatever the density sliders say.
     // The button just says "Launch": demo honesty lives in the
@@ -1533,7 +2409,7 @@ fn draw_detail(
     let pin_label = if pinned { "Unpin" } else { "Pin to Start" };
     let launch_w = text.width("Launch", 13.5) + 68.0;
     let pin_w = text.width(pin_label, 13.0) + 60.0;
-    let launch_r = Rect::new(w - 32.0 - launch_w, y + 13.0, launch_w, 40.0);
+    let launch_r = Rect::new(x + w - 16.0 - launch_w, y + 13.0, launch_w, 40.0);
     let pin_r = Rect::new(launch_r.x() - 12.0 - pin_w, y + 13.0, pin_w, 40.0);
     let cmd = if entry.argv.is_empty() {
         "no launch target".to_string()
@@ -1543,7 +2419,7 @@ fn draw_detail(
         entry.command_line()
     };
     let cmd_w = text.width(&cmd, 12.0).min(260.0);
-    let tx = 84.0;
+    let tx = x + 68.0;
     let text_w = (pin_r.x() - 20.0 - cmd_w - 20.0 - tx).max(120.0);
     let title = format!(
         "{}  ·  {}  ·  {}",
@@ -1653,24 +2529,19 @@ fn draw_start_glyph(p: &mut Painter, style: StartStyle, c: Point, s: f32, color:
     }
 }
 
-fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
-    let y = h - chrome::status_h() - TASKBAR_H;
-    p.fill_rect(
-        Rect::new(0.0, y, w, TASKBAR_H),
-        if app.kind == ThemeKind::Glass {
-            chrome::hex(0x10243e)
-        } else {
-            pal.chrome
-        },
-    );
-    p.fill_rect(Rect::new(0.0, y, w, 2.0), CRAB);
+fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, x: f32, w: f32, y: f32, pal: &Pal) {
+    // Navy taskbar preview strip inside the content column,
+    // accent rule on top, rounded corners clipped by radius.
+    let bar = Rect::new(x, y, w, TASKBAR_H);
+    p.rounded_rect_gradient(bar, 14.0, pal.chrome, pal.chrome_bottom);
+    p.fill_rect(Rect::new(x + 14.0, y, w - 28.0, 2.0), pal.accent);
     // Start button: glyph follows the chosen style.
-    let start = Rect::new(12.0, y + 7.0, 132.0, TASKBAR_H - 14.0);
+    let start = Rect::new(x + 12.0, y + 7.0, 132.0, TASKBAR_H - 14.0);
     p.rounded_rect(
         start,
         9.0,
         if app.menu_open {
-            CRAB
+            pal.accent
         } else if start.contains(app.hover) {
             Color::WHITE.with_alpha(36)
         } else {
@@ -1682,7 +2553,11 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
         app.style,
         Point::new(start.x() + 26.0, y + TASKBAR_H / 2.0),
         10.0,
-        Color::WHITE,
+        if app.menu_open {
+            pal.on_accent
+        } else {
+            Color::WHITE
+        },
     );
     text.draw_bold(
         p,
@@ -1690,13 +2565,20 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
         start.x() + 48.0,
         y + TASKBAR_H / 2.0 + 6.0,
         15.0,
-        Color::WHITE,
+        if app.menu_open {
+            pal.on_accent
+        } else {
+            Color::WHITE
+        },
     );
     app.hits.push(start, "start-toggle");
     // Pinned mini-icons, as on a real taskbar.
-    let pinned: Vec<AppEntry> = app.registry.pinned_apps().into_iter().cloned().collect();
+    let pinned: Vec<AppEntry> = app.derived().pinned.clone();
     let mut cx = start.x() + start.width() + 22.0;
     for entry in pinned.iter().take(10) {
+        if cx + 38.0 > x + w - 190.0 {
+            break;
+        }
         let r = Rect::new(cx, y + 8.0, 38.0, TASKBAR_H - 16.0);
         if r.contains(app.hover) {
             p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(30));
@@ -1719,7 +2601,7 @@ fn draw_taskbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
     text.draw_right(
         p,
         &right,
-        w - 16.0,
+        x + w - 16.0,
         y + TASKBAR_H / 2.0 + 5.0,
         12.5,
         Color::WHITE.with_alpha(180),
@@ -1973,7 +2855,12 @@ Usage: crabby-launcher [--theme light|dark|glass]
   --section <name> Start on this section
   --closed         Start with the menu closed (taskbar only)
   --render <path>  Render one frame headlessly to a PNG and exit
-                   (demo state; env CRABBY_LAUNCHER_RENDER too)
+                   (demo state; env CRABBY_LAUNCHER_RENDER too;
+                   CRABBY_LAUNCHER_RENDER_SIZE=WxH sizes it,
+                   CRABBY_LAUNCHER_STATE=empty|error|loading|
+                   dialog forces that render-only state,
+                   CRABBY_LAUNCHER_ACCENT=coral|teal|navy
+                   picks the accent)
   --help           This text
 
 Keys: type to search, Enter launches the selection, arrows move,
@@ -2009,6 +2896,28 @@ fn main() {
         print!("{HELP}");
         return;
     }
+    crabby_suite_ui::load_and_publish_density();
+    let env_accent = match env_accent(std::env::var_os("CRABBY_LAUNCHER_ACCENT")) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-launcher: {e}");
+            std::process::exit(2);
+        }
+    };
+    let env_state = match env_ui_state(std::env::var_os("CRABBY_LAUNCHER_STATE")) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-launcher: {e}");
+            std::process::exit(2);
+        }
+    };
+    let env_size = match env_render_size(std::env::var_os("CRABBY_LAUNCHER_RENDER_SIZE")) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("crabby-launcher: {e}");
+            std::process::exit(2);
+        }
+    };
     let kind = args
         .theme
         .or_else(|| {
@@ -2043,7 +2952,20 @@ fn main() {
             })
             .or_else(default_store_path)
     };
+    if render.is_none() && (env_state.is_some() || env_size.is_some()) {
+        eprintln!(
+            "crabby-launcher: CRABBY_LAUNCHER_STATE/RENDER_SIZE require --render: \
+             they are screenshot-QA only and never apply live"
+        );
+        std::process::exit(2);
+    }
     let mut app = App::new(kind, style, demo, store);
+    if let Some(accent) = env_accent {
+        app.accent = accent;
+    }
+    if let Some(state) = env_state {
+        app.ui_state = state;
+    }
     if let Some(q) = &args.query {
         app.query = q.clone();
     }
@@ -2056,7 +2978,7 @@ fn main() {
     let text = Text::load();
 
     if let Some(path) = render {
-        let (w, h) = (1280u32, 820u32);
+        let (w, h) = env_size.unwrap_or((1280, 820));
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
@@ -2081,18 +3003,45 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
-    let mut dirty = true;
+    // Shared frame pacing + damage: hover moves repaint/
+    // present only the damaged region into a retained
+    // framebuffer; everything else is a full frame. Pending
+    // flags live outside the loop (see PendingRedraw) so a
+    // coalesced hover can never lose a full redraw. No idle
+    // tick is needed: nothing in the launcher changes on a
+    // timer, so the wait is pacer-driven only.
+    let mut pacer = chrome::motion::frame_pacer();
+    pacer.request_redraw();
+    let mut damage = DamageSet::new();
+    let mut fb = Framebuffer::new(1, 1);
+    let mut pending = PendingRedraw::default();
+    pending.request_full();
     loop {
-        match window.next_event(Duration::from_millis(250)) {
+        let wait = pacer
+            .wait_duration(Instant::now())
+            .unwrap_or(Duration::from_millis(250))
+            .min(Duration::from_millis(250));
+        match window.next_event(wait) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
-                dirty = true;
+                pending.request_full();
             }
             Some(Event::MouseMove { x, y, .. }) => {
+                let old = app.hover;
                 app.hover = Point::new(x as f32, y as f32);
-                dirty = true;
+                if app.ui_state != UiState::Dialog {
+                    for pt in [old, app.hover] {
+                        damage.add_rect(DamageRect::new(
+                            (pt.x - 280.0) as i32,
+                            (pt.y - 48.0) as i32,
+                            560,
+                            96,
+                        ));
+                    }
+                    pending.request_damage();
+                }
             }
             Some(Event::MouseDown {
                 x,
@@ -2101,7 +3050,7 @@ fn main() {
                 ..
             }) => {
                 app.click(Point::new(x as f32, y as f32));
-                dirty = true;
+                pending.request_full();
             }
             Some(Event::Text(s)) => {
                 for c in s.chars() {
@@ -2110,7 +3059,8 @@ fn main() {
                         app.menu_open = true;
                     }
                 }
-                dirty = true;
+                app.invalidate_derived();
+                pending.request_full();
             }
             Some(Event::Key {
                 key, pressed: true, ..
@@ -2133,24 +3083,63 @@ fn main() {
                     PKey::F(2) => app.activate("style:linux"),
                     PKey::F(3) => app.activate("style:crabby"),
                     PKey::Tab => {
-                        let all = sections(&app);
+                        let all = sections(&mut app);
                         let cur = all.iter().position(|s| *s == app.section).unwrap_or(0);
                         app.section = all[(cur + 1) % all.len()];
                         app.menu_open = true;
                     }
                     _ => {}
                 }
-                dirty = true;
+                app.invalidate_derived();
+                pending.request_full();
             }
             _ => {}
         }
-        if dirty {
+        if pending.dirty {
+            pacer.request_redraw();
+        }
+        if pacer.take_due(Instant::now()) && pending.dirty {
             let scale = window.scale_factor();
-            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
-            dirty = false;
+            let (pw, ph) = (
+                ((w as f32 * scale) as u32).max(1),
+                ((h as f32 * scale) as u32).max(1),
+            );
+            if fb.width() != pw || fb.height() != ph {
+                fb.resize(pw, ph);
+                pending.full = true;
+            }
+            if pending.full || damage.is_empty() {
+                draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+                window.present(fb.pixels(), pw, ph);
+            } else if let Some(b) = damage.bounding_rect() {
+                let clip = Rect::new(
+                    b.x.max(0) as f32,
+                    b.y.max(0) as f32,
+                    b.w.max(0) as f32,
+                    b.h.max(0) as f32,
+                );
+                draw_clipped(
+                    &mut app,
+                    &text,
+                    &mut fb,
+                    w as f32,
+                    h as f32,
+                    scale,
+                    Some(clip),
+                );
+                let region = DamageRect::new(
+                    (b.x as f32 * scale) as i32,
+                    (b.y as f32 * scale) as i32,
+                    (b.w as f32 * scale).ceil() as i32,
+                    (b.h as f32 * scale).ceil() as i32,
+                );
+                match region.to_present_region(pw, ph) {
+                    Some(r) => window.present_region(fb.pixels(), pw, ph, r),
+                    None => window.present(fb.pixels(), pw, ph),
+                }
+            }
+            damage.clear();
+            pending.clear_after_present();
         }
     }
     app.persist();
@@ -2158,7 +3147,7 @@ fn main() {
 
 #[cfg(test)]
 mod args_tests {
-    use super::{parse_args, utf8_args, write_render_png};
+    use super::*;
 
     #[test]
     fn strict_args_utf8_render_guard() {
@@ -2241,5 +3230,109 @@ mod args_tests {
         assert!(p(&["--query", "clock"]).is_ok());
         assert!(p(&["--render", "out\n.png"]).is_err());
         assert!(p(&["--store", "a\tb"]).is_err());
+    }
+
+    #[test]
+    fn accent_state_size_env_strict() {
+        let os = |v: &str| Some(std::ffi::OsString::from(v));
+        assert_eq!(env_accent(None).unwrap(), None);
+        assert_eq!(env_accent(os("teal")).unwrap(), Some(AccentChoice::Teal));
+        assert!(env_accent(os("pink")).is_err());
+        assert!(env_accent(os("")).is_err());
+        assert_eq!(env_ui_state(os("dialog")).unwrap(), Some(UiState::Dialog));
+        assert!(env_ui_state(os("bogus")).is_err());
+        assert_eq!(
+            env_render_size(os("2560x1440")).unwrap(),
+            Some((2560, 1440))
+        );
+        assert_eq!(env_render_size(os("1366x768")).unwrap(), Some((1366, 768)));
+        for bad in [
+            "999x720",
+            "3841x720",
+            "1000x719",
+            "1000x2161",
+            "10x",
+            "x10",
+            "1.5x2",
+            "-5x5",
+            "",
+        ] {
+            assert!(env_render_size(os(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn shared_palette_mapping_all_themes() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let app = app_palette(kind);
+            let coral = launcher_pal(kind, AccentChoice::Coral);
+            assert_eq!(coral.accent, app.accent);
+            assert_eq!(coral.accent_ink, app.accent_ink);
+            assert_eq!(coral.sidebar, app.sidebar);
+            assert_eq!(coral.chrome, app.chrome);
+            // Navy accent ink is palette ink, never rail colour.
+            let navy = launcher_pal(kind, AccentChoice::Navy);
+            assert_eq!(navy.accent, app.sidebar);
+            assert_eq!(navy.accent_ink, app.ink);
+            assert_ne!(navy.accent_ink, app.sidebar);
+            let teal = launcher_pal(kind, AccentChoice::Teal);
+            assert_eq!(teal.accent, app.teal);
+            // Semantic tokens survive every accent.
+            assert_eq!(coral.good, teal.good);
+            assert_eq!(coral.warn, navy.warn);
+            assert_eq!(coral.danger, teal.danger);
+        }
+    }
+
+    #[test]
+    fn layout_cap_laptop_collapse() {
+        let desktop = layout(2560.0, 1440.0);
+        assert!(desktop.rail.is_some());
+        assert_eq!(desktop.content_w, 1720.0);
+        assert!(desktop.content_x > desktop.rail.unwrap().width());
+        assert!(desktop.accent_btn.x() > desktop.content_x);
+        assert!(desktop.refresh_btn.right() <= desktop.content_x + desktop.content_w + 0.5);
+        let laptop = layout(1366.0, 768.0);
+        assert!(laptop.rail.is_some());
+        assert!(laptop.content_w < 1720.0);
+        assert!(laptop.footer.bottom() <= 768.0);
+        let narrow = layout(1000.0, 720.0);
+        assert!(narrow.rail.is_none());
+        assert!(narrow.content_x < 100.0);
+    }
+
+    #[test]
+    fn full_redraw_survives_coalesced_hover_damage() {
+        let mut pending = PendingRedraw::default();
+        pending.request_full();
+        pending.request_damage();
+        assert!(pending.dirty && pending.full);
+        pending.clear_after_present();
+        assert!(!pending.dirty && !pending.full);
+        pending.request_damage();
+        assert!(pending.dirty && !pending.full);
+        pending.request_full();
+        assert!(pending.full);
+    }
+
+    #[test]
+    fn derived_cache_invalidation() {
+        let mut app = App::new(ThemeKind::Light, StartStyle::Crabby, true, None);
+        let total = app.derived().all.len();
+        assert!(total > 0);
+        let gen = app.derived().generation;
+        // Same generation: no rebuild.
+        assert_eq!(app.derived().generation, gen);
+        app.query = "clock".into();
+        let filtered = app.section_entries();
+        assert!(!filtered.is_empty());
+        assert!(filtered[0].name.to_lowercase().contains("clock"));
+        app.invalidate_derived();
+        assert_ne!(app.derived().generation, gen);
+        // Pin toggle flows through activate invalidation.
+        let before = app.derived().pinned.len();
+        app.activate("pin:suite:clock");
+        let after = app.derived().pinned.len();
+        assert_ne!(before, after);
     }
 }
