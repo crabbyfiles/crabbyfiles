@@ -45,6 +45,29 @@ pub(crate) fn parse_render_size(v: &str) -> Option<(u32, u32)> {
     Some((w.clamp(640, 5120), h.clamp(480, 2880)))
 }
 
+/// Row height that stretches `rows` rows (with `gap` between
+/// them) to fill `avail`, clamped to `[min, max]`; `None` when
+/// even `min`-height rows do not fit, so callers keep their
+/// compact layout instead of squeezing. Tall cards use this so
+/// content distributes over the card instead of clustering at
+/// the top above a large empty area.
+pub(crate) fn stretch_rows(avail: f32, rows: usize, gap: f32, min: f32, max: f32) -> Option<f32> {
+    if rows == 0 || !avail.is_finite() {
+        return None;
+    }
+    let each = (avail - gap * (rows - 1) as f32) / rows as f32;
+    (each >= min).then(|| each.min(max))
+}
+
+/// How many `row_h` rows (with `gap` between them) fit in
+/// `avail`, capped at `max`; 0 when not even one fits.
+pub(crate) fn rows_that_fit(avail: f32, row_h: f32, gap: f32, max: usize) -> usize {
+    if !avail.is_finite() || row_h <= 0.0 || avail < row_h {
+        return 0;
+    }
+    (((avail + gap) / (row_h + gap)).floor() as usize).min(max)
+}
+
 /// Resolved unified surfaces for one frame: shared
 /// `app_palette` unless accessibility resolved a different
 /// palette (high contrast / reduced transparency wins verbatim).
@@ -159,6 +182,25 @@ mod tests {
         assert_eq!(LOGO_PX, 20.0);
         assert_eq!(WINDOW_RADIUS, 14.0);
         assert!(RADIUS_CARD > RADIUS_ROW);
+    }
+    #[test]
+    fn stretch_rows_fills_or_declines() {
+        // 246px for 3 rows, 10px gaps: fills exactly.
+        assert_eq!(stretch_rows(246.0, 3, 10.0, 48.0, 96.0), Some(75.333336));
+        // Very tall: capped, never ballooning rows.
+        assert_eq!(stretch_rows(900.0, 3, 10.0, 48.0, 96.0), Some(96.0));
+        // Too short for minimum rows: caller stays compact.
+        assert_eq!(stretch_rows(120.0, 3, 10.0, 48.0, 96.0), None);
+        assert_eq!(stretch_rows(f32::NAN, 3, 10.0, 48.0, 96.0), None);
+        assert_eq!(stretch_rows(300.0, 0, 10.0, 48.0, 96.0), None);
+    }
+    #[test]
+    fn rows_that_fit_counts_and_caps() {
+        assert_eq!(rows_that_fit(240.0, 24.0, 0.0, 12), 10);
+        assert_eq!(rows_that_fit(1000.0, 24.0, 0.0, 12), 12);
+        assert_eq!(rows_that_fit(100.0, 40.0, 8.0, 3), 2);
+        assert_eq!(rows_that_fit(20.0, 24.0, 0.0, 12), 0);
+        assert_eq!(rows_that_fit(f32::INFINITY, 24.0, 0.0, 12), 0);
     }
     #[test]
     fn design_from_app_palette() {

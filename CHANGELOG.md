@@ -20,6 +20,22 @@ version (currently 0.2.0, pre-release).
   JS-inserted/mutated styles refresh into the cascade
   (template/noscript styles no longer leak), and
   style.setProperty/camelCase serialize to the style attr.
+### Chief residuals 2026-12-26: Store detail containment, Quick Settings tall cards
+
+- Store: detail button rows no longer overflow the header
+  card. One `detail_geometry` now drives layout, paint, and
+  the semantic registry; the header holds identity plus the
+  four primary actions, the 25 secondary actions live in
+  their own actions card beside the facts panel, and columns
+  adapt to width. A layout test asserts every button stays
+  inside its card without overlapping at four sizes, with
+  and without an active download.
+- Quick Settings: tall Battery and Changes/audit cards no
+  longer sit mostly empty. Battery shows full-width
+  selectable power-profile rows on tall cards (compact
+  segmented strip kept on short cards, same hit ids), and
+  the audit card fills its height with up to 12 entries,
+  real-state stat tiles, and Plan/Confirm/Verify step rows.
 
 ### Browser: YouTube blank-page bundle (Boa Web APIs) 2026-12-26
 
@@ -47,6 +63,38 @@ version (currently 0.2.0, pre-release).
   page completes script execution with the correct title;
   layout APIs still return zeros, there is no live event
   loop or MSE/video decoder, and debug-build load is slow.
+
+### Chief cycle 2026-12-26 03:41 EST: AT visibility, calendar COUNT credit, backup hardlink guards
+
+- Files: assistive-technology activation now acts only on
+  what is on screen. One `preview_visible` predicate gates
+  pane draw, content edges, the AT tree, and preview-copy
+  (the tree omitted the drawn pane in dual Columns/Gallery;
+  preview-copy fired with the pane closed). AT row
+  activation resolves visible rows only — a search/hidden
+  filtered entry no longer opens invisibly — archive-row
+  toggles displayed rows only, closed tab ids and stale
+  place/nav indices refuse, and dialog actions refuse when
+  no dialog is open.
+- Calendar: very old recurring series with COUNT now reach
+  current windows exactly in more cases — sub-daily rules
+  limited by BYMONTH/BYMONTHDAY credit pre-window
+  occurrences analytically (qualifying days, 400-year
+  cycle, or periodic intervals) instead of truncating, and
+  variable-shape daily/weekly/monthly/yearly series credit
+  by 400-year cycle. Only pathological combinations past a
+  bounded operation budget keep the previous truncation
+  bound.
+- Backup: hardlinked in-place write targets are refused on
+  Unix, extending the checkpoint-journal guard — history
+  and drill-history log appends, restore metadata-only
+  stamps, and demo-file writes check the link count so a
+  planted hard link cannot redirect a write onto a victim
+  file; restore overwrites of hardlinked destinations
+  still land by rename without chmodding the shared inode.
+  Temp-and-rename writers were audited and already replace
+  only the name. Windows link counts are not exposed by
+  std, so the guard remains Unix-only there.
 
 ### UI overhaul integrator sync 2026-12-26: gallery, catalog, changelog
 

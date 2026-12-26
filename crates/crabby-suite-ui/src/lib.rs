@@ -24,7 +24,9 @@
 //! the struct in [`chrome`]) and [`OsTokens`] (mapping in
 //! [`os`]); `space.*` / `radius.*` are the density-scaled
 //! [`space`] / [`radius`] accessors over [`density::Metrics`]
-//! (the single owner; `os::RADIUS_*` are nominal 100% values);
+//! (the single owner; `os::RADIUS_*` are nominal 100% values;
+//! [`radius_token`] maps a nominal corner radius onto the
+//! scaled `radius.*` token preserving its band offset);
 //! `type.*` is [`type_scale`] (`os::TYPE_*` alias it);
 //! `motion.*` is [`motion`] (frame pacing only; transition
 //! durations live in `ui::animation`); `density.*` is
@@ -64,7 +66,8 @@ pub use chrome::{
 pub use density::load_shared as load_density_settings;
 pub use density::{
     current as current_density, load_and_publish as load_and_publish_density,
-    metrics as density_metrics, set_current as set_density, Metrics, UiDensity,
+    metrics as density_metrics, radius_token, radius_token_with, set_current as set_density,
+    Metrics, UiDensity,
 };
 pub use icons::{draw_app_tile_icon, draw_glyph, svg_icon, IconGlyph, SuiteIcon, SUITE_ICONS};
 pub use os::{default_tokens, tokens, OsTokens};
@@ -93,7 +96,13 @@ mod token_tests {
     fn root_reexports_reach_token_surface() {
         // Compile-time reachability of the root token surface
         // (values pinned by the tests below).
-        let _ = (space::xs, radius::sm, motion::frame_pacer);
+        let _ = (
+            space::xs,
+            radius::sm,
+            motion::frame_pacer,
+            radius_token,
+            radius_token_with,
+        );
         let _ = type_scale::BODY;
         let _ = app_palette(ThemeKind::Light);
         let _ = app_pal;

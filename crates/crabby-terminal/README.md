@@ -82,7 +82,20 @@ usage), never silently ignored. `--help` prints usage;
 - Ctrl+Shift+L cycles Light/Dark/Glass chrome (the pane stays a
   dark terminal surface in every theme, like Windows Terminal).
   The choice is persisted in the session file and restored on
-  start (the `CRABBY_TERMINAL_THEME` QA override wins when set)
+  start (the `CRABBY_TERMINAL_THEME` QA override wins when set).
+  Chrome is the unified Crabby system shared with Paint/Text
+  Editor: navy tab/status bands with an 18px crab mark, a
+  floating command pill (split/settings/profile launchers),
+  the pane as a rounded clipped card on the canvas surround,
+  and dialogs opaque in Glass. The accent family
+  (`appearance.accent` in the shared Crabby settings;
+  `CRABBY_TERMINAL_ACCENT=coral|teal|navy|#rrggbb` QA
+  override) and the shared density settings recolor/resize
+  the chrome; a loaded `colors.conf` scheme still owns the
+  pane. Screenshot QA: `CRABBY_TERMINAL_RENDER=out.png`
+  (PNG via the shared encoder, PPM otherwise) with
+  `CRABBY_TERMINAL_RENDER_SIZE=2560x1440`; the set in
+  `screenshots/` is Light/Dark/Glass at desktop/laptop.
 - **Selection + clipboard** (`src/selection.rs`): drag to select
   (stream selection over scrollback + live screen, highlight in
   the pane), **Alt+drag selects a rectangular block** — the same

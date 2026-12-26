@@ -156,25 +156,14 @@ fn identity_of(md: &fs::Metadata) -> Option<(u64, u64)> {
     }
 }
 
-/// True when the file has no other name: a checkpoint that is
-/// a hard link to a file outside the partial would let the
-/// resume writer's torn-tail truncation and appends rewrite
-/// that victim through the shared inode (the symlink case is
-/// refused separately; a hard link passes every symlink
-/// check). Non-Unix std exposes no link count here, so the
-/// check is Unix-only, like the scrub paths.
-fn single_link(md: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        md.nlink() <= 1
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = md;
-        true
-    }
-}
+/// A checkpoint that is a hard link to a file outside the
+/// partial would let the resume writer's torn-tail truncation
+/// and appends rewrite that victim through the shared inode
+/// (the symlink case is refused separately; a hard link
+/// passes every symlink check). See [`crate::is_single_link`]
+/// for the Unix-only link-count check and its Windows
+/// residual.
+use crate::is_single_link as single_link;
 
 /// The partial directory itself must be a real directory:
 /// writing a checkpoint through a symlinked partial would

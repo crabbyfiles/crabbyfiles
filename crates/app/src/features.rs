@@ -292,6 +292,19 @@ impl App {
         self.preview_open = !self.preview_open;
         self.save_settings();
     }
+    /// Whether the preview pane is actually on screen at
+    /// window width `w`: open, wide enough, and not
+    /// suppressed by single-pane Columns/Gallery (dual pane
+    /// keeps it). Draw, content edges, the AT tree, and
+    /// preview:copy activation all gate on this one
+    /// predicate so they cannot drift apart — the tree
+    /// used to omit the drawn pane in dual Columns, and
+    /// preview:copy fired with the pane closed.
+    pub(crate) fn preview_visible(&self, w: f32) -> bool {
+        self.preview_open
+            && w > 920.0
+            && !(matches!(self.view, ViewMode::Columns | ViewMode::Gallery) && !self.dual)
+    }
     pub(crate) fn content_right(&self, w: f32) -> f32 {
         if i18n::is_rtl() {
             // Sidebar occupies the right edge (when not
@@ -302,7 +315,7 @@ impl App {
         if matches!(self.view, ViewMode::Columns | ViewMode::Gallery) && !self.dual {
             return w;
         }
-        if self.preview_open && w > 920.0 {
+        if self.preview_visible(w) {
             w - PREVIEW_W
         } else {
             w
@@ -526,10 +539,7 @@ impl App {
     }
 
     pub(crate) fn draw_preview_pane(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
-        if !self.preview_open
-            || w <= 920.0
-            || (matches!(self.view, ViewMode::Columns | ViewMode::Gallery) && !self.dual)
-        {
+        if !self.preview_visible(w) {
             return;
         }
         self.ensure_preview();

@@ -23,6 +23,7 @@
 //! conversion. Banners are drawn by this window.
 
 use crabby_suite_ui::chrome;
+use crabby_suite_ui::radius_token;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -53,34 +54,17 @@ const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
 
-/// `radius.*` token-plus-offset helper: this app's corner
-/// radii sit above the shared WinUI scale (sm/md/lg/xl =
-/// 4/6/8/12 at 100% density), so a nominal radius resolves
-/// as the nearest shared token at or below it plus its
-/// offset, with the offset scaled by the same factor as the
-/// token. Pixel-identical at default density; honours the
-/// radius/UI-scale sliders instead of freezing literals.
-/// Square (0) and sub-4 detail radii stay literal at call
-/// sites — they are geometry, not corner tokens.
-fn radius_token(nominal: f32) -> f32 {
-    radius_token_with(crabby_suite_ui::density_metrics(), nominal)
-}
-
-fn radius_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
-    if !nominal.is_finite() || nominal <= 0.0 {
-        return 0.0;
-    }
-    let (token, base) = if nominal >= 12.0 {
-        (m.radius_xl, 12.0)
-    } else if nominal >= 8.0 {
-        (m.radius_lg, 8.0)
-    } else if nominal >= 6.0 {
-        (m.radius_md, 6.0)
-    } else {
-        (m.radius_sm, 4.0)
-    };
-    (token + (nominal - base) * (token / base)).max(0.0)
-}
+/// `motion.*` adoption: this app has no hover or
+/// transition animation (hover is instant), so the
+/// shared duration tokens (`ui::motion`) have no
+/// literal to replace here. The
+/// event-loop sleep cap below is a wakeup bound — how
+/// long the loop may sleep before rechecking tick/
+/// expiry state with no following event — not a
+/// transition duration, so it stays a named local
+/// constant rather than borrowing a motion token
+/// with the wrong meaning.
+const TICK_WAKEUP_CAP: Duration = Duration::from_millis(250);
 
 /// Render-only forced UI state (store refresh is synchronous,
 /// so loading never claims async progress in the live app;
@@ -4760,8 +4744,8 @@ fn main() {
     loop {
         let wait = pacer
             .wait_duration(Instant::now())
-            .unwrap_or(Duration::from_millis(250))
-            .min(Duration::from_millis(250));
+            .unwrap_or(TICK_WAKEUP_CAP)
+            .min(TICK_WAKEUP_CAP);
         match window.next_event(wait) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -5652,6 +5636,11 @@ mod notifications_ui_tests {
     }
     #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
+        // Notifications call sites resolve to the shared suite-ui helper.
+        assert_eq!(
+            super::radius_token(16.0),
+            crabby_suite_ui::radius_token(16.0)
+        );
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
                 radius_pct,
@@ -5661,12 +5650,15 @@ mod notifications_ui_tests {
         };
         // Default density: pixel-identical to the literals.
         for nominal in [4.0, 8.0, 10.0, 12.0, 16.0, 18.0, 22.0, 26.0] {
-            assert_eq!(super::radius_token_with(at(100), nominal), nominal);
+            assert_eq!(
+                crabby_suite_ui::radius_token_with(at(100), nominal),
+                nominal
+            );
         }
         // Radius slider scales token and offset together.
-        assert_eq!(super::radius_token_with(at(200), 16.0), 32.0);
-        assert_eq!(super::radius_token_with(at(50), 16.0), 8.0);
-        assert_eq!(super::radius_token_with(at(0), 16.0), 0.0);
-        assert_eq!(super::radius_token_with(at(100), f32::NAN), 0.0);
+        assert_eq!(crabby_suite_ui::radius_token_with(at(200), 16.0), 32.0);
+        assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
+        assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
+        assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
     }
 }

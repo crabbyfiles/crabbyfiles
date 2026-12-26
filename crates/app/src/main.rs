@@ -2929,10 +2929,7 @@ impl App {
     /// pane (when shown) on the left.
     pub(crate) fn content_left(&self, w: f32) -> f32 {
         if i18n::is_rtl() {
-            if self.preview_open
-                && w > 920.0
-                && !(matches!(self.view, ViewMode::Columns | ViewMode::Gallery) && !self.dual)
-            {
+            if self.preview_visible(w) {
                 features::PREVIEW_W
             } else {
                 0.0

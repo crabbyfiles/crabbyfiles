@@ -2752,7 +2752,9 @@ impl App {
                 }
                 if let Some(entry) = self.catalog.get(&self.selected).cloned() {
                     let state = self.store.state(&entry.id);
-                    let header = Rect::new(cx, top_h() + 58.0, cw, 196.0);
+                    let geo =
+                        detail_geometry(cx, cw, matches!(state, InstallState::Downloading { .. }));
+                    let header = geo.header;
                     self.hits.push_semantic(
                         header,
                         "detail-summary",
@@ -2978,14 +2980,13 @@ impl App {
                         );
                     }
                     self.hits.push_semantic(
-                        Rect::new(cx, header.bottom() + 16.0, (cw - 280.0).max(80.0), 220.0),
+                        Rect::new(cx, geo.actions.bottom() + 16.0, geo.left_w.max(80.0), 220.0),
                         "detail-about",
                         HitMeta::button(format!("About {}: {}", entry.name, entry.description))
                             .role(ui::Role::Label)
                             .disabled(true),
                     );
-                    let facts = Rect::new(cx + cw - 252.0, header.bottom() + 16.0, 252.0, 430.0);
-                    if facts.bottom() < h - status_h() {
+                    if let Some(facts) = geo.facts.filter(|f| f.bottom() < h - status_h()) {
                         self.hits.push_semantic(
                             facts,
                             "detail-facts",
@@ -9399,6 +9400,91 @@ fn portability_panel_rect(app: &App, cx: f32, cw: f32) -> Rect {
     )
 }
 
+/// Detail-view geometry, shared by layout, painting, and the
+/// semantic registry so the three can never disagree.
+///
+/// The header card holds only identity plus the four primary
+/// actions. The remaining 25 actions live in their own card
+/// below it, in the left column beside the facts panel, so no
+/// button row spills past a card edge or under the facts panel
+/// (the old fixed rows ran ~264px below the 196px header card
+/// and, at the default 1180px width, underneath where the
+/// facts panel would paint). Columns adapt to the left-column
+/// width (4 at 1180px, 5 at 1440px, 2 when narrow, where the
+/// facts panel is dropped and the primary actions wrap 2x2).
+struct DetailGeometry {
+    header: Rect,
+    actions: Rect,
+    facts: Option<Rect>,
+    /// Width of the left column (actions card, About, plan).
+    left_w: f32,
+    /// action, uninstall, artifact, wishlist.
+    primary: [Rect; 4],
+    /// The 25 secondary actions, row-major in layout order.
+    secondary: Vec<Rect>,
+}
+
+const DETAIL_SECONDARY_COUNT: usize = 25;
+
+fn detail_geometry(cx: f32, cw: f32, downloading: bool) -> DetailGeometry {
+    let header_y = top_h() + 58.0;
+    // A download progress row sits between the state chip and
+    // the primary actions; the header grows to contain it
+    // instead of painting it over the buttons.
+    let progress_extra = if downloading { 22.0 } else { 0.0 };
+    let (primary, header_h) = if cw >= 820.0 {
+        let y = header_y + 100.0 + progress_extra;
+        (
+            [
+                Rect::new(cx + 128.0, y, 168.0, 38.0),
+                Rect::new(cx + 308.0, y, 128.0, 38.0),
+                Rect::new(cx + 448.0, y, 176.0, 38.0),
+                Rect::new(cx + 640.0, y, 150.0, 38.0),
+            ],
+            158.0 + progress_extra,
+        )
+    } else {
+        let btn_w = ((cw - 56.0) / 2.0).max(80.0);
+        let y = header_y + 112.0 + progress_extra;
+        (
+            [
+                Rect::new(cx + 24.0, y, btn_w, 36.0),
+                Rect::new(cx + 32.0 + btn_w, y, btn_w, 36.0),
+                Rect::new(cx + 24.0, y + 44.0, btn_w, 36.0),
+                Rect::new(cx + 32.0 + btn_w, y + 44.0, btn_w, 36.0),
+            ],
+            212.0 + progress_extra,
+        )
+    };
+    let header = Rect::new(cx, header_y, cw, header_h);
+    let actions_y = header.bottom() + 12.0;
+    let facts = (cw >= 760.0).then(|| Rect::new(cx + cw - 252.0, actions_y, 252.0, 430.0));
+    let left_w = if facts.is_some() { cw - 280.0 } else { cw };
+    let cols = (((left_w - 16.0) / 158.0).floor() as i32).clamp(2, 5) as usize;
+    let rows = DETAIL_SECONDARY_COUNT.div_ceil(cols);
+    let btn_w = (left_w - 24.0 - (cols - 1) as f32 * 8.0) / cols as f32;
+    let actions_h = 24.0 + rows as f32 * 32.0 + (rows - 1) as f32 * 6.0;
+    let actions = Rect::new(cx, actions_y, left_w, actions_h);
+    let secondary = (0..DETAIL_SECONDARY_COUNT)
+        .map(|i| {
+            Rect::new(
+                cx + 12.0 + (i % cols) as f32 * (btn_w + 8.0),
+                actions_y + 12.0 + (i / cols) as f32 * 38.0,
+                btn_w,
+                32.0,
+            )
+        })
+        .collect();
+    DetailGeometry {
+        header,
+        actions,
+        facts,
+        left_w,
+        primary,
+        secondary,
+    }
+}
+
 fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut nav_items = Vec::new();
     for (i, view) in [View::Home, View::Updates, View::Library]
@@ -9469,47 +9555,42 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let cw = w - cx - 20.0;
     if app.view == View::Detail {
         back = Some(Rect::new(cx, top_h() + 14.0, 86.0, 32.0));
-        detail_action = Some(Rect::new(cx + 128.0, top_h() + 158.0, 168.0, 38.0));
-        detail_uninstall = Some(Rect::new(cx + 308.0, top_h() + 158.0, 128.0, 38.0));
-        detail_artifact = Some(Rect::new(cx + 448.0, top_h() + 158.0, 176.0, 38.0));
-        detail_wishlist = Some(Rect::new(cx + 640.0, top_h() + 158.0, 150.0, 38.0));
-        detail_reviews = Some(Rect::new(cx + 128.0, top_h() + 204.0, 150.0, 38.0));
-        detail_queue = Some(Rect::new(cx + 290.0, top_h() + 204.0, 190.0, 38.0));
-        detail_storage = Some(Rect::new(cx + 492.0, top_h() + 204.0, 150.0, 38.0));
-        detail_gift = Some(Rect::new(cx + 654.0, top_h() + 204.0, 150.0, 38.0));
-        detail_sharing = Some(Rect::new(cx + 128.0, top_h() + 250.0, 150.0, 38.0));
-        detail_bundles = Some(Rect::new(cx + 290.0, top_h() + 250.0, 150.0, 38.0));
-        detail_price = Some(Rect::new(cx + 452.0, top_h() + 250.0, 170.0, 38.0));
-        detail_media = Some(Rect::new(cx + 634.0, top_h() + 250.0, 170.0, 38.0));
-        detail_compat = Some(Rect::new(cx + 128.0, top_h() + 296.0, 220.0, 38.0));
-        detail_editorial = Some(Rect::new(cx + 360.0, top_h() + 296.0, 220.0, 38.0));
-        detail_parental = Some(Rect::new(cx + 592.0, top_h() + 296.0, 212.0, 38.0));
-        // Four across at 160px inside the 804px content
-        // column: a fifth row would overlap the About /
-        // What's-new text below the header.
-        detail_preorder = Some(Rect::new(cx + 128.0, top_h() + 342.0, 160.0, 38.0));
-        detail_addons = Some(Rect::new(cx + 296.0, top_h() + 342.0, 160.0, 38.0));
-        detail_notes_diff = Some(Rect::new(cx + 464.0, top_h() + 342.0, 160.0, 38.0));
-        detail_grants = Some(Rect::new(cx + 632.0, top_h() + 342.0, 160.0, 38.0));
-        // Leap-42 sixth row; the About body shifts down
-        // by the same 46px in draw_detail.
-        detail_responses = Some(Rect::new(cx + 128.0, top_h() + 388.0, 160.0, 38.0));
-        detail_facets = Some(Rect::new(cx + 296.0, top_h() + 388.0, 160.0, 38.0));
-        // Leap-43 fills the two free sixth-row slots.
-        detail_bundle_depth = Some(Rect::new(cx + 464.0, top_h() + 388.0, 160.0, 38.0));
-        detail_region_pricing = Some(Rect::new(cx + 632.0, top_h() + 388.0, 160.0, 38.0));
-        // Leap-44 seventh row; the About body shifts down
-        // by the same 46px in draw_detail.
-        detail_subscriptions = Some(Rect::new(cx + 128.0, top_h() + 434.0, 160.0, 38.0));
-        // Leap-45 fills the free seventh-row slots.
-        detail_family_approvals = Some(Rect::new(cx + 464.0, top_h() + 434.0, 160.0, 38.0));
-        // Leap-45 fills the free seventh-row slots.
-        detail_update_scheduling = Some(Rect::new(cx + 296.0, top_h() + 434.0, 160.0, 38.0));
-        // Leap-46 fills the free seventh-row slot and adds
-        // an eighth row; the About body shifts down 46px.
-        detail_download_history = Some(Rect::new(cx + 632.0, top_h() + 434.0, 160.0, 38.0));
-        detail_developer_verification = Some(Rect::new(cx + 128.0, top_h() + 480.0, 160.0, 38.0));
-        detail_ratings_histogram = Some(Rect::new(cx + 296.0, top_h() + 480.0, 160.0, 38.0));
+        let downloading = matches!(
+            app.store.state(&app.selected),
+            InstallState::Downloading { .. }
+        );
+        let geo = detail_geometry(cx, cw, downloading);
+        detail_action = Some(geo.primary[0]);
+        detail_uninstall = Some(geo.primary[1]);
+        detail_artifact = Some(geo.primary[2]);
+        detail_wishlist = Some(geo.primary[3]);
+        // Secondary actions, row-major (see DetailGeometry).
+        let sec = &geo.secondary;
+        detail_reviews = Some(sec[0]);
+        detail_queue = Some(sec[1]);
+        detail_storage = Some(sec[2]);
+        detail_gift = Some(sec[3]);
+        detail_sharing = Some(sec[4]);
+        detail_bundles = Some(sec[5]);
+        detail_price = Some(sec[6]);
+        detail_media = Some(sec[7]);
+        detail_compat = Some(sec[8]);
+        detail_editorial = Some(sec[9]);
+        detail_parental = Some(sec[10]);
+        detail_preorder = Some(sec[11]);
+        detail_addons = Some(sec[12]);
+        detail_notes_diff = Some(sec[13]);
+        detail_grants = Some(sec[14]);
+        detail_responses = Some(sec[15]);
+        detail_facets = Some(sec[16]);
+        detail_bundle_depth = Some(sec[17]);
+        detail_region_pricing = Some(sec[18]);
+        detail_subscriptions = Some(sec[19]);
+        detail_family_approvals = Some(sec[20]);
+        detail_update_scheduling = Some(sec[21]);
+        detail_download_history = Some(sec[22]);
+        detail_developer_verification = Some(sec[23]);
+        detail_ratings_histogram = Some(sec[24]);
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -11971,8 +12052,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     if let Some(back) = lay.back {
         draw_button(p, text, app, back, &format!("< {}", app.t("back")), false);
     }
-    // header card (opaque even in Glass)
-    let header = Rect::new(cx, top_h() + 58.0, cw, 196.0);
+    // Header card (opaque even in Glass): identity plus the
+    // primary actions. Secondary actions get their own card
+    // below it (see DetailGeometry) instead of spilling past
+    // the header's bottom edge.
+    let geo = detail_geometry(cx, cw, matches!(state, InstallState::Downloading { .. }));
+    let header = geo.header;
     p.shadow(
         header,
         design::RADIUS_CARD,
@@ -11982,6 +12067,15 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     );
     p.rounded_rect(header, design::RADIUS_CARD, theme.dialog_card());
     p.border(header, design::RADIUS_CARD, 1.0, theme.border);
+    p.shadow(
+        geo.actions,
+        design::RADIUS_CARD,
+        Point::new(0.0, 2.0),
+        7.0,
+        app.design.shadow,
+    );
+    p.rounded_rect(geo.actions, design::RADIUS_CARD, theme.dialog_card());
+    p.border(geo.actions, design::RADIUS_CARD, 1.0, theme.border);
     let tile = Rect::new(cx + 24.0, header.origin.y + 24.0, 80.0, 80.0);
     p.rounded_rect(tile, 16.0, tile_color(entry.category));
     text.draw_center(
@@ -12112,26 +12206,25 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         draw_progress(
             p,
             theme,
-            Rect::new(tx, header.origin.y + 122.0, 320.0, 7.0),
+            Rect::new(tx, header.origin.y + 104.0, 320.0, 7.0),
             progress.fraction(),
         );
         text.draw(
             p,
             &progress.label(elapsed),
             tx + 332.0,
-            header.origin.y + 129.0,
+            header.origin.y + 111.0,
             12.0,
             theme.text_muted,
         );
     }
 
-    // body: about + facts + release notes. The five detail
-    // button rows run 126px past the header card, so the
-    // body starts below them instead of under the buttons.
-    let mut y = header.origin.y + header.size.height + 264.0;
+    // Body: about + release notes below the actions card,
+    // facts beside it. Nothing paints over a button row.
+    let mut y = geo.actions.bottom() + 28.0;
     text.draw(p, app.t("about"), cx, y, 16.0, theme.text);
     y += 22.0;
-    for line in text.wrap(&entry.description, 13.5, cw - 280.0, 4) {
+    for line in text.wrap(&entry.description, 13.5, geo.left_w, 4) {
         text.draw(p, &line, cx, y, 13.5, theme.text_muted);
         y += 19.0;
     }
@@ -12150,7 +12243,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         text.draw(p, &head, cx, y, 13.5, theme.text);
         y += 19.0;
         for hl in &note.highlights {
-            for line in text.wrap(&format!("• {hl}"), 13.0, cw - 300.0, 2) {
+            for line in text.wrap(&format!("• {hl}"), 13.0, geo.left_w - 20.0, 2) {
                 text.draw(p, &line, cx + 8.0, y, 13.0, theme.text_muted);
                 y += 18.0;
             }
@@ -12172,7 +12265,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         // Real free space of the volume staging/install will use.
         available_space_bytes(&app.home.join("stage")),
     );
-    let plan_w = cw - 280.0;
+    let plan_w = geo.left_w;
     let mut step_lines: Vec<Vec<String>> = Vec::new();
     // Compact rows: a five-step update plan (incl. disk-space
     // preflight) must fit under About/What's-new at 760px tall;
@@ -12241,14 +12334,8 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
             py += 4.0;
         }
     }
-    // facts panel
-    let facts = Rect::new(
-        cx + cw - 252.0,
-        header.origin.y + header.size.height + 16.0,
-        252.0,
-        430.0,
-    );
-    if facts.origin.y + facts.size.height < h - status_h() {
+    // facts panel, beside the actions card
+    if let Some(facts) = geo.facts.filter(|f| f.bottom() < h - status_h()) {
         p.rounded_rect(facts, 10.0, theme.dialog_card());
         p.border(facts, 10.0, 1.0, theme.border);
         let rows = [
@@ -17928,6 +18015,69 @@ mod gui_wiring_tests {
         let saved = load_state(&dir).unwrap().expect("state saved");
         assert!(saved.installed.contains_key("com.crabbyfiles.files"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detail_button_rows_stay_inside_their_cards() {
+        // Regression: the fixed detail button rows used to run
+        // ~264px past the header card's bottom edge (and under
+        // the facts panel at the default width). Every detail
+        // button must now sit inside the header card (primary)
+        // or the actions card (secondary), inside the content
+        // column, clear of the facts panel, and not overlap
+        // another button, at desktop and minimum widths alike.
+        let (mut app, _home) = a11y_app("detail-geometry");
+        app.view = View::Detail;
+        for (w, h) in [
+            (1180.0, 760.0),
+            (1440.0, 900.0),
+            (1920.0, 1080.0),
+            (720.0, 450.0),
+        ] {
+            let cx = NAV_W + 20.0;
+            let cw = w - cx - 20.0;
+            for downloading in [false, true] {
+                let geo = detail_geometry(cx, cw, downloading);
+                assert_eq!(geo.secondary.len(), DETAIL_SECONDARY_COUNT);
+                let inside = |btn: Rect, card: Rect| {
+                    btn.left() >= card.left()
+                        && btn.right() <= card.right()
+                        && btn.top() >= card.top()
+                        && btn.bottom() <= card.bottom()
+                };
+                for btn in geo.primary {
+                    assert!(inside(btn, geo.header), "{w}x{h} primary {btn:?}");
+                }
+                for btn in &geo.secondary {
+                    assert!(inside(*btn, geo.actions), "{w}x{h} secondary {btn:?}");
+                }
+                // Cards stack without overlapping; About starts
+                // below the actions card, facts beside it.
+                assert!(geo.actions.top() >= geo.header.bottom());
+                if let Some(facts) = geo.facts {
+                    assert!(!geo.actions.intersects(facts), "{w}x{h} facts overlap");
+                    assert_eq!(facts.top(), geo.actions.top());
+                }
+                let buttons: Vec<Rect> = geo
+                    .primary
+                    .into_iter()
+                    .chain(geo.secondary.iter().copied())
+                    .collect();
+                for (i, a) in buttons.iter().enumerate() {
+                    assert!(a.left() >= cx && a.right() <= cx + cw, "{w}x{h} {a:?}");
+                    for b in &buttons[i + 1..] {
+                        assert!(!a.intersects(*b), "{w}x{h} {a:?} vs {b:?}");
+                    }
+                }
+            }
+            // The painted/hit layout agrees with the geometry.
+            let lay = layout(&app, w, h);
+            let geo = detail_geometry(cx, cw, false);
+            assert_eq!(lay.detail_action, Some(geo.primary[0]));
+            assert_eq!(lay.detail_wishlist, Some(geo.primary[3]));
+            assert_eq!(lay.detail_reviews, Some(geo.secondary[0]));
+            assert_eq!(lay.detail_ratings_histogram, Some(geo.secondary[24]));
+        }
     }
 
     #[test]

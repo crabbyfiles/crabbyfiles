@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use crabby_devmgr::*;
 use crabby_suite_ui::chrome as suite;
+use crabby_suite_ui::radius_token;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -43,34 +44,17 @@ use ui::{Theme, ThemeKind};
 // color.accent.* / space.* / radius.* / density.* — space, radius
 // and density come from the shared owner
 // (`crabby_suite_ui::density_metrics`), never a local fork.
-/// `radius.*` token-plus-offset helper: this app's corner
-/// radii sit above the shared WinUI scale (sm/md/lg/xl =
-/// 4/6/8/12 at 100% density), so a nominal radius resolves
-/// as the nearest shared token at or below it plus its
-/// offset, with the offset scaled by the same factor as the
-/// token. Pixel-identical at default density; honours the
-/// radius/UI-scale sliders instead of freezing literals.
-/// Square (0) and sub-4 detail radii stay literal at call
-/// sites — they are geometry, not corner tokens.
-fn radius_token(nominal: f32) -> f32 {
-    radius_token_with(crabby_suite_ui::density_metrics(), nominal)
-}
-
-fn radius_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
-    if !nominal.is_finite() || nominal <= 0.0 {
-        return 0.0;
-    }
-    let (token, base) = if nominal >= 12.0 {
-        (m.radius_xl, 12.0)
-    } else if nominal >= 8.0 {
-        (m.radius_lg, 8.0)
-    } else if nominal >= 6.0 {
-        (m.radius_md, 6.0)
-    } else {
-        (m.radius_sm, 4.0)
-    };
-    (token + (nominal - base) * (token / base)).max(0.0)
-}
+/// `motion.*` adoption: this app has no hover or
+/// transition animation (hover is instant), so the
+/// shared duration tokens (`ui::motion`) have no
+/// literal to replace here. The
+/// event-loop sleep cap below is a wakeup bound — how
+/// long the loop may sleep before rechecking tick/
+/// expiry state with no following event — not a
+/// transition duration, so it stays a named local
+/// constant rather than borrowing a motion token
+/// with the wrong meaning.
+const TICK_WAKEUP_CAP: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AccentChoice {
@@ -99,7 +83,8 @@ impl AccentChoice {
     }
     /// Shared `appearance.accent` family this choice maps to;
     /// Amber is this app's extra cycle stop with no shared
-    /// family, so it keeps its local warn token.
+    /// accent family, so it resolves through the shared
+    /// semantic warn token (`Pal::warn`) instead.
     fn shared(self) -> Option<crabby_suite_ui::AccentChoice> {
         match self {
             Self::Coral => Some(crabby_suite_ui::AccentChoice::Coral),
@@ -133,6 +118,7 @@ struct DevmgrTokens {
     accent: Color,            // color.accent.fill
     accent_ink: Color,        // color.accent.ink
     accent_soft: Color,       // color.accent.soft
+    on_accent: Color,         // color.accent.on-accent (ink on accent fill; on-warn when Amber)
     teal: Color,              // color.teal
     navy: Color,              // color.navy
     warn: Color,              // color.status.warn
@@ -147,14 +133,31 @@ fn tokens_for(kind: ThemeKind, accent: AccentChoice) -> DevmgrTokens {
     let app = crabby_suite_ui::app_palette(kind);
     let pal = suite::palette(kind);
     // Coral/teal/navy resolve through the shared
-    // app_palette_with_accent; Amber (no shared family)
-    // keeps the semantic warn token.
-    let (a_fill, a_ink) = match accent.shared() {
+    // app_palette_with_accent; Amber (no shared accent
+    // family) resolves through the shared semantic warn
+    // token for fill, ink, soft wash and on-fill ink alike
+    // — no local amber hex, and no teal wash under warn
+    // ink. The wash keeps the teal-soft alpha so its
+    // weight is unchanged. Dark/Glass warn is a pale
+    // amber: white ink on it fails AA, so its on-fill ink
+    // is contrast-picked (on_fill), as app_palette_with_accent
+    // does for the shared families' on_accent.
+    let (a_fill, a_ink, a_soft, a_on) = match accent.shared() {
         Some(shared) => {
             let accented = crabby_suite_ui::app_palette_with_accent(kind, shared);
-            (accented.accent, accented.accent_ink)
+            (
+                accented.accent,
+                accented.accent_ink,
+                app.teal_soft,
+                accented.on_accent,
+            )
         }
-        None => (pal.warn, pal.warn),
+        None => (
+            pal.warn,
+            pal.warn,
+            pal.warn.with_alpha(app.teal_soft.a),
+            on_fill(pal.warn),
+        ),
     };
     DevmgrTokens {
         surface_bg_top: app.bg_top,
@@ -168,13 +171,26 @@ fn tokens_for(kind: ThemeKind, accent: AccentChoice) -> DevmgrTokens {
         border: app.line,
         accent: a_fill,
         accent_ink: a_ink,
-        accent_soft: app.teal_soft,
+        accent_soft: a_soft,
+        on_accent: a_on,
         teal: app.teal,
         navy: app.chrome_bottom,
         warn: pal.warn,
         danger: pal.danger,
         good: pal.good,
         track: pal.chip,
+    }
+}
+
+/// Ink on a filled token: white/black whichever contrasts
+/// more (the rule `app_palette_with_accent` uses for
+/// `on_accent`). Pale Dark/Glass semantic fills (warn,
+/// danger, good) take black; deep fills keep white.
+fn on_fill(fill: Color) -> Color {
+    if Color::WHITE.contrast_ratio(fill) >= Color::BLACK.contrast_ratio(fill) {
+        Color::WHITE
+    } else {
+        Color::BLACK
     }
 }
 
@@ -1777,8 +1793,10 @@ fn draw_button(
             p.border(r, rad, 1.0, tk.border);
         }
     }
-    let col = if filled.is_some() {
-        Color::WHITE
+    // Filled buttons take accent/good/danger fills; pale
+    // Dark/Glass fills (incl. Amber's warn) need black ink.
+    let col = if let Some(c) = filled {
+        on_fill(c)
     } else if enabled {
         tk.ink_primary
     } else {
@@ -2082,7 +2100,9 @@ fn draw_header(
             r.center().x,
             r.center().y + 4.5,
             12.5,
-            Color::WHITE,
+            // Active pill sits on the accent fill (pale warn
+            // when Amber); inactive sits on dark chrome.
+            if active { tk.on_accent } else { Color::WHITE },
         );
     };
     pill_btn(p, l.locale_btn, &app.locale.code().to_uppercase(), false);
@@ -2532,7 +2552,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         tk.accent.lerp(Color::WHITE, 0.12),
         tk.accent,
     );
-    category_icon(p, Some(dev.category), chip.center(), Color::WHITE);
+    category_icon(p, Some(dev.category), chip.center(), tk.on_accent);
     let name_lines = text.wrap(&dev.name, 16.0, inner_w - 58.0, 2);
     for (i, line) in name_lines.iter().enumerate() {
         text.draw(
@@ -3344,8 +3364,8 @@ fn main() {
         // expiry is still noticed with no following event).
         let wait = pacer
             .wait_duration(Instant::now())
-            .unwrap_or(Duration::from_millis(200))
-            .min(Duration::from_millis(200));
+            .unwrap_or(TICK_WAKEUP_CAP)
+            .min(TICK_WAKEUP_CAP);
         let event = window.next_event(wait);
         if event.is_some() {
             dirty = true;
@@ -3990,6 +4010,7 @@ mod devmgr_ui_tests {
     fn tokens_and_accent_cycle() {
         assert_eq!(AccentChoice::parse("coral"), Some(AccentChoice::Coral));
         assert_eq!(AccentChoice::parse("teal"), Some(AccentChoice::Teal));
+        assert_eq!(AccentChoice::parse("amber"), Some(AccentChoice::Amber));
         assert_eq!(AccentChoice::parse("bogus"), None);
         let mut a = AccentChoice::Coral;
         for _ in 0..4 {
@@ -4020,6 +4041,7 @@ mod devmgr_ui_tests {
             assert_eq!(coral.accent, app.accent);
             assert_eq!(coral.accent_ink, app.accent_ink);
             assert_eq!(coral.accent_soft, app.teal_soft);
+            assert_eq!(coral.on_accent, app.on_accent);
             assert_eq!(coral.teal, app.teal);
             assert_eq!(coral.navy, app.chrome_bottom);
             assert_eq!(coral.warn, pal.warn);
@@ -4039,9 +4061,49 @@ mod devmgr_ui_tests {
                 AccentChoice::Teal
             );
             assert_eq!(AccentChoice::Amber.shared(), None);
+            // Amber is the shared semantic warn token end to
+            // end: fill, ink and soft wash, no local hex and
+            // no teal wash under warn ink.
             let amber = tokens_for(kind, AccentChoice::Amber);
-            assert_eq!(amber.accent, pal.warn);
-            assert_eq!(amber.accent_ink, pal.warn);
+            assert_eq!(amber.warn, pal.warn, "{kind:?} warn");
+            assert_eq!(amber.accent, pal.warn, "{kind:?} amber fill");
+            assert_eq!(amber.accent_ink, pal.warn, "{kind:?} amber ink");
+            assert_eq!(
+                amber.accent_soft,
+                pal.warn.with_alpha(app.teal_soft.a),
+                "{kind:?} amber soft"
+            );
+            // On-accent ink when Amber is the on-warn ink and
+            // meets AA on the warn fill in every theme
+            // (white fails on Dark/Glass pale amber).
+            assert_eq!(amber.on_accent, on_fill(pal.warn), "{kind:?} on-warn");
+            assert!(
+                amber.on_accent.contrast_ratio(pal.warn) >= 4.5,
+                "{kind:?} on-warn contrast {}",
+                amber.on_accent.contrast_ratio(pal.warn)
+            );
+            // Every accent family's on-fill ink meets AA on
+            // its fill, as does the filled-button rule
+            // (on_fill) on the semantic fills it carries.
+            for choice in [
+                AccentChoice::Coral,
+                AccentChoice::Teal,
+                AccentChoice::Navy,
+                AccentChoice::Amber,
+            ] {
+                let tk = tokens_for(kind, choice);
+                assert!(
+                    tk.on_accent.contrast_ratio(tk.accent) >= 4.5,
+                    "{kind:?} {choice:?} on_accent contrast {}",
+                    tk.on_accent.contrast_ratio(tk.accent)
+                );
+            }
+            for fill in [pal.warn, pal.danger, pal.good] {
+                assert!(
+                    on_fill(fill).contrast_ratio(fill) >= 4.5,
+                    "{kind:?} on_fill"
+                );
+            }
         }
     }
 
@@ -4056,6 +4118,11 @@ mod devmgr_ui_tests {
     }
     #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
+        // Device call sites resolve to the shared suite-ui helper.
+        assert_eq!(
+            super::radius_token(16.0),
+            crabby_suite_ui::radius_token(16.0)
+        );
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
                 radius_pct,
@@ -4065,12 +4132,15 @@ mod devmgr_ui_tests {
         };
         // Default density: pixel-identical to the literals.
         for nominal in [4.0, 8.0, 10.0, 12.0, 16.0, 18.0, 22.0, 26.0] {
-            assert_eq!(super::radius_token_with(at(100), nominal), nominal);
+            assert_eq!(
+                crabby_suite_ui::radius_token_with(at(100), nominal),
+                nominal
+            );
         }
         // Radius slider scales token and offset together.
-        assert_eq!(super::radius_token_with(at(200), 16.0), 32.0);
-        assert_eq!(super::radius_token_with(at(50), 16.0), 8.0);
-        assert_eq!(super::radius_token_with(at(0), 16.0), 0.0);
-        assert_eq!(super::radius_token_with(at(100), f32::NAN), 0.0);
+        assert_eq!(crabby_suite_ui::radius_token_with(at(200), 16.0), 32.0);
+        assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
+        assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
+        assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
     }
 }

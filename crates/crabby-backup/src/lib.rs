@@ -2134,6 +2134,30 @@ pub(crate) fn is_invisible_format_char(c: char) -> bool {
             | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
 }
 
+/// True when the file has no other name. Any path that
+/// writes an existing file in place (append, truncate,
+/// metadata stamp) must refuse a multi-link target: a hard
+/// link planted at that name shares its inode with a victim
+/// outside the tree, so the write would rewrite the victim
+/// (a hard link passes every symlink check). Paths that
+/// stage a temp and rename over the name, or create_new,
+/// replace/unlink only the name and need no such guard.
+/// Non-Unix std exposes no link count here, so the check is
+/// Unix-only, like the scrub paths: on Windows a hardlinked
+/// in-place target remains a documented residual.
+pub(crate) fn is_single_link(md: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        md.nlink() <= 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        true
+    }
+}
+
 /// Add `O_NOFOLLOW` (where the value is known) so a symlink
 /// swapped in after a `symlink_metadata` check is refused by
 /// the kernel instead of followed (proof79). Other platforms
@@ -3093,8 +3117,9 @@ impl HistoryEntry {
 
 pub fn append_history(job_dir: &Path, entry: &HistoryEntry) -> Result<()> {
     fs::create_dir_all(job_dir)?;
-    // A planted symlink at the job dir or at history.log must
-    // not redirect appends outside the job folder.
+    // A planted symlink at the job dir or at history.log, or
+    // a hardlinked history.log, must not redirect appends
+    // outside the job folder.
     if fs::symlink_metadata(job_dir)
         .map(|m| m.file_type().is_symlink() || !m.is_dir())
         .unwrap_or(true)
@@ -3106,9 +3131,11 @@ pub fn append_history(job_dir: &Path, entry: &HistoryEntry) -> Result<()> {
     }
     let path = job_dir.join(HISTORY_NAME);
     if let Ok(md) = fs::symlink_metadata(&path) {
-        if md.file_type().is_symlink() || !md.is_file() {
+        // Single-link too: a hardlinked history.log would let
+        // the append rewrite the victim sharing its inode.
+        if md.file_type().is_symlink() || !md.is_file() || !is_single_link(&md) {
             return invalid(format!(
-                "refusing to append history: {} is not a regular file",
+                "refusing to append history: {} is not a regular single-link file",
                 path.display()
             ));
         }
@@ -3122,6 +3149,16 @@ pub fn append_history(job_dir: &Path, entry: &HistoryEntry) -> Result<()> {
     }
     apply_no_follow(&mut opts);
     let mut f = opts.open(&path)?;
+    // Prove the opened handle is still single-link before
+    // writing: a hard link swapped in after the check above
+    // must not be appended through.
+    let opened = f.metadata()?;
+    if !opened.is_file() || !is_single_link(&opened) {
+        return invalid(format!(
+            "refusing to append history: {} is not a regular single-link file",
+            path.display()
+        ));
+    }
     f.write_all(entry.to_line().as_bytes())?;
     Ok(())
 }
@@ -6644,8 +6681,26 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 // the bytes already match). Unavailable (no
                 // primary in a selective plan, other filesystem)
                 // leaves the correct separate copy in place.
-                if matches!(try_land_hardlink(plan, a), HardlinkLanding::Landed) {
-                    report.hardlinks_created += 1;
+                match try_land_hardlink(plan, a) {
+                    HardlinkLanding::Landed => report.hardlinks_created += 1,
+                    // Landed/already-linked destinations share
+                    // the restored primary's inode by design, so
+                    // stamping metadata there is the hard-link
+                    // feature. An unavailable re-link leaves the
+                    // pre-existing file in place: if that file is
+                    // hardlinked to a victim outside the target,
+                    // the in-place mode/mtime stamp would rewrite
+                    // the victim's metadata, so refuse instead.
+                    HardlinkLanding::Unavailable => {
+                        let md = fs::symlink_metadata(&a.destination)?;
+                        if !is_single_link(&md) {
+                            return invalid(format!(
+                                "restore refused: {} is hardlinked to another file; refusing to stamp metadata through it; re-plan",
+                                a.destination.display()
+                            ));
+                        }
+                    }
+                    HardlinkLanding::AlreadyLinked => {}
                 }
                 apply_restored_metadata(a)?;
                 report.metadata_updated += 1;
@@ -6687,12 +6742,19 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     // explicitly planned, so make it writable to
                     // land the new bytes — the new recorded mode
                     // is applied immediately after.
+                    // Single-link only: chmodding a destination
+                    // hardlinked to a victim outside the target
+                    // would widen the victim's mode, and the
+                    // rename landing needs no writable file --
+                    // only a writable directory -- so a
+                    // multi-link target is left exactly as found
+                    // and replaced by name.
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
                         if let Ok(md) = fs::symlink_metadata(&a.destination) {
                             let cur = md.permissions().mode() & 0o777;
-                            if cur & 0o200 == 0 {
+                            if cur & 0o200 == 0 && is_single_link(&md) {
                                 fs::set_permissions(
                                     &a.destination,
                                     fs::Permissions::from_mode(cur | 0o200),
@@ -13129,6 +13191,99 @@ mod hardlink_tests {
             assert!(append_history(&job_dir, &entry).is_err());
             assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlinked_history_log_append_refused_victim_untouched() {
+        let tmp = TempDir::new("history-hardlink");
+        let job_dir = tmp.path().join("job");
+        fs::create_dir_all(&job_dir).unwrap();
+        // history.log is a second name for a victim outside
+        // the job dir: appending would write through the
+        // shared inode (the symlink refusal cannot see it).
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, "keep me").unwrap();
+        fs::hard_link(&victim, job_dir.join(HISTORY_NAME)).unwrap();
+        let entry = HistoryEntry {
+            unix: 1,
+            job_id: "docs".into(),
+            event: HistoryEvent::BackupCompleted,
+            snapshot_id: "s".into(),
+            files: 0,
+            bytes: 0,
+            message: "evil".into(),
+        };
+        assert!(append_history(&job_dir, &entry).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_metadata_and_overwrite_never_touch_hardlinked_victim() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("restore-hardlink-victim");
+        let src = tmp.path().join("docs");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"alpha").unwrap();
+        fs::set_permissions(src.join("a.txt"), fs::Permissions::from_mode(0o751)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(src.join("a.txt"))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_001))
+            .unwrap();
+        let job = BackupJob::new("Docs", vec![src], tmp.path().join("backups"));
+        let report = run_backup(&job, 1_700_000_000).unwrap();
+        let target = tmp.path().join("restore");
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        execute_restore(&plan).unwrap();
+        let dest = target.join("0-docs/a.txt");
+
+        // Metadata-only repair: identical bytes, drifted
+        // mode/mtime, but the destination is a hard link to a
+        // victim outside the target. Stamping metadata in
+        // place would chmod/retime the victim, so refuse.
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, b"alpha").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&victim)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+        fs::remove_file(&dest).unwrap();
+        fs::hard_link(&victim, &dest).unwrap();
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        assert_eq!(plan.actions[0].kind, RestoreActionKind::Metadata);
+        assert!(execute_restore(&plan).is_err());
+        let md = fs::symlink_metadata(&victim).unwrap();
+        assert_eq!(md.permissions().mode() & 0o777, 0o644);
+        assert_eq!(modified_unix(&md), 1_700_000_000);
+        assert_eq!(fs::read(&victim).unwrap(), b"alpha");
+
+        // Overwrite of a read-only hardlinked destination:
+        // landing replaces the name by rename, so it must
+        // succeed without the make-writable chmod touching
+        // the victim sharing the old inode.
+        fs::remove_file(&dest).unwrap();
+        fs::remove_file(&victim).unwrap();
+        fs::write(&victim, b"different").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::hard_link(&victim, &dest).unwrap();
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(plan.actions[0].kind, RestoreActionKind::Overwrite);
+        execute_restore(&plan).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"alpha");
+        assert_eq!(fs::read(&victim).unwrap(), b"different");
+        let md = fs::symlink_metadata(&victim).unwrap();
+        assert_eq!(md.permissions().mode() & 0o777, 0o444);
     }
 
     #[test]
