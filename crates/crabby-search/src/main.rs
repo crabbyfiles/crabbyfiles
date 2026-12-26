@@ -50,9 +50,9 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha,
-    HoverFades,
+    breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token, panel_size,
+    radius_token, row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token, stroke,
+    wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -266,18 +266,23 @@ fn layout_content(w: f32, h: f32) -> Layout {
             16.0,
             124.0 + i as f32 * row_pitch::NAV,
             (sidebar_w - 32.0).max(0.0),
-            42.0,
+            control_token(42.0),
         );
     }
     let avail = (w - sidebar_w - 48.0).max(320.0);
     let content_w = avail.min(content::STANDARD);
     let content_x = sidebar_w + 24.0 + (avail - content_w) / 2.0;
-    let clear_btn = Rect::new(content_x + content_w - 76.0, 20.0, 76.0, 36.0);
+    let clear_btn = Rect::new(
+        content_x + content_w - 76.0,
+        20.0,
+        76.0,
+        control_token(36.0),
+    );
     let tx = clear_btn.x() - 12.0 - 192.0;
     let theme_btns = [
-        Rect::new(tx, 20.0, 64.0, 36.0),
-        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
-        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+        Rect::new(tx, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 64.0, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 128.0, 20.0, 64.0, control_token(36.0)),
     ];
     let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
     let status_bar = Rect::new(content_x, h - 48.0, content_w, 36.0);
@@ -1206,7 +1211,12 @@ fn draw_clipped(
         let qw = text.width(shown, 21.0).min(width - 120.0 - badge_w);
         p.fill_rect(Rect::new(x + 66.0 + qw, y + 18.0, 2.0, 26.0), pal.accent);
     }
-    let badge_r = Rect::new(x + width - badge_w - 14.0, y + 19.0, badge_w, 24.0);
+    let badge_r = Rect::new(
+        x + width - badge_w - 14.0,
+        y + 19.0,
+        badge_w,
+        control_token(24.0),
+    );
     p.rounded_rect(badge_r, radius_token(12.0), pal.accent_soft);
     p.border(
         badge_r,
@@ -1249,7 +1259,7 @@ fn draw_clipped(
             if cx + cw > x + width {
                 break;
             }
-            let r = Rect::new(cx, y, cw, 32.0);
+            let r = Rect::new(cx, y, cw, control_token(32.0));
             let active = app.filter == *chip;
             if active {
                 p.rounded_rect(r, radius_token(16.0), accent_fill(app));
@@ -1485,7 +1495,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         l.accent_btn.x() - 8.0,
         16.0,
         l.clear_btn.right() - l.accent_btn.x() + 16.0,
-        44.0,
+        control_token(44.0),
     );
     p.rounded_rect(pill_r, radius_token(22.0), app_pal.content.with_alpha(255));
     p.border(pill_r, radius_token(22.0), stroke::HAIRLINE, app_pal.line);
@@ -1718,9 +1728,14 @@ fn draw_confirm_dialog(
         panel.right() - 24.0 - 190.0,
         panel.bottom() - 66.0,
         190.0,
-        42.0,
+        control_token(42.0),
     );
-    let cancel = Rect::new(confirm.x() - 12.0 - 110.0, confirm.y(), 110.0, 42.0);
+    let cancel = Rect::new(
+        confirm.x() - 12.0 - 110.0,
+        confirm.y(),
+        110.0,
+        control_token(42.0),
+    );
     chrome::button(
         text,
         p,
@@ -1806,7 +1821,7 @@ fn draw_query_chips(
     if chips.is_empty() {
         return 0.0;
     }
-    let chip_h = 26.0;
+    let chip_h = control_token(26.0);
     let row_gap = 8.0;
     let mut cx = x;
     let mut cy = y;
@@ -2140,7 +2155,7 @@ fn draw_preview(
     let status = item.status.label();
     let sw = text.width(status, 11.5) + 18.0;
     p.rounded_rect(
-        Rect::new(chip_x, y + 84.0, sw, 22.0),
+        Rect::new(chip_x, y + 84.0, sw, control_token(22.0)),
         radius_token(11.0),
         status_color(item.status, pal).with_alpha(wash_alpha::STATUS),
     );
@@ -2256,7 +2271,7 @@ fn draw_preview(
     } else {
         w - 44.0
     };
-    let button_r = Rect::new(x + 22.0, by, bw, 42.0);
+    let button_r = Rect::new(x + 22.0, by, bw, control_token(42.0));
     chrome::button(
         text,
         p,
@@ -2269,7 +2284,7 @@ fn draw_preview(
     );
     app.hits.push(button_r, "execute");
     if app.can_undo {
-        let undo_r = Rect::new(x + 22.0 + bw + 10.0, by, 108.0, 42.0);
+        let undo_r = Rect::new(x + 22.0 + bw + 10.0, by, 108.0, control_token(42.0));
         chrome::button(
             text,
             p,
@@ -4391,5 +4406,33 @@ mod sidebar_token_tests {
             );
         }
         assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod control_token_tests {
+    #[test]
+    fn control_heights_preserve_nominal_and_scale() {
+        // Shared control.height.* bands pin the exact
+        // heights this app drew before adoption:
+        // pixel-identical at default density, scaling
+        // with the UI slider instead of freezing literals.
+        let at = |ui_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                ui_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [22.0, 24.0, 26.0, 32.0, 36.0, 42.0, 44.0] {
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
     }
 }
