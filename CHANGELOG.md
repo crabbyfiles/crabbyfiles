@@ -6,6 +6,18 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Shell desktop UI overhaul 2026-12-26: unified Crabby design
+
+- Floating navy taskbar pill, navy Start/panels/widgets/toast
+  in every theme, coral AA active pill, teal selection wash,
+  rounded cards. Colours resolve through the shared
+  `app_palette` single owner (no per-app copy); accessibility
+  contrast/reduced-transparency overrides still win.
+  Geometry/hit-testing unchanged. Perf: design cached per
+  (theme, accent). Bounded `CRABBY_SHELL_RENDER_SIZE` QA.
+  Headless screenshot proof only; real Windows/macOS retest
+  owed.
+
 ### Settings UI overhaul 2026-12-26: unified Crabby design
 
 - Floating navy command pill (small crab mark, coral theme
