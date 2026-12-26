@@ -40,7 +40,7 @@ use crate::sheet::{
     cf_icon_count, format_number, recalc_workbook, AutoFilter, Cell, CellAddr, CellFormat, CfKind,
     CfOp, CfRule, CfStyle, CfTextOp, CfThreshold, CfThresholdKind, ColourFilter, ColumnFilter,
     CustomCriterion, DvErrorStyle, DvKind, DvRule, DynamicFilter, DynamicFilterKind, FilterOp,
-    NumFmt, Sheet, TopFilter, CF_TIME_PERIODS,
+    NumFmt, Sheet, TopFilter, CF_TIME_PERIODS, MAX_DV_RULES,
 };
 use crate::slides::{Deck, Layout, Shape, ShapeKind, Slide, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{
@@ -56,10 +56,39 @@ const MAX_XML_DEPTH: usize = 256;
 const MAX_XML_NODES: usize = 1_000_000;
 const MAX_BLOCKS: usize = 200_000;
 const MAX_CELLS: usize = 1_000_000;
+/// Total bytes of cell input text materialised for one workbook.
+/// The cell count alone does not bound memory: an ODS repeated
+/// cell (or an XLSX shared string) clones one long string into
+/// many cells, so a ~16 KiB part could otherwise expand to
+/// gigabytes of cloned text while staying under `MAX_CELLS`.
+/// Charged before the clones are made, never after. ODS cell
+/// marks (validation names and style:map conditions cloned per
+/// repeated column/row) and XLSX conditional-formatting /
+/// data-validation rules (rule text cloned per `sqref` range)
+/// charge against the same budget: their count caps alone do
+/// not bound their bytes either.
+const MAX_CELL_TEXT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SHEETS: usize = 256;
 const MAX_SLIDES: usize = 2_000;
 const MAX_SHAPES_PER_SLIDE: usize = 4_000;
 const MAX_TABLE_CELLS: usize = 100_000;
+/// Total bytes of table cell text materialised for one
+/// document/deck. The cell count alone does not bound memory:
+/// an ODF table cell repeated across columns and rows clones
+/// one long string into every repeated cell, so a ~16 KiB
+/// part could otherwise expand to gigabytes of cloned text
+/// while staying under `MAX_TABLE_CELLS`; a DOCX table's
+/// `gridSpan` cells and rectangle padding likewise
+/// materialise cells that were never declared, and many
+/// tables each under the per-table cap add up the same way.
+/// Charged before the clones are made, cumulative across
+/// every table in the document (nested and slide tables
+/// included), never after.
+const MAX_TABLE_TEXT_BYTES: usize = 64 * 1024 * 1024;
+/// Overhead charged per materialised table cell on top of its
+/// text (String header plus allocator rounding), so repeated
+/// empty cells charge something too.
+const TABLE_CELL_OVERHEAD_BYTES: usize = 32;
 const MAX_WARNINGS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +167,170 @@ impl fmt::Display for ImportError {
 impl std::error::Error for ImportError {}
 
 pub type Result<T> = std::result::Result<T, ImportError>;
+
+/// Charge `bytes` of materialised cell text against the
+/// workbook budget; exceeding it is an honest refusal, not a
+/// truncation. Callers charge the projected total (repeat
+/// counts included) before cloning anything.
+fn charge_cell_text(total: &mut usize, bytes: usize) -> Result<()> {
+    match total.checked_add(bytes) {
+        Some(next) if next <= MAX_CELL_TEXT_BYTES => {
+            *total = next;
+            Ok(())
+        }
+        _ => Err(ImportError::TooLarge(format!(
+            "more than {} MiB of cell text, cell marks and rules in the workbook",
+            MAX_CELL_TEXT_BYTES / (1024 * 1024)
+        ))),
+    }
+}
+
+/// Charge `bytes` of materialised table cell text against
+/// the document budget; exceeding it is an honest refusal,
+/// not a truncation. `reserved` counts bytes still live
+/// elsewhere (the ODF row template) that must fit alongside
+/// the charge but are not themselves added to the total.
+/// Callers charge the projected total (repeat counts
+/// included) before cloning anything.
+fn charge_table_text(total: &mut usize, reserved: usize, bytes: usize) -> Result<()> {
+    match total
+        .checked_add(reserved)
+        .and_then(|live| live.checked_add(bytes))
+    {
+        Some(live) if live <= MAX_TABLE_TEXT_BYTES => {
+            *total += bytes;
+            Ok(())
+        }
+        _ => Err(ImportError::TooLarge(format!(
+            "more than {} MiB of table cell text in the document",
+            MAX_TABLE_TEXT_BYTES / (1024 * 1024)
+        ))),
+    }
+}
+
+/// Refuse a table whose rectangular model (every row padded
+/// to the widest row) would pass `MAX_TABLE_CELLS`, before
+/// the padding is materialised. `rows`/`cols` are the
+/// projected totals including repeats not yet pushed.
+fn check_table_rectangle(rows: usize, cols: usize) -> Result<()> {
+    match rows.checked_mul(cols.max(1)) {
+        Some(cells) if cells <= MAX_TABLE_CELLS => Ok(()),
+        _ => Err(ImportError::TooLarge("table cell count".into())),
+    }
+}
+
+/// Overhead charged per cloned auxiliary string on top of its
+/// bytes (String header plus allocator rounding), so even
+/// zero-length validation names / map conditions charge
+/// something and the entry tuples stay roughly accounted.
+const AUX_STRING_OVERHEAD_BYTES: usize = 32;
+
+/// Bytes one auxiliary entry clones from `texts`, with
+/// per-string overhead and a fixed entry charge.
+fn aux_entry_bytes<'a>(texts: impl IntoIterator<Item = &'a str>) -> usize {
+    let mut bytes = 64usize; // entry tuple and vec slots
+    for text in texts {
+        bytes = bytes
+            .saturating_add(text.len())
+            .saturating_add(AUX_STRING_OVERHEAD_BYTES);
+    }
+    bytes
+}
+
+/// Bytes one ODS cell mark entry clones: the validation name
+/// plus every style:map condition triple.
+fn ods_mark_entry_bytes(validation: Option<&str>, maps: &[(String, String, String)]) -> usize {
+    aux_entry_bytes(
+        validation.into_iter().chain(
+            maps.iter()
+                .flat_map(|(c, a, b)| [c.as_str(), a.as_str(), b.as_str()]),
+        ),
+    )
+}
+
+/// Bytes one cloned XLSX conditional-formatting rule carries.
+fn cf_kind_bytes(kind: &CfKind) -> usize {
+    fn threshold_bytes(threshold: &CfThreshold) -> usize {
+        threshold
+            .value
+            .as_deref()
+            .map_or(0, |v| v.len().saturating_add(AUX_STRING_OVERHEAD_BYTES))
+    }
+    let texts: Vec<&str> = match kind {
+        CfKind::CellIs { value, value2, .. } => std::iter::once(value.as_str())
+            .chain(value2.as_deref())
+            .collect(),
+        CfKind::Text { text, .. } => vec![text.as_str()],
+        CfKind::Formula(formula) => vec![formula.as_str()],
+        CfKind::IconSet { set, .. } => vec![set.as_str()],
+        CfKind::TimePeriod { period, .. } => vec![period.as_str()],
+        _ => Vec::new(),
+    };
+    let thresholds = match kind {
+        CfKind::ColorScale { stops } => stops
+            .iter()
+            .map(|(t, _)| threshold_bytes(t))
+            .fold(0usize, usize::saturating_add),
+        CfKind::DataBar { min, max, .. } => {
+            threshold_bytes(min).saturating_add(threshold_bytes(max))
+        }
+        CfKind::IconSet { thresholds, .. } => thresholds
+            .iter()
+            .map(threshold_bytes)
+            .fold(0usize, usize::saturating_add),
+        _ => 0,
+    };
+    aux_entry_bytes(texts).saturating_add(thresholds)
+}
+
+/// Bytes one cloned XLSX data-validation rule carries: its
+/// kind plus the error/prompt title and message strings.
+fn dv_rule_bytes(kind: &DvKind, titles: [&str; 4]) -> usize {
+    let texts: Vec<&str> = match kind {
+        DvKind::Whole {
+            formula1, formula2, ..
+        }
+        | DvKind::Decimal {
+            formula1, formula2, ..
+        }
+        | DvKind::Date {
+            formula1, formula2, ..
+        }
+        | DvKind::Time {
+            formula1, formula2, ..
+        }
+        | DvKind::TextLength {
+            formula1, formula2, ..
+        } => std::iter::once(formula1.as_str())
+            .chain(formula2.as_deref())
+            .collect(),
+        DvKind::List { items } => items.iter().map(String::as_str).collect(),
+        DvKind::ListRange { .. } => Vec::new(),
+        DvKind::Custom { formula } => vec![formula.as_str()],
+    };
+    aux_entry_bytes(texts.into_iter().chain(titles))
+}
+
+/// Charge auxiliary bytes (ODS marks, XLSX CF/DV rule clones)
+/// against the workbook budget without refusing the import:
+/// they are auxiliary, so exceeding the budget truncates them
+/// (like `MAX_ODS_MARKS`) instead of failing the whole
+/// workbook. `reserved` counts bytes still live elsewhere
+/// (the ODS row template) that must fit alongside. Returns
+/// false when the charge does not fit; nothing is charged
+/// then, and the caller clones nothing.
+fn try_charge_aux_bytes(total: &mut usize, reserved: usize, bytes: usize) -> bool {
+    match total
+        .checked_add(reserved)
+        .and_then(|live| live.checked_add(bytes))
+    {
+        Some(live) if live <= MAX_CELL_TEXT_BYTES => {
+            *total += bytes;
+            true
+        }
+        _ => false,
+    }
+}
 
 /// What was imported, and what was knowingly left behind.
 #[derive(Clone, Debug)]
@@ -465,37 +658,160 @@ impl Xml {
     }
 }
 
+fn is_xml_ws(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
+/// Validate an XML declaration at offset 0, if present: pseudo-
+/// attributes in order (`version`, then `encoding`, then
+/// `standalone`), no duplicates, version 1.0, and an encoding
+/// that matches the bytes actually decoded. A second, ignored
+/// `encoding=` must not contradict the first, and UTF-16 bytes
+/// must not declare UTF-8 (or vice versa).
+fn validate_xml_decl(text: &str, utf16_source: bool, part: &str) -> Result<()> {
+    let err = |m: &str| ImportError::InvalidXml {
+        part: part.to_string(),
+        message: m.to_string(),
+    };
+    let Some(rest) = text.strip_prefix("<?xml") else {
+        return Ok(());
+    };
+    // `<?xml-stylesheet ...?>` / `<?xmlfoo?>` are processing
+    // instructions, not a declaration.
+    match rest.chars().next() {
+        Some(c) if is_xml_ws(c) || c == '?' => {}
+        _ => return Ok(()),
+    }
+    let end = rest
+        .find("?>")
+        .ok_or_else(|| err("unterminated XML declaration"))?;
+    let inner = &rest[..end];
+    let chars: Vec<char> = inner.chars().collect();
+    let mut i = 0usize;
+    let mut last_order: Option<usize> = None;
+    let mut seen_version = false;
+    while i < chars.len() {
+        let ws_start = i;
+        while i < chars.len() && is_xml_ws(chars[i]) {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        if i == ws_start {
+            return Err(err("XML declaration attributes need whitespace separation"));
+        }
+        let name_start = i;
+        while i < chars.len() && chars[i].is_ascii_lowercase() {
+            i += 1;
+        }
+        let name: String = chars[name_start..i].iter().collect();
+        let order = match name.as_str() {
+            "version" => 0,
+            "encoding" => 1,
+            "standalone" => 2,
+            _ => return Err(err("unknown XML declaration attribute")),
+        };
+        if last_order.is_some_and(|last| order <= last) {
+            return Err(err("XML declaration attributes out of order or duplicated"));
+        }
+        last_order = Some(order);
+        while i < chars.len() && is_xml_ws(chars[i]) {
+            i += 1;
+        }
+        if chars.get(i) != Some(&'=') {
+            return Err(err("XML declaration attribute without '='"));
+        }
+        i += 1;
+        while i < chars.len() && is_xml_ws(chars[i]) {
+            i += 1;
+        }
+        let quote = *chars
+            .get(i)
+            .filter(|c| **c == '"' || **c == '\'')
+            .ok_or_else(|| err("XML declaration value is not quoted"))?;
+        i += 1;
+        let value_start = i;
+        while i < chars.len() && chars[i] != quote {
+            if chars[i] == '<' {
+                return Err(err("'<' in XML declaration value"));
+            }
+            i += 1;
+        }
+        if i >= chars.len() {
+            return Err(err("unterminated XML declaration value"));
+        }
+        let value: String = chars[value_start..i].iter().collect();
+        i += 1;
+        match name.as_str() {
+            "version" => {
+                seen_version = true;
+                if value != "1.0" {
+                    return Err(ImportError::Unsupported(format!(
+                        "XML version {value:?} in {part} (only 1.0 is decoded)"
+                    )));
+                }
+            }
+            "encoding" => {
+                let enc = value.to_ascii_lowercase();
+                if value.is_empty()
+                    || !value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                {
+                    return Err(err("bad XML encoding name"));
+                }
+                if utf16_source {
+                    if !matches!(enc.as_str(), "utf-16" | "utf16" | "utf-16le" | "utf-16be") {
+                        return Err(err(
+                            "XML declaration encoding does not match the UTF-16 bytes",
+                        ));
+                    }
+                } else if enc == "us-ascii" {
+                    if !text.is_ascii() {
+                        return Err(err("part declares us-ascii but holds non-ASCII bytes"));
+                    }
+                } else if matches!(enc.as_str(), "utf-16" | "utf16" | "utf-16le" | "utf-16be") {
+                    return Err(err(
+                        "XML declaration encoding does not match the UTF-8 bytes",
+                    ));
+                } else if enc != "utf-8" && enc != "utf8" {
+                    return Err(ImportError::Unsupported(format!(
+                        "XML encoding {value:?} in {part} (only UTF-8/UTF-16 are decoded)"
+                    )));
+                }
+            }
+            _ => {
+                if value != "yes" && value != "no" {
+                    return Err(err("standalone must be \"yes\" or \"no\""));
+                }
+            }
+        }
+    }
+    if !seen_version {
+        return Err(err("XML declaration without a version"));
+    }
+    Ok(())
+}
+
 fn decode_xml_bytes(bytes: &[u8], part: &str) -> Result<String> {
     let err = |m: &str| ImportError::InvalidXml {
         part: part.to_string(),
         message: m.to_string(),
     };
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        return decode_utf16(rest, true).ok_or_else(|| err("truncated UTF-16LE text"));
+        let text = decode_utf16(rest, true).ok_or_else(|| err("truncated UTF-16LE text"))?;
+        validate_xml_decl(&text, true, part)?;
+        return Ok(text);
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        return decode_utf16(rest, false).ok_or_else(|| err("truncated UTF-16BE text"));
+        let text = decode_utf16(rest, false).ok_or_else(|| err("truncated UTF-16BE text"))?;
+        validate_xml_decl(&text, true, part)?;
+        return Ok(text);
     }
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let text = std::str::from_utf8(bytes).map_err(|_| err("part is not valid UTF-8"))?;
-    // Honour an explicit encoding declaration: only UTF-8 (and
-    // UTF-16, handled by BOM above) are decoded; anything else
-    // is an honest refusal rather than mojibake.
-    if let Some(decl_end) = text.strip_prefix("<?xml").and_then(|t| t.find("?>")) {
-        let decl = &text[..decl_end + 5];
-        if let Some(enc) = decl
-            .split("encoding")
-            .nth(1)
-            .and_then(|t| t.split(['"', '\'']).nth(1))
-        {
-            let enc_l = enc.to_ascii_lowercase();
-            if enc_l != "utf-8" && enc_l != "utf8" && enc_l != "us-ascii" {
-                return Err(ImportError::Unsupported(format!(
-                    "XML encoding {enc:?} in {part} (only UTF-8/UTF-16 are decoded)"
-                )));
-            }
-        }
-    }
+    validate_xml_decl(text, false, part)?;
     Ok(text.to_string())
 }
 
@@ -543,6 +859,9 @@ fn xml_unescape(s: &str, part: &str) -> Result<String> {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                if ent.len() == 2 || !ent[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(err(format!("bad character reference &{ent};")));
+                }
                 let n = u32::from_str_radix(&ent[2..], 16)
                     .map_err(|_| err(format!("bad character reference &{ent};")))?;
                 out.push(checked_char(n).ok_or_else(|| {
@@ -552,6 +871,9 @@ fn xml_unescape(s: &str, part: &str) -> Result<String> {
                 })?);
             }
             _ if ent.starts_with('#') => {
+                if ent.len() == 1 || !ent[1..].bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(err(format!("bad character reference &{ent};")));
+                }
                 let n: u32 = ent[1..]
                     .parse()
                     .map_err(|_| err(format!("bad character reference &{ent};")))?;
@@ -577,11 +899,37 @@ fn xml_unescape(s: &str, part: &str) -> Result<String> {
 
 fn checked_char(n: u32) -> Option<char> {
     let c = char::from_u32(n)?;
-    if c == '\t' || c == '\n' || c == '\r' || !c.is_control() {
+    // XML 1.0 Char production (proof54): tab/LF/CR, then
+    // #x20..#xD7FF / #xE000..#xFFFD / supplementary planes.
+    // NUL, other C0 controls and #xFFFE/#xFFFF are not XML
+    // characters however they are spelled.
+    if matches!(c, '\t' | '\n' | '\r')
+        || ('\u{20}'..='\u{d7ff}').contains(&c)
+        || ('\u{e000}'..='\u{fffd}').contains(&c)
+        || c >= '\u{10000}'
+    {
         Some(c)
     } else {
         None
     }
+}
+
+fn valid_xml_name(name: &str) -> bool {
+    // Namespace-aware-ish Name: at most one colon, neither
+    // leading/trailing; start alphabetic or '_', then
+    // alphanumeric / '.' / '-' / '_' / ':'.
+    if name.is_empty() || name.matches(':').count() > 1 {
+        return false;
+    }
+    let mut chars = name.chars();
+    let first = chars.next().unwrap();
+    if !(first.is_alphabetic() || first == '_') {
+        return false;
+    }
+    if name.ends_with(':') {
+        return false;
+    }
+    chars.all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
 }
 
 /// Parse one XML part. Comments, processing instructions and a
@@ -592,11 +940,16 @@ fn parse_xml(bytes: &[u8], part: &str) -> Result<Xml> {
         part: part.to_string(),
         message: m.to_string(),
     };
+    if text.chars().any(|c| checked_char(c as u32).is_none()) {
+        return Err(err("part holds a character that is not valid XML"));
+    }
     let b = text.as_bytes();
     let mut pos = 0usize;
     let mut stack: Vec<Xml> = Vec::new();
     let mut root: Option<Xml> = None;
     let mut nodes = 0usize;
+    let mut seen_doctype = false;
+    let mut doctype_name: Option<String> = None;
 
     let push_node = |stack: &mut Vec<Xml>, root: &mut Option<Xml>, node: Xml| -> Result<()> {
         if let Some(parent) = stack.last_mut() {
@@ -618,12 +971,17 @@ fn parse_xml(bytes: &[u8], part: &str) -> Result<Xml> {
                 pos += 1;
             }
             let raw = &text[start..pos];
+            if raw.contains("]]>") {
+                return Err(err("']]>' in character data"));
+            }
             if let Some(parent) = stack.last_mut() {
                 let decoded = xml_unescape(raw, part)?;
                 if !decoded.is_empty() {
                     parent.children.push(XmlChild::Text(decoded));
                 }
-            } else if !raw.trim().is_empty() {
+            } else if !raw.chars().all(is_xml_ws) {
+                // Only XML whitespace may surround the root; a
+                // no-break/ideographic space is character data.
                 return Err(err("text outside the root element"));
             }
             continue;
@@ -633,6 +991,10 @@ fn parse_xml(bytes: &[u8], part: &str) -> Result<Xml> {
             let end = text[pos + 4..]
                 .find("-->")
                 .ok_or_else(|| err("unterminated comment"))?;
+            let content = &text[pos + 4..pos + 4 + end];
+            if content.contains("--") || content.ends_with('-') {
+                return Err(err("comment holds '--'"));
+            }
             pos += 4 + end + 3;
         } else if text[pos..].starts_with("<![CDATA[") {
             let end = text[pos + 9..]
@@ -648,19 +1010,45 @@ fn parse_xml(bytes: &[u8], part: &str) -> Result<Xml> {
             let end = text[pos + 2..]
                 .find("?>")
                 .ok_or_else(|| err("unterminated processing instruction"))?;
+            let target = text[pos + 2..pos + 2 + end]
+                .split(is_xml_ws)
+                .next()
+                .unwrap_or("");
+            // `xml` is reserved for the declaration, which is
+            // only a declaration at offset 0.
+            if !valid_xml_name(target) || (target.eq_ignore_ascii_case("xml") && pos != 0) {
+                return Err(err("bad processing-instruction target"));
+            }
             pos += 2 + end + 2;
         } else if text[pos..].starts_with("<!") {
             // DOCTYPE or another declaration. An internal subset
             // may carry ENTITY declarations: refuse those
             // outright, skip a plain DOCTYPE.
-            let mut depth = 0i32;
+            // Only a plain DOCTYPE before the root, once. Any
+            // other `<!...>` declaration, an internal subset
+            // (which can carry ENTITY/ATTLIST defaults), or a
+            // second/late DOCTYPE is refused, not skipped.
+            if !text[pos..].starts_with("<!DOCTYPE")
+                || seen_doctype
+                || root.is_some()
+                || !stack.is_empty()
+            {
+                return Err(err("unexpected markup declaration"));
+            }
+            seen_doctype = true;
             let mut i = pos;
             let mut closed = false;
+            let mut quote = 0u8;
             while i < b.len() {
                 match b[i] {
-                    b'[' => depth += 1,
-                    b']' => depth -= 1,
-                    b'>' if depth <= 0 => {
+                    q @ (b'"' | b'\'') if quote == 0 => quote = q,
+                    q if q == quote => quote = 0,
+                    b'[' if quote == 0 => {
+                        return Err(ImportError::Unsupported(format!(
+                            "XML internal subset in {part} is refused (XXE protection)"
+                        )));
+                    }
+                    b'>' if quote == 0 => {
                         closed = true;
                         break;
                     }
@@ -671,17 +1059,59 @@ fn parse_xml(bytes: &[u8], part: &str) -> Result<Xml> {
             if !closed {
                 return Err(err("unterminated declaration"));
             }
-            if text[pos..=i].contains("ENTITY") {
-                return Err(ImportError::Unsupported(format!(
-                    "XML entity declarations in {part} are refused (XXE protection)"
-                )));
+            // Grammar: `<!DOCTYPE Name (SYSTEM "lit" |
+            // PUBLIC "lit" "lit")?>`. The external subset is
+            // never fetched; anything else trailing the name
+            // is junk, not a plain DOCTYPE to skip.
+            let decl = &text[pos + "<!DOCTYPE".len()..i];
+            let mut rest = decl;
+            if !rest.starts_with(is_xml_ws) {
+                return Err(err("DOCTYPE without a name"));
+            }
+            rest = rest.trim_start_matches(is_xml_ws);
+            let name_end = rest.find(is_xml_ws).unwrap_or(rest.len());
+            let (name, tail) = rest.split_at(name_end);
+            if !valid_xml_name(name) {
+                return Err(err("bad DOCTYPE name"));
+            }
+            doctype_name = Some(name.to_string());
+            let mut tail = tail.trim_matches(is_xml_ws);
+            if !tail.is_empty() {
+                fn quoted<'a>(t: &'a str) -> Option<&'a str> {
+                    let t = t.trim_start_matches(is_xml_ws);
+                    let quote = t.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+                    let after = &t[quote.len_utf8()..];
+                    let close = after.find(quote)?;
+                    Some(&after[close + quote.len_utf8()..])
+                }
+                if let Some(after) = tail.strip_prefix("SYSTEM") {
+                    if !after.starts_with(is_xml_ws) {
+                        return Err(err("bad DOCTYPE external id"));
+                    }
+                    tail = quoted(after).ok_or_else(|| err("bad DOCTYPE external id"))?;
+                } else if let Some(after) = tail.strip_prefix("PUBLIC") {
+                    if !after.starts_with(is_xml_ws) {
+                        return Err(err("bad DOCTYPE external id"));
+                    }
+                    let after = quoted(after).ok_or_else(|| err("bad DOCTYPE external id"))?;
+                    tail = quoted(after).ok_or_else(|| err("bad DOCTYPE external id"))?;
+                } else {
+                    return Err(err("junk after DOCTYPE name"));
+                }
+                if !tail.trim_matches(is_xml_ws).is_empty() {
+                    return Err(err("junk after DOCTYPE external id"));
+                }
             }
             pos = i + 1;
         } else if text[pos..].starts_with("</") {
             let end = text[pos..]
                 .find('>')
                 .ok_or_else(|| err("unterminated end tag"))?;
-            let name = text[pos + 2..pos + end].trim();
+            let raw_name = &text[pos + 2..pos + end];
+            let name = raw_name.trim_end_matches(is_xml_ws);
+            if !valid_xml_name(name) {
+                return Err(err("bad end-tag name"));
+            }
             let node = stack
                 .pop()
                 .ok_or_else(|| err("end tag without a start tag"))?;
@@ -715,7 +1145,13 @@ fn parse_xml(bytes: &[u8], part: &str) -> Result<Xml> {
     if !stack.is_empty() {
         return Err(err("unterminated element"));
     }
-    root.ok_or_else(|| err("no root element"))
+    let root = root.ok_or_else(|| err("no root element"))?;
+    if let Some(name) = &doctype_name {
+        if name != &root.name {
+            return Err(err("DOCTYPE name does not match the root element"));
+        }
+    }
+    Ok(root)
 }
 
 /// Parse `<name attr="v" ...>` or `<name .../>` at `pos`.
@@ -736,11 +1172,16 @@ fn parse_start_tag(text: &str, pos: usize, part: &str) -> Result<(Xml, bool, usi
         return Err(err("empty element name"));
     }
     let name = text[name_start..i].to_string();
+    if !valid_xml_name(&name) {
+        return Err(err("bad element name"));
+    }
     let mut attrs: Vec<(String, String)> = Vec::new();
     loop {
+        let ws_start = i;
         while i < b.len() && b[i].is_ascii_whitespace() {
             i += 1;
         }
+        let had_ws = i > ws_start;
         if i >= b.len() {
             return Err(err("unterminated start tag"));
         }
@@ -769,6 +1210,11 @@ fn parse_start_tag(text: &str, pos: usize, part: &str) -> Result<(Xml, bool, usi
             }
             return Err(err("stray '/' in start tag"));
         }
+        // Attributes are whitespace-separated: `x="1"y="2"`
+        // is not two attributes.
+        if !had_ws {
+            return Err(err("attributes need whitespace separation"));
+        }
         // Attribute name.
         let a_start = i;
         while i < b.len()
@@ -783,6 +1229,12 @@ fn parse_start_tag(text: &str, pos: usize, part: &str) -> Result<(Xml, bool, usi
             return Err(err("bad attribute"));
         }
         let a_name = text[a_start..i].to_string();
+        if !valid_xml_name(&a_name) {
+            return Err(err("bad attribute name"));
+        }
+        if attrs.iter().any(|(n, _)| n == &a_name) {
+            return Err(err("duplicate attribute"));
+        }
         while i < b.len() && b[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -824,9 +1276,7 @@ fn parse_start_tag(text: &str, pos: usize, part: &str) -> Result<(Xml, bool, usi
             })
             .collect();
         let value = xml_unescape(&normalised, part)?;
-        if !attrs.iter().any(|(n, _)| n == &a_name) {
-            attrs.push((a_name, value));
-        }
+        attrs.push((a_name, value));
     }
 }
 
@@ -835,15 +1285,19 @@ fn parse_start_tag(text: &str, pos: usize, part: &str) -> Result<(Xml, bool, usi
 /// `RRGGBB`, `#RRGGBB` or `AARRGGBB` to 0xRRGGBB. `auto` and
 /// theme references return `None` (theme ink).
 fn parse_color(s: &str) -> Option<u32> {
-    let s = s.trim().trim_start_matches('#');
+    let s = s.trim();
+    let s = s.strip_prefix('#').unwrap_or(s);
     if s.eq_ignore_ascii_case("auto") || s.is_empty() {
+        return None;
+    }
+    // Hex digits only: `+F0000`/`##FF0000` are not colours.
+    if !matches!(s.len(), 6 | 8) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let v = u32::from_str_radix(s, 16).ok()?;
     match s.len() {
         6 => Some(v),
-        8 => Some(v & 0x00FF_FFFF),
-        _ => None,
+        _ => Some(v & 0x00FF_FFFF),
     }
 }
 
@@ -853,16 +1307,19 @@ fn on_off(el: Option<&Xml>) -> bool {
         None => false,
         Some(e) => match e.attr("val") {
             None => true,
-            Some(v) => !matches!(
+            // Unknown spellings fail closed, not true.
+            Some(v) => matches!(
                 v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no" | "none"
+                "1" | "true" | "on" | "yes"
             ),
         },
     }
 }
 
 fn attr_f64(el: &Xml, local: &str) -> Option<f64> {
-    el.attr(local).and_then(|v| v.trim().parse().ok())
+    el.attr(local)
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite())
 }
 fn attr_i64(el: &Xml, local: &str) -> Option<i64> {
     el.attr(local).and_then(|v| v.trim().parse().ok())
@@ -886,7 +1343,8 @@ fn length_pt(s: &str) -> Option<f64> {
         "px" => 0.75,
         _ => return None,
     };
-    Some(n * factor)
+    let out = n * factor;
+    out.is_finite().then_some(out)
 }
 
 /// Resolve a relationship target against its source part's
@@ -894,10 +1352,32 @@ fn length_pt(s: &str) -> Option<f64> {
 /// absolute URIs, return `None` (never fetched).
 fn resolve_target(base_dir: &str, target: &str) -> Option<String> {
     let target = target.trim();
-    if target.contains("://") || target.starts_with("mailto:") {
+    // Any scheme (`file:`, `data:`, `C:`...), backslash
+    // separator, fragment/query, protocol-relative `//host`,
+    // or control/format character is not a package part.
+    if target.is_empty()
+        || target.starts_with("//")
+        || target.contains('\\')
+        || target.contains('#')
+        || target.contains('?')
+        || target.chars().any(|c| c.is_control())
+        || target
+            .split('/')
+            .next()
+            .is_some_and(|first| first.contains(':'))
+    {
         return None;
     }
-    let decoded = percent_decode(target);
+    let decoded = percent_decode(target)?;
+    if decoded.contains('\\')
+        || decoded.chars().any(|c| c.is_control())
+        || decoded
+            .split('/')
+            .next()
+            .is_some_and(|first| first.contains(':'))
+    {
+        return None;
+    }
     let joined = if let Some(abs) = decoded.strip_prefix('/') {
         abs.to_string()
     } else if base_dir.is_empty() {
@@ -922,25 +1402,29 @@ fn resolve_target(base_dir: &str, target: &str) -> Option<String> {
     }
 }
 
-fn percent_decode(s: &str) -> String {
+fn percent_decode(s: &str) -> Option<String> {
+    // Strict: a malformed escape or non-UTF-8 result must not
+    // lossy-alias a different package part.
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && (b[i + 1] as char).is_ascii_hexdigit()
-            && (b[i + 2] as char).is_ascii_hexdigit()
-        {
-            let hex = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("0");
-            out.push(u8::from_str_radix(hex, 16).unwrap_or(b'%'));
+        if b[i] == b'%' {
+            if i + 2 >= b.len()
+                || !(b[i + 1] as char).is_ascii_hexdigit()
+                || !(b[i + 2] as char).is_ascii_hexdigit()
+            {
+                return None;
+            }
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {
             out.push(b[i]);
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 /// Relationship id -> (resolved target, type) for a `.rels` part.
@@ -950,12 +1434,24 @@ fn read_rels(
     base_dir: &str,
 ) -> Result<HashMap<String, (String, String)>> {
     let mut map = HashMap::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
     if let Some(root) = pkg.xml(rels_part)? {
         for rel in root.children_named("Relationship") {
             let (Some(id), Some(target)) = (rel.attr("Id"), rel.attr("Target")) else {
                 continue;
             };
-            if rel.attr("TargetMode") == Some("External") {
+            // A duplicate Id is a spliced .rels: the second
+            // entry must not redirect the first one's target.
+            if !seen_ids.insert(id.to_string()) {
+                return Err(ImportError::InvalidXml {
+                    part: rels_part.to_string(),
+                    message: format!("duplicate relationship id {id:?}"),
+                });
+            }
+            if rel
+                .attr("TargetMode")
+                .is_some_and(|m| !m.eq_ignore_ascii_case("Internal"))
+            {
                 continue;
             }
             if let Some(resolved) = resolve_target(base_dir, target) {
@@ -1019,78 +1515,200 @@ fn finish_document(title: String, mut blocks: Vec<Block>) -> Document {
 
 // ---------------- detection + public API ----------------
 
+/// Exact OOXML main-part content types: (kind, macro-enabled,
+/// template). Substring matches are not kinds: a type that
+/// merely contains `wordprocessingml.document` is a spoof, and
+/// the macro-enabled spellings (`ms-word...macroEnabled`) do
+/// not contain the plain ones at all.
+fn main_content_kind(ct: &str) -> Option<(ImportKind, bool, bool)> {
+    use ImportKind::{Docx, Pptx, Xlsx};
+    Some(match ct {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml" => {
+            (Docx, false, false)
+        }
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml" => {
+            (Docx, false, true)
+        }
+        "application/vnd.ms-word.document.macroEnabled.main+xml" => (Docx, true, false),
+        "application/vnd.ms-word.template.macroEnabledTemplate.main+xml" => (Docx, true, true),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml" => {
+            (Xlsx, false, false)
+        }
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml" => {
+            (Xlsx, false, true)
+        }
+        "application/vnd.ms-excel.sheet.macroEnabled.main+xml" => (Xlsx, true, false),
+        "application/vnd.ms-excel.template.macroEnabled.main+xml" => (Xlsx, true, true),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml" => {
+            (Pptx, false, false)
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml" => {
+            (Pptx, false, true)
+        }
+        "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml" => {
+            (Pptx, false, false)
+        }
+        "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml" => (Pptx, true, false),
+        "application/vnd.ms-powerpoint.template.macroEnabled.main+xml" => (Pptx, true, true),
+        "application/vnd.ms-powerpoint.slideshow.macroEnabled.main+xml" => (Pptx, true, false),
+        _ => return None,
+    })
+}
+
+fn canonical_main_part(kind: ImportKind) -> Option<&'static str> {
+    match kind {
+        ImportKind::Docx => Some("word/document.xml"),
+        ImportKind::Xlsx => Some("xl/workbook.xml"),
+        ImportKind::Pptx => Some("ppt/presentation.xml"),
+        _ => None,
+    }
+}
+
 fn detect_in_package(pkg: &Package, w: &mut Warnings) -> Result<ImportKind> {
-    // ODF: the `mimetype` part names the document type.
-    if let Some(mime) = pkg.read("mimetype")? {
-        let mime = String::from_utf8_lossy(&mime).trim().to_string();
-        let kind = match mime.as_str() {
-            "application/vnd.oasis.opendocument.text"
-            | "application/vnd.oasis.opendocument.text-template" => Some(ImportKind::Odt),
-            "application/vnd.oasis.opendocument.spreadsheet"
-            | "application/vnd.oasis.opendocument.spreadsheet-template" => Some(ImportKind::Ods),
-            "application/vnd.oasis.opendocument.presentation"
-            | "application/vnd.oasis.opendocument.presentation-template" => Some(ImportKind::Odp),
+    // Every signal is collected and cross-checked: a package
+    // carrying two documents (spliced parts, two main content
+    // types, an ODF mimetype beside OOXML parts) is refused
+    // instead of silently importing one and dropping the rest.
+    let present_mains: Vec<ImportKind> = [
+        (ImportKind::Docx, "word/document.xml"),
+        (ImportKind::Xlsx, "xl/workbook.xml"),
+        (ImportKind::Pptx, "ppt/presentation.xml"),
+    ]
+    .into_iter()
+    .filter(|(_, part)| pkg.has(part))
+    .map(|(kind, _)| kind)
+    .collect();
+    if present_mains.len() > 1 {
+        return Err(ImportError::InvalidPackage(
+            "package carries more than one OOXML main part".into(),
+        ));
+    }
+
+    // ODF: the `mimetype` part names the document type. It is
+    // exact ASCII, not lossy-decoded or Unicode-trimmed, and an
+    // unrecognised mimetype is not a cue to guess from parts.
+    let mut odf_kind = None;
+    if let Some(mime_bytes) = pkg.read("mimetype")? {
+        let mime = std::str::from_utf8(&mime_bytes)
+            .map_err(|_| ImportError::InvalidPackage("mimetype part is not valid UTF-8".into()))?;
+        let mime = mime.trim_matches(|c: char| c.is_ascii_whitespace());
+        let kind = match mime {
+            "application/vnd.oasis.opendocument.text" => Some((ImportKind::Odt, false)),
+            "application/vnd.oasis.opendocument.text-template" => Some((ImportKind::Odt, true)),
+            "application/vnd.oasis.opendocument.spreadsheet" => Some((ImportKind::Ods, false)),
+            "application/vnd.oasis.opendocument.spreadsheet-template" => {
+                Some((ImportKind::Ods, true))
+            }
+            "application/vnd.oasis.opendocument.presentation" => Some((ImportKind::Odp, false)),
+            "application/vnd.oasis.opendocument.presentation-template" => {
+                Some((ImportKind::Odp, true))
+            }
             _ => None,
         };
-        if let Some(kind) = kind {
-            if mime.ends_with("-template") {
-                w.push("template package imported as a document");
+        match kind {
+            Some((kind, template)) => {
+                if template {
+                    w.push("template package imported as a document");
+                }
+                odf_kind = Some(kind);
             }
-            return Ok(kind);
-        }
-        if mime.starts_with("application/vnd.oasis.opendocument.") {
-            return Err(ImportError::Unsupported(format!(
-                "OpenDocument type {mime:?} (only text, spreadsheet and presentation are imported)"
-            )));
-        }
-        // EPUB and friends also carry a mimetype part.
-        if mime == "application/epub+zip" {
-            return Err(ImportError::Unsupported(
-                "EPUB ebook package, not an Office document".into(),
-            ));
+            None if mime.starts_with("application/vnd.oasis.opendocument.") => {
+                return Err(ImportError::Unsupported(format!(
+                    "OpenDocument type {mime:?} (only text, spreadsheet and presentation are imported)"
+                )));
+            }
+            None if mime == "application/epub+zip" => {
+                return Err(ImportError::Unsupported(
+                    "EPUB ebook package, not an Office document".into(),
+                ));
+            }
+            None => {
+                return Err(ImportError::Unsupported(format!(
+                    "package mimetype {mime:?} is not a recognised Office document"
+                )));
+            }
         }
     }
+
     // OOXML: [Content_Types].xml names the main part type.
+    // Only an `Override` for the canonical main part with an
+    // exact main content type declares a kind; a main type on
+    // any other part, a bogus type on the main part, a
+    // duplicate Override, or two declared kinds are splices.
+    let mut declared: Option<ImportKind> = None;
     if let Some(root) = pkg.xml("[Content_Types].xml")? {
+        let mut seen_parts: HashSet<String> = HashSet::new();
         for el in root.elements() {
+            if el.local() != "Override" {
+                continue;
+            }
+            let Some(part_name) = el.attr("PartName") else {
+                continue;
+            };
+            if !seen_parts.insert(part_name.to_ascii_lowercase()) {
+                return Err(ImportError::InvalidPackage(format!(
+                    "duplicate [Content_Types] Override for {part_name:?}"
+                )));
+            }
             let Some(ct) = el.attr("ContentType") else {
                 continue;
             };
-            let kind = if ct.contains("wordprocessingml.document")
-                || ct.contains("wordprocessingml.template")
-            {
-                Some(ImportKind::Docx)
-            } else if ct.contains("spreadsheetml.sheet") || ct.contains("spreadsheetml.template") {
-                Some(ImportKind::Xlsx)
-            } else if ct.contains("presentationml.presentation")
-                || ct.contains("presentationml.template")
-                || ct.contains("presentationml.slideshow")
-            {
-                Some(ImportKind::Pptx)
-            } else {
-                None
-            };
-            if let Some(kind) = kind {
-                if ct.contains("macroEnabled") {
-                    w.push("macro-enabled package: macros are never run and were not imported");
+            match main_content_kind(ct) {
+                Some((kind, macro_enabled, template)) => {
+                    let canonical = canonical_main_part(kind).unwrap();
+                    if part_name != format!("/{canonical}") {
+                        return Err(ImportError::InvalidPackage(format!(
+                            "main content type declared for {part_name:?}, not /{canonical}"
+                        )));
+                    }
+                    if declared.is_some_and(|d| d != kind) {
+                        return Err(ImportError::InvalidPackage(
+                            "package declares more than one OOXML main content type".into(),
+                        ));
+                    }
+                    declared = Some(kind);
+                    if macro_enabled {
+                        w.push("macro-enabled package: macros are never run and were not imported");
+                    }
+                    if template {
+                        w.push("template package imported as a document");
+                    }
                 }
-                if ct.contains(".template") {
-                    w.push("template package imported as a document");
+                None => {
+                    // A non-main type on a canonical main part
+                    // contradicts the part that is actually there.
+                    for kind in [ImportKind::Docx, ImportKind::Xlsx, ImportKind::Pptx] {
+                        if part_name == format!("/{}", canonical_main_part(kind).unwrap()) {
+                            return Err(ImportError::InvalidPackage(format!(
+                                "main part {part_name:?} declares non-main content type {ct:?}"
+                            )));
+                        }
+                    }
                 }
-                return Ok(kind);
             }
         }
     }
+
+    if let Some(kind) = odf_kind {
+        if declared.is_some() || !present_mains.is_empty() {
+            return Err(ImportError::InvalidPackage(
+                "package carries both an ODF mimetype and OOXML main parts".into(),
+            ));
+        }
+        return Ok(kind);
+    }
+    if let Some(kind) = declared {
+        if present_mains.iter().any(|present| *present != kind) {
+            return Err(ImportError::InvalidPackage(
+                "declared main content type does not match the main part present".into(),
+            ));
+        }
+        return Ok(kind);
+    }
     // Fall back to the main part's presence (some generators
     // write a minimal or missing [Content_Types].xml).
-    if pkg.has("word/document.xml") {
-        return Ok(ImportKind::Docx);
-    }
-    if pkg.has("xl/workbook.xml") {
-        return Ok(ImportKind::Xlsx);
-    }
-    if pkg.has("ppt/presentation.xml") {
-        return Ok(ImportKind::Pptx);
+    if let Some(kind) = present_mains.first() {
+        return Ok(*kind);
     }
     if let Some(content) = pkg.xml("content.xml")? {
         if let Some(body) = content.child("body") {
@@ -1537,8 +2155,18 @@ fn docx_paragraph(p: &Xml, styles: &DocxStyles, w: &mut Warnings) -> Paragraph {
     para
 }
 
-fn docx_table(tbl: &Xml, styles: &DocxStyles, w: &mut Warnings) -> Result<Table> {
+fn docx_table(
+    tbl: &Xml,
+    styles: &DocxStyles,
+    w: &mut Warnings,
+    table_text: &mut usize,
+) -> Result<Table> {
     let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut max_cols = 0usize;
+    // Cells materialised from declared `tc` elements (span
+    // included); the padding to the widest row is charged
+    // separately before it is materialised below.
+    let mut declared_cells = 0usize;
     let mut header_row = false;
     for (ri, tr) in tbl.children_named("tr").enumerate() {
         if ri == 0
@@ -1564,23 +2192,56 @@ fn docx_table(tbl: &Xml, styles: &DocxStyles, w: &mut Warnings) -> Result<Table>
                 .unwrap_or(1)
                 .clamp(1, 64) as usize;
             let mut cell_blocks = Vec::new();
-            docx_blocks(tc, styles, w, &mut cell_blocks)?;
+            docx_blocks(tc, styles, w, &mut cell_blocks, table_text)?;
             let text = cell_blocks
                 .iter()
                 .map(|b| b.plain_text())
                 .collect::<Vec<_>>()
                 .join("\n");
+            // Charge the projected rectangle (this row plus
+            // every row padded to the widest row) before
+            // materialising span cells: a wide first row and
+            // many narrow rows otherwise pad to far more
+            // cells than were ever declared.
+            check_table_rectangle(rows.len() + 1, max_cols.max(row.len() + span))?;
+            // Charge the cell text plus per-cell overhead for
+            // the whole span against the cumulative document
+            // table budget (as the ODF importer does) before
+            // materialising the span cells: the per-table
+            // rectangle cap alone lets many tables, or one
+            // wide row padding many narrow ones, materialise
+            // far more cells than the budget allows.
+            charge_table_text(
+                table_text,
+                0,
+                text.len()
+                    .saturating_add(span.saturating_mul(TABLE_CELL_OVERHEAD_BYTES)),
+            )?;
+            declared_cells += span;
             row.push(text);
             for _ in 1..span {
                 row.push(String::new());
             }
-            if rows.len() * row.len().max(1) > MAX_TABLE_CELLS {
-                return Err(ImportError::TooLarge("table cell count".into()));
-            }
         }
+        check_table_rectangle(rows.len() + 1, max_cols.max(row.len()))?;
+        max_cols = max_cols.max(row.len());
         rows.push(row);
     }
     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
+    // Charge the rectangle padding (every row padded to the
+    // widest row, plus the placeholder row of an empty
+    // table) before materialising it: a wide row over many
+    // narrow rows pads to far more cells than were declared,
+    // and that amplification must stop at the byte budget,
+    // not only at the per-table rectangle cap.
+    let rectangle_cells = rows.len().max(1).saturating_mul(cols);
+    charge_table_text(
+        table_text,
+        0,
+        rectangle_cells
+            .saturating_sub(declared_cells)
+            .saturating_mul(TABLE_CELL_OVERHEAD_BYTES),
+    )?;
     for row in &mut rows {
         row.resize(cols, String::new());
     }
@@ -1603,6 +2264,7 @@ fn docx_table(tbl: &Xml, styles: &DocxStyles, w: &mut Warnings) -> Result<Table>
     Ok(Table {
         cells: rows,
         header_row,
+        repeat_header: header_row,
         col_weights: weights,
     })
 }
@@ -1612,6 +2274,7 @@ fn docx_blocks(
     styles: &DocxStyles,
     w: &mut Warnings,
     out: &mut Vec<Block>,
+    table_text: &mut usize,
 ) -> Result<()> {
     for child in container.elements() {
         if out.len() > MAX_BLOCKS {
@@ -1621,13 +2284,13 @@ fn docx_blocks(
         }
         match child.local() {
             "p" => out.push(Block::Para(docx_paragraph(child, styles, w))),
-            "tbl" => out.push(Block::Table(docx_table(child, styles, w)?)),
+            "tbl" => out.push(Block::Table(docx_table(child, styles, w, table_text)?)),
             "sdt" => {
                 if let Some(content) = child.child("sdtContent") {
-                    docx_blocks(content, styles, w, out)?;
+                    docx_blocks(content, styles, w, out, table_text)?;
                 }
             }
-            "customXml" | "ins" => docx_blocks(child, styles, w, out)?,
+            "customXml" | "ins" => docx_blocks(child, styles, w, out, table_text)?,
             "sectPr" => {
                 if child.has_descendant("headerReference")
                     || child.has_descendant("footerReference")
@@ -1650,7 +2313,8 @@ fn import_docx(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<D
         message: "no w:body element".into(),
     })?;
     let mut blocks = Vec::new();
-    docx_blocks(body, &styles, w, &mut blocks)?;
+    let mut table_text = 0usize;
+    docx_blocks(body, &styles, w, &mut blocks, &mut table_text)?;
     // A trailing section-properties-only tail can leave the doc
     // with a single empty paragraph; that is a real empty doc.
     Ok(finish_document(
@@ -2012,6 +2676,41 @@ fn translate_formula(formula: &str, from: CellAddr, to: CellAddr) -> String {
     out
 }
 
+/// Excel sheet-name rules (the exporter sanitises to the same
+/// rules): 1..=31 chars, none of `[]:*?/\`, no control/format
+/// characters, no leading/trailing space or apostrophe, and
+/// not the reserved name `History`.
+fn valid_xlsx_sheet_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 31
+        && name.trim() == name
+        && !name.starts_with('\'')
+        && !name.ends_with('\'')
+        && !name.eq_ignore_ascii_case("History")
+        && name.chars().all(|c| {
+            !matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\')
+                && !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'
+                        | '\u{feff}'
+                )
+        })
+}
+
+/// Canonical non-negative integer (`0`, `7`, `42`): no sign,
+/// no leading zero, no surrounding junk.
+fn canonical_usize(v: &str) -> Option<usize> {
+    let v = v.trim();
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse().ok()
+}
+
 fn import_xlsx(pkg: &Package, w: &mut Warnings) -> Result<(Vec<Sheet>, usize)> {
     let workbook = pkg.xml_required("xl/workbook.xml")?;
     let rels = read_rels(pkg, "xl/_rels/workbook.xml.rels", "xl")?;
@@ -2071,13 +2770,26 @@ fn import_xlsx(pkg: &Package, w: &mut Warnings) -> Result<(Vec<Sheet>, usize)> {
         })?;
     let mut sheets = Vec::new();
     let mut total_cells = 0usize;
+    let mut total_cell_text = 0usize;
+    let mut seen_sheet_names: HashSet<String> = HashSet::new();
+    let mut seen_rids: HashSet<String> = HashSet::new();
+    let mut seen_sheet_parts: HashSet<String> = HashSet::new();
     for sheet_el in sheets_el.children_named("sheet") {
         if sheets.len() >= MAX_SHEETS {
             return Err(ImportError::TooLarge(format!(
                 "more than {MAX_SHEETS} sheets"
             )));
         }
-        let name = sheet_el.attr("name").unwrap_or("Sheet").to_string();
+        // A missing/invalid/duplicate sheet name makes every
+        // sheet-qualified reference ambiguous; refuse it
+        // instead of inventing "Sheet" or shadowing a sibling.
+        let name = sheet_el.attr("name").unwrap_or("").to_string();
+        if !valid_xlsx_sheet_name(&name) || !seen_sheet_names.insert(name.to_ascii_lowercase()) {
+            return Err(ImportError::InvalidXml {
+                part: "xl/workbook.xml".into(),
+                message: format!("invalid or duplicate sheet name {name:?}"),
+            });
+        }
         if let Some(state) = sheet_el.attr("state") {
             if state != "visible" {
                 w.push(format!("hidden sheet {name:?} imported as visible"));
@@ -2086,12 +2798,43 @@ fn import_xlsx(pkg: &Package, w: &mut Warnings) -> Result<(Vec<Sheet>, usize)> {
         // r:id lives in the relationships namespace; the local
         // name "id" is distinct from "sheetId" here.
         let rid = sheet_el.attr_prefixed("r", "id").unwrap_or("");
-        let part = rels
-            .get(rid)
-            .map(|(target, _)| target.clone())
-            .unwrap_or_else(|| format!("xl/worksheets/sheet{}.xml", sheets.len() + 1));
+        if !rid.is_empty() && !seen_rids.insert(rid.to_string()) {
+            return Err(ImportError::InvalidXml {
+                part: "xl/workbook.xml".into(),
+                message: format!("duplicate sheet relationship id {rid:?}"),
+            });
+        }
+        let part = match rels.get(rid) {
+            Some((target, _)) => target.clone(),
+            // A named relationship that the .rels part does not
+            // define must not fall back to a positional guess
+            // and import the wrong sheet. (No .rels at all is
+            // the minimal-generator case the fallback exists for.)
+            None if !rid.is_empty() && !rels.is_empty() => {
+                return Err(ImportError::InvalidXml {
+                    part: "xl/workbook.xml".into(),
+                    message: format!("sheet {name:?} references unknown relationship {rid:?}"),
+                });
+            }
+            None => format!("xl/worksheets/sheet{}.xml", sheets.len() + 1),
+        };
+        if !seen_sheet_parts.insert(part.clone()) {
+            return Err(ImportError::InvalidXml {
+                part: "xl/workbook.xml".into(),
+                message: format!("two sheets resolve to the same part {part:?}"),
+            });
+        }
         let root = pkg.xml_required(&part)?;
-        let sheet = xlsx_sheet(&root, name, &shared, &styles, date1904, w, &mut total_cells)?;
+        let sheet = xlsx_sheet(
+            &root,
+            name,
+            &shared,
+            &styles,
+            date1904,
+            w,
+            &mut total_cells,
+            &mut total_cell_text,
+        )?;
         sheets.push(sheet);
     }
     if sheets.is_empty() {
@@ -2168,6 +2911,7 @@ fn xlsx_sheet(
     date1904: bool,
     w: &mut Warnings,
     total_cells: &mut usize,
+    total_cell_text: &mut usize,
 ) -> Result<Sheet> {
     for (local, label) in [
         ("hyperlinks", "cell hyperlinks not imported (values kept)"),
@@ -2183,15 +2927,51 @@ fn xlsx_sheet(
     }
     let mut sheet = Sheet::new(name);
     if let Some(cols) = root.child("cols") {
+        // One <col> expands to a col_widths entry per column
+        // in its range, so clamp ranges to the 16,384-column
+        // grid the rest of the importer enforces: stepping
+        // ranges past it otherwise materialise millions of
+        // entries from a small part (and a min near u32::MAX
+        // overflowed the range arithmetic). Ranges are then
+        // applied last-wins in reverse over a next-unfilled
+        // union-find, so each grid column is inserted once
+        // however many ranges overlap it.
+        let mut ranges: Vec<(u32, u32, f32)> = Vec::new();
         for col in cols.children_named("col") {
-            let min = attr_i64(col, "min").unwrap_or(1).max(1) as u32;
-            let max = attr_i64(col, "max").unwrap_or(min as i64).max(1) as u32;
+            let min = attr_i64(col, "min").unwrap_or(1);
+            let max = attr_i64(col, "max").unwrap_or(min);
             if let Some(width) = attr_f64(col, "width") {
-                // Excel width units are ~7px of the default font.
-                let px = (width * 7.0 + 5.0).clamp(24.0, 480.0) as f32;
-                for c in (min - 1)..=(max - 1).min(min + 255) {
-                    sheet.col_widths.insert(c, px);
+                let lo = min.max(1);
+                let hi = max.min(16_384);
+                if lo <= hi {
+                    // Excel width units are ~7px of the
+                    // default font.
+                    let px = (width * 7.0 + 5.0).clamp(24.0, 480.0) as f32;
+                    ranges.push(((lo - 1) as u32, (hi - 1) as u32, px));
                 }
+            }
+        }
+        // parent[c] = next column at or after c not yet
+        // filled by a later range; 16,384 is the sentinel.
+        let mut parent: Vec<u32> = (0..=16_384).collect();
+        fn next_unfilled(parent: &mut [u32], mut c: u32) -> u32 {
+            let mut root = c;
+            while parent[root as usize] != root {
+                root = parent[root as usize];
+            }
+            while parent[c as usize] != root {
+                let next = parent[c as usize];
+                parent[c as usize] = root;
+                c = next;
+            }
+            root
+        }
+        for (lo, hi, px) in ranges.into_iter().rev() {
+            let mut c = next_unfilled(&mut parent, lo);
+            while c <= hi {
+                sheet.col_widths.insert(c, px);
+                parent[c as usize] = c + 1;
+                c = next_unfilled(&mut parent, c);
             }
         }
     }
@@ -2209,13 +2989,30 @@ fn xlsx_sheet(
             &empty_data
         }
     };
+    let part_label = format!("worksheet {:?}", sheet.name);
+    let cell_err = |message: String| ImportError::InvalidXml {
+        part: part_label.clone(),
+        message,
+    };
     // Shared-formula masters: si -> (formula, master address).
     let mut shared_formulas: HashMap<String, (String, CellAddr)> = HashMap::new();
+    let mut seen_rows: HashSet<u32> = HashSet::new();
+    let mut seen_cells: HashSet<CellAddr> = HashSet::new();
     let mut next_row: u32 = 0;
     for row_el in data.children_named("row") {
-        let row_idx = attr_i64(row_el, "r")
-            .map(|r| (r - 1).max(0) as u32)
-            .unwrap_or(next_row);
+        // A present-but-invalid row reference must not relocate
+        // the row to a sequential position.
+        let explicit_row = match row_el.attr("r") {
+            Some(r) => Some(
+                canonical_usize(r)
+                    .filter(|r| (1..=1_048_576).contains(r))
+                    .ok_or_else(|| cell_err(format!("invalid row reference {r:?}")))?
+                    as u32
+                    - 1,
+            ),
+            None => None,
+        };
+        let row_idx = explicit_row.unwrap_or(next_row);
         next_row = row_idx + 1;
         if row_idx > 1_048_575 {
             return Err(ImportError::TooLarge(format!(
@@ -2223,12 +3020,23 @@ fn xlsx_sheet(
                 row_idx + 1
             )));
         }
+        if !seen_rows.insert(row_idx) {
+            return Err(cell_err(format!("duplicate row {}", row_idx + 1)));
+        }
         let mut next_col: u32 = 0;
         for c in row_el.children_named("c") {
-            let addr = c
-                .attr("r")
-                .and_then(CellAddr::parse)
-                .unwrap_or(CellAddr::new(next_col, row_idx));
+            let addr = match c.attr("r") {
+                Some(r) => {
+                    let addr = CellAddr::parse(r)
+                        .filter(|_| !r.contains('$') && r.trim() == r)
+                        .ok_or_else(|| cell_err(format!("invalid cell reference {r:?}")))?;
+                    addr
+                }
+                None => CellAddr::new(next_col, row_idx),
+            };
+            if !seen_cells.insert(addr) {
+                return Err(cell_err(format!("duplicate cell {}", addr.name())));
+            }
             next_col = addr.col + 1;
             if addr.col > 16_383 || addr.row > 1_048_575 {
                 return Err(ImportError::TooLarge(format!(
@@ -2246,6 +3054,12 @@ fn xlsx_sheet(
                 .and_then(|i| styles.formats.get(i as usize).copied())
                 .unwrap_or_default();
             let cell_type = c.attr("t").unwrap_or("n");
+            if !matches!(cell_type, "n" | "s" | "inlineStr" | "str" | "b" | "e" | "d") {
+                return Err(cell_err(format!(
+                    "unknown cell type {cell_type:?} at {}",
+                    addr.name()
+                )));
+            }
             let value_el = c.child("v");
             let cached = value_el.map(|v| v.text_all());
             let formula_el = c.child("f");
@@ -2285,55 +3099,61 @@ fn xlsx_sheet(
                                 "formulas using newer/external Excel functions imported \
                                  as their cached values",
                             );
-                            input = cached.as_deref().map(|v| {
-                                xlsx_cached_input(v, cell_type, shared, is_date, date1904, w)
-                            });
+                            input = match cached.as_deref() {
+                                Some(v) => Some(xlsx_cached_input(
+                                    v,
+                                    cell_type,
+                                    shared,
+                                    is_date,
+                                    date1904,
+                                    w,
+                                    &part_label,
+                                )?),
+                                None => None,
+                            };
                         } else {
                             input = Some(format!("={}", normalized.unwrap()));
                         }
                     }
                     None => {
-                        input = cached
-                            .as_deref()
-                            .map(|v| xlsx_cached_input(v, cell_type, shared, is_date, date1904, w));
+                        input = match cached.as_deref() {
+                            Some(v) => Some(xlsx_cached_input(
+                                v,
+                                cell_type,
+                                shared,
+                                is_date,
+                                date1904,
+                                w,
+                                &part_label,
+                            )?),
+                            None => None,
+                        };
                     }
                 }
+            } else if cell_type == "inlineStr" {
+                input = c
+                    .child("is")
+                    .map(|is| text_cell_input(&is.text_excluding("rPh")));
             } else {
-                input = match cell_type {
-                    "s" => cached
-                        .as_deref()
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                        .and_then(|i| shared.get(i))
-                        .map(|s| text_cell_input(s)),
-                    "inlineStr" => c
-                        .child("is")
-                        .map(|is| text_cell_input(&is.text_excluding("rPh"))),
-                    "str" => cached.as_deref().map(text_cell_input),
-                    "b" => cached.as_deref().map(|v| {
-                        if matches!(v.trim(), "1" | "true" | "TRUE") {
-                            "TRUE".to_string()
-                        } else {
-                            "FALSE".to_string()
-                        }
-                    }),
-                    "e" => cached.as_deref().map(text_cell_input),
-                    "d" => cached.as_deref().map(|v| text_cell_input(v.trim())),
-                    _ => cached.as_deref().and_then(|v| {
-                        let n: f64 = v.trim().parse().ok()?;
-                        if is_date {
-                            w.push(
-                                "date/time cells imported as ISO text (no date type in Sheets yet)",
-                            );
-                            Some(text_cell_input(&excel_serial_to_iso(n, date1904)))
-                        } else {
-                            Some(format_number(n))
-                        }
-                    }),
+                input = match cached.as_deref() {
+                    Some(v) => Some(xlsx_cached_input(
+                        v,
+                        cell_type,
+                        shared,
+                        is_date,
+                        date1904,
+                        w,
+                        &part_label,
+                    )?),
+                    None => None,
                 };
             }
             match input {
                 Some(input) => {
                     if !input.is_empty() || format != CellFormat::default() {
+                        // A shared string cloned into many cells
+                        // must not expand past the text budget.
+                        charge_cell_text(total_cell_text, input.len())?;
                         sheet.cells.insert(addr, Cell { input, format });
                     }
                 }
@@ -2440,6 +3260,15 @@ fn xlsx_sheet(
                     unsupported = true;
                     continue;
                 };
+                // colId is relative to the range start; a
+                // hostile value overflows `col`
+                // (panic in debug, wrap in release) or names
+                // a column outside the filter range. Skip
+                // it with the honest warning.
+                let Some(col) = lo.col.checked_add(col_id).filter(|c| *c <= hi.col) else {
+                    unsupported = true;
+                    continue;
+                };
                 if let Some(top10) = fc.child("top10") {
                     let count = top10
                         .attr("val")
@@ -2450,9 +3279,7 @@ fn xlsx_sheet(
                     let bottom = matches!(top10.attr("top"), Some("0") | Some("false"));
                     match count.and_then(|c| TopFilter::new(c, percent, bottom)) {
                         Some(top) => {
-                            filter
-                                .criteria
-                                .insert(lo.col + col_id, ColumnFilter::top(top));
+                            filter.criteria.insert(col, ColumnFilter::top(top));
                         }
                         None => unsupported = true,
                     }
@@ -2476,10 +3303,9 @@ fn xlsx_sheet(
                                 Some("1") | Some("true") => false,
                                 _ => dxf_font,
                             };
-                            filter.criteria.insert(
-                                lo.col + col_id,
-                                ColumnFilter::colour(ColourFilter { colour, font }),
-                            );
+                            filter
+                                .criteria
+                                .insert(col, ColumnFilter::colour(ColourFilter { colour, font }));
                         }
                         None => unsupported = true,
                     }
@@ -2500,7 +3326,7 @@ fn xlsx_sheet(
                     match kind {
                         Some(kind) if !kind.needs_reference() || val.is_some() => {
                             filter.criteria.insert(
-                                lo.col + col_id,
+                                col,
                                 ColumnFilter::dynamic(DynamicFilter {
                                     kind,
                                     reference_serial: None,
@@ -2528,7 +3354,7 @@ fn xlsx_sheet(
                         let and = custom.attr("and") == Some("1");
                         filter
                             .criteria
-                            .insert(lo.col + col_id, ColumnFilter::custom(criteria, and));
+                            .insert(col, ColumnFilter::custom(criteria, and));
                     }
                     continue;
                 }
@@ -2541,7 +3367,7 @@ fn xlsx_sheet(
                     let blanks = filters.attr("blank") == Some("1");
                     filter
                         .criteria
-                        .insert(lo.col + col_id, ColumnFilter::values(allowed, blanks));
+                        .insert(col, ColumnFilter::values(allowed, blanks));
                 }
             }
             if unsupported {
@@ -2560,9 +3386,13 @@ fn xlsx_sheet(
     // against today; this model has no clock) and match
     // nothing until re-anchored in the UI.
     {
-        let mut rules: Vec<(i64, CfRule)> = Vec::new();
+        // (priority, rule, charged bytes): the charge is
+        // refunded for rules the model caps drop after the
+        // priority sort, so only stored rules stay charged.
+        let mut rules: Vec<(i64, CfRule, usize)> = Vec::new();
         let mut unsupported: Vec<String> = Vec::new();
-        for cf in root.children_named("conditionalFormatting") {
+        let mut truncated = false;
+        'cf: for cf in root.children_named("conditionalFormatting") {
             let Some(sqref) = cf.attr("sqref") else {
                 continue;
             };
@@ -2736,7 +3566,19 @@ fn xlsx_sheet(
                     }
                     continue;
                 };
+                // One rule's text clones per sqref range into
+                // this vec before the model cap applies after
+                // the priority sort, so charge each clone
+                // against the workbook byte budget first; a
+                // long expression over thousands of ranges
+                // truncates with a warning instead of
+                // materialising far past the budget.
+                let kind_bytes = cf_kind_bytes(&kind);
                 for (lo, hi) in &ranges {
+                    if !try_charge_aux_bytes(total_cell_text, 0, kind_bytes) {
+                        truncated = true;
+                        break 'cf;
+                    }
                     rules.push((
                         priority,
                         CfRule {
@@ -2746,16 +3588,23 @@ fn xlsx_sheet(
                             style,
                             stop_if_true,
                         },
+                        kind_bytes,
                     ));
                 }
             }
         }
-        rules.sort_by_key(|(priority, _)| *priority);
+        rules.sort_by_key(|(priority, _, _)| *priority);
         let mut dropped = false;
-        for (_, rule) in rules {
+        for (_, rule, bytes) in rules {
             if !sheet.add_cf_rule_quiet(rule) {
                 dropped = true;
+                *total_cell_text = total_cell_text.saturating_sub(bytes);
             }
+        }
+        if truncated {
+            unsupported.push(
+                "conditional formatting rules were truncated at the workbook byte budget".into(),
+            );
         }
         if dropped {
             unsupported
@@ -2773,7 +3622,8 @@ fn xlsx_sheet(
     // not approximated.
     if let Some(validations) = root.child("dataValidations") {
         let mut unsupported: Vec<String> = Vec::new();
-        for el in validations.children_named("dataValidation") {
+        let mut truncated = false;
+        'validations: for el in validations.children_named("dataValidation") {
             let Some(sqref) = el.attr("sqref") else {
                 continue;
             };
@@ -2889,7 +3739,29 @@ fn xlsx_sheet(
                 Some("0") | Some("false") => false,
                 _ => default,
             };
+            // One rule's kind and titles clone per sqref
+            // range, so charge each clone against the
+            // workbook byte budget first (refunded when the
+            // model caps drop it); a long list over thousands
+            // of ranges truncates with a warning instead of
+            // storing far past the budget.
+            let titles = [
+                el.attr("errorTitle").unwrap_or_default(),
+                el.attr("error").unwrap_or_default(),
+                el.attr("promptTitle").unwrap_or_default(),
+                el.attr("prompt").unwrap_or_default(),
+            ];
+            let rule_bytes = dv_rule_bytes(&kind, titles);
             for (lo, hi) in &ranges {
+                if sheet.dv_rules.len() >= MAX_DV_RULES {
+                    unsupported
+                        .push("a data validation rule past the model caps was skipped".into());
+                    break;
+                }
+                if !try_charge_aux_bytes(total_cell_text, 0, rule_bytes) {
+                    truncated = true;
+                    break 'validations;
+                }
                 let rule = DvRule {
                     lo: *lo,
                     hi: *hi,
@@ -2901,17 +3773,22 @@ fn xlsx_sheet(
                         .and_then(DvErrorStyle::from_token)
                         .unwrap_or_default(),
                     show_error: flag("showErrorMessage", true),
-                    error_title: el.attr("errorTitle").unwrap_or_default().to_string(),
-                    error_message: el.attr("error").unwrap_or_default().to_string(),
+                    error_title: titles[0].to_string(),
+                    error_message: titles[1].to_string(),
                     show_prompt: flag("showInputMessage", false),
-                    prompt_title: el.attr("promptTitle").unwrap_or_default().to_string(),
-                    prompt_message: el.attr("prompt").unwrap_or_default().to_string(),
+                    prompt_title: titles[2].to_string(),
+                    prompt_message: titles[3].to_string(),
                 };
                 if !sheet.add_dv_rule_quiet(rule) {
+                    *total_cell_text = total_cell_text.saturating_sub(rule_bytes);
                     unsupported
                         .push("a data validation rule past the model caps was skipped".into());
                 }
             }
+        }
+        if truncated {
+            unsupported
+                .push("data validation rules were truncated at the workbook byte budget".into());
         }
         for warning in unsupported {
             w.push(warning);
@@ -2964,7 +3841,33 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     i += 1;
                 }
             }
-            '[' => return None,
+            '[' => {
+                // Optional LAMBDA parameter `[x]` (Leap-50)
+                // in argument position copies verbatim; any
+                // other bracket is an external/structured
+                // reference the evaluator cannot run.
+                let mut j = i + 1;
+                while j < chars.len()
+                    && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '_' | '.'))
+                {
+                    j += 1;
+                }
+                let prev_ok = out
+                    .chars()
+                    .rev()
+                    .find(|c| !c.is_whitespace())
+                    .is_some_and(|c| c == '(' || c == ',');
+                if j > i + 1
+                    && chars.get(j) == Some(&']')
+                    && prev_ok
+                    && matches!(chars.get(j + 1), Some(',') | Some(')'))
+                {
+                    out.extend(&chars[i..=j]);
+                    i = j + 1;
+                } else {
+                    return None;
+                }
+            }
             // Excel's file spellings for the implicit-
             // intersection operator and the spill-range
             // reference: `_xlfn.SINGLE(x)` is `@x` and
@@ -3013,6 +3916,9 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "NETWORKDAYS.INTL",
                     "WORKDAY.INTL",
                     "MODE.SNGL",
+                    "MODE.MULT",
+                    "UNICHAR",
+                    "UNICODE",
                     "PERCENTILE.INC",
                     "PERCENTILE.EXC",
                     "QUARTILE.INC",
@@ -3053,6 +3959,91 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "CHOOSEROWS",
                     "TEXTSPLIT",
                     "RANDARRAY",
+                    "TEXTBEFORE",
+                    "TEXTAFTER",
+                    "VALUETOTEXT",
+                    "ARRAYTOTEXT",
+                    "REGEXTEST",
+                    "REGEXEXTRACT",
+                    "REGEXREPLACE",
+                    "GROUPBY",
+                    "PIVOTBY",
+                    "PERCENTOF",
+                    "LET",
+                    "LAMBDA",
+                    "MAP",
+                    "REDUCE",
+                    "SCAN",
+                    "BYROW",
+                    "BYCOL",
+                    "MAKEARRAY",
+                    "ISOMITTED",
+                    "NORM.DIST",
+                    "NORM.S.DIST",
+                    "NORM.INV",
+                    "NORM.S.INV",
+                    "LOGNORM.DIST",
+                    "LOGNORM.INV",
+                    "EXPON.DIST",
+                    "WEIBULL.DIST",
+                    "BINOM.DIST",
+                    "BINOM.INV",
+                    "BINOM.DIST.RANGE",
+                    "POISSON.DIST",
+                    "HYPGEOM.DIST",
+                    "NEGBINOM.DIST",
+                    "GAMMA.DIST",
+                    "GAMMA.INV",
+                    "GAMMALN.PRECISE",
+                    "BETA.DIST",
+                    "BETA.INV",
+                    "CHISQ.DIST",
+                    "CHISQ.DIST.RT",
+                    "CHISQ.INV",
+                    "CHISQ.INV.RT",
+                    "F.DIST",
+                    "F.DIST.RT",
+                    "F.INV",
+                    "F.INV.RT",
+                    "T.DIST",
+                    "T.DIST.2T",
+                    "T.DIST.RT",
+                    "T.INV",
+                    "T.INV.2T",
+                    "CONFIDENCE.NORM",
+                    "CONFIDENCE.T",
+                    "ERF.PRECISE",
+                    "ERFC.PRECISE",
+                    "T.TEST",
+                    "F.TEST",
+                    "CHISQ.TEST",
+                    "Z.TEST",
+                    "BITAND",
+                    "BITOR",
+                    "BITXOR",
+                    "BITLSHIFT",
+                    "BITRSHIFT",
+                    "ACOT",
+                    "ACOTH",
+                    "COT",
+                    "COTH",
+                    "CSC",
+                    "CSCH",
+                    "SEC",
+                    "SECH",
+                    "BASE",
+                    "DECIMAL",
+                    "FLOOR.PRECISE",
+                    "CEILING.PRECISE",
+                    "ISO.CEILING",
+                    "ARABIC",
+                    "COMBINA",
+                    "PERMUTATIONA",
+                    "AGGREGATE",
+                    "MUNIT",
+                    "NUMBERVALUE",
+                    "SHEET",
+                    "SHEETS",
                 ]
                 .into_iter()
                 .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
@@ -3072,6 +4063,11 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
     Some(out)
 }
 
+/// A cached/plain cell value, validated against its declared
+/// type: a shared-string index must be canonical and in range,
+/// a boolean must spell a boolean, and a number must be a
+/// finite number. Anything else is corrupt, not a value to
+/// drop, coerce to FALSE, or render as text.
 fn xlsx_cached_input(
     v: &str,
     cell_type: &str,
@@ -3079,32 +4075,46 @@ fn xlsx_cached_input(
     is_date: bool,
     date1904: bool,
     w: &mut Warnings,
-) -> String {
-    match cell_type {
-        "s" => v
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .and_then(|i| shared.get(i))
-            .map(|s| text_cell_input(s))
-            .unwrap_or_default(),
-        "str" | "e" => text_cell_input(v),
-        "b" => {
-            if matches!(v.trim(), "1" | "true" | "TRUE") {
-                "TRUE".into()
-            } else {
-                "FALSE".into()
-            }
+    part: &str,
+) -> Result<String> {
+    let err = |message: String| ImportError::InvalidXml {
+        part: part.to_string(),
+        message,
+    };
+    Ok(match cell_type {
+        "s" => {
+            let index = canonical_usize(v)
+                .ok_or_else(|| err(format!("invalid shared-string index {v:?}")))?;
+            let text = shared.get(index).ok_or_else(|| {
+                err(format!(
+                    "shared-string index {index} past {} strings",
+                    shared.len()
+                ))
+            })?;
+            text_cell_input(text)
         }
-        _ => match v.trim().parse::<f64>() {
-            Ok(n) if is_date => {
+        "str" | "e" => text_cell_input(v),
+        "d" => text_cell_input(v.trim()),
+        "b" => match v.trim() {
+            "1" | "true" | "TRUE" => "TRUE".into(),
+            "0" | "false" | "FALSE" => "FALSE".into(),
+            other => return Err(err(format!("invalid boolean cell value {other:?}"))),
+        },
+        _ => {
+            let n: f64 = v
+                .trim()
+                .parse()
+                .ok()
+                .filter(|n: &f64| n.is_finite())
+                .ok_or_else(|| err(format!("invalid numeric cell value {v:?}")))?;
+            if is_date {
                 w.push("date/time cells imported as ISO text (no date type in Sheets yet)");
                 text_cell_input(&excel_serial_to_iso(n, date1904))
+            } else {
+                format_number(n)
             }
-            Ok(n) => format_number(n),
-            Err(_) => text_cell_input(v),
-        },
-    }
+        }
+    })
 }
 
 // ---------------- PPTX ----------------
@@ -3183,7 +4193,7 @@ fn pptx_text_body(tx_body: &Xml, w: &mut Warnings) -> PptxText {
         }
         lines.push(line);
     }
-    while lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
         lines.pop();
     }
     if tx_body.has_descendant("hlinkClick") {
@@ -3292,7 +4302,15 @@ fn pptx_shapes(
                         align: TextAlign::Left,
                         ink: None,
                     });
-                if kind == ShapeKind::TextBox && text.text.trim().is_empty() && fill.is_none() {
+                // Only a truly empty, unfilled, unstroked
+                // placeholder is dropped: whitespace-only text
+                // and stroked empty boxes are real shapes and
+                // must survive a round-trip (chief lane 4).
+                if kind == ShapeKind::TextBox
+                    && text.text.is_empty()
+                    && fill.is_none()
+                    && stroke.is_none()
+                {
                     continue; // empty placeholder: nothing to show
                 }
                 let is_title = matches!(ph_type, "title" | "ctrTitle");
@@ -3694,24 +4712,26 @@ impl OdfStyles {
     }
 
     /// style:map conditions on a style (Leap-24), walking the
-    /// parent chain like `prop`.
-    fn maps(&self, style_name: Option<&str>) -> Vec<(String, String, String)> {
+    /// parent chain like `prop`. Borrowed, not cloned: the
+    /// caller charges the cloned bytes against the workbook
+    /// budget before materialising any copies.
+    fn maps(&self, style_name: Option<&str>) -> &[(String, String, String)] {
         let mut current = style_name;
         let mut guard = 0;
         while let Some(name) = current {
             guard += 1;
             if guard > 32 {
-                return Vec::new();
+                return &[];
             }
             let Some(style) = self.styles.get(name) else {
-                return Vec::new();
+                return &[];
             };
             if !style.maps.is_empty() {
-                return style.maps.clone();
+                return &style.maps;
             }
             current = style.parent.as_deref();
         }
-        Vec::new()
+        &[]
     }
 
     fn char_style(&self, style_name: Option<&str>, base: CharStyle) -> CharStyle {
@@ -3882,14 +4902,23 @@ fn odf_para_style(style_name: Option<&str>, styles: &OdfStyles) -> ParaStyle {
     ParaStyle::Normal
 }
 
-fn odf_table(tbl: &Xml, styles: &OdfStyles, w: &mut Warnings) -> Result<Table> {
+fn odf_table(
+    tbl: &Xml,
+    styles: &OdfStyles,
+    w: &mut Warnings,
+    table_text: &mut usize,
+) -> Result<Table> {
     let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut max_cols = 0usize;
     let mut header_row = false;
+    #[allow(clippy::too_many_arguments)]
     fn collect_rows(
         container: &Xml,
         styles: &OdfStyles,
         w: &mut Warnings,
         rows: &mut Vec<Vec<String>>,
+        max_cols: &mut usize,
+        table_text: &mut usize,
         header: bool,
         header_row: &mut bool,
     ) -> Result<()> {
@@ -3897,16 +4926,24 @@ fn odf_table(tbl: &Xml, styles: &OdfStyles, w: &mut Warnings) -> Result<Table> {
             match child.local() {
                 "table-header-rows" => {
                     *header_row = true;
-                    collect_rows(child, styles, w, rows, true, header_row)?;
+                    collect_rows(
+                        child, styles, w, rows, max_cols, table_text, true, header_row,
+                    )?;
                 }
                 "table-rows" | "table-row-group" => {
-                    collect_rows(child, styles, w, rows, header, header_row)?;
+                    collect_rows(
+                        child, styles, w, rows, max_cols, table_text, header, header_row,
+                    )?;
                 }
                 "table-row" => {
                     let repeated = attr_i64(child, "number-rows-repeated")
                         .unwrap_or(1)
                         .clamp(1, 1024) as usize;
                     let mut row: Vec<String> = Vec::new();
+                    // Charged bytes of the row template, reserved
+                    // while it is live so the repeated rows
+                    // cloned from it fit alongside it.
+                    let mut row_template_bytes = 0usize;
                     for cell in child.elements() {
                         match cell.local() {
                             "table-cell" | "covered-table-cell" => {
@@ -3922,12 +4959,50 @@ fn odf_table(tbl: &Xml, styles: &OdfStyles, w: &mut Warnings) -> Result<Table> {
                                     .clamp(1, 256)
                                     as usize;
                                 let mut blocks = Vec::new();
-                                odf_blocks(cell, styles, w, &mut blocks, ListKind::None, 0)?;
+                                odf_blocks(
+                                    cell,
+                                    styles,
+                                    w,
+                                    &mut blocks,
+                                    table_text,
+                                    ListKind::None,
+                                    0,
+                                )?;
                                 let text = blocks
                                     .iter()
                                     .map(|b| b.plain_text())
                                     .collect::<Vec<_>>()
                                     .join("\n");
+                                // Charge the projected rectangle
+                                // and the full repeated expansion
+                                // (columns x rows, template
+                                // reserved) before cloning the
+                                // text per repeated cell, so a
+                                // long string repeated across the
+                                // table is refused by name instead
+                                // of materialising far more than
+                                // the document byte budget first.
+                                let width = repeat * span;
+                                check_table_rectangle(
+                                    rows.len() + repeated,
+                                    (*max_cols).max(row.len() + width),
+                                )?;
+                                let template_bytes = text
+                                    .len()
+                                    .checked_mul(repeat)
+                                    .and_then(|bytes| {
+                                        bytes.checked_add(width * TABLE_CELL_OVERHEAD_BYTES)
+                                    })
+                                    .unwrap_or(usize::MAX);
+                                let final_bytes =
+                                    template_bytes.checked_mul(repeated).unwrap_or(usize::MAX);
+                                charge_table_text(
+                                    table_text,
+                                    row_template_bytes.saturating_add(template_bytes),
+                                    final_bytes,
+                                )?;
+                                row_template_bytes =
+                                    row_template_bytes.saturating_add(template_bytes);
                                 for _ in 0..repeat {
                                     row.push(text.clone());
                                     for _ in 1..span {
@@ -3938,9 +5013,10 @@ fn odf_table(tbl: &Xml, styles: &OdfStyles, w: &mut Warnings) -> Result<Table> {
                             _ => {}
                         }
                     }
-                    if rows.len() * row.len().max(1) > MAX_TABLE_CELLS {
-                        return Err(ImportError::TooLarge("table cell count".into()));
-                    }
+                    // Empty/narrow repeated rows still pad to
+                    // the widest row in the model.
+                    check_table_rectangle(rows.len() + repeated, (*max_cols).max(row.len()))?;
+                    *max_cols = (*max_cols).max(row.len());
                     for _ in 0..repeated {
                         rows.push(row.clone());
                     }
@@ -3950,7 +5026,16 @@ fn odf_table(tbl: &Xml, styles: &OdfStyles, w: &mut Warnings) -> Result<Table> {
         }
         Ok(())
     }
-    collect_rows(tbl, styles, w, &mut rows, false, &mut header_row)?;
+    collect_rows(
+        tbl,
+        styles,
+        w,
+        &mut rows,
+        &mut max_cols,
+        table_text,
+        false,
+        &mut header_row,
+    )?;
     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
     for row in &mut rows {
         row.resize(cols, String::new());
@@ -3990,15 +5075,18 @@ fn odf_table(tbl: &Xml, styles: &OdfStyles, w: &mut Warnings) -> Result<Table> {
     Ok(Table {
         cells: rows,
         header_row,
+        repeat_header: header_row,
         col_weights,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn odf_blocks(
     container: &Xml,
     styles: &OdfStyles,
     w: &mut Warnings,
     out: &mut Vec<Block>,
+    table_text: &mut usize,
     list: ListKind,
     level: u8,
 ) -> Result<()> {
@@ -4050,11 +5138,11 @@ fn odf_blocks(
                     None => ListKind::Bullet,
                 };
                 for item in child.children_named("list-item") {
-                    odf_blocks(item, styles, w, out, kind, effective_level)?;
+                    odf_blocks(item, styles, w, out, table_text, kind, effective_level)?;
                 }
             }
-            "table" => out.push(Block::Table(odf_table(child, styles, w)?)),
-            "section" => odf_blocks(child, styles, w, out, list, level)?,
+            "table" => out.push(Block::Table(odf_table(child, styles, w, table_text)?)),
+            "section" => odf_blocks(child, styles, w, out, table_text, list, level)?,
             "tracked-changes" => w.push("tracked changes not imported"),
             "index" | "table-of-content" | "bibliography" => {
                 w.push("generated indexes/tables of contents not imported")
@@ -4071,7 +5159,16 @@ fn import_odt(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<Do
     let styles = odf_styles(pkg, &content)?;
     let body = odf_body(&content, "text")?;
     let mut blocks = Vec::new();
-    odf_blocks(body, &styles, w, &mut blocks, ListKind::None, 0)?;
+    let mut table_text = 0usize;
+    odf_blocks(
+        body,
+        &styles,
+        w,
+        &mut blocks,
+        &mut table_text,
+        ListKind::None,
+        0,
+    )?;
     Ok(finish_document(
         title.unwrap_or("Imported document").to_string(),
         blocks,
@@ -4116,10 +5213,36 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
             }
             '[' if array_depth > 0 => return None, // no refs in a constant
             '[' => {
-                // Bracketed reference: [.A1], [$Sheet1.$A$1],
-                // [.A1:.A3], ['My Sheet'.A1]...
+                // Optional LAMBDA parameter `[x]` (Leap-50)
+                // in argument position copies verbatim
+                // (a bracketed reference always carries a
+                // `.`/`$`/quote sheet part, never a bare
+                // identifier between `(`/`;` and `;`/`)`).
                 let end = chars[i..].iter().position(|c| *c == ']')? + i;
                 let inner: String = chars[i + 1..end].iter().collect();
+                let prev_ok = out
+                    .chars()
+                    .rev()
+                    .find(|c| !c.is_whitespace())
+                    .is_some_and(|c| c == '(' || c == ',');
+                if inner
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && inner
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+                    && prev_ok
+                    && matches!(chars.get(end + 1), Some(';') | Some(')'))
+                {
+                    out.push('[');
+                    out.push_str(&inner);
+                    out.push(']');
+                    i = end + 1;
+                    continue;
+                }
+                // Bracketed reference: [.A1], [$Sheet1.$A$1],
+                // [.A1:.A3], ['My Sheet'.A1]...
                 let converted = convert_odf_ref(&inner)?;
                 out.push_str(&converted);
                 i = end + 1;
@@ -4182,6 +5305,9 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     "MINIFS",
                     "XMATCH",
                     "MODE.SNGL",
+                    "MODE.MULT",
+                    "UNICHAR",
+                    "UNICODE",
                     "PERCENTILE.INC",
                     "PERCENTILE.EXC",
                     "QUARTILE.INC",
@@ -4213,6 +5339,91 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     "CHOOSEROWS",
                     "TEXTSPLIT",
                     "RANDARRAY",
+                    "TEXTBEFORE",
+                    "TEXTAFTER",
+                    "VALUETOTEXT",
+                    "ARRAYTOTEXT",
+                    "REGEXTEST",
+                    "REGEXEXTRACT",
+                    "REGEXREPLACE",
+                    "GROUPBY",
+                    "PIVOTBY",
+                    "PERCENTOF",
+                    "LET",
+                    "LAMBDA",
+                    "MAP",
+                    "REDUCE",
+                    "SCAN",
+                    "BYROW",
+                    "BYCOL",
+                    "MAKEARRAY",
+                    "ISOMITTED",
+                    "NORM.DIST",
+                    "NORM.S.DIST",
+                    "NORM.INV",
+                    "NORM.S.INV",
+                    "LOGNORM.DIST",
+                    "LOGNORM.INV",
+                    "EXPON.DIST",
+                    "WEIBULL.DIST",
+                    "BINOM.DIST",
+                    "BINOM.INV",
+                    "BINOM.DIST.RANGE",
+                    "POISSON.DIST",
+                    "HYPGEOM.DIST",
+                    "NEGBINOM.DIST",
+                    "GAMMA.DIST",
+                    "GAMMA.INV",
+                    "GAMMALN.PRECISE",
+                    "BETA.DIST",
+                    "BETA.INV",
+                    "CHISQ.DIST",
+                    "CHISQ.DIST.RT",
+                    "CHISQ.INV",
+                    "CHISQ.INV.RT",
+                    "F.DIST",
+                    "F.DIST.RT",
+                    "F.INV",
+                    "F.INV.RT",
+                    "T.DIST",
+                    "T.DIST.2T",
+                    "T.DIST.RT",
+                    "T.INV",
+                    "T.INV.2T",
+                    "CONFIDENCE.NORM",
+                    "CONFIDENCE.T",
+                    "ERF.PRECISE",
+                    "ERFC.PRECISE",
+                    "T.TEST",
+                    "F.TEST",
+                    "CHISQ.TEST",
+                    "Z.TEST",
+                    "BITAND",
+                    "BITOR",
+                    "BITXOR",
+                    "BITLSHIFT",
+                    "BITRSHIFT",
+                    "ACOT",
+                    "ACOTH",
+                    "COT",
+                    "COTH",
+                    "CSC",
+                    "CSCH",
+                    "SEC",
+                    "SECH",
+                    "BASE",
+                    "DECIMAL",
+                    "FLOOR.PRECISE",
+                    "CEILING.PRECISE",
+                    "ISO.CEILING",
+                    "ARABIC",
+                    "COMBINA",
+                    "PERMUTATIONA",
+                    "AGGREGATE",
+                    "MUNIT",
+                    "NUMBERVALUE",
+                    "SHEET",
+                    "SHEETS",
                 ]
                 .into_iter()
                 .find(|name| {
@@ -5277,15 +6488,28 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
         }
     }
     let mut sheets = Vec::new();
+    let mut seen_table_names: HashSet<String> = HashSet::new();
     let mut all_marks: Vec<OdsSheetMarks> = Vec::new();
     let mut total_cells = 0usize;
+    let mut total_cell_text = 0usize;
     for table in body.children_named("table") {
         if sheets.len() >= MAX_SHEETS {
             return Err(ImportError::TooLarge(format!(
                 "more than {MAX_SHEETS} sheets"
             )));
         }
-        let name = table.attr("name").unwrap_or("Sheet").to_string();
+        // Same ambiguity rule as XLSX: a missing or duplicate
+        // table name shadows sheet-qualified references.
+        let name = table.attr("name").unwrap_or("").to_string();
+        if name.trim().is_empty()
+            || name.chars().any(|c| c.is_control())
+            || !seen_table_names.insert(name.to_ascii_lowercase())
+        {
+            return Err(ImportError::InvalidXml {
+                part: "content.xml".into(),
+                message: format!("invalid or duplicate table name {name:?}"),
+            });
+        }
         let mut sheet = Sheet::new(name);
         let mut marks = OdsSheetMarks::default();
         // Column widths from table:table-column styles
@@ -5340,6 +6564,10 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
             // (col, validation name, style:map conditions).
             let mut row_marks: Vec<(u32, Option<String>, Vec<(String, String, String)>)> =
                 Vec::new();
+            // Charged bytes of the row_marks template above,
+            // reserved while it is live so the persistent
+            // marks expanded from it fit alongside it.
+            let mut row_mark_bytes = 0usize;
             let mut col_idx: u32 = 0;
             for cell_el in row_el.elements() {
                 if !matches!(cell_el.local(), "table-cell" | "covered-table-cell") {
@@ -5369,15 +6597,39 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                     );
                 }
                 if cell_el.local() == "table-cell" {
-                    let validation = cell_el
-                        .attr("content-validation-name")
-                        .map(|v| v.to_string());
+                    let validation = cell_el.attr("content-validation-name");
                     let maps = styles.maps(cell_el.attr("style-name"));
                     if validation.is_some() || !maps.is_empty() {
-                        for k in 0..cols_repeated {
-                            if col_idx + k <= 16_383 {
-                                row_marks.push((col_idx + k, validation.clone(), maps.clone()));
+                        // Charge the full repeated-column template
+                        // expansion before cloning the validation
+                        // name / map conditions per column, so a
+                        // long name repeated across the grid
+                        // truncates the marks with a warning
+                        // instead of materialising far more than
+                        // the workbook byte budget first.
+                        let effective_cols = if col_idx > 16_383 {
+                            0
+                        } else {
+                            cols_repeated.min(16_384 - col_idx)
+                        };
+                        let projected = ods_mark_entry_bytes(validation, maps)
+                            .checked_mul(effective_cols as usize)
+                            .unwrap_or(usize::MAX);
+                        let fits = total_cell_text
+                            .checked_add(row_mark_bytes)
+                            .and_then(|live| live.checked_add(projected))
+                            .is_some_and(|live| live <= MAX_CELL_TEXT_BYTES);
+                        if fits {
+                            row_mark_bytes += projected;
+                            for k in 0..effective_cols {
+                                row_marks.push((
+                                    col_idx + k,
+                                    validation.map(|v| v.to_string()),
+                                    maps.to_vec(),
+                                ));
                             }
+                        } else if effective_cols > 0 {
+                            marks.truncated = true;
                         }
                     }
                 }
@@ -5387,6 +6639,17 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                     ods_cell_input(cell_el, &styles, w)
                 };
                 if let Some((input, format)) = input {
+                    // Charge the full repeated expansion (columns
+                    // x rows) before cloning the input into the
+                    // row template, so a long string repeated
+                    // across the grid is refused by name instead
+                    // of materialising gigabytes first.
+                    let projected = input
+                        .len()
+                        .checked_mul(cols_repeated as usize)
+                        .and_then(|bytes| bytes.checked_mul(rows_repeated as usize))
+                        .unwrap_or(usize::MAX);
+                    charge_cell_text(&mut total_cell_text, projected)?;
                     for k in 0..cols_repeated {
                         cells.push((
                             col_idx + k,
@@ -5412,6 +6675,20 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                 }
                 for (col, validation, maps) in &row_marks {
                     if marks.validations.len() + marks.maps.len() >= MAX_ODS_MARKS {
+                        marks.truncated = true;
+                        break;
+                    }
+                    // Charge each persistent mark clone against
+                    // the same budget before cloning it, with
+                    // the still-live row template reserved, so
+                    // a long name repeated down many rows
+                    // truncates at the byte budget instead of
+                    // only at the mark-count cap.
+                    if !try_charge_aux_bytes(
+                        &mut total_cell_text,
+                        row_mark_bytes,
+                        ods_mark_entry_bytes(validation.as_deref(), maps),
+                    ) {
                         marks.truncated = true;
                         break;
                     }
@@ -5565,7 +6842,12 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                     }
                 }
                 for (field, conds) in by_field {
-                    let col = lo.col + field;
+                    // Same overflow/out-of-range guard as
+                    // the XLSX colId path.
+                    let Some(col) = lo.col.checked_add(field).filter(|c| *c <= hi.col) else {
+                        unsupported = true;
+                        continue;
+                    };
                     // Top/bottom values/percent (Leap-18):
                     // a lone such condition is the column's
                     // whole criterion.
@@ -5868,7 +7150,7 @@ fn odp_text(container: &Xml, styles: &OdfStyles, w: &mut Warnings) -> OdpText {
         }
         lines.push(runs.iter().map(|r| r.text.as_str()).collect::<String>());
     }
-    while lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
         lines.pop();
     }
     OdpText {
@@ -5890,6 +7172,7 @@ fn odp_shapes(
     offset_y: f64,
     next_id: &mut u64,
     out: &mut Vec<Shape>,
+    table_text: &mut usize,
     w: &mut Warnings,
 ) -> Result<()> {
     for child in container.elements() {
@@ -5904,7 +7187,7 @@ fn odp_shapes(
         }
         if local == "g" {
             odp_shapes(
-                child, styles, scale_x, scale_y, offset_x, offset_y, next_id, out, w,
+                child, styles, scale_x, scale_y, offset_x, offset_y, next_id, out, table_text, w,
             )?;
             continue;
         }
@@ -5987,7 +7270,7 @@ fn odp_shapes(
         if is_frame {
             if let Some(tbl) = child.child("table") {
                 w.push("slide tables imported as text");
-                let table = odf_table(tbl, styles, w)?;
+                let table = odf_table(tbl, styles, w, table_text)?;
                 *next_id += 1;
                 let mut shape = Shape::text_box(
                     *next_id,
@@ -6063,7 +7346,9 @@ fn odp_shapes(
                 }
             }
         };
-        if kind == ShapeKind::TextBox && text.text.trim().is_empty() && fill.is_none() {
+        // Whitespace-only text is real content; only a truly
+        // empty unfilled text box is dropped (chief lane 4).
+        if kind == ShapeKind::TextBox && text.text.is_empty() && fill.is_none() {
             continue;
         }
         *next_id += 1;
@@ -6104,6 +7389,7 @@ fn import_odp(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<De
     let body = odf_body(&content, "presentation")?;
     let mut slides = Vec::new();
     let mut next_id = 0u64;
+    let mut table_text = 0usize;
     for page in body.children_named("page") {
         if slides.len() >= MAX_SLIDES {
             return Err(ImportError::TooLarge(format!(
@@ -6131,6 +7417,7 @@ fn import_odp(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<De
             0.0,
             &mut next_id,
             &mut shapes,
+            &mut table_text,
             w,
         )?;
         let notes = page
@@ -6409,6 +7696,142 @@ mod tests {
                 .as_deref(),
             Some("FORECAST.LINEAR(6,B1:B5,A1:A5)")
         );
+        // Hypothesis-test dotted spellings (chief lane 4,
+        // 2026-12-23) strip back to live functions.
+        assert_eq!(
+            normalize_xlsx_formula(
+                "_xlfn.T.TEST(A1:A5,B1:B5,2,1)+_xlfn.CHISQ.TEST(A1:B2,C1:D2)+_xlfn.Z.TEST(A1:A5,4)"
+            )
+            .as_deref(),
+            Some("T.TEST(A1:A5,B1:B5,2,1)+CHISQ.TEST(A1:B2,C1:D2)+Z.TEST(A1:A5,4)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.F.TEST([.A1:.A5];[.B1:.B5])").as_deref(),
+            Some("F.TEST(A1:A5,B1:B5)")
+        );
+        // MODE.MULT / UNICHAR / UNICODE are implemented, so
+        // Excel's _xlfn. spelling strips to a live formula
+        // instead of refusing to the cached value; the ODS
+        // COM.MICROSOFT. spelling maps back the same way.
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.MODE.MULT(A1:A4)+_xlfn.UNICHAR(65)+_xlfn.UNICODE(\"A\")")
+                .as_deref(),
+            Some("MODE.MULT(A1:A4)+UNICHAR(65)+UNICODE(\"A\")")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.MODE.MULT([.A1:.A4])").as_deref(),
+            Some("MODE.MULT(A1:A4)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.UNICHAR(65)").as_deref(),
+            Some("UNICHAR(65)")
+        );
+        // Leap-48 text family strips back to live functions
+        // from both spellings.
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.TEXTBEFORE(A1,\"-\")+_xlfn.TEXTAFTER(A1,\"-\")")
+                .as_deref(),
+            Some("TEXTBEFORE(A1,\"-\")+TEXTAFTER(A1,\"-\")")
+        );
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.VALUETOTEXT(A1,1)&_xlfn.ARRAYTOTEXT(A1:B2,1)").as_deref(),
+            Some("VALUETOTEXT(A1,1)&ARRAYTOTEXT(A1:B2,1)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.TEXTBEFORE([.A1];\"-\")").as_deref(),
+            Some("TEXTBEFORE(A1,\"-\")")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.ARRAYTOTEXT([.A1:.B2];1)").as_deref(),
+            Some("ARRAYTOTEXT(A1:B2,1)")
+        );
+        // Regex family strips back to live functions from
+        // both spellings.
+        assert_eq!(
+            normalize_xlsx_formula(
+                "_xlfn.REGEXTEST(A1,\"\\d+\")&_xlfn.REGEXREPLACE(A1,\"\\d\",\"#\")"
+            )
+            .as_deref(),
+            Some("REGEXTEST(A1,\"\\d+\")&REGEXREPLACE(A1,\"\\d\",\"#\")")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.REGEXEXTRACT([.A1];\"\\d+\";1)").as_deref(),
+            Some("REGEXEXTRACT(A1,\"\\d+\",1)")
+        );
+        // Securities/bond family imports bare from both
+        // formats.
+        assert_eq!(
+            normalize_xlsx_formula("PRICE(A1,B1,0.05,0.06,100,2)+DAYS360(A1,B1)").as_deref(),
+            Some("PRICE(A1,B1,0.05,0.06,100,2)+DAYS360(A1,B1)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COUPNUM([.A1];[.B1];2;1)").as_deref(),
+            Some("COUPNUM(A1,B1,2,1)")
+        );
+        // GROUPBY/PIVOTBY/PERCENTOF strip back to live
+        // functions from both spellings (Leap-50).
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.GROUPBY(A1:A6,C1:C6,SUM,3)+_xlfn.PERCENTOF(C2,C2:C6)")
+                .as_deref(),
+            Some("GROUPBY(A1:A6,C1:C6,SUM,3)+PERCENTOF(C2,C2:C6)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.PIVOTBY([.A1:.A6];[.B1:.B6];[.C1:.C6];SUM;0)")
+                .as_deref(),
+            Some("PIVOTBY(A1:A6,B1:B6,C1:C6,SUM,0)")
+        );
+        // Leap-50 LET/LAMBDA family strips back to live
+        // functions from both spellings.
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.LET(x,5,_xlfn.LAMBDA(y,x+y)(2))").as_deref(),
+            Some("LET(x,5,LAMBDA(y,x+y)(2))")
+        );
+        assert_eq!(
+            normalize_xlsx_formula(
+                "_xlfn.MAP(A1:A3,_xlfn.LAMBDA(x,x*x))+_xlfn.REDUCE(0,A1:A3,_xlfn.LAMBDA(a,v,a+v))"
+            )
+            .as_deref(),
+            Some("MAP(A1:A3,LAMBDA(x,x*x))+REDUCE(0,A1:A3,LAMBDA(a,v,a+v))")
+        );
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.LAMBDA([x],_xlfn.ISOMITTED(x))()").as_deref(),
+            Some("LAMBDA([x],ISOMITTED(x))()")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.LET(x;5;x*2)").as_deref(),
+            Some("LET(x,5,x*2)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby(
+                "of:=COM.MICROSOFT.SCAN(0;[.A1:.A3];COM.MICROSOFT.LAMBDA(a;v;a+v))"
+            )
+            .as_deref(),
+            Some("SCAN(0,A1:A3,LAMBDA(a,v,a+v))")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.LAMBDA([x];COM.MICROSOFT.ISOMITTED(x))()")
+                .as_deref(),
+            Some("LAMBDA([x],ISOMITTED(x))()")
+        );
+        // Complex family imports bare from both formats.
+        assert_eq!(
+            normalize_xlsx_formula("IMABS(COMPLEX(3,4))").as_deref(),
+            Some("IMABS(COMPLEX(3,4))")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=IMSUM([.A1];\"1+i\")").as_deref(),
+            Some("IMSUM(A1,\"1+i\")")
+        );
+        // Engineering convert family imports bare from
+        // both formats.
+        assert_eq!(
+            normalize_xlsx_formula("BIN2DEC(A1)+CONVERT(1,\"mi\",\"km\")").as_deref(),
+            Some("BIN2DEC(A1)+CONVERT(1,\"mi\",\"km\")")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=DEC2HEX([.A1];4)").as_deref(),
+            Some("DEC2HEX(A1,4)")
+        );
         assert_eq!(normalize_xlsx_formula("_xlfn.XMATCHX(A1)"), None);
         assert_eq!(
             normalize_xlsx_formula("_xlfn._xlws.SORT(A1:A3)").as_deref(),
@@ -6662,6 +8085,95 @@ mod tests {
     }
 
     #[test]
+    fn xlsx_autofilter_col_id_overflow_is_skipped_not_panicking() {
+        // Hostile small sheet: filter starts at column B
+        // (lo.col = 1), so colId = u32::MAX makes the unchecked
+        // `col` overflow (panic in debug, wrap to
+        // column A in release). An in-range column must still
+        // import; the overflowing and merely out-of-range
+        // columns must be skipped with the honest warning.
+        let workbook = r#"<workbook xmlns="urn:x" xmlns:r="urn:r">
+<sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let rels = r#"<Relationships xmlns="urn:x">
+<Relationship Id="rId1" Type="urn:worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+        let sheet1 = r#"<worksheet xmlns="urn:x"><sheetData>
+<row r="1"><c r="B1" t="inlineStr"><is><t>Region</t></is></c></row>
+</sheetData>
+<autoFilter ref="B1:C3">
+<filterColumn colId="0"><filters><filter val="North"/></filters></filterColumn>
+<filterColumn colId="4294967295"><filters><filter val="Evil"/></filters></filterColumn>
+<filterColumn colId="5"><filters><filter val="Far"/></filters></filterColumn>
+</autoFilter></worksheet>"#;
+        let bytes = zip(&[
+            (
+                "[Content_Types].xml",
+                r#"<Types xmlns="urn:x"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#,
+            ),
+            ("xl/workbook.xml", workbook),
+            ("xl/_rels/workbook.xml.rels", rels),
+            ("xl/worksheets/sheet1.xml", sheet1),
+        ]);
+        let (sheets, report) = import_xlsx_bytes(&bytes).unwrap();
+        let filter = sheets[0].filter.as_ref().expect("filter imported");
+        assert_eq!(
+            filter.criteria.keys().copied().collect::<Vec<_>>(),
+            vec![1],
+            "only the in-range column B criterion survives"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("some AutoFilter criteria were not imported")),
+            "{:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn ods_database_range_field_number_overflow_is_skipped_not_panicking() {
+        // Same unchecked `lo.col + field` shape as the XLSX
+        // colId path: range starts at column B, field-number
+        // is u32::MAX.
+        let content = r#"<?xml version="1.0"?>
+<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
+  xmlns:table="urn:tb">
+<office:body><office:spreadsheet>
+<table:table table:name="Data">
+<table:table-row>
+<table:table-cell/><table:table-cell office:value-type="string"><text:p>Region</text:p></table:table-cell>
+</table:table-row>
+</table:table>
+<table:database-ranges>
+<table:database-range table:name="DB" table:target-range-address="Data.B1:Data.C3">
+<table:filter><table:filter-and>
+<table:filter-or><table:filter-condition table:field-number="0" table:value="North" table:operator="="/></table:filter-or>
+<table:filter-or><table:filter-condition table:field-number="4294967295" table:value="Evil" table:operator="="/></table:filter-or>
+<table:filter-or><table:filter-condition table:field-number="5" table:value="Far" table:operator="="/></table:filter-or>
+</table:filter-and></table:filter>
+</table:database-range>
+</table:database-ranges>
+</office:spreadsheet></office:body></office:document-content>"#;
+        let bytes = zip(&[("mimetype", ODS_MIME), ("content.xml", content)]);
+        let (sheets, report) = import_ods_bytes(&bytes).unwrap();
+        let filter = sheets[0].filter.as_ref().expect("filter imported");
+        assert_eq!(
+            filter.criteria.keys().copied().collect::<Vec<_>>(),
+            vec![1],
+            "only the in-range column B criterion survives"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("some database-range filter conditions were not imported")),
+            "{:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
     fn excel_serial_dates() {
         assert_eq!(excel_serial_to_iso(1.0, false), "1900-01-01");
         assert_eq!(excel_serial_to_iso(59.0, false), "1900-02-28");
@@ -6835,6 +8347,178 @@ mod tests {
     }
 
     #[test]
+    fn odt_repeated_table_cell_text_is_charged_before_cloning() {
+        // One 16 KiB cell repeated across 256 columns and 32
+        // rows is only 8192 cells (far under MAX_TABLE_CELLS)
+        // but materialises 128 MiB of cloned text from a
+        // ~16 KiB part. The importer must refuse it by name
+        // instead of cloning first. The budget is cumulative
+        // across the document's tables: two tables of 48 MiB
+        // each must refuse too, even though each fits alone.
+        let text = "x".repeat(16 * 1024);
+        let table = |rows_repeated: usize| {
+            format!(
+                "<table:table><table:table-row \
+                 table:number-rows-repeated=\"{rows_repeated}\">\
+                 <table:table-cell table:number-columns-repeated=\"256\">\
+                 <text:p>{text}</text:p></table:table-cell>\
+                 </table:table-row></table:table>"
+            )
+        };
+        let wrap = |tables: String| {
+            format!(
+                r#"<?xml version="1.0"?>
+<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
+  xmlns:table="urn:tb">
+<office:body><office:text>{tables}</office:text></office:body>
+</office:document-content>"#
+            )
+        };
+        for tables in [table(32), format!("{}{}", table(12), table(12))] {
+            let content = wrap(tables);
+            let bytes = zip(&[("mimetype", ODT_MIME), ("content.xml", &content)]);
+            assert!(
+                matches!(import_odt_bytes(&bytes), Err(ImportError::TooLarge(_))),
+                "repeated table text past the byte budget must refuse"
+            );
+        }
+
+        // The same long text repeated a few times is well
+        // inside the budget and still imports, repeats intact.
+        let small = wrap(
+            "<table:table><table:table-row table:number-rows-repeated=\"2\">\
+             <table:table-cell table:number-columns-repeated=\"3\">\
+             <text:p>hi</text:p></table:table-cell>\
+             </table:table-row></table:table>"
+                .to_string(),
+        );
+        let bytes = zip(&[("mimetype", ODT_MIME), ("content.xml", &small)]);
+        let (doc, _) = import_odt_bytes(&bytes).unwrap();
+        match &doc.blocks[0] {
+            Block::Table(t) => {
+                assert_eq!(t.cells.len(), 2);
+                assert_eq!(t.get(1, 2), Some("hi"));
+            }
+            other => panic!("expected table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn table_rectangle_padding_is_charged_before_materialising() {
+        // A wide first row plus many narrow rows: the model
+        // pads every row to the widest row, so the real cell
+        // count is rows x max-cols (here ~1M), not the sum of
+        // the declared cells (~2k). Both table importers must
+        // refuse past MAX_TABLE_CELLS instead of padding
+        // first and counting never.
+        let odt = r#"<?xml version="1.0"?>
+<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
+  xmlns:table="urn:tb">
+<office:body><office:text><table:table>
+<table:table-row><table:table-cell
+  table:number-columns-repeated="16"
+  table:number-columns-spanned="64"><text:p>wide</text:p></table:table-cell>
+</table:table-row>
+<table:table-row table:number-rows-repeated="1024">
+<table:table-cell><text:p>n</text:p></table:table-cell>
+</table:table-row>
+</table:table></office:text></office:body></office:document-content>"#;
+        let bytes = zip(&[("mimetype", ODT_MIME), ("content.xml", odt)]);
+        assert!(
+            matches!(import_odt_bytes(&bytes), Err(ImportError::TooLarge(_))),
+            "ODT table padding past the cell cap must refuse"
+        );
+
+        let mut document = String::from(
+            r#"<?xml version="1.0"?><w:document xmlns:w="urn:x"><w:body><w:tbl><w:tr>"#,
+        );
+        for _ in 0..16 {
+            document.push_str(
+                "<w:tc><w:tcPr><w:gridSpan w:val=\"64\"/></w:tcPr>\
+                 <w:p><w:r><w:t>wide</w:t></w:r></w:p></w:tc>",
+            );
+        }
+        document.push_str("</w:tr>");
+        for _ in 0..1024 {
+            document.push_str("<w:tr><w:tc><w:p><w:r><w:t>n</w:t></w:r></w:p></w:tc></w:tr>");
+        }
+        document.push_str("</w:tbl></w:body></w:document>");
+        let bytes = zip(&[
+            (
+                "[Content_Types].xml",
+                r#"<Types xmlns="urn:x"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+            ),
+            ("word/document.xml", &document),
+        ]);
+        assert!(
+            matches!(import_docx_bytes(&bytes), Err(ImportError::TooLarge(_))),
+            "DOCX table padding past the cell cap must refuse"
+        );
+    }
+
+    #[test]
+    fn docx_table_cells_are_charged_before_materialising() {
+        // The ODF table importer charges every materialised
+        // table cell (text plus per-cell overhead) against the
+        // cumulative 64 MiB document budget; the DOCX importer
+        // charged nothing, only the per-table rectangle cap.
+        // One table here declares a 1024-wide row (16 cells of
+        // gridSpan 64) plus 96 narrow rows: the rectangle is
+        // 97 x 1024 = 99,328 cells, under MAX_TABLE_CELLS, but
+        // padding materialises ~99k strings per table from
+        // ~6 KiB of XML. Twenty-four such tables materialise
+        // ~2.4M cells (well past the byte budget at the
+        // per-cell overhead alone) from a ~150 KiB part, so
+        // the cumulative budget must refuse them by name
+        // instead of materialising first.
+        let mut table = String::from("<w:tbl><w:tr>");
+        for _ in 0..16 {
+            table.push_str(
+                "<w:tc><w:tcPr><w:gridSpan w:val=\"64\"/></w:tcPr>\
+                 <w:p><w:r><w:t>wide</w:t></w:r></w:p></w:tc>",
+            );
+        }
+        table.push_str("</w:tr>");
+        for _ in 0..96 {
+            table.push_str("<w:tr><w:tc><w:p><w:r><w:t>n</w:t></w:r></w:p></w:tc></w:tr>");
+        }
+        table.push_str("</w:tbl>");
+        let wrap = |tables: String| {
+            let document = format!(
+                r#"<?xml version="1.0"?><w:document xmlns:w="urn:x"><w:body>{tables}</w:body></w:document>"#
+            );
+            zip(&[
+                ("[Content_Types].xml", DOCX_TYPES),
+                ("word/document.xml", &document),
+            ])
+        };
+        let bytes = wrap(table.repeat(24));
+        match import_docx_bytes(&bytes) {
+            Err(ImportError::TooLarge(message)) => assert!(
+                message.contains("table cell text"),
+                "refusal must name the table byte budget, got {message:?}"
+            ),
+            other => panic!(
+                "DOCX table amplification past the byte budget must refuse, got {:?}",
+                other.map(|(doc, _)| doc.blocks.len())
+            ),
+        }
+
+        // A single such table is well inside the budget and
+        // still imports, padding intact.
+        let (doc, _) = import_docx_bytes(&wrap(table)).unwrap();
+        match &doc.blocks[0] {
+            Block::Table(t) => {
+                assert_eq!(t.cells.len(), 97);
+                assert_eq!(t.cells[0].len(), 1024);
+                assert_eq!(t.get(96, 0), Some("n"));
+                assert_eq!(t.get(96, 1023), Some(""));
+            }
+            other => panic!("expected table, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn ods_values_formulas_repeats_and_percent() {
         let content = r#"<?xml version="1.0"?>
 <office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
@@ -6900,6 +8584,276 @@ mod tests {
             CellValue::Error("#REF!".into())
         );
         let _ = &report;
+    }
+
+    #[test]
+    fn xlsx_sqref_rule_clones_are_charged_before_cloning() {
+        // One conditional-formatting rule whose sqref lists
+        // 8192 ranges clones its 16 KiB expression per range
+        // into the collected-rules vec (128 MiB transient)
+        // before the 256-rule model cap is applied after the
+        // priority sort, from a ~64 KiB sheet part. Likewise a
+        // data-validation list of 1000 x 255-byte items clones
+        // ~255 KiB per sqref range, so the 256 stored rules
+        // alone pass the 64 MiB workbook budget. Rules are
+        // auxiliary, so like ODS marks the byte budget must
+        // truncate them with a warning, charging before each
+        // clone, instead of materialising the amplification.
+        let ranges = (1..=8192)
+            .map(|r| format!("A{r}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let wrap = |sheet_body: String| {
+            let workbook = r#"<workbook xmlns="urn:x" xmlns:r="urn:r">
+<sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+            let rels = r#"<Relationships xmlns="urn:x">
+<Relationship Id="rId1" Type="urn:worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+            let sheet = format!(r#"<worksheet xmlns="urn:x"><sheetData/>{sheet_body}</worksheet>"#);
+            zip(&[
+                (
+                    "[Content_Types].xml",
+                    r#"<Types xmlns="urn:x"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#,
+                ),
+                ("xl/workbook.xml", workbook),
+                ("xl/_rels/workbook.xml.rels", rels),
+                ("xl/worksheets/sheet1.xml", &sheet),
+            ])
+        };
+
+        // Short rule text over a few ranges imports in full.
+        let small = wrap(format!(
+            r#"<conditionalFormatting sqref="A1 A2"><cfRule type="expression" priority="1"><formula>A1&gt;0</formula></cfRule></conditionalFormatting>
+<dataValidations count="1"><dataValidation type="list" sqref="B1 B2"><formula1>"Red,Green"</formula1></dataValidation></dataValidations>"#
+        ));
+        let (sheets, report) = import_xlsx_bytes(&small).unwrap();
+        assert_eq!(sheets[0].cf_rules.len(), 2);
+        assert_eq!(sheets[0].dv_rules.len(), 2);
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("byte budget")),
+            "{:?}",
+            report.warnings
+        );
+
+        let long_formula = format!("A1=\"{}\"", "x".repeat(16 * 1024));
+        let cf = wrap(format!(
+            r#"<conditionalFormatting sqref="{ranges}"><cfRule type="expression" priority="1"><formula>{long_formula}</formula></cfRule></conditionalFormatting>"#
+        ));
+        let (sheets, report) = import_xlsx_bytes(&cf).unwrap();
+        assert!(!sheets[0].cf_rules.is_empty());
+        assert!(sheets[0].cf_rules.len() <= 256);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("truncated") && w.contains("byte budget")),
+            "CF sqref amplification must truncate with a byte-budget warning, got {:?}",
+            report.warnings
+        );
+
+        let items = vec!["y".repeat(255); 1000].join(",");
+        let dv = wrap(format!(
+            r#"<dataValidations count="1"><dataValidation type="list" sqref="{ranges}"><formula1>"{items}"</formula1></dataValidation></dataValidations>"#
+        ));
+        let (sheets, report) = import_xlsx_bytes(&dv).unwrap();
+        assert!(!sheets[0].dv_rules.is_empty());
+        assert!(
+            sheets[0].dv_rules.len() < 256,
+            "stored DV list clones must stop at the byte budget, got {} rules",
+            sheets[0].dv_rules.len()
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("truncated") && w.contains("byte budget")),
+            "DV sqref amplification must truncate with a byte-budget warning, got {:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn ods_repeated_long_cell_text_is_charged_before_cloning() {
+        // One 16 KiB string cell repeated across 8192 columns is
+        // only 8192 cells (far under MAX_CELLS) but materialises
+        // 128 MiB of cloned cell text from a ~16 KiB part. The
+        // importer must refuse it by name instead of cloning
+        // first and counting cells afterwards.
+        let text = "x".repeat(16 * 1024);
+        let content = format!(
+            r#"<?xml version="1.0"?>
+<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
+  xmlns:table="urn:tb">
+<office:body><office:spreadsheet>
+<table:table table:name="Budget">
+<table:table-row>
+<table:table-cell office:value-type="string" table:number-columns-repeated="8192"><text:p>{text}</text:p></table:table-cell>
+</table:table-row>
+</table:table>
+</office:spreadsheet></office:body></office:document-content>"#
+        );
+        let bytes = zip(&[("mimetype", ODS_MIME), ("content.xml", &content)]);
+        assert!(matches!(
+            import_ods_bytes(&bytes),
+            Err(ImportError::TooLarge(_))
+        ));
+
+        // The same long text repeated a few times is well inside
+        // the budget and still imports.
+        let small = content.replace(
+            "number-columns-repeated=\"8192\"",
+            "number-columns-repeated=\"2\"",
+        );
+        let bytes = zip(&[("mimetype", ODS_MIME), ("content.xml", &small)]);
+        let (sheets, _) = import_ods_bytes(&bytes).unwrap();
+        assert_eq!(sheets[0].cells.len(), 2);
+    }
+
+    #[test]
+    fn ods_repeated_row_marks_are_charged_before_cloning() {
+        // A 16 KiB validation name (or style:map condition) on
+        // one empty cell repeated across 8192 columns clones
+        // 128 MiB into the row template and another 128 MiB
+        // into the sheet marks, from a ~16 KiB part, while
+        // charging nothing against the 64 MiB workbook budget
+        // and staying far under the 1M mark-count cap. The
+        // same name repeated down 8192 rows amplifies through
+        // the row expansion instead. Marks are auxiliary, so
+        // like the mark-count cap the byte budget truncates
+        // them with a warning rather than refusing the whole
+        // workbook -- but it must charge before cloning, not
+        // materialise the amplification silently.
+        let long = "v".repeat(16 * 1024);
+        let wrap = |styles: &str, row_attrs: &str, cell_attrs: &str| {
+            format!(
+                r#"<?xml version="1.0"?>
+<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
+  xmlns:style="urn:s" xmlns:table="urn:tb">
+{styles}
+<office:body><office:spreadsheet>
+<table:table table:name="Budget">
+<table:table-row{row_attrs}>
+<table:table-cell{cell_attrs}/>
+</table:table-row>
+</table:table>
+</office:spreadsheet></office:body></office:document-content>"#
+            )
+        };
+        // A short validation name repeated a few times is well
+        // inside the budget and still imports as a DV rule.
+        let small = r#"<?xml version="1.0"?>
+<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
+  xmlns:table="urn:tb">
+<office:body><office:spreadsheet>
+<table:table table:name="Budget">
+<table:table-row>
+<table:table-cell table:content-validation-name="V1" table:number-columns-repeated="2"/>
+</table:table-row>
+</table:table>
+<table:content-validations><table:content-validation table:name="V1" table:condition="of:cell-content-is-whole-number() and cell-content()&gt;=0"/></table:content-validations>
+</office:spreadsheet></office:body></office:document-content>"#;
+        let bytes = zip(&[("mimetype", ODS_MIME), ("content.xml", small)]);
+        let (sheets, _) = import_ods_bytes(&bytes).unwrap();
+        assert_eq!(sheets[0].dv_rules.len(), 1);
+
+        let cases = [
+            // Validation name cloned per repeated column.
+            wrap(
+                "",
+                "",
+                &format!(
+                    r#" table:content-validation-name="{long}" table:number-columns-repeated="8192""#
+                ),
+            ),
+            // style:map condition cloned per repeated column.
+            wrap(
+                &format!(
+                    r#"<office:automatic-styles><style:style style:name="Ce1" style:family="table-cell"><style:map style:condition="{long}" style:apply-style-name="Good"/></style:style></office:automatic-styles>"#
+                ),
+                "",
+                r#" table:style-name="Ce1" table:number-columns-repeated="8192""#,
+            ),
+            // Validation name cloned per repeated row.
+            wrap(
+                "",
+                r#" table:number-rows-repeated="8192""#,
+                &format!(r#" table:content-validation-name="{long}""#),
+            ),
+        ];
+        for content in &cases {
+            let bytes = zip(&[("mimetype", ODS_MIME), ("content.xml", content)]);
+            let (_, report) = import_ods_bytes(&bytes).unwrap();
+            assert!(
+                report.warnings.iter().any(|w| w.contains("truncated")),
+                "mark amplification must truncate with a warning, got {:?}",
+                report.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn xlsx_column_width_ranges_stay_inside_the_grid() {
+        // Each <col> expands into one col_widths entry per
+        // column in its range. Without a grid clamp, a few
+        // thousand stepping ranges (a ~150 KiB sheet part)
+        // materialise over a million map entries for columns
+        // far past the 16,384-column grid the rest of the
+        // importer enforces, and a min near u32::MAX overflows
+        // the range arithmetic outright.
+        let workbook = r#"<workbook xmlns="urn:x" xmlns:r="urn:r">
+<sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let rels = r#"<Relationships xmlns="urn:x">
+<Relationship Id="rId1" Type="urn:worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+        let import_cols = |cols: &str| {
+            let sheet =
+                format!(r#"<worksheet xmlns="urn:x"><cols>{cols}</cols><sheetData/></worksheet>"#);
+            let bytes = zip(&[
+                (
+                    "[Content_Types].xml",
+                    r#"<Types xmlns="urn:x"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#,
+                ),
+                ("xl/workbook.xml", workbook),
+                ("xl/_rels/workbook.xml.rels", rels),
+                ("xl/worksheets/sheet1.xml", &sheet),
+            ]);
+            import_xlsx_bytes(&bytes).unwrap().0.remove(0)
+        };
+        let mut hostile = String::new();
+        for i in 0..2_000u32 {
+            let min = 1 + i * 257;
+            hostile.push_str(&format!(
+                r#"<col min="{min}" max="{}" width="20"/>"#,
+                min + 256
+            ));
+        }
+        let sheet = import_cols(&hostile);
+        assert!(
+            sheet.col_widths.len() <= 16_384,
+            "column widths must stay inside the grid, got {} entries",
+            sheet.col_widths.len()
+        );
+        assert!(
+            sheet.col_widths.keys().all(|c| *c <= 16_383),
+            "no width may be stored past the last grid column"
+        );
+        // Legitimate ranges keep working: a full-grid range
+        // applies past the first 256 columns, a later range
+        // overrides an earlier one, a range running past the
+        // grid clamps to its edge, and an out-of-grid or
+        // overflowing range is ignored instead of panicking.
+        let sheet = import_cols(
+            r#"<col min="1" max="16384" width="20"/><col min="2" max="3" width="10"/>"#,
+        );
+        assert_eq!(sheet.col_widths.len(), 16_384);
+        assert!(sheet.col_width(0) > 100.0);
+        assert!(sheet.col_width(1) < sheet.col_width(0));
+        assert!(sheet.col_width(16_383) > 100.0);
+        let sheet = import_cols(
+            r#"<col min="16380" max="99999" width="20"/><col min="4294967295" max="4294967295" width="20"/>"#,
+        );
+        assert_eq!(sheet.col_widths.len(), 5);
+        assert!(sheet.col_width(16_383) > 100.0);
     }
 
     #[test]
@@ -6976,6 +8930,323 @@ mod tests {
                 assert_eq!(report.kind, ImportKind::Docx);
             }
             other => panic!("expected writer import, got {:?}", other.kind()),
+        }
+    }
+
+    #[test]
+    fn proof54_xml_and_rels_hostile() {
+        for bad in [
+            "<a x=\"1\" x=\"2\"/>",
+            "<a<b/>",
+            "<a>\u{0}</a>",
+            "<a x=\"\u{1}\"/>",
+            "<a></ a>",
+            "<a><!-- x -- y --></a>",
+            "<a><![CDATA[\u{0}]]></a>",
+            "<a>&#xFFFE;</a>",
+            "<a>&#0;</a>",
+        ] {
+            assert!(parse_xml(bad.as_bytes(), "t.xml").is_err(), "{bad:?}");
+        }
+        assert!(parse_xml(b"<a x=\"1\">t</a>", "t.xml").is_ok());
+        // External rels in any case, duplicate ids, scheme/backslash/fragment targets.
+        assert_eq!(resolve_target("word", "file:///etc/passwd"), None);
+        assert_eq!(resolve_target("word", "..\\secret.xml"), None);
+        assert_eq!(resolve_target("word", "document.xml#frag"), None);
+        assert_eq!(resolve_target("word", "doc%zz.xml"), None);
+        assert_eq!(resolve_target("word", "doc%ff.xml"), None);
+        assert_eq!(resolve_target("word", "//host/document.xml"), None);
+        assert_eq!(parse_color("+F0000"), None);
+        assert_eq!(parse_color("##FF0000"), None);
+        assert_eq!(parse_color("#FF0000"), Some(0xFF0000));
+        let el = parse_xml(b"<a val=\"banana\"/>", "t.xml").unwrap();
+        assert!(!on_off(Some(&el)));
+        let el = parse_xml(b"<a val=\"1\"/>", "t.xml").unwrap();
+        assert!(on_off(Some(&el)));
+        let el = parse_xml(b"<a n=\"NaN\"/>", "t.xml").unwrap();
+        assert_eq!(attr_f64(&el, "n"), None);
+        assert_eq!(length_pt("infpt"), None);
+        assert_eq!(length_pt("12pt"), Some(12.0));
+    }
+
+    #[test]
+    fn proof68_xml_package_and_xlsx_hostile() {
+        // XML well-formedness the proof54 round did not cover:
+        // attribute separation, `]]>` in character data, non-XML
+        // whitespace outside the root / in an end tag, DOCTYPE
+        // shape, and the XML declaration itself.
+        for bad in [
+            "<a x=\"1\"y=\"2\"/>",
+            "<a>]]></a>",
+            "\u{a0}<a/>",
+            "<a/>\u{3000}",
+            "<a></a\u{a0}>",
+            "<!DOCTYPE><a/>",
+            "<!DOCTYPEa><a/>",
+            "<!DOCTYPE a junk><a/>",
+            "<!DOCTYPE b><a/>",
+            "<?xml?><a/>",
+            "<?xml encoding=\"utf-8\"?><a/>",
+            "<?xml version=\"1.0\" encoding=\"utf-8\" encoding=\"windows-1252\"?><a/>",
+            "<?xml version=\"2.0\"?><a/>",
+            "<?xml version=\"1.0\" standalone=\"maybe\"?><a/>",
+            "<?xml version=\"1.0\" version=\"1.0\"?><a/>",
+        ] {
+            assert!(parse_xml(bad.as_bytes(), "t.xml").is_err(), "{bad:?}");
+        }
+        // UTF-16 bytes whose declaration claims UTF-8.
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "<?xml version=\"1.0\" encoding=\"utf-8\"?><a/>".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert!(parse_xml(&utf16, "t.xml").is_err());
+        for good in [
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><a x=\"1\" y=\"2\"/>",
+            "<!DOCTYPE a><a/>",
+            "<!DOCTYPE a PUBLIC \"-//X//DTD//EN\" \"a.dtd\"><a/>",
+            "  <!-- c -->\n<a>t</a>\n",
+        ] {
+            assert!(parse_xml(good.as_bytes(), "t.xml").is_ok(), "{good:?}");
+        }
+
+        // Spliced / spoofed packages: a main content type on the
+        // wrong part, a bogus type on the main part, two main
+        // kinds at once, duplicate Override part names, an ODF
+        // mimetype beside OOXML parts, or a garbage mimetype
+        // must not silently pick one document and drop the rest.
+        let doc = "<w:document xmlns:w=\"urn:x\"><w:body/></w:document>";
+        let types = |inner: &str| format!("<Types xmlns=\"urn:x\">{inner}</Types>");
+        let docx_ct = "application/vnd.openxmlformats-officedocument.\
+                       wordprocessingml.document.main+xml";
+        let xlsx_ct = "application/vnd.openxmlformats-officedocument.\
+                       spreadsheetml.sheet.main+xml";
+        let spliced: Vec<Vec<u8>> = vec![
+            zip(&[
+                (
+                    "[Content_Types].xml",
+                    &types(&format!(
+                        "<Override PartName=\"/evil.xml\" ContentType=\"{docx_ct}\"/>"
+                    )),
+                ),
+                ("word/document.xml", doc),
+            ]),
+            zip(&[
+                (
+                    "[Content_Types].xml",
+                    &types(
+                        "<Override PartName=\"/word/document.xml\" \
+                         ContentType=\"application/x-wordprocessingml.document.main+xml-evil\"/>",
+                    ),
+                ),
+                ("word/document.xml", doc),
+            ]),
+            zip(&[
+                (
+                    "[Content_Types].xml",
+                    &types(&format!(
+                        "<Override PartName=\"/word/document.xml\" ContentType=\"{docx_ct}\"/>\
+                         <Override PartName=\"/xl/workbook.xml\" ContentType=\"{xlsx_ct}\"/>"
+                    )),
+                ),
+                ("word/document.xml", doc),
+                ("xl/workbook.xml", "<workbook/>"),
+            ]),
+            zip(&[
+                (
+                    "[Content_Types].xml",
+                    &types(&format!(
+                        "<Override PartName=\"/word/document.xml\" ContentType=\"{docx_ct}\"/>\
+                         <Override PartName=\"/word/document.xml\" ContentType=\"application/xml\"/>"
+                    )),
+                ),
+                ("word/document.xml", doc),
+            ]),
+            zip(&[("word/document.xml", doc), ("xl/workbook.xml", "<workbook/>")]),
+            zip(&[
+                ("mimetype", "application/vnd.oasis.opendocument.text"),
+                ("content.xml", "<office:document-content xmlns:office=\"urn:o\"/>"),
+                ("word/document.xml", doc),
+            ]),
+            zip(&[
+                ("mimetype", "not-a-real-mimetype"),
+                (
+                    "content.xml",
+                    "<office:document-content xmlns:office=\"urn:o\">\
+                     <office:body><office:spreadsheet/></office:body>\
+                     </office:document-content>",
+                ),
+            ]),
+            zip(&[
+                (
+                    "mimetype",
+                    "\u{a0}application/vnd.oasis.opendocument.text\u{a0}",
+                ),
+                ("content.xml", "<office:document-content xmlns:office=\"urn:o\"/>"),
+            ]),
+        ];
+        for (i, bytes) in spliced.iter().enumerate() {
+            assert!(detect_kind(bytes).is_err(), "spliced case {i}");
+            assert!(import_office(bytes).is_err(), "spliced case {i}");
+        }
+        // Macro-enabled main types are real kinds (docs promise
+        // them) and must carry the macro warning, not fall back
+        // to part-presence detection with no warning.
+        let docm = zip(&[
+            (
+                "[Content_Types].xml",
+                &types(
+                    "<Override PartName=\"/word/document.xml\" \
+                     ContentType=\"application/vnd.ms-word.document.macroEnabled.main+xml\"/>",
+                ),
+            ),
+            ("word/document.xml", doc),
+        ]);
+        let (_, report) = import_docx_bytes(&docm).unwrap();
+        assert!(
+            report.warnings.iter().any(|w| w.contains("macro")),
+            "{:?}",
+            report.warnings
+        );
+
+        // XLSX ambiguity / false-ready cells.
+        let xlsx = |sheets: &str, rels: &str, sheet1: &str| -> Vec<u8> {
+            zip(&[
+                (
+                    "[Content_Types].xml",
+                    &types(&format!(
+                        "<Override PartName=\"/xl/workbook.xml\" ContentType=\"{xlsx_ct}\"/>"
+                    )),
+                ),
+                (
+                    "xl/workbook.xml",
+                    &format!("<workbook xmlns:r=\"urn:r\"><sheets>{sheets}</sheets></workbook>"),
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    &format!("<Relationships xmlns=\"urn:x\">{rels}</Relationships>"),
+                ),
+                ("xl/worksheets/sheet1.xml", sheet1),
+                ("xl/worksheets/sheet2.xml", sheet1),
+                (
+                    "xl/sharedStrings.xml",
+                    "<sst xmlns=\"urn:x\"><si><t>one</t></si></sst>",
+                ),
+            ])
+        };
+        let rel1 = "<Relationship Id=\"rId1\" Type=\"urn:ws\" Target=\"worksheets/sheet1.xml\"/>";
+        let rel2 = "<Relationship Id=\"rId2\" Type=\"urn:ws\" Target=\"worksheets/sheet2.xml\"/>";
+        let data = |inner: &str| {
+            format!("<worksheet xmlns=\"urn:x\"><sheetData>{inner}</sheetData></worksheet>")
+        };
+        let one_sheet = "<sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/>";
+        let good = xlsx(
+            one_sheet,
+            rel1,
+            &data("<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c></row>"),
+        );
+        assert!(import_xlsx_bytes(&good).is_ok());
+        let bad_books: Vec<Vec<u8>> = vec![
+            // Duplicate sheet names (Excel compares case-insensitively).
+            xlsx(
+                "<sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/>\
+                 <sheet name=\"data\" sheetId=\"2\" r:id=\"rId2\"/>",
+                &format!("{rel1}{rel2}"),
+                &data(""),
+            ),
+            // Two sheets sharing one relationship id.
+            xlsx(
+                "<sheet name=\"A\" sheetId=\"1\" r:id=\"rId1\"/>\
+                 <sheet name=\"B\" sheetId=\"2\" r:id=\"rId1\"/>",
+                rel1,
+                &data(""),
+            ),
+            // Two sheets resolving to the same part.
+            xlsx(
+                "<sheet name=\"A\" sheetId=\"1\" r:id=\"rId1\"/>\
+                 <sheet name=\"B\" sheetId=\"2\" r:id=\"rId2\"/>",
+                &format!(
+                    "{rel1}<Relationship Id=\"rId2\" Type=\"urn:ws\" \
+                     Target=\"worksheets/sheet1.xml\"/>"
+                ),
+                &data(""),
+            ),
+            // Missing / invalid sheet names.
+            xlsx("<sheet sheetId=\"1\" r:id=\"rId1\"/>", rel1, &data("")),
+            xlsx(
+                "<sheet name=\"Bad/Name\" sheetId=\"1\" r:id=\"rId1\"/>",
+                rel1,
+                &data(""),
+            ),
+            xlsx(
+                "<sheet name=\"History\" sheetId=\"1\" r:id=\"rId1\"/>",
+                rel1,
+                &data(""),
+            ),
+            // Duplicate cell address: second value must not
+            // silently overwrite the first.
+            xlsx(
+                one_sheet,
+                rel1,
+                &data("<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"A1\"><v>2</v></c></row>"),
+            ),
+            // Present-but-invalid cell/row references must not
+            // relocate the value to a sequential position.
+            xlsx(
+                one_sheet,
+                rel1,
+                &data("<row r=\"1\"><c r=\"bogus\"><v>1</v></c></row>"),
+            ),
+            xlsx(
+                one_sheet,
+                rel1,
+                &data("<row r=\"1\"><c r=\"A0\"><v>1</v></c></row>"),
+            ),
+            xlsx(
+                one_sheet,
+                rel1,
+                &data("<row r=\"0\"><c r=\"A1\"><v>1</v></c></row>"),
+            ),
+            xlsx(
+                one_sheet,
+                rel1,
+                &data("<row r=\"banana\"><c><v>1</v></c></row>"),
+            ),
+            // Shared-string index out of range / non-canonical.
+            xlsx(
+                one_sheet,
+                rel1,
+                &data("<row r=\"1\"><c r=\"A1\" t=\"s\"><v>9</v></c></row>"),
+            ),
+            xlsx(
+                one_sheet,
+                rel1,
+                &data("<row r=\"1\"><c r=\"A1\" t=\"s\"><v>+0</v></c></row>"),
+            ),
+            // Boolean / numeric / unknown-type values that are
+            // not what the type claims.
+            xlsx(
+                one_sheet,
+                rel1,
+                &data("<row r=\"1\"><c r=\"A1\" t=\"b\"><v>banana</v></c></row>"),
+            ),
+            xlsx(
+                one_sheet,
+                rel1,
+                &data("<row r=\"1\"><c r=\"A1\"><v>NaN</v></c></row>"),
+            ),
+            xlsx(
+                one_sheet,
+                rel1,
+                &data("<row r=\"1\"><c r=\"A1\"><v>1,000</v></c></row>"),
+            ),
+            xlsx(
+                one_sheet,
+                rel1,
+                &data("<row r=\"1\"><c r=\"A1\" t=\"banana\"><v>1</v></c></row>"),
+            ),
+        ];
+        for (i, bytes) in bad_books.iter().enumerate() {
+            assert!(import_xlsx_bytes(bytes).is_err(), "xlsx case {i}");
         }
     }
 }

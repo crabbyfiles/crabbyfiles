@@ -42,6 +42,9 @@ use std::collections::BTreeMap;
 
 /// Most occurrences one audit/planning call considers.
 pub const MAX_PLANNER_EVENTS: usize = 10_000;
+/// Most overlap pairs materialised (10k mutually overlapping
+/// events would otherwise build ~50M pairs).
+pub const MAX_AUDIT_PAIRS: usize = 100_000;
 /// Widest window one audit covers (days).
 pub const MAX_PLANNER_WINDOW_DAYS: i64 = 366;
 /// Most alternative slots one resolution search returns.
@@ -197,7 +200,9 @@ fn overlap_minutes(a_start: DateTime, a_end: DateTime, b_start: DateTime, b_end:
     let s = a_start.max(b_start);
     let e = a_end.min(b_end);
     if e > s {
-        s.seconds_until(e) / 60
+        // Ceil: a sub-minute overlap is still a conflict,
+        // never truncated to a clean zero.
+        (s.seconds_until(e) + 59) / 60
     } else {
         0
     }
@@ -281,6 +286,9 @@ pub struct CalendarLoad {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConflictAudit {
     pub pairs: Vec<OverlapPair>,
+    /// True when pair materialisation hit the cap (counts
+    /// and clusters still cover every examined pair).
+    pub pairs_truncated: bool,
     pub clusters: Vec<ConflictCluster>,
     /// Minutes covered by two or more blocking events.
     pub double_booked_minutes: i64,
@@ -394,19 +402,23 @@ pub fn audit_conflicts(events: &[PlannerEvent], config: &ConflictPlannerConfig) 
             }
             let any_tentative = blocking[i].status == EventStatus::Tentative
                 || blocking[j].status == EventStatus::Tentative;
-            audit.pairs.push(OverlapPair {
-                a_event_id: blocking[i].event_id.clone(),
-                a_start: blocking[i].start,
-                b_event_id: blocking[j].event_id.clone(),
-                b_start: blocking[j].start,
-                overlap_minutes: overlap,
-                cross_calendar: blocking[i].calendar_id != blocking[j].calendar_id,
-                containment: (blocking[i].start <= blocking[j].start
-                    && blocking[j].end <= blocking[i].end)
-                    || (blocking[j].start <= blocking[i].start
-                        && blocking[i].end <= blocking[j].end),
-                severity: severity(overlap, 2, any_tentative),
-            });
+            if audit.pairs.len() < MAX_AUDIT_PAIRS {
+                audit.pairs.push(OverlapPair {
+                    a_event_id: blocking[i].event_id.clone(),
+                    a_start: blocking[i].start,
+                    b_event_id: blocking[j].event_id.clone(),
+                    b_start: blocking[j].start,
+                    overlap_minutes: overlap,
+                    cross_calendar: blocking[i].calendar_id != blocking[j].calendar_id,
+                    containment: (blocking[i].start <= blocking[j].start
+                        && blocking[j].end <= blocking[i].end)
+                        || (blocking[j].start <= blocking[i].start
+                            && blocking[i].end <= blocking[j].end),
+                    severity: severity(overlap, 2, any_tentative),
+                });
+            } else {
+                audit.pairs_truncated = true;
+            }
             *conflict_minutes
                 .entry(blocking[i].calendar_id.clone())
                 .or_default() += overlap;

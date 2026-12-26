@@ -31,17 +31,16 @@ use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_lock::encode_png_argb;
 use crabby_lock::live::{
     discover_users, mpris_control, mpris_refresh, mpris_set_volume, read_battery, read_network,
-    read_notifications, request_system_lock, session_bus, UnixChkpwdAuthenticator,
+    read_notifications, request_system_lock, session_bus, Connection, UnixChkpwdAuthenticator,
 };
 use crabby_lock::model::{
     caps_lock_hint, format_media_time, load_family_gate, preview_notification, relative_age,
     shake_offset_ms, AccessibilitySettings, AutoLockPolicy, BatteryState, BatteryStatus,
-    CredentialKind, DemoAuthenticator, EntryFeedback, FamilyGate, LockController, LockNotification,
-    LockPhase, MediaSession, NetworkKind, NetworkStatus, NotificationPrivacy, PlaybackState,
-    SubmitResult, UnavailableAuthenticator, UserAccount,
+    ConfiguredMethods, CredentialKind, DemoAuthenticator, EntryFeedback, FamilyGate,
+    LockController, LockNotification, LockPhase, MediaSession, NetworkKind, NetworkStatus,
+    NotificationPrivacy, PlaybackState, SubmitResult, UnavailableAuthenticator, UserAccount,
 };
 use crabby_lock::persist::{default_path, LockPrefs};
-use platform::dbus_client::Connection;
 
 /// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set:
 /// `(gate, load_error)`. An explicitly configured file that
@@ -52,6 +51,12 @@ fn family_gate_from_env() -> (Option<FamilyGate>, Option<String>) {
     family_gate_from_path(std::env::var_os("CRABBY_FAMILY_GATE_FILE"))
 }
 
+/// Refresh-time reload without re-printing the warning
+/// every feed cycle.
+fn family_gate_from_env_quiet() -> (Option<FamilyGate>, Option<String>) {
+    family_gate_from_path_quiet(std::env::var_os("CRABBY_FAMILY_GATE_FILE"), false)
+}
+
 /// Pure core: an explicitly configured gate path is honoured
 /// even when it is not valid UTF-8 (`env::var` would error
 /// and silently disable the gate -- fail-open). Only an unset
@@ -59,17 +64,37 @@ fn family_gate_from_env() -> (Option<FamilyGate>, Option<String>) {
 fn family_gate_from_path(
     configured: Option<std::ffi::OsString>,
 ) -> (Option<FamilyGate>, Option<String>) {
+    family_gate_from_path_quiet(configured, true)
+}
+
+fn family_gate_from_path_quiet(
+    configured: Option<std::ffi::OsString>,
+    warn: bool,
+) -> (Option<FamilyGate>, Option<String>) {
     let Some(path) = configured.filter(|p| !p.is_empty()) else {
         return (None, None);
     };
     let path = std::path::PathBuf::from(path);
+    if !path.is_absolute() {
+        // Relative env path resolves against cwd (lock4):
+        // a planted gate in an attacker-influenced cwd must
+        // not load; fail closed like a corrupt file.
+        if warn {
+            eprintln!(
+                "crabby-lock: warning: family gate path {path:?} is not absolute; failing closed"
+            );
+        }
+        return (None, Some("family gate path is not absolute".into()));
+    }
     match load_family_gate(&path) {
         Ok(gate) => (Some(gate), None),
         Err(e) => {
-            eprintln!(
-                "crabby-lock: warning: family gate file {path:?} failed to load: {e}; \
-                 failing closed"
-            );
+            if warn {
+                eprintln!(
+                    "crabby-lock: warning: family gate file {path:?} failed to load: {e}; \
+                     failing closed"
+                );
+            }
             (None, Some(e.to_string()))
         }
     }
@@ -162,7 +187,18 @@ struct App {
     /// Auto-lock policy/accessibility prefs file (live mode
     /// only; demo/render never load or save it).
     prefs_path: Option<std::path::PathBuf>,
-    prefs_dirty: bool,
+    /// Last loaded/persisted prefs, updated only by a change
+    /// made while unlocked (or in demo, which never saves).
+    /// Accessibility changes at a live locked screen diverge
+    /// from this snapshot for the session only: they are
+    /// never merged into it, so neither Close nor a later
+    /// authorized change to a different field can persist
+    /// an unauthenticated person's toggles.
+    prefs_authorized: LockPrefs,
+    /// Authorized snapshot awaiting a successful save
+    /// (set on an authorized change, cleared on save).
+    /// `persist_prefs` writes only this, never live state.
+    prefs_pending: Option<LockPrefs>,
 }
 
 impl App {
@@ -253,6 +289,7 @@ impl App {
                     can_next: true,
                     can_previous: true,
                     can_play_pause: true,
+                    can_control: true,
                 }),
                 "Sample media (demo)".to_string(),
                 BatteryStatus::new(82, BatteryState::Discharging, Some(215)),
@@ -284,23 +321,70 @@ impl App {
                 network_source,
             )
         };
+        // One enforced-policy snapshot for the whole surface:
+        // loading it twice (policy fields, then lockout) let
+        // a file swapped between loads pair fields from two
+        // different policies, and configured_methods was
+        // never applied at all — the PIN pad/password toggle
+        // was offered whatever Settings had configured.
+        // Demo/render is labelled sample data only (lock4):
+        // real enforced policy must not leak into (or be
+        // disclosed by) a shared render.
+        let enforced = if demo {
+            crabby_auth::lock_policy::EnforcedLockPolicy::default()
+        } else {
+            crabby_auth::lock_policy::load_enforced()
+        };
+        let methods =
+            ConfiguredMethods::from_tokens(enforced.configured_methods.iter().map(String::as_str));
         let mut controller = LockController::new(
             users,
-            if auth_chkpwd && !demo {
+            if demo {
+                CredentialKind::Pin
+            } else if auth_chkpwd {
                 CredentialKind::Password
             } else {
-                CredentialKind::Pin
+                methods.preferred_kind().unwrap_or(CredentialKind::Password)
             },
         );
+        if !demo {
+            // Live surface enforces configured methods on
+            // entry, kind switching and submit. Demo stays
+            // unrestricted: it is a labelled simulation that
+            // verifies nothing.
+            controller.set_configured_methods(methods);
+        }
         if auth_chkpwd && !demo {
             controller.enable_secure_entry();
+            // Preselect the only verifiable user (lock4):
+            // typing for someone else only to be refused at
+            // submit wastes the secret and misleads status.
+            if let Some(current) = &current_user {
+                if let Some(i) = controller.users.iter().position(|u| &u.id == current) {
+                    controller.select_user(i);
+                }
+            }
         }
         let status = if demo {
             "Demo auth stub: any entry is accepted. This does not lock your session.".into()
+        } else if let Some(reason) = controller.method_refusal() {
+            // No collectable method (or chkpwd's password is
+            // not configured): say so instead of presenting
+            // a field no backend may check.
+            format!("{reason} This window did not lock your session.")
         } else if auth_chkpwd {
             match &current_user {
+                Some(user)
+                    if controller
+                        .current_user()
+                        .is_some_and(|u| &u.id == user) =>
+                {
+                    format!(
+                        "unix_chkpwd auth for current user {user} only. This window did not lock your session."
+                    )
+                }
                 Some(user) => format!(
-                    "unix_chkpwd auth for current user {user} only. This window did not lock your session."
+                    "unix_chkpwd auth requested but current user {user} is not selectable; entry is refused and unlock fails closed."
                 ),
                 None => "unix_chkpwd auth requested but the current user is unknown; unlock fails closed.".into(),
             }
@@ -337,26 +421,71 @@ impl App {
             last_media_refresh: Instant::now(),
             battery,
             network,
-            policy: AutoLockPolicy::default(),
+            policy: if demo {
+                AutoLockPolicy::default()
+            } else {
+                // Enforce the shell lock policy file (Settings):
+                // idle/lock-on-sleep/preview/media come from the
+                // same file shell.lock_policy_* writes; missing
+                // or forged file = restrictive defaults. A
+                // present policy file is re-applied after
+                // apply_prefs() below so local prefs cannot
+                // weaken it.
+                AutoLockPolicy {
+                    idle_minutes: if enforced.idle_timeout_secs == 0 {
+                        None
+                    } else {
+                        Some(((enforced.idle_timeout_secs + 59) / 60) as u32)
+                    },
+                    lock_on_suspend: enforced.lock_on_sleep,
+                    privacy: enforced.preview_mode.notification_privacy(),
+                    show_media_controls: enforced.media_controls_on_lock,
+                    ..AutoLockPolicy::default()
+                }
+            },
             a11y: AccessibilitySettings::default(),
             reject_demo: false,
             last_media_tick: now,
             caps_lock: false,
             shake_started: None,
             prefs_path: if demo { None } else { prefs_path },
-            prefs_dirty: false,
+            prefs_authorized: LockPrefs::default(),
+            prefs_pending: None,
         };
         if !app.demo {
             app.refresh_media();
         }
         app.apply_prefs();
-        let (family_gate, family_gate_error) = family_gate_from_env();
-        match family_gate_error {
-            Some(error) => app
-                .controller
-                .set_family_gate_load_error(Some(error), offset_min),
-            None => app.controller.set_family_gate(family_gate, offset_min),
+        if !app.demo {
+            // Demo/render never loads the real family gate
+            // (lock4): its reason must not leak into sample
+            // surfaces or block a demo unlock.
+            let (family_gate, family_gate_error) = family_gate_from_env();
+            match family_gate_error {
+                Some(error) => app
+                    .controller
+                    .set_family_gate_load_error(Some(error), offset_min),
+                None => app.controller.set_family_gate(family_gate, offset_min),
+            }
         }
+        // Lockout backoff from the enforced policy file. When a
+        // Settings policy file is actually present it also wins
+        // over the local prefs apply_prefs() just loaded for the
+        // enforced fields (idle/lock-on-sleep/preview/media);
+        // prefs still supply accessibility and the remaining
+        // policy fields. No policy file = prefs/defaults stand.
+        // Same snapshot as above, never a second load.
+        if enforced.from_file {
+            app.policy.idle_minutes = if enforced.idle_timeout_secs == 0 {
+                None
+            } else {
+                Some(((enforced.idle_timeout_secs + 59) / 60) as u32)
+            };
+            app.policy.lock_on_suspend = enforced.lock_on_sleep;
+            app.policy.privacy = enforced.preview_mode.notification_privacy();
+            app.policy.show_media_controls = enforced.media_controls_on_lock;
+        }
+        app.controller.policy = enforced.lockout_policy();
         if let Some(reason) = app.controller.family_blocked_reason(now) {
             app.status = format!("Family limits: {reason}");
             app.controller.announcement =
@@ -377,21 +506,29 @@ impl App {
         let prefs = LockPrefs::load_from(path);
         self.policy = prefs.policy;
         self.a11y = prefs.accessibility;
+        self.prefs_authorized = prefs;
     }
 
     fn persist_prefs(&mut self) {
-        if self.demo || !self.prefs_dirty {
+        // Defense in depth: demo never loads/saves prefs,
+        // and a live locked screen never writes them -- not
+        // even on Close. Only a snapshot captured from a
+        // change made while unlocked is ever written, and
+        // that write happens at change time while still
+        // unlocked; a pending snapshot left by a failed
+        // save is retried only while unlocked, never
+        // flushed by an unauthenticated Close.
+        if self.demo || self.controller.phase == LockPhase::Locked {
             return;
         }
+        let Some(prefs) = self.prefs_pending.clone() else {
+            return;
+        };
         let Some(path) = self.prefs_path.clone() else {
             return;
         };
-        let prefs = LockPrefs {
-            policy: self.policy.clone(),
-            accessibility: self.a11y,
-        };
         match prefs.save_to(&path) {
-            Ok(()) => self.prefs_dirty = false,
+            Ok(()) => self.prefs_pending = None,
             Err(e) => {
                 self.status = format!("Could not save lock preferences: {e}");
             }
@@ -403,18 +540,26 @@ impl App {
             SeedState::Locked => {}
             SeedState::Pin => {
                 for c in "1234".chars() {
-                    self.controller.entry.push(c);
+                    self.controller.entry_push(c);
                 }
-                self.controller.announcement =
-                    "PIN entered. Press Unlock, or Backspace to correct.".into();
+                // Entry goes through the controller gates: a
+                // live password-only policy refuses the seed
+                // PIN, and the announcement must not claim an
+                // entry that was never collected.
+                if !self.controller.entry.is_empty() {
+                    self.controller.announcement =
+                        "PIN entered. Press Unlock, or Backspace to correct.".into();
+                }
             }
             SeedState::Password => {
-                self.controller.entry.set_kind(CredentialKind::Password);
+                self.controller.entry_set_kind(CredentialKind::Password);
                 for c in "password".chars() {
-                    self.controller.entry.push(c);
+                    self.controller.entry_push(c);
                 }
-                self.controller.announcement =
-                    "Password entered. Press Unlock, or Backspace to correct.".into();
+                if !self.controller.entry.is_empty() {
+                    self.controller.announcement =
+                        "Password entered. Press Unlock, or Backspace to correct.".into();
+                }
             }
             SeedState::Lockout => {
                 self.reject_demo = true;
@@ -422,7 +567,7 @@ impl App {
                     DemoAuthenticator::new(true, "Demo stub: accepts any entry, verifies nothing");
                 for i in 0..4 {
                     for c in "1234".chars() {
-                        self.controller.entry.push(c);
+                        self.controller.entry_push(c);
                     }
                     self.controller.submit(&mut auth, now - 4 + i);
                 }
@@ -435,16 +580,16 @@ impl App {
                 let mut auth =
                     DemoAuthenticator::new(true, "Demo stub: accepts any entry, verifies nothing");
                 for c in "1234".chars() {
-                    self.controller.entry.push(c);
+                    self.controller.entry_push(c);
                 }
                 self.controller.submit(&mut auth, now);
                 self.caps_lock = true;
-                self.shake_started = Some(Instant::now() - Duration::from_millis(30));
+                self.shake_started = Instant::now().checked_sub(Duration::from_millis(30));
                 self.status = "Incorrect PIN (demo). Nothing was verified; try again.".into();
             }
             SeedState::Unlocked => {
                 for c in "1234".chars() {
-                    self.controller.entry.push(c);
+                    self.controller.entry_push(c);
                 }
                 let mut auth =
                     DemoAuthenticator::new(false, "Demo stub: accepts any entry, verifies nothing");
@@ -475,23 +620,67 @@ impl App {
     /// user by id. Demo data is never refreshed from the OS.
     fn refresh_feeds(&mut self) {
         self.last_feed_refresh = Instant::now();
-        let selected_id = self.controller.current_user().map(|u| u.id.clone());
         let (users, users_source, current_user) = discover_users();
         self.users_source = users_source;
-        self.current_user = current_user;
-        if users.iter().map(|u| &u.id).collect::<Vec<_>>()
-            != self
-                .controller
-                .users
-                .iter()
-                .map(|u| &u.id)
-                .collect::<Vec<_>>()
-        {
-            self.controller.users = users;
-            self.controller.selected = selected_id
-                .and_then(|id| self.controller.users.iter().position(|u| u.id == id))
-                .unwrap_or(0);
+        if self.current_user != current_user {
+            // Auth identity changed under a typed secret
+            // (lock4): wipe it; submit would refuse anyway.
+            self.controller.entry_clear();
         }
+        self.current_user = current_user;
+        // Enforced policy / family gate / methods are not
+        // startup snapshots (lock4): a Settings change
+        // while the window is open must take effect.
+        // Unchanged values are no-ops (no entry wipe).
+        let enforced = crabby_auth::lock_policy::load_enforced();
+        let methods =
+            ConfiguredMethods::from_tokens(enforced.configured_methods.iter().map(String::as_str));
+        if self.controller.configured_methods() != Some(methods) {
+            self.controller.set_configured_methods(methods);
+        }
+        self.controller.policy = enforced.lockout_policy();
+        if enforced.from_file {
+            self.policy.idle_minutes = if enforced.idle_timeout_secs == 0 {
+                None
+            } else {
+                Some(((enforced.idle_timeout_secs + 59) / 60) as u32)
+            };
+            self.policy.lock_on_suspend = enforced.lock_on_sleep;
+            self.policy.privacy = enforced.preview_mode.notification_privacy();
+            self.policy.show_media_controls = enforced.media_controls_on_lock;
+        } else {
+            // Enforced file gone/corrupt (lock5): its fields
+            // must not stay in force indefinitely — revert
+            // them to the authorized prefs values.
+            let auth = self.prefs_authorized.policy;
+            self.policy.idle_minutes = auth.idle_minutes;
+            self.policy.lock_on_suspend = auth.lock_on_suspend;
+            self.policy.privacy = auth.privacy;
+            self.policy.show_media_controls = auth.show_media_controls;
+        }
+        let (family_gate, family_gate_error) = family_gate_from_env_quiet();
+        let gate_changed = match &family_gate_error {
+            Some(error) => self.controller.family_gate_error() != Some(error.as_str()),
+            None => {
+                self.controller.family_gate_error().is_some()
+                    || self.controller.family_gate() != family_gate.as_ref()
+            }
+        };
+        if gate_changed {
+            match family_gate_error {
+                Some(error) => self
+                    .controller
+                    .set_family_gate_load_error(Some(error), self.offset_min),
+                None => self
+                    .controller
+                    .set_family_gate(family_gate, self.offset_min),
+            }
+        }
+        // Always reconcile full rows; if the selected
+        // identity vanished, the controller clears the
+        // typed secret and relocks instead of transferring
+        // them to whoever is now first.
+        self.controller.reconcile_users(users);
         let (notifications, source) = read_notifications();
         self.notifications = notifications;
         self.notifications_source = source;
@@ -561,11 +750,15 @@ impl App {
             }
             return;
         }
+        let Some(session) = self.media.clone() else {
+            self.status = "No MPRIS player to control.".into();
+            return;
+        };
         let (Some(conn), Some(bus)) = (&mut self.dbus, self.mpris_bus.clone()) else {
             self.status = "No MPRIS player to control.".into();
             return;
         };
-        match mpris_control(conn, &bus, method) {
+        match mpris_control(conn, &bus, &session, method) {
             Ok(()) => {
                 self.status = format!("Sent {method} to the MPRIS player.");
                 self.refresh_media();
@@ -586,13 +779,17 @@ impl App {
             }
             return;
         }
+        let Some(session) = self.media.clone() else {
+            self.status = "No MPRIS player to control.".into();
+            return;
+        };
         let (Some(conn), Some(bus)) = (&mut self.dbus, self.mpris_bus.clone()) else {
             self.status = "No MPRIS player to control.".into();
             return;
         };
-        match mpris_set_volume(conn, &bus, next) {
+        match mpris_set_volume(conn, &bus, &session, next) {
             Ok(()) => {
-                self.status = format!("MPRIS volume set to {next}%.");
+                self.status = format!("MPRIS volume request sent ({next}%).");
                 self.refresh_media();
             }
             Err(e) => self.status = format!("MPRIS volume failed: {e}"),
@@ -601,7 +798,83 @@ impl App {
 
     fn click(&mut self, pt: Point) {
         if let Some(id) = self.hits.hit(pt).map(str::to_string) {
+            // The unlocked dialog is modal: hits registered
+            // for the panels beneath it must not activate
+            // (policy toggles behind it would persist).
+            // Post-unlock settings must be reachable (lock4):
+            // policy/a11y/theme/lock-request hits are the
+            // settings surface the unlocked state exists for;
+            // entry/user/unlock hits stay modal-blocked.
+            let settings_id = matches!(
+                id.as_str(),
+                "relock"
+                    | "lock-request"
+                    | "privacy-cycle"
+                    | "idle-prev"
+                    | "idle-next"
+                    | "toggle-suspend"
+                    | "toggle-lid"
+                    | "grace-cycle"
+                    | "toggle-media"
+                    | "toggle-switching"
+                    | "a11y-large"
+                    | "a11y-contrast"
+                    | "a11y-motion"
+                    | "a11y-announce"
+            ) || id.starts_with("theme:");
+            if self.controller.phase != LockPhase::Locked && !settings_id {
+                return;
+            }
             self.activate(&id);
+        }
+    }
+
+    /// Route a text/paste event (lock4): an overlong paste
+    /// must never truncate into a different credential
+    /// that then submits and burns a lockout attempt.
+    fn handle_text(&mut self, text: &str) {
+        if self.controller.phase != LockPhase::Locked {
+            return;
+        }
+        if self.auth_chkpwd {
+            let selected = self.controller.current_user().map(|u| u.id.as_str());
+            if selected != self.current_user.as_deref() {
+                self.status = "Entry refused: unix_chkpwd can only verify the current user.".into();
+                return;
+            }
+        }
+        let count = text.chars().take(1024).count();
+        let max = self.controller.entry.kind().max_len();
+        if count > 1 && self.controller.entry.len() + count > max {
+            self.controller.entry_clear();
+            self.status =
+                format!("Entry too long (max {max} characters); entry cleared, nothing submitted.");
+            return;
+        }
+        let now = self.time.now_unix();
+        for c in text.chars().take(256) {
+            if !self.controller.entry_push_at(c, now) {
+                // A refused character must not silently
+                // transform the credential (lock5): paste
+                // "12-34" becoming PIN 1234, or a password
+                // losing a refused character, submits a
+                // different secret and burns an attempt.
+                // Clear and say so; single keystrokes that
+                // are refused (lockout, unconfigured kind)
+                // just report.
+                if count > 1 {
+                    self.controller.entry_clear();
+                    self.status =
+                        "Entry contained a character that cannot be entered; entry cleared, nothing submitted."
+                            .into();
+                } else if matches!(
+                    self.controller.feedback(now),
+                    EntryFeedback::LockedOut { .. }
+                ) {
+                    self.status = "Entry refused while locked out.".into();
+                }
+                return;
+            }
         }
     }
 
@@ -673,7 +946,7 @@ impl App {
             }
             SubmitResult::EntryTooShort => format!(
                 "Enter at least {} characters first.",
-                self.controller.entry.kind.min_len()
+                self.controller.entry.kind().min_len()
             ),
             SubmitResult::NoUserSelected => "No user selected.".into(),
             SubmitResult::AlreadyUnlockedDemo => {
@@ -682,26 +955,83 @@ impl App {
             SubmitResult::FamilyBlocked { reason } => {
                 format!("Family limits: {reason}")
             }
+            SubmitResult::MethodNotConfigured => self
+                .controller
+                .method_refusal()
+                .unwrap_or("That sign-in method is not configured.")
+                .to_string(),
         };
     }
 
     fn activate(&mut self, id: &str) {
-        let prefs_relevant = matches!(
-            id,
-            "privacy-cycle"
-                | "idle-prev"
-                | "idle-next"
-                | "toggle-suspend"
-                | "toggle-lid"
-                | "grace-cycle"
-                | "toggle-media"
-                | "toggle-switching"
-        ) || id.starts_with("a11y-");
-        if prefs_relevant {
-            self.prefs_dirty = true;
-        }
+        // Persist only when the click actually changed the
+        // persisted state. A refused policy click while
+        // locked (or an unknown a11y id) changes nothing, and
+        // rewriting the prefs file then would clobber an
+        // external change with stale in-memory state.
+        let before = (self.policy, self.a11y);
         self.activate_inner(id);
-        if prefs_relevant {
+        if (self.policy, self.a11y) != before
+            && !self.demo
+            && self.controller.phase != LockPhase::Locked
+        {
+            // Authorized change: merge only this change's
+            // delta into the authorized snapshot. Policy
+            // cannot change while locked, so a changed
+            // policy is wholly authorized; accessibility
+            // merges field by field so an earlier locked
+            // (session-only) toggle of another field stays
+            // out of the snapshot. A locked change merges
+            // nothing and sets no pending snapshot, so
+            // Close has nothing unauthenticated to flush.
+            if self.policy != before.0 {
+                // Field by field, like accessibility (lock5):
+                // self.policy may carry enforced Settings
+                // values diverging from prefs; copying it
+                // whole ratified them into prefs, where they
+                // survived removal of the enforced file.
+                let (was, now) = (before.0, self.policy);
+                let auth = &mut self.prefs_authorized.policy;
+                if now.idle_minutes != was.idle_minutes {
+                    auth.idle_minutes = now.idle_minutes;
+                }
+                if now.lock_on_suspend != was.lock_on_suspend {
+                    auth.lock_on_suspend = now.lock_on_suspend;
+                }
+                if now.lock_on_lid_close != was.lock_on_lid_close {
+                    auth.lock_on_lid_close = now.lock_on_lid_close;
+                }
+                if now.grace_secs != was.grace_secs {
+                    auth.grace_secs = now.grace_secs;
+                }
+                if now.privacy != was.privacy {
+                    auth.privacy = now.privacy;
+                }
+                if now.show_media_controls != was.show_media_controls {
+                    auth.show_media_controls = now.show_media_controls;
+                }
+                if now.allow_user_switching != was.allow_user_switching {
+                    auth.allow_user_switching = now.allow_user_switching;
+                }
+            }
+            let (was, now) = (before.1, self.a11y);
+            let auth = &mut self.prefs_authorized.accessibility;
+            if now.large_text != was.large_text {
+                auth.large_text = now.large_text;
+            }
+            if now.high_contrast != was.high_contrast {
+                auth.high_contrast = now.high_contrast;
+            }
+            if now.reduce_motion != was.reduce_motion {
+                auth.reduce_motion = now.reduce_motion;
+            }
+            if now.announcements != was.announcements {
+                auth.announcements = now.announcements;
+            }
+            if now.focus_credential_first != was.focus_credential_first {
+                auth.focus_credential_first = now.focus_credential_first;
+            }
+            self.prefs_pending = Some(self.prefs_authorized.clone());
             self.persist_prefs();
         }
     }
@@ -735,8 +1065,13 @@ impl App {
         }
         if let Some(d) = id.strip_prefix("pin:") {
             // Same gate as keyboard text: no entry after the
-            // demo unlock (or while not locked).
-            if self.controller.phase != LockPhase::Locked {
+            // demo unlock (or while not locked). PIN-pad ids
+            // also only act in PIN mode: a stale/forged hit
+            // must not type digits into a password field
+            // (secure buffer included).
+            if self.controller.phase != LockPhase::Locked
+                || self.controller.entry.kind() != CredentialKind::Pin
+            {
                 return;
             }
             match d {
@@ -746,7 +1081,15 @@ impl App {
                 "clear" => self.controller.entry_clear(),
                 _ => {
                     if let Some(c) = d.chars().next() {
-                        self.controller.entry_push(c);
+                        let now = self.time.now_unix();
+                        if !self.controller.entry_push_at(c, now)
+                            && matches!(
+                                self.controller.feedback(now),
+                                EntryFeedback::LockedOut { .. }
+                            )
+                        {
+                            self.status = "Entry refused while locked out.".into();
+                        }
                     }
                 }
             }
@@ -788,10 +1131,27 @@ impl App {
                     };
                 }
             }
+            "kind-toggle" if self.auth_chkpwd => {
+                self.status = match self.controller.method_refusal() {
+                    Some(reason) => reason.to_string(),
+                    None => {
+                        "Password entry only in unix_chkpwd mode; PIN entry is disabled.".into()
+                    }
+                };
+            }
             "kind-toggle" => {
-                let next = self.controller.entry.kind.other();
-                self.controller.entry_set_kind(next);
-                self.controller.announcement = format!("{} entry. Type to enter.", next.label());
+                let next = self.controller.entry.kind().other();
+                if self.controller.method_allowed(next) {
+                    self.controller.entry_set_kind(next);
+                    self.controller.announcement =
+                        format!("{} entry. Type to enter.", next.label());
+                } else if let Some(reason) = self
+                    .controller
+                    .configured_methods()
+                    .and_then(|m| m.refusal(next))
+                {
+                    self.status = reason.to_string();
+                }
             }
             "hour12" => self.hour12 = !self.hour12,
             "caps-toggle" => {
@@ -1126,7 +1486,11 @@ fn draw_lock_panel(
     if entry.is_empty() {
         text.draw_center(
             p,
-            &format!("Enter {}", entry.kind.label()),
+            &if app.controller.method_refusal().is_some() {
+                "Sign-in unavailable".to_string()
+            } else {
+                format!("Enter {}", entry.kind().label())
+            },
             cx + 14.0,
             field.y() + 31.0,
             16.0,
@@ -1149,19 +1513,40 @@ fn draw_lock_panel(
     }
     let caps_chip = draw_caps_chip(text, p, field, app.caps_lock, pal);
     app.hits.push(caps_chip, "caps-toggle");
-    // Kind switch + demo reject toggle.
+    // Kind switch + demo reject toggle. The switch is only
+    // offered when the other kind is actually configured
+    // (demo is unrestricted); otherwise the label states
+    // the configured method instead of inviting entry the
+    // policy would refuse.
     let kind_btn = Rect::new(cx - 180.0, y + 318.0, 176.0, 34.0);
-    chrome::button(
-        text,
-        p,
-        kind_btn,
-        &format!("Use {} instead", entry.kind.other().label()),
-        Btn::Normal,
-        pal,
-        kind_btn.contains(app.hover),
-        13.0,
-    );
-    app.hits.push(kind_btn, "kind-toggle");
+    if app.controller.method_allowed(entry.kind().other()) && !app.auth_chkpwd {
+        chrome::button(
+            text,
+            p,
+            kind_btn,
+            &format!("Use {} instead", entry.kind().other().label()),
+            Btn::Normal,
+            pal,
+            kind_btn.contains(app.hover),
+            13.0,
+        );
+        app.hits.push(kind_btn, "kind-toggle");
+    } else {
+        let label = match app.controller.configured_methods() {
+            Some(m) if !m.any_collectable() => "No sign-in method configured".to_string(),
+            _ if app.auth_chkpwd => "Password entry only (unix_chkpwd)".to_string(),
+            _ => format!("Sign-in method: {} only", entry.kind().label()),
+        };
+        text.draw_center(
+            p,
+            &label,
+            kind_btn.x() + kind_btn.width() / 2.0,
+            kind_btn.y() + 22.0,
+            13.0,
+            pal.faint,
+            false,
+        );
+    }
     if app.demo {
         let r = Rect::new(cx + 4.0, y + 318.0, 176.0, 34.0);
         chrome::button(
@@ -1199,7 +1584,7 @@ fn draw_lock_panel(
     }
     // Announcement line (screen-reader text, shown when enabled).
     if app.a11y.announcements {
-        let announcement = match caps_lock_hint(app.caps_lock, entry.kind) {
+        let announcement = match caps_lock_hint(app.caps_lock, entry.kind()) {
             Some(hint) => format!("{} · {hint}.", app.controller.announcement),
             None => app.controller.announcement.clone(),
         };
@@ -1213,7 +1598,7 @@ fn draw_lock_panel(
 
     // PIN pad or password keyboard hint.
     let pad_y = y + 380.0;
-    if entry.kind == CredentialKind::Pin {
+    if entry.kind() == CredentialKind::Pin {
         let labels = [
             "1", "2", "3", "4", "5", "6", "7", "8", "9", "Clear", "0", "Back",
         ];
@@ -1551,9 +1936,17 @@ fn draw_side_cards(
     let card = Rect::new(x, media_y, w, media_h);
     chrome::card(p, card, pal, glass);
     chrome::heading(text, p, "Media", x + 20.0, media_y + 28.0, pal);
+    // The player identity is media data too (lock5): when
+    // policy hides media controls it must not leak which
+    // app is playing.
+    let media_source_label = if app.policy.show_media_controls {
+        app.media_source.as_str()
+    } else {
+        "hidden by policy"
+    };
     text.draw_right(
         p,
-        &text.fit(&app.media_source, 11.5, w - 160.0),
+        &text.fit(media_source_label, 11.5, w - 160.0),
         x + w - 20.0,
         media_y + 28.0,
         11.5,
@@ -2092,7 +2485,7 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
 
 struct Args {
     theme: Option<ThemeKind>,
-    render: Option<String>,
+    render: Option<std::path::PathBuf>,
     demo: bool,
     auth_chkpwd: bool,
     help: bool,
@@ -2123,7 +2516,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     // missing value, not a path/theme/state).
     fn flag(inline: &Option<String>, name: &str) -> Result<(), String> {
         match inline {
-            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            Some(_) => Err(format!("{name} takes no value")),
             None => Ok(()),
         }
     }
@@ -2133,6 +2526,15 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         } else {
             Ok(())
         }
+    }
+    // Canonical decimal only (proof17): no `+` sign, no
+    // leading zeros, no negative zero -- one spelling per
+    // value, whether inline (`--now=1`) or separate.
+    fn canonical_number(v: &str) -> bool {
+        let digits = v.strip_prefix('-').unwrap_or(v);
+        !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+            && ((digits == "0" && !v.starts_with('-')) || !digits.starts_with('0'))
     }
     while let Some(arg) = it.next() {
         count += 1;
@@ -2162,6 +2564,17 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             if v.is_empty() {
                 return Err(format!("{name} needs a non-empty value"));
             }
+            // Inline values get the same strictness as
+            // separate ones (proof17): `--render=--demo`
+            // is a missing value, not a flag-shaped path.
+            // A lone `-` and a negative number for the
+            // numeric flags stay accepted, as separate.
+            if v.starts_with('-')
+                && v != "-"
+                && !(neg && v.len() > 1 && v[1..].chars().all(|c| c.is_ascii_digit()))
+            {
+                return Err(format!("{name} needs a value"));
+            }
             Ok(v)
         };
         match key.as_str() {
@@ -2180,7 +2593,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 dup(a.auth_chkpwd, "--auth")?;
                 let v = value(&mut it, "--auth", false)?;
                 if v != "unix-chkpwd" {
-                    return Err(format!("unknown auth backend {v:?} (only unix-chkpwd)"));
+                    return Err("unknown auth backend (only unix-chkpwd)".into());
                 }
                 a.auth_chkpwd = true;
             }
@@ -2189,36 +2602,41 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 let v = value(&mut it, "--theme", false)?;
                 a.theme = Some(
                     chrome::theme_from_str(&v)
-                        .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
+                        .ok_or_else(|| "unknown theme (light|dark|glass)".to_string())?,
                 );
             }
             "--render" => {
                 dup(a.render.is_some(), "--render")?;
-                a.render = Some(value(&mut it, "--render", false)?);
+                a.render = Some(std::path::PathBuf::from(value(&mut it, "--render", false)?));
             }
             "--state" => {
                 dup(seen_state, "--state")?;
                 seen_state = true;
                 let v = value(&mut it, "--state", false)?;
-                a.state = match v.to_ascii_lowercase().as_str() {
+                // Documented lowercase state names only
+                // (proof17): no case-folded aliases.
+                a.state = match v.as_str() {
                     "locked" => SeedState::Locked,
                     "pin" => SeedState::Pin,
                     "password" => SeedState::Password,
                     "lockout" => SeedState::Lockout,
                     "error" => SeedState::Error,
                     "unlocked" => SeedState::Unlocked,
-                    _ => return Err(format!("unknown state {v:?}")),
+                    _ => return Err("unknown state".into()),
                 };
                 a.demo = true;
             }
             "--offset-min" => {
                 dup(a.offset_min.is_some(), "--offset-min")?;
                 let v = value(&mut it, "--offset-min", true)?;
+                if !canonical_number(&v) {
+                    return Err("--offset-min needs minutes".into());
+                }
                 let n: i32 = v
                     .parse()
-                    .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?;
-                if !(-840..=840).contains(&n) {
-                    return Err(format!("--offset-min out of range -840..=840, got {n}"));
+                    .map_err(|_| "--offset-min needs minutes".to_string())?;
+                if !(-720..=840).contains(&n) {
+                    return Err("--offset-min out of range -720..=840".into());
                 }
                 a.offset_min = Some(n);
             }
@@ -2229,18 +2647,21 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--now" => {
                 dup(a.now.is_some(), "--now")?;
                 let v = value(&mut it, "--now", true)?;
+                if !canonical_number(&v) {
+                    return Err("--now needs Unix seconds".into());
+                }
                 let n: i64 = v
                     .parse()
-                    .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?;
+                    .map_err(|_| "--now needs Unix seconds".to_string())?;
                 // Bounded so civil-date conversion and seed
                 // arithmetic stay in range: an i64::MAX freeze
                 // time is a panic path, not a QA clock.
                 if !(0..=253_402_300_799).contains(&n) {
-                    return Err(format!("--now out of range 0..=253402300799, got {n}"));
+                    return Err("--now out of range 0..=253402300799".into());
                 }
                 a.now = Some(n);
             }
-            other => return Err(format!("unknown argument {other:?} (try --help)")),
+            _ => return Err("unknown argument (try --help)".into()),
         }
     }
     if a.help && count > 1 {
@@ -2253,6 +2674,12 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         // A frozen clock would freeze family-gate evaluation
         // and lockout timing against the real backend.
         return Err("--now cannot be combined with --auth=unix-chkpwd".into());
+    }
+    if a.auth_chkpwd && a.offset_min.is_some() {
+        // An explicit offset likewise shifts family-gate
+        // evaluation (allowed hours/days) against the real
+        // backend; only the discovered system offset stands.
+        return Err("--offset-min cannot be combined with --auth=unix-chkpwd".into());
     }
     Ok(a)
 }
@@ -2277,7 +2704,8 @@ Usage: crabby-lock [--theme light|dark|glass] [--demo]
                    characters enter a capped secure buffer,
                    wiped on submit/clear/switch/exit. Refused
                    for any other selected user. Cannot combine
-                   with --demo/--state/--render.
+                   with --demo/--state/--render, --now,
+                   --offset-min or CRABBY_TZ_OFFSET_SECS.
   --state <name>   Seed a preview state (implies --demo)
   --offset-min <n> Local UTC offset in minutes (default: env
                    CRABBY_TZ_OFFSET_SECS, else system date, else UTC)
@@ -2305,10 +2733,16 @@ discarded (length only). See docs/LOCK_SCREEN.md.
 fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "refusing symlinked/non-regular render destination {}",
-                path.display()
-            ));
+            return Err("refusing symlinked/non-regular render destination".into());
+        }
+        // Hardlink alias (lock4): truncating/renaming over
+        // one name must not clobber the other.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err("refusing hardlinked render destination".into());
+            }
         }
     }
     let mut cur = path.parent();
@@ -2326,16 +2760,10 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                             .map(|c| c.starts_with("/private/"))
                             .unwrap_or(false);
                     if !exempt {
-                        return Err(format!(
-                            "refusing symlinked render parent {}",
-                            dir.display()
-                        ));
+                        return Err("refusing symlinked render parent".into());
                     }
                 } else if !meta.is_dir() {
-                    return Err(format!(
-                        "render parent is not a directory: {}",
-                        dir.display()
-                    ));
+                    return Err("render parent is not a directory".into());
                 }
             }
             // A missing component must not stop the walk: a
@@ -2349,35 +2777,139 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
-    let dest = std::path::Path::new(path);
+fn write_render_png(dest: &std::path::Path, png: &[u8]) -> Result<(), String> {
     check_render_destination(dest)?;
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
+    let parent = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
             std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
             check_render_destination(dest)?;
+            parent.to_path_buf()
+        }
+        _ => std::path::PathBuf::from("."),
+    };
+    // Atomic temp+rename (lock4): a failed write must not
+    // destroy the previous render, and the destination is
+    // never truncated through a swapped link. Temp is
+    // create_new in the destination directory.
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut last_err = String::new();
+    for attempt in 0..16u32 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".crabby-lock-render.tmp-{}-{seq}-{attempt}",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            // Preserve an existing destination's mode
+            // (lock5): replacing a 0600 placeholder must
+            // not widen it to umask-default 0644.
+            let mode = std::fs::metadata(dest)
+                .map(|m| m.mode() & 0o777)
+                .unwrap_or(0o644);
+            options.mode(mode);
+        }
+        match options.open(&tmp) {
+            Ok(mut file) => {
+                let result = file
+                    .write_all(png)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| format!("write screenshot png: {e}"));
+                drop(file);
+                if let Err(e) = result {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                check_render_destination(dest)?;
+                if let Err(e) = std::fs::rename(&tmp, dest) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("write screenshot png: {e}"));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = format!("write screenshot png: {e}");
+                continue;
+            }
+            Err(e) => return Err(format!("write screenshot png: {e}")),
         }
     }
-    // Open with O_NOFOLLOW on Unix so a destination swapped
-    // for a symlink after the check above is refused at open
-    // instead of written through.
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let flags = 0o400000;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let flags = 0x0100;
-        options.custom_flags(flags);
+    Err(last_err)
+}
+
+/// `CRABBY_LOCK_RENDER` as a path: a non-UTF-8 value is a
+/// real destination, not an unset variable (`env::var`
+/// would error and silently drop the render request).
+/// Only unset/empty means no render, as before.
+fn render_path_from_env(
+    v: Option<std::ffi::OsString>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    // Relative env path = cwd-relative truncation target
+    // (lock4); explicit CLI --render may stay relative.
+    match v.filter(|v| !v.is_empty()).map(std::path::PathBuf::from) {
+        Some(p) if !p.is_absolute() => Err("CRABBY_LOCK_RENDER must be an absolute path".into()),
+        other => Ok(other),
     }
-    use std::io::Write;
-    let mut file = options
-        .open(dest)
-        .map_err(|e| format!("write screenshot png: {e}"))?;
-    file.write_all(png)
-        .map_err(|e| format!("write screenshot png: {e}"))
+}
+
+/// `CRABBY_LOCK_PREFS` as a path, same non-UTF-8 rule.
+/// Whitespace-only UTF-8 stays unset, as before; a
+/// non-UTF-8 value is a path, never whitespace-trimmed.
+fn prefs_path_from_env(
+    v: Option<std::ffi::OsString>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    match v
+        .filter(|v| !v.is_empty() && v.to_str().map_or(true, |s| !s.trim().is_empty()))
+        .map(std::path::PathBuf::from)
+    {
+        Some(p) if !p.is_absolute() => Err("CRABBY_LOCK_PREFS must be an absolute path".into()),
+        other => Ok(other),
+    }
+}
+
+/// Whether the offset env override must be refused:
+/// `--auth=unix-chkpwd` with a non-empty
+/// `CRABBY_TZ_OFFSET_SECS` (the override
+/// `discover_offset_min` would honour) shifts family-gate
+/// evaluation against the real backend, like `--now` /
+/// `--offset-min`. The value is never echoed.
+fn auth_offset_env_refused(auth_chkpwd: bool, v: Option<&std::ffi::OsStr>) -> bool {
+    // Any presence, even empty (lock5): a present-but-empty
+    // value is invalid explicit config to offset discovery
+    // and yields UTC instead of the system offset.
+    auth_chkpwd && v.is_some()
+}
+
+/// Physical framebuffer geometry for a logical window size
+/// and platform scale factor. A non-finite or non-positive
+/// scale is not a scale (fall back to 1.0); the effective
+/// scale is capped so each physical dimension is at most
+/// 16384 and the total is at most 64M pixels, whatever
+/// the window/scale claim. Returns
+/// `(physical_w, physical_h, effective_scale)`; drawing
+/// with the effective scale keeps the logical mapping
+/// inside the clamped buffer.
+fn framebuffer_geometry(w: u32, h: u32, scale: f32) -> (u32, u32, f32) {
+    const MAX_DIM: f64 = 16384.0;
+    const MAX_PIXELS: f64 = 64.0 * 1024.0 * 1024.0;
+    let scale = if scale.is_finite() && scale > 0.0 {
+        f64::from(scale)
+    } else {
+        1.0
+    };
+    let (lw, lh) = (f64::from(w.max(1)), f64::from(h.max(1)));
+    let cap = (MAX_DIM / lw)
+        .min(MAX_DIM / lh)
+        .min((MAX_PIXELS / (lw * lh)).sqrt());
+    let scale = scale.min(cap);
+    let pw = ((lw * scale) as u32).clamp(1, MAX_DIM as u32);
+    let ph = ((lh * scale) as u32).clamp(1, MAX_DIM as u32);
+    (pw, ph, scale as f32)
 }
 
 fn main() {
@@ -2408,14 +2940,26 @@ fn main() {
                 .and_then(|v| chrome::theme_from_str(&v))
         })
         .unwrap_or(ThemeKind::Light);
-    let render = args.render.clone().or_else(|| {
-        std::env::var("CRABBY_LOCK_RENDER")
-            .ok()
-            .filter(|v| !v.is_empty())
-    });
+    let render = match args.render.clone() {
+        Some(p) => Some(p),
+        None => match render_path_from_env(std::env::var_os("CRABBY_LOCK_RENDER")) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("crabby-lock: {e}");
+                std::process::exit(2);
+            }
+        },
+    };
     let demo = args.demo || render.is_some();
     if args.auth_chkpwd && demo {
         eprintln!("crabby-lock: --auth=unix-chkpwd cannot be combined with --demo/--render");
+        std::process::exit(2);
+    }
+    if auth_offset_env_refused(
+        args.auth_chkpwd,
+        std::env::var_os("CRABBY_TZ_OFFSET_SECS").as_deref(),
+    ) {
+        eprintln!("crabby-lock: CRABBY_TZ_OFFSET_SECS cannot be combined with --auth=unix-chkpwd");
         std::process::exit(2);
     }
     let (offset_min, offset_source) = match args.offset_min {
@@ -2429,12 +2973,16 @@ fn main() {
         args.prefs
             .clone()
             .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("CRABBY_LOCK_PREFS")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            })
             .map(std::path::PathBuf::from)
+            .or_else(
+                || match prefs_path_from_env(std::env::var_os("CRABBY_LOCK_PREFS")) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("crabby-lock: {e}");
+                        std::process::exit(2);
+                    }
+                },
+            )
             .or_else(default_path)
     };
     let mut app = App::new(
@@ -2458,7 +3006,7 @@ fn main() {
             eprintln!("crabby-lock: {e}");
             std::process::exit(2);
         }
-        println!("rendered {path} ({w}x{h})");
+        println!("rendered {path:?} ({w}x{h})");
         return;
     }
 
@@ -2475,6 +3023,10 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
+    // One framebuffer reused across frames: resize (which
+    // reuses the pixel allocation when it fits) only when
+    // the clamped physical size actually changes.
+    let mut fb = Framebuffer::new(1, 1);
     loop {
         match window.next_event(Duration::from_millis(250)) {
             Some(Event::Close) => {
@@ -2497,21 +3049,21 @@ fn main() {
                 app.click(Point::new(x as f32, y as f32));
             }
             Some(Event::Text(s)) => {
-                // Counted for the masked dots; stored only in the
-                // secure buffer in --auth=unix-chkpwd mode.
-                if app.controller.phase == LockPhase::Locked {
-                    for c in s.chars().take(256) {
-                        app.controller.entry_push(c);
-                    }
-                }
+                app.handle_text(&s);
             }
             Some(Event::Key {
                 key, pressed: true, ..
             }) => match key {
                 PKey::Backspace => {
-                    app.controller.entry_backspace();
+                    if app.controller.phase == LockPhase::Locked {
+                        app.controller.entry_backspace();
+                    }
                 }
-                PKey::Enter => app.submit(),
+                PKey::Enter => {
+                    if app.controller.phase == LockPhase::Locked {
+                        app.submit();
+                    }
+                }
                 PKey::Escape => {
                     if app.controller.phase != LockPhase::Locked {
                         app.activate("relock");
@@ -2520,7 +3072,8 @@ fn main() {
                     }
                 }
                 PKey::Tab => {
-                    if app.policy.allow_user_switching {
+                    if app.controller.phase == LockPhase::Locked && app.policy.allow_user_switching
+                    {
                         let next =
                             (app.controller.selected + 1) % app.controller.users.len().max(1);
                         app.activate(&format!("user:{next}"));
@@ -2533,9 +3086,10 @@ fn main() {
         app.tick();
         // Clock, media progress and lockout countdown move with
         // time, so redraw every tick (250 ms).
-        let scale = window.scale_factor();
-        let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-        let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+        let (pw, ph, scale) = framebuffer_geometry(w, h, window.scale_factor());
+        if fb.width() != pw || fb.height() != ph {
+            fb.resize(pw, ph);
+        }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
         window.present(fb.pixels(), pw, ph);
     }
@@ -2688,6 +3242,31 @@ mod args_tests {
         assert!(!demo_app.a11y.large_text);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn kind_toggle_and_pin_pad_refuse_unconfigured_method() {
+        use super::{App, SeedState};
+        use crabby_lock::model::{ConfiguredMethods, CredentialKind};
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            true,
+            false,
+            -300,
+            crabby_lock::time::OffsetSource::Explicit,
+            None,
+            SeedState::Locked,
+            None,
+        );
+        // Simulate the live enforced policy: password only.
+        app.controller
+            .set_configured_methods(ConfiguredMethods::from_tokens(["password"]));
+        assert_eq!(app.controller.entry.kind(), CredentialKind::Password);
+        app.activate("kind-toggle");
+        assert_eq!(app.controller.entry.kind(), CredentialKind::Password);
+        assert!(app.status.contains("PIN entry is not configured"));
+        app.activate("pin:1");
+        assert_eq!(app.controller.entry.len(), 0);
+    }
 }
 
 /// Collect argv as UTF-8 strings. `std::env::args()` panics
@@ -2739,7 +3318,6 @@ mod proof5_policy_tests {
     #[test]
     fn proof5_locked_live_policy_controls_refuse() {
         use super::{App, SeedState, DEMO_NOW_UNIX};
-        use crabby_lock::model::NotificationPrivacy;
         use crabby_lock::time::OffsetSource;
         let mut app = App::new(
             ui::ThemeKind::Light,
@@ -2762,11 +3340,312 @@ mod proof5_policy_tests {
         ] {
             app.activate(id);
         }
-        assert_eq!(app.policy.privacy, NotificationPrivacy::HideBody);
+        // Privacy starts at the enforced policy value (HideAll
+        // restrictive default when no Settings policy file is
+        // present); locked controls must not move it.
+        assert_eq!(app.policy.privacy, before.privacy);
         assert_eq!(app.policy.idle_minutes, before.idle_minutes);
         assert_eq!(app.policy.lock_on_suspend, before.lock_on_suspend);
         assert_eq!(app.policy.lock_on_lid_close, before.lock_on_lid_close);
         assert_eq!(app.policy.grace_secs, before.grace_secs);
         assert_eq!(app.policy.allow_user_switching, before.allow_user_switching);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    #[test]
+    fn proof5_refused_policy_click_does_not_rewrite_prefs() {
+        use super::{App, SeedState, DEMO_NOW_UNIX};
+        use crabby_lock::persist::LockPrefs;
+        use crabby_lock::time::OffsetSource;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-proof5-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock-prefs.txt");
+        LockPrefs::default().save_to(&path).unwrap();
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            false,
+            false,
+            0,
+            OffsetSource::Explicit,
+            Some(DEMO_NOW_UNIX),
+            SeedState::Locked,
+            Some(path.clone()),
+        );
+        // External change after startup; a refused click while
+        // locked must not overwrite it with stale in-memory prefs.
+        let mut external = LockPrefs::default();
+        external.policy.idle_minutes = Some(7);
+        external.save_to(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        app.activate("privacy-cycle");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "refused click rewrote prefs"
+        );
+        // An unknown a11y id is likewise not a prefs change.
+        app.activate("a11y-bogus");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof17_tests {
+    fn p(v: &[&str]) -> Result<super::Args, String> {
+        super::parse_args(v.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn proof17_args_refuse_inline_flag_values_and_noncanonical_numbers() {
+        // Canonical forms stay accepted.
+        for good in [
+            vec!["--render=x.png"],
+            vec!["--offset-min=60"],
+            vec!["--offset-min=-60"],
+            vec!["--offset-min=0"],
+            vec!["--now=1"],
+            vec!["--state=locked"],
+        ] {
+            assert!(p(&good).is_ok(), "canonical {good:?} refused");
+        }
+        // Inline values get the same strictness as separate
+        // ones: a flag-shaped render path is a missing
+        // value, numbers are canonical decimal (no sign
+        // padding, leading zeros or negative zero), and
+        // state names are the documented lowercase forms.
+        let mut accepted = Vec::new();
+        for bad in [
+            vec!["--render=--demo"],
+            vec!["--offset-min=+60"],
+            vec!["--offset-min=060"],
+            vec!["--offset-min=-0"],
+            vec!["--now=0001"],
+            vec!["--state=LOCKED"],
+        ] {
+            if p(&bad).is_ok() {
+                accepted.push(bad);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "non-canonical args accepted: {accepted:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    #[test]
+    fn proof23_offset_below_minus_twelve_hours_refused() {
+        let p = |v: &[&str]| super::parse_args(v.iter().map(|s| s.to_string()).collect());
+        assert!(p(&["--offset-min", "-800"]).is_err());
+        assert!(p(&["--offset-min", "-720"]).is_ok());
+        assert!(p(&["--offset-min", "840"]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    fn p(v: &[&str]) -> Result<super::Args, String> {
+        super::parse_args(v.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn cli_errors_never_echo_supplied_values() {
+        // A mistyped secret on the command line must not be
+        // reflected into stderr/logs by the usage error.
+        let secret = "s3cr3t-sentinel";
+        for bad in [
+            vec![secret],
+            vec!["--theme", secret],
+            vec!["--auth", secret],
+            vec!["--state", secret],
+            vec!["--offset-min", secret],
+            vec!["--offset-min", "9999"],
+            vec!["--now", secret],
+            vec!["--now", "253402300800"],
+        ] {
+            let err = p(&bad).err().expect("must refuse");
+            assert!(!err.contains(secret), "{bad:?} echoed value: {err}");
+            assert!(!err.contains("9999"), "{bad:?} echoed value: {err}");
+            assert!(!err.contains("253402300800"), "{bad:?} echoed value: {err}");
+        }
+        let inline = format!("--demo={secret}");
+        let err = p(&[inline.as_str()]).err().expect("must refuse");
+        assert!(!err.contains(secret), "inline value echoed: {err}");
+    }
+
+    #[test]
+    fn auth_refuses_offset_min_and_env_override() {
+        assert!(p(&["--auth=unix-chkpwd", "--offset-min", "60"]).is_err());
+        assert!(p(&["--offset-min=60", "--auth=unix-chkpwd"]).is_err());
+        assert!(p(&["--auth=unix-chkpwd"]).is_ok());
+        assert!(p(&["--offset-min", "60"]).is_ok());
+        use std::ffi::OsStr;
+        assert!(super::auth_offset_env_refused(
+            true,
+            Some(OsStr::new("3600"))
+        ));
+        assert!(super::auth_offset_env_refused(true, Some(OsStr::new(""))));
+        assert!(!super::auth_offset_env_refused(true, None));
+        assert!(!super::auth_offset_env_refused(
+            false,
+            Some(OsStr::new("3600"))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_render_and_prefs_paths_honour_non_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let render = std::ffi::OsString::from_vec(b"/tmp/out-\xff.png".to_vec());
+        assert_eq!(
+            super::render_path_from_env(Some(render.clone())),
+            Ok(Some(std::path::PathBuf::from(render)))
+        );
+        assert_eq!(super::render_path_from_env(Some("".into())), Ok(None));
+        assert_eq!(super::render_path_from_env(None), Ok(None));
+        assert!(super::render_path_from_env(Some("rel.png".into())).is_err());
+        let prefs = std::ffi::OsString::from_vec(b"/tmp/prefs-\xff.txt".to_vec());
+        assert_eq!(
+            super::prefs_path_from_env(Some(prefs.clone())),
+            Ok(Some(std::path::PathBuf::from(prefs)))
+        );
+        assert_eq!(super::prefs_path_from_env(Some("  ".into())), Ok(None));
+        assert_eq!(super::prefs_path_from_env(None), Ok(None));
+        assert!(super::prefs_path_from_env(Some("rel.txt".into())).is_err());
+    }
+
+    #[test]
+    fn framebuffer_geometry_validates_scale_and_clamps() {
+        assert_eq!(
+            super::framebuffer_geometry(1280, 820, 2.0),
+            (2560, 1640, 2.0)
+        );
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -2.0] {
+            assert_eq!(
+                super::framebuffer_geometry(1280, 820, bad),
+                (1280, 820, 1.0),
+                "scale {bad}"
+            );
+        }
+        for (w, h, scale) in [
+            (1280, 820, 1.0e30),
+            (u32::MAX, u32::MAX, 1.0),
+            (100_000, 100_000, 4.0),
+            (0, 0, 2.0),
+            (1, u32::MAX, 8.0),
+        ] {
+            let (pw, ph, eff) = super::framebuffer_geometry(w, h, scale);
+            assert!((1..=16384).contains(&pw), "{w}x{h}@{scale} -> {pw}x{ph}");
+            assert!((1..=16384).contains(&ph), "{w}x{h}@{scale} -> {pw}x{ph}");
+            assert!(
+                u64::from(pw) * u64::from(ph) <= 64 * 1024 * 1024,
+                "{w}x{h}@{scale} -> {pw}x{ph} over pixel cap"
+            );
+            assert!(eff.is_finite() && eff > 0.0, "effective scale {eff}");
+        }
+    }
+
+    #[test]
+    fn locked_a11y_change_never_persists_on_close_or_later_change() {
+        use super::{App, SeedState, DEMO_NOW_UNIX};
+        use crabby_lock::model::LockPhase;
+        use crabby_lock::persist::LockPrefs;
+        use crabby_lock::time::OffsetSource;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-audit-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock-prefs.txt");
+        LockPrefs::default().save_to(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            false,
+            false,
+            0,
+            OffsetSource::Explicit,
+            Some(DEMO_NOW_UNIX),
+            SeedState::Locked,
+            Some(path.clone()),
+        );
+        // Unauthenticated toggles apply to the session...
+        app.activate("a11y-announce");
+        app.activate("a11y-contrast");
+        assert!(!app.a11y.announcements && app.a11y.high_contrast);
+        // ...but Close (persist_prefs while locked) writes
+        // nothing.
+        app.persist_prefs();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // An authorized change to a different field persists
+        // that field only; the locked toggles are not
+        // ratified by it.
+        app.controller.phase = LockPhase::UnlockedVerified;
+        app.activate("a11y-large");
+        let saved = LockPrefs::load_from(&path);
+        assert!(saved.accessibility.large_text, "authorized change lost");
+        assert!(
+            saved.accessibility.announcements,
+            "locked announcements-off persisted"
+        );
+        assert!(
+            !saved.accessibility.high_contrast,
+            "locked contrast persisted"
+        );
+        // Relock, toggle again, Close: still nothing new.
+        app.controller.phase = LockPhase::Locked;
+        app.activate("a11y-motion");
+        let before_close = std::fs::read(&path).unwrap();
+        app.persist_prefs();
+        assert_eq!(std::fs::read(&path).unwrap(), before_close);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lock4_tests {
+    #[test]
+    fn overlong_paste_clears_never_truncates() {
+        use super::{App, SeedState};
+        use crabby_lock::time::OffsetSource;
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            true,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            SeedState::Password,
+            None,
+        );
+        app.handle_text(&"x".repeat(200));
+        assert_eq!(app.controller.entry.len(), 0);
+        assert!(app.status.contains("too long"));
+        app.handle_text("hunter2");
+        assert_eq!(app.controller.entry.len(), 7);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_refuses_hardlink_and_writes_atomically() {
+        let dir = std::env::temp_dir().join(format!("crabby-lock-render4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        let dest = dir.join("out.png");
+        std::fs::hard_link(&victim, &dest).unwrap();
+        assert!(super::write_render_png(&dest, b"png").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        std::fs::remove_file(&dest).unwrap();
+        super::write_render_png(&dest, b"png").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"png");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

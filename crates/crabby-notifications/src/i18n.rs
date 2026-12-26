@@ -42,7 +42,10 @@ impl Locale {
             Locale::Es => ["Bandeja", "Historial", "Aplicaciones", "Plataforma"],
         }
     }
-    pub fn t(self, key: &str) -> &'static str {
+    /// Translate a chrome key. Unknown keys surface verbatim
+    /// (never a wrong known string, never leaked): known
+    /// strings are borrowed, the unknown key is copied.
+    pub fn t(self, key: &str) -> std::borrow::Cow<'static, str> {
         let (en, fr, de, es) = match key {
             "notifications" => (
                 "Notifications",
@@ -100,22 +103,34 @@ impl Locale {
                 "En concentración",
             ),
             "keep_history" => ("History", "Historique", "Verlauf", "Historial"),
-            _ => return key_static(key),
+            "digest" => ("Digest", "Résumé", "Zusammenfassung", "Resumen"),
+            "sound" => ("Sound", "Son", "Ton", "Sonido"),
+            "show_digest_now" => (
+                "Show digest now",
+                "Afficher le résumé",
+                "Zusammenfassung zeigen",
+                "Mostrar resumen ahora",
+            ),
+            "unknown_app" => (
+                "Unknown app",
+                "Application inconnue",
+                "Unbekannte App",
+                "Aplicación desconocida",
+            ),
+            "untitled_notification" => (
+                "Untitled notification",
+                "Notification sans titre",
+                "Benachrichtigung ohne Titel",
+                "Notificación sin título",
+            ),
+            _ => return std::borrow::Cow::Owned(key.to_string()),
         };
-        match self {
+        std::borrow::Cow::Borrowed(match self {
             Locale::En => en,
             Locale::Fr => fr,
             Locale::De => de,
             Locale::Es => es,
-        }
-    }
-}
-
-fn key_static(key: &str) -> &'static str {
-    // Unknown keys surface verbatim in English builds during
-    // development; leak is avoided by matching known fallbacks.
-    match key {
-        _ => "Notifications",
+        })
     }
 }
 
@@ -135,5 +150,12 @@ mod tests {
         }
         assert_eq!(Locale::Fr.tabs()[1], "Historique");
         assert_ne!(Locale::De.t("clear_all"), Locale::En.t("clear_all"));
+        // Unknown keys are verbatim in every locale, never a
+        // misleading known string; empty stays empty.
+        for loc in [Locale::En, Locale::Fr, Locale::De, Locale::Es] {
+            assert_eq!(loc.t("no_such_key"), "no_such_key");
+            assert_eq!(loc.t(""), "");
+            assert_eq!(loc.t("Focus Mode"), "Focus Mode");
+        }
     }
 }

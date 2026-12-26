@@ -66,7 +66,7 @@ pub fn parse_bundle(text: &str) -> Result<ImportedBundle, String> {
         .ok_or("export bundle has no --- payload separator")?;
     let mut lines = head.lines();
     match lines.next() {
-        Some(h) if h.trim() == BUNDLE_HEADER => {}
+        Some(h) if h == BUNDLE_HEADER => {}
         other => {
             return Err(format!(
                 "not a {BUNDLE_HEADER} bundle (first line: {:?})",
@@ -74,20 +74,41 @@ pub fn parse_bundle(text: &str) -> Result<ImportedBundle, String> {
             ))
         }
     }
-    let mut exported_at_unix = 0i64;
+    // Header keys are unique and required, in canonical
+    // spelling: duplicate sha256/exported-at lines must not
+    // resolve last-wins, and a missing timestamp must not
+    // silently default to the epoch.
+    let mut exported_at_unix: Option<i64> = None;
     let mut expected_digest: Option<String> = None;
     for line in lines {
-        if let Some(v) = line.strip_prefix("exported-at-unix:") {
-            exported_at_unix = v
-                .trim()
+        if let Some(v) = line.strip_prefix("exported-at-unix: ") {
+            if exported_at_unix.is_some() {
+                return Err("duplicate exported-at-unix in bundle header".into());
+            }
+            let value: i64 = v
                 .parse()
                 .map_err(|_| "bad exported-at-unix in bundle header")?;
-        } else if let Some(v) = line.strip_prefix("sha256:") {
-            expected_digest = Some(v.trim().to_ascii_lowercase());
-        } else if !line.trim().is_empty() {
+            if value < 0 || value.to_string() != v {
+                return Err("bad exported-at-unix in bundle header".into());
+            }
+            exported_at_unix = Some(value);
+        } else if let Some(v) = line.strip_prefix("sha256: ") {
+            if expected_digest.is_some() {
+                return Err("duplicate sha256 in bundle header".into());
+            }
+            if v.len() != 64
+                || !v
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err("bad sha256 in bundle header".into());
+            }
+            expected_digest = Some(v.to_string());
+        } else {
             return Err(format!("unknown bundle header line {line:?}"));
         }
     }
+    let exported_at_unix = exported_at_unix.ok_or("bundle header has no exported-at-unix")?;
     let expected = expected_digest.ok_or("bundle header has no sha256 checksum")?;
     let actual = crate::hex_encode(&foundation::crypto::sha256(payload.as_bytes()));
     if actual != expected {
@@ -151,6 +172,11 @@ pub struct ImportPreview {
     pub installed_removed: Vec<String>,
     pub pins_applied: usize,
     pub skips_applied: usize,
+    pub pins_removed: usize,
+    pub skips_removed: usize,
+    pub journal_entries_removed: usize,
+    pub history_changed: bool,
+    pub clock_raised: bool,
     pub hold_applied: bool,
     pub channel_from: String,
     pub channel_to: String,
@@ -167,6 +193,11 @@ impl ImportPreview {
             && self.installed_removed.is_empty()
             && self.pins_applied == 0
             && self.skips_applied == 0
+            && self.pins_removed == 0
+            && self.skips_removed == 0
+            && self.journal_entries_removed == 0
+            && !self.history_changed
+            && !self.clock_raised
             && !self.hold_applied
             && self.channel_from == self.channel_to
             && self.journal_entries_added == 0
@@ -209,6 +240,12 @@ pub fn apply_import(
         current.last_seen_manifest_epoch,
         incoming.last_seen_manifest_epoch,
     );
+    // Digest follows the winning epoch; on a tie the local
+    // accepted digest wins (an imported same-second variant
+    // must not rebind the anti-rollback clock).
+    if incoming.last_seen_manifest_epoch > current.last_seen_manifest_epoch {
+        out.last_seen_manifest_digest = incoming.last_seen_manifest_digest.clone();
+    }
     match policy {
         ImportPolicy::Replace => {
             out.channel = incoming.channel.clone();
@@ -301,6 +338,23 @@ pub fn preview_import(
         .iter()
         .filter(|(id, v)| current.skipped.get(*id) != Some(*v))
         .count();
+    preview.pins_removed = current
+        .pinned
+        .keys()
+        .filter(|id| !after.pinned.contains_key(*id))
+        .count();
+    preview.skips_removed = current
+        .skipped
+        .keys()
+        .filter(|id| !after.skipped.contains_key(*id))
+        .count();
+    preview.journal_entries_removed = current
+        .journal
+        .iter()
+        .filter(|e| !after.journal.contains(e))
+        .count();
+    preview.history_changed = after.history != current.history;
+    preview.clock_raised = after.last_seen_manifest_epoch > current.last_seen_manifest_epoch;
     preview.hold_applied = after.hold_until_unix != current.hold_until_unix;
     preview.journal_entries_added = after
         .journal
@@ -394,6 +448,29 @@ mod tests {
         assert_eq!(parsed.state.installed, state.installed);
         assert_eq!(parsed.state.channel, Channel::Beta);
         assert_eq!(parsed.state.pinned, state.pinned);
+    }
+
+    #[test]
+    fn proof51_bundle_header_keys_are_unique_and_required() {
+        let state = state_with(&[("com.crabbyfiles.files", "1.0.0")]);
+        let bundle = export_state(&state, 42);
+        let dup = bundle.replacen(
+            "sha256: ",
+            &format!("sha256: {}\nsha256: ", "0".repeat(64)),
+            1,
+        );
+        assert!(parse_bundle(&dup).is_err());
+        let missing = bundle.replace("exported-at-unix: 42\n", "");
+        assert!(parse_bundle(&missing).is_err());
+        let dup_ts = bundle.replacen(
+            "exported-at-unix: 42\n",
+            "exported-at-unix: 1\nexported-at-unix: 42\n",
+            1,
+        );
+        assert!(parse_bundle(&dup_ts).is_err());
+        assert!(
+            parse_bundle(&bundle.replacen(BUNDLE_HEADER, " crabby-store-export v1 ", 1)).is_err()
+        );
     }
 
     #[test]
