@@ -27,6 +27,7 @@ pub mod chrome;
 pub mod density;
 pub mod icons;
 pub mod os;
+pub mod palette;
 pub mod png;
 
 pub use chrome::{
@@ -43,6 +44,7 @@ pub use density::{
 };
 pub use icons::{draw_app_tile_icon, draw_glyph, svg_icon, IconGlyph, SuiteIcon, SUITE_ICONS};
 pub use os::{default_tokens, tokens, OsTokens};
+pub use palette::{app_palette, AppPalette};
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use ui::{Density, DensityMetrics, UiScaleSettings};
 
