@@ -1308,6 +1308,8 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// overlapping no live range or other free block;
 /// GrayResponseCurve states 2^BitsPerSample SHORT
 /// densities (agreeing with a stated BitsPerSample),
+/// InterColorProfile states a structurally exact ICC
+/// profile as UNDEFINED bytes in a main IFD,
 /// Thresholding states 1..=3, CellWidth/CellLength
 /// state a positive dithering-matrix dimension
 /// together (never beside Thresholding 1, no
@@ -2021,6 +2023,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     | 0x0213
                     | 0x0214
                     | 0x8298
+                    | 0x8773
                     | 0x9C9B..=0x9C9F
             );
             let exif_tag = matches!(
@@ -2289,6 +2292,13 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 0x010D | 0x010E | 0x010F | 0x0110 | 0x011D | 0x0131 | 0x013B | 0x013C | 0x8298 => {
                     ty == 2
                 }
+                // InterColorProfile: the image's ICC
+                // profile as UNDEFINED bytes, the count
+                // its whole length, so the stated bytes
+                // are a structurally exact ICC profile,
+                // as an iCCP profile states. Placement
+                // above states it in a main IFD only.
+                0x8773 => ty == 7 && icc_profile_exact(value).is_some(),
                 0x0111 => {
                     strip_offsets = Some(match ty {
                         3 => shorts(value).iter().map(|v| u32::from(*v)).collect(),
