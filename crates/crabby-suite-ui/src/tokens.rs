@@ -1,6 +1,6 @@
-//! Shared token-plus-offset helpers for spacing, type and
-//! icon size, plus the `elevation.*` shadow scale and the
-//! `stroke.width.*` stroke scale.
+//! Shared token-plus-offset helpers for spacing, type,
+//! icon size and sidebar width, plus the `elevation.*`
+//! shadow scale.
 //!
 //! This is the single owner of the `space_token` /
 //! `type_token` pair that the system apps (devmgr, diskmgr,
@@ -33,6 +33,9 @@
 //!   pixel-identical to the literal at default density —
 //!   the painter's HiDPI scale is a separate device-pixel
 //!   conversion and does not double-apply.
+//! * [`sidebar_token`] returns a density-scaled length
+//!   (token and offset scaled by the sidebar/UI-scale
+//!   sliders), pixel-identical at default density.
 
 use crate::chrome::type_scale;
 use crate::density::{metrics, Metrics};
@@ -161,62 +164,6 @@ pub mod wash_alpha {
     pub const PANEL_HOVER: u8 = 160;
 }
 
-/// `stroke.width.*` scale: the exact border / line /
-/// circle-ring stroke widths the system apps already drew,
-/// named by role so a future reconciliation has one place
-/// to land. Colour stays at call sites; only the width is
-/// tokenised here. Values are nominal: `Painter::border` /
-/// `line` / `circle_border` already multiply the width by
-/// the UI scale, so scaling here would double-apply —
-/// exactly like [`elevation`]. Pixel-identical at every
-/// density. Proportional widths derived from a glyph size
-/// (e.g. `s * 0.16`) stay literal at call sites — they are
-/// geometry, not stroke tokens. Near-duplicate levels are
-/// preserved exactly rather than reconciled.
-pub mod stroke {
-    /// Hairline border / divider stroke (resting surfaces).
-    pub const HAIRLINE: f32 = 1.0;
-    /// Fine ring / glyph detail stroke.
-    pub const FINE: f32 = 1.2;
-    /// Soft ring / decorative arc stroke.
-    pub const SOFT: f32 = 1.4;
-    /// Accent-button ring / resting ring stroke.
-    pub const RING: f32 = 1.5;
-    /// Glyph stroke (category/section icons).
-    pub const GLYPH: f32 = 1.6;
-    /// Emphasis stroke (selected border, icon outline).
-    pub const EMPHASIS: f32 = 1.8;
-    /// Focus / strong glyph stroke.
-    pub const FOCUS: f32 = 2.0;
-    /// Bold glyph stroke (check marks, icon detail).
-    pub const GLYPH_BOLD: f32 = 2.2;
-    /// Heavy check / glyph stroke.
-    pub const CHECK: f32 = 2.4;
-    /// Strong selected-row border stroke.
-    pub const STRONG: f32 = 2.5;
-    /// Heaviest glyph stroke (magnifier, shield detail).
-    pub const GLYPH_HEAVY: f32 = 2.6;
-    /// Magnifier handle stroke (search glyph).
-    pub const HANDLE: f32 = 2.8;
-    /// Display glyph stroke (power/arrow marks).
-    pub const DISPLAY: f32 = 3.0;
-    /// Bold display glyph stroke (power stem).
-    pub const DISPLAY_BOLD: f32 = 4.0;
-    /// Score-arc stroke (security gauge segments).
-    pub const ARC: f32 = 9.0;
-}
-
-/// `stroke.width.*` helper for an off-scale stroke: name a
-/// nominal width, preserving it exactly (the painter
-/// applies UI scale downstream). Non-finite or negative
-/// widths fail closed to a zero-width (invisible) stroke.
-pub fn stroke_token(nominal: f32) -> f32 {
-    if !nominal.is_finite() || nominal < 0.0 {
-        return 0.0;
-    }
-    nominal
-}
-
 /// `space.*` token-plus-offset helper: resolve a nominal
 /// spacing length to a density-scaled token, preserving its
 /// offset from the band base. App spacing sits between and
@@ -329,6 +276,37 @@ pub fn icon_token_with(m: Metrics, nominal: f32) -> f32 {
         (m.icon, 20.0)
     };
     (token + (nominal - base) * (token / base)).max(0.0)
+}
+
+/// `sidebar.width.*` token-plus-offset helper: resolve a
+/// nominal sidebar width to the density-scaled shared
+/// sidebar token, preserving its offset from the nominal
+/// token. The shared token is `Metrics::sidebar_w` (232 at
+/// 100% density, scaled by the UI-scale and sidebar
+/// sliders); app sidebars sit below, on and above it
+/// (204/216/232/236/248/264, proportional-panel clamp
+/// bounds 200..384), so a nominal width resolves as the
+/// token plus its offset, with the offset scaled by the
+/// same factor as the token — the pattern Notes already
+/// open-coded as `SIDEBAR_W * metrics.sidebar_w / 232`.
+/// Pixel-identical at default density; honours the
+/// sidebar/UI-scale sliders instead of freezing literals.
+/// Collapse breakpoints, proportional fractions and inner
+/// insets stay literal at call sites — they are layout
+/// policy, not sidebar width tokens. Inner nav widths are
+/// expressed as the resolved sidebar width minus their
+/// inset so the inset survives scaling.
+pub fn sidebar_token(nominal: f32) -> f32 {
+    sidebar_token_with(metrics(), nominal)
+}
+
+/// [`sidebar_token`] against explicit [`Metrics`] (see its
+/// docs for the token/offset semantics).
+pub fn sidebar_token_with(m: Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    (m.sidebar_w + (nominal - 232.0) * (m.sidebar_w / 232.0)).max(0.0)
 }
 
 /// One `elevation.*` shadow level: the nominal vertical
@@ -514,34 +492,6 @@ mod tests {
     }
 
     #[test]
-    fn stroke_width_scale_pinned() {
-        // Levels pin the exact widths the apps already drew;
-        // the painter applies UI scale downstream.
-        assert_eq!(stroke::HAIRLINE, 1.0);
-        assert_eq!(stroke::FINE, 1.2);
-        assert_eq!(stroke::SOFT, 1.4);
-        assert_eq!(stroke::RING, 1.5);
-        assert_eq!(stroke::GLYPH, 1.6);
-        assert_eq!(stroke::EMPHASIS, 1.8);
-        assert_eq!(stroke::FOCUS, 2.0);
-        assert_eq!(stroke::GLYPH_BOLD, 2.2);
-        assert_eq!(stroke::CHECK, 2.4);
-        assert_eq!(stroke::STRONG, 2.5);
-        assert_eq!(stroke::GLYPH_HEAVY, 2.6);
-        assert_eq!(stroke::HANDLE, 2.8);
-        assert_eq!(stroke::DISPLAY, 3.0);
-        assert_eq!(stroke::DISPLAY_BOLD, 4.0);
-        assert_eq!(stroke::ARC, 9.0);
-        // Off-scale widths pass through nominally; invalid
-        // widths fail closed to zero.
-        assert_eq!(stroke_token(1.75), 1.75);
-        assert_eq!(stroke_token(0.0), 0.0);
-        for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
-            assert_eq!(stroke_token(nominal), 0.0);
-        }
-    }
-
-    #[test]
     fn type_token_offset_preserves_nominal() {
         // Pixel-identical to the literals at every density:
         // type_token returns the nominal size (density scaling
@@ -625,6 +575,48 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(icon_token(9.0), 18.0);
+        set_current(UiDensity::default());
+    }
+
+    #[test]
+    fn sidebar_token_offset_preserves_nominal_and_scales() {
+        // Sidebar slider clamps at 75..=150.
+        let at = |sidebar_pct: u16| {
+            UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        // Default density: pixel-identical to the literals
+        // (compact/standard/wide sidebars and the
+        // proportional-panel clamp bounds).
+        for nominal in [
+            200.0, 204.0, 216.0, 232.0, 236.0, 248.0, 256.0, 264.0, 272.0, 300.0, 384.0,
+        ] {
+            assert_eq!(sidebar_token_with(at(100), nominal), nominal);
+        }
+        // Exact token width resolves to the shared token.
+        assert_eq!(sidebar_token_with(at(100), 232.0), at(100).sidebar_w);
+        // Token and offset scale together.
+        assert_eq!(sidebar_token_with(at(150), 264.0), 396.0);
+        assert_eq!(sidebar_token_with(at(75), 264.0), 198.0);
+        assert_eq!(sidebar_token_with(at(150), 204.0), 306.0);
+        assert_eq!(sidebar_token_with(at(75), 204.0), 153.0);
+        // Non-finite / zero / negative are zero width.
+        for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -264.0] {
+            assert_eq!(sidebar_token_with(at(100), nominal), 0.0);
+        }
+        // The current-metrics wrapper reads the global
+        // density: sidebar 150% scales a 264 nominal.
+        let _guard = TEST_DENSITY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_current(UiDensity::default());
+        assert_eq!(sidebar_token(264.0), 264.0);
+        set_current(UiDensity {
+            sidebar_pct: 150,
+            ..Default::default()
+        });
+        assert_eq!(sidebar_token(264.0), 396.0);
         set_current(UiDensity::default());
     }
 
