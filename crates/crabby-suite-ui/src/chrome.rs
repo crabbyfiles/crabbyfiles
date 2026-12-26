@@ -38,9 +38,18 @@ pub fn status_h() -> f32 {
     crate::density::metrics().status_h
 }
 
-/// Typography scale (logical px). One scale for the whole suite so
-/// apps stop inventing sizes: display > title > heading > body >
-/// caption > micro. Bold is the weight axis (see `Text::draw_bold`).
+/// Typography scale (`type.*` tokens, logical px): `DISPLAY` =
+/// `type.display`, `TITLE` = `type.title`, `SUBTITLE` =
+/// `type.subtitle`, `HEADING` = `type.heading`, `BODY` =
+/// `type.body`, `BODY_SM` = `type.body-sm`, `BODY_LG` =
+/// `type.body-lg`, `CAPTION` = `type.caption`, `MICRO` =
+/// `type.micro`. One scale for the whole suite so apps stop
+/// inventing sizes: display > title > heading > body > caption >
+/// micro. Bold is the weight axis (see `Text::draw_bold`). This
+/// module is the canonical owner; `crate::os::TYPE_*` are nominal
+/// aliases of these constants, not a second scale. Note `TITLE`
+/// and `BODY_LG` share a value (16) and `SUBTITLE`/`CAPTION`
+/// share one (12) by design: distinct tokens, equal sizes today.
 pub mod type_scale {
     pub const DISPLAY: f32 = 32.0;
     pub const TITLE: f32 = 16.0;
@@ -55,7 +64,15 @@ pub mod type_scale {
     pub const MICRO: f32 = 11.0;
 }
 
-/// Corner-radius scale: controls < cards < dialogs.
+/// Corner-radius scale (`radius.*` tokens): controls < cards <
+/// dialogs. Canonical size names are `radius.sm/md/lg/xl`
+/// (accessors [`sm`]/[`md`]/[`lg`]/[`xl`], backed by
+/// `density::Metrics::radius_sm/md/lg/xl`); the semantic
+/// accessors are aliases of the same steps — [`control`] =
+/// `radius.md`, [`card`] = `radius.lg`, [`dialog`] =
+/// `radius.xl` — and [`pill`] is `radius.pill` (half the chip
+/// height, not a fixed step). `crate::os::RADIUS_*` are the
+/// nominal 100%-density values of the `sm/md/lg/xl` steps.
 ///
 /// The constants are the nominal 100%-density values, kept for
 /// compatibility; they do not follow the user's radius/UI-scale
@@ -74,6 +91,24 @@ pub mod radius {
     #[deprecated(note = "stale value; use radius::pill() (chip_h / 2)")]
     pub const PILL: f32 = 11.0;
 
+    /// `radius.sm` — density-scaled small radius (Metrics
+    /// `radius_sm`); the step the semantic accessors skipped.
+    pub fn sm() -> f32 {
+        crate::density::metrics().radius_sm
+    }
+    /// `radius.md` — canonical name of [`control`].
+    pub fn md() -> f32 {
+        crate::density::metrics().radius_md
+    }
+    /// `radius.lg` — canonical name of [`card`].
+    pub fn lg() -> f32 {
+        crate::density::metrics().radius_lg
+    }
+    /// `radius.xl` — canonical name of [`dialog`].
+    pub fn xl() -> f32 {
+        crate::density::metrics().radius_xl
+    }
+    /// Semantic alias of [`md`] (`radius.md`).
     pub fn control() -> f32 {
         crate::density::metrics().radius_md
     }
@@ -89,39 +124,61 @@ pub mod radius {
 }
 
 /// Spacing tokens (`space.*` in the shared naming standard):
-/// density-scaled accessors over the single owner,
-/// `density::Metrics`. Non-breaking aliases; existing code
-/// reading `metrics().space_*` keeps working.
+/// `xs` = `space.xs`, `sm` = `space.sm`, `md` = `space.md`,
+/// `lg` = `space.lg`, `xl` = `space.xl`. Density-scaled
+/// accessors over the single owner, `density::Metrics`
+/// (`space_xs`/`space_sm`/`space_md`/`space_lg`/`space_xl`).
+/// Non-breaking aliases; existing code reading
+/// `metrics().space_*` keeps working.
 pub mod space {
+    /// `space.xs` (Metrics `space_xs`).
     pub fn xs() -> f32 {
         crate::density::metrics().space_xs
     }
+    /// `space.sm` (Metrics `space_sm`).
     pub fn sm() -> f32 {
         crate::density::metrics().space_sm
     }
+    /// `space.md` (Metrics `space_md`).
     pub fn md() -> f32 {
         crate::density::metrics().space_md
     }
+    /// `space.lg` (Metrics `space_lg`).
     pub fn lg() -> f32 {
         crate::density::metrics().space_lg
     }
+    /// `space.xl` (Metrics `space_xl`).
     pub fn xl() -> f32 {
         crate::density::metrics().space_xl
     }
 }
 
 /// Motion tokens (`motion.*`): frame pacing for redraw
-/// coalescing. The pacer itself is the shared single owner in
+/// coalescing — `FRAME_INTERVAL` = `motion.frame-interval`
+/// (60 fps), `FRAME_INTERVAL_FAST` =
+/// `motion.frame-interval-fast` (120 fps). The pacer itself is
+/// the shared single owner in
 /// `render::framebuffer::FramePacer`; this is only the token
-/// surface suite chrome/apps read.
+/// surface suite chrome/apps read. Transition/easing durations
+/// are not owned here (see `ui::animation`); do not fork a
+/// second duration scale into this module.
 pub mod motion {
     use std::time::Duration;
-    /// Standard UI frame interval (60 fps).
+    /// `motion.frame-interval` — standard UI frame interval
+    /// (60 fps).
     pub const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
-    /// Hover/animation frame interval (120 fps displays).
+    /// `motion.frame-interval-fast` — hover/animation frame
+    /// interval (120 fps displays).
     pub const FRAME_INTERVAL_FAST: Duration = Duration::from_micros(8_333);
+    /// Pacer at `motion.frame-interval`.
     pub fn frame_pacer() -> render::framebuffer::FramePacer {
         render::framebuffer::FramePacer::with_interval(FRAME_INTERVAL)
+    }
+    /// Pacer at `motion.frame-interval-fast`; additive alias
+    /// wiring for the fast token, which previously had no
+    /// pacer constructor on this surface.
+    pub fn frame_pacer_fast() -> render::framebuffer::FramePacer {
+        render::framebuffer::FramePacer::with_interval(FRAME_INTERVAL_FAST)
     }
 }
 
@@ -544,6 +601,48 @@ impl Text {
 /// theme); `accent_ink` is the same hue as *text* on resting
 /// surfaces (also AA) — conflating the two made dark-theme
 /// accent text and light-theme button labels fail contrast.
+///
+/// Naming-standard mapping (`color.*`), the `Pal` counterpart of
+/// the per-field docs on `AppPalette`/`OsTokens`: `chrome`/
+/// `chrome_top`/`chrome_bottom` = `color.surface.chrome` (+
+/// gradient steps), `sidebar`/`sidebar_top`/`sidebar_bottom` =
+/// `color.surface.sidebar` (+ steps), `bg`/`bg_top`/`bg_bottom`
+/// = `color.surface.bg` (+ gradient steps; cf.
+/// `AppPalette::bg_top`/`bg_bottom`), `card`/`card_top`/
+/// `card_sel` = `color.surface.card` (+ top/selected steps),
+/// `paper` = `color.surface.content` (opaque reading surface;
+/// `AppPalette::content`), `ink`/`muted`/`faint` =
+/// `color.text.ink`/`color.text.muted`/`color.text.faint`,
+/// `border`/`border_strong`/`divider`/`stroke_strong` =
+/// `color.stroke.line`/`color.stroke.strong`/
+/// `color.stroke.divider`/`color.stroke.strong`, `chip`/`field`/
+/// `key`/`key_op` = `color.surface.chip`/`color.surface.field`/
+/// `color.surface.key`/`color.surface.key-op`, `hover`/
+/// `pressed`/`selected` = `color.surface.hover`/
+/// `color.surface.pressed`/`color.surface.selected`, `accent`/
+/// `accent_top`/`accent_soft` = `color.accent.primary` (+
+/// pressed step / soft wash), `on_accent` =
+/// `color.accent.on-accent`, `accent_ink` = `color.accent.ink`,
+/// `focus` = `color.accent.focus`, `shadow` =
+/// `color.elevation.shadow`, `info` = `color.accent.info`
+/// (`AppPalette::teal` when bridged), `on_chrome`/
+/// `on_chrome_muted` = `color.text.on-chrome`/
+/// `color.text.on-chrome-muted`, `good`/`warn`/`danger` =
+/// `color.semantic.good`/`color.semantic.warn`/
+/// `color.semantic.danger`, `surface0..3` =
+/// `color.surface.elevation-0..3`, `acrylic` =
+/// `color.surface.acrylic`. Field names are legacy spellings
+/// kept until the sequenced rename; the token names above are
+/// canonical.
+///
+/// WARNING, opposite meanings: `Pal::accent_ink` (and
+/// `AppPalette::accent_ink`) is accent-as-text on resting
+/// surfaces, while `OsTokens::accent_ink` is a legacy alias of
+/// `OsTokens::on_accent` (ink ON the accent fill). Never copy
+/// an `accent_ink` value between `OsTokens` and `Pal`/
+/// `AppPalette` by name; map `OsTokens::on_accent` <->
+/// `Pal::on_accent` and treat `Pal::accent_ink` as having no
+/// `OsTokens` counterpart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct Pal {
@@ -578,8 +677,11 @@ pub struct Pal {
     /// on it also meets AA).
     pub accent_top: Color,
     pub accent_soft: Color,
+    /// `color.accent.on-accent` — ink drawn ON `accent`.
     pub on_accent: Color,
-    /// Accent as text/icon ink on resting surfaces (AA).
+    /// `color.accent.ink` — accent as text/icon ink on resting
+    /// surfaces (AA). NOT `OsTokens::accent_ink`, which aliases
+    /// `on_accent` (opposite meaning; see struct docs).
     pub accent_ink: Color,
     /// Keyboard focus ring.
     pub focus: Color,

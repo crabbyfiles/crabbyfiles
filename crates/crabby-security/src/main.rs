@@ -29,7 +29,10 @@ use crabby_security::i18n::{category_label, status_label, tr, Locale};
 use crabby_security::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::chrome::Hits;
-use crabby_suite_ui::{app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, SuiteA11y};
+use crabby_suite_ui::{
+    app_palette, app_palette_with_accent, load_shared_accent, A11yKey, A11yKeyOutcome,
+    AccentChoice, HitMeta, SuiteA11y,
+};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -71,48 +74,10 @@ macro_rules! out {
 // `AppPalette` (`color.*`) plus the suite `Pal` semantic
 // tokens (good/warn/danger/info); this app only chooses which
 // shared token fills which role.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum AccentChoice {
-    Coral,
-    Teal,
-    Navy,
-}
-impl AccentChoice {
-    fn next(self) -> Self {
-        match self {
-            AccentChoice::Coral => AccentChoice::Teal,
-            AccentChoice::Teal => AccentChoice::Navy,
-            AccentChoice::Navy => AccentChoice::Coral,
-        }
-    }
-    fn name(self) -> &'static str {
-        match self {
-            AccentChoice::Coral => "coral",
-            AccentChoice::Teal => "teal",
-            AccentChoice::Navy => "navy",
-        }
-    }
-    fn from_name(s: &str) -> Option<Self> {
-        match s {
-            "coral" => Some(AccentChoice::Coral),
-            "teal" => Some(AccentChoice::Teal),
-            "navy" => Some(AccentChoice::Navy),
-            _ => None,
-        }
-    }
-    /// (fill, ink) from shared tokens only.
-    fn tokens(self, pal: &AppPalette) -> (Color, Color) {
-        match self {
-            AccentChoice::Coral => (pal.accent, pal.accent_ink),
-            AccentChoice::Teal => (pal.teal, pal.teal),
-            // Navy fill is the rail colour; using it as ink
-            // too made navy-accent text invisible on the rail
-            // and low-contrast on dark content. Ink resolves
-            // to the palette ink, readable on every surface.
-            AccentChoice::Navy => (pal.sidebar, pal.ink),
-        }
-    }
-}
+// AccentChoice, load_shared_accent (shared
+// `appearance.accent`) and app_palette_with_accent are
+// shared crabby-suite-ui tokens, not a per-app copy;
+// the per-app CRABBY_<APP>_ACCENT env still wins.
 
 /// Render/demo forced UI state (live refresh is synchronous,
 /// so loading never claims async progress in the real app).
@@ -139,9 +104,9 @@ impl UiState {
 /// lifts the whole app. Density metrics (radius/spacing) stay
 /// the shared suite values from `theme_for`.
 fn security_theme(kind: ThemeKind, accent: AccentChoice) -> Theme {
-    let pal = app_palette(kind);
+    let pal = app_palette_with_accent(kind, accent);
     let suite_pal = suite::palette(kind);
-    let (accent_fill, accent_ink) = accent.tokens(&pal);
+    let (accent_fill, accent_ink) = (pal.accent, pal.accent_ink);
     let mut t = suite::theme_for(kind);
     t.background = pal.bg_bottom;
     t.surface = pal.sidebar;
@@ -2324,8 +2289,8 @@ fn draw_clipped(
 }
 
 fn draw_command_pill(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let pal = app_palette(app.theme.kind);
-    let (accent_fill, _) = app.accent.tokens(&pal);
+    let pal = app_palette_with_accent(app.theme.kind, app.accent);
+    let accent_fill = pal.accent;
     let pill_r = Rect::new(
         l.accent_btn.x() - 8.0,
         16.0,
@@ -2370,8 +2335,8 @@ fn draw_command_pill(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 /// Empty/error/loading overlay card (render/demo forced;
 /// error Refresh is the real refresh click target).
 fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let pal = app_palette(app.theme.kind);
-    let (accent_fill, _) = app.accent.tokens(&pal);
+    let pal = app_palette_with_accent(app.theme.kind, app.accent);
+    let accent_fill = pal.accent;
     let card = Rect::new(l.content.center().x - 300.0, 220.0, 600.0, 220.0);
     panel(app, p, card, 18.0);
     icon_shield(p, card.center().x, card.y() + 58.0, 26.0, accent_fill);
@@ -2909,7 +2874,7 @@ fn draw_privacy(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             tog.enabled,
             tog.locked,
             if t.is_glass() {
-                app.accent.tokens(&app_palette(t.kind)).0
+                app_palette_with_accent(t.kind, app.accent).accent
             } else {
                 t.accent
             },
@@ -3002,7 +2967,7 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             app.policy.is_granted_at(scope, now),
             !scope.delegable() || expired,
             if t.is_glass() {
-                app.accent.tokens(&app_palette(t.kind)).0
+                app_palette_with_accent(t.kind, app.accent).accent
             } else {
                 t.accent
             },
@@ -3353,7 +3318,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     let vl = vault_layout(l);
     let accent = if t.is_glass() {
-        app.accent.tokens(&app_palette(t.kind)).0
+        app_palette_with_accent(t.kind, app.accent).accent
     } else {
         t.accent
     };
@@ -3693,7 +3658,7 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     };
     let t = &app.theme;
     let accent = if t.is_glass() {
-        app.accent.tokens(&app_palette(t.kind)).0
+        app_palette_with_accent(t.kind, app.accent).accent
     } else {
         t.accent
     };
@@ -3713,7 +3678,7 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         d.x() + 44.0,
         d.y() + 44.0,
         17.0,
-        app.accent.tokens(&app_palette(t.kind)).0,
+        app_palette_with_accent(t.kind, app.accent).accent,
     );
     icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
     let title = tr(
@@ -3829,7 +3794,7 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     };
     let t = &app.theme;
     let accent = if t.is_glass() {
-        app.accent.tokens(&app_palette(t.kind)).0
+        app_palette_with_accent(t.kind, app.accent).accent
     } else {
         t.accent
     };
@@ -3849,7 +3814,7 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         d.x() + 44.0,
         d.y() + 44.0,
         17.0,
-        app.accent.tokens(&app_palette(t.kind)).0,
+        app_palette_with_accent(t.kind, app.accent).accent,
     );
     icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
     let unlocked = form.is_unlocked();
@@ -4228,7 +4193,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         d.x() + 44.0,
         d.y() + 44.0,
         17.0,
-        app.accent.tokens(&app_palette(t.kind)).0,
+        app_palette_with_accent(t.kind, app.accent).accent,
     );
     icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
     text.draw(
@@ -5053,6 +5018,9 @@ fn main() {
     if let Some(page) = &args.page {
         app.set_page(Page::from_id(page));
     }
+    // Shared appearance.accent seeds; per-app env wins below.
+    app.accent = load_shared_accent();
+    app.theme = security_theme(app.theme.kind, app.accent);
     if let Some(v) = std::env::var_os("CRABBY_SEC_ACCENT") {
         match v.to_str().and_then(AccentChoice::from_name) {
             Some(a) => {

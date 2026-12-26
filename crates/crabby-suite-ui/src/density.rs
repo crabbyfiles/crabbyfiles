@@ -195,6 +195,15 @@ mod tests {
 
 use std::sync::RwLock;
 
+/// User density/scale sliders (`density.*` tokens, percent):
+/// `ui_scale_pct` = `density.ui-scale`, `text_scale_pct` =
+/// `density.text-scale`, `padding_pct` = `density.padding`,
+/// `icon_scale_pct` = `density.icon-scale`, `radius_pct` =
+/// `density.radius`, `taskbar_pct` = `density.taskbar`,
+/// `sidebar_pct` = `density.sidebar`. Fields are raw slider
+/// positions; always read through `clamped()`/the accessors.
+/// (Settings-file keys keep their `appearance.*_pct` spelling;
+/// see module docs.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UiDensity {
     pub ui_scale_pct: u16,
@@ -309,7 +318,22 @@ impl UiDensity {
     }
 }
 
-/// Derived geometry tokens for suite chrome (logical px).
+/// Derived geometry tokens for suite chrome (logical px),
+/// computed from [`UiDensity`] by [`Metrics::from_density`];
+/// this struct is the single owner the `chrome::space` /
+/// `chrome::radius` accessors read. Token mapping:
+/// `space_xs`/`space_sm`/`space_md`/`space_lg`/`space_xl` =
+/// `space.xs`/`space.sm`/`space.md`/`space.lg`/`space.xl`;
+/// `radius_sm`/`radius_md`/`radius_lg`/`radius_xl` =
+/// `radius.sm`/`radius.md`/`radius.lg`/`radius.xl`
+/// (`pill_radius()` = `radius.pill`); the remaining fields are
+/// `density.*` component geometry (`button_pad_x/y`,
+/// `control_h`, `chip_h`, `tab_h`, `row_h`, `settings_row_h`,
+/// `card_gap`, `title_h`, `status_h`, `taskbar_h`, `sidebar_w`,
+/// `card_pad`, `icon`, `icon_lg`, `icon_tile`). At default
+/// (100%) density the `space_*`/`radius_*` values equal the
+/// nominal `os::RADIUS_*` steps; under any slider they scale
+/// and the nominal constants do not.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Metrics {
     pub button_pad_x: f32,

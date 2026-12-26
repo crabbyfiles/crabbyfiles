@@ -633,6 +633,48 @@ impl DamageSet {
     }
 }
 
+/// Partial-present decision over a [`DamageSet`]: the single
+/// shared policy Paint and Editor previously copied per app.
+///
+/// `Some((x, y, w, h))` — the damage bounding rect clipped to
+/// the `pw`x`ph` frame, in the platform `present_region` form —
+/// when a region present is worth it; `None` for a plain full
+/// present. `None` covers every case where a region buys
+/// nothing or does not exist:
+///
+/// * empty damage (no bounding rect) — callers normally skip
+///   the present entirely in this case instead of presenting
+///   fully; `None` here only means "no partial region";
+/// * damage entirely off-frame (clipping leaves it empty);
+/// * damage covering the whole frame ([`DamageSet::covers_frame`],
+///   including a full-frame rect with smaller rects coalesced
+///   in afterwards — never downgraded to a region);
+/// * near-full damage: a clipped bounding region whose area is
+///   at least 3/4 of the frame area. The comparison is strict,
+///   so a region of exactly 3/4 the frame area is `None` and
+///   only strictly smaller regions are `Some`. The 3/4
+///   threshold is the shared policy: a near-full region present
+///   saves nothing over a full present on the current backends.
+///
+/// Partially off-frame damage is clipped, not rejected, so a
+/// rect hanging off an edge presents as its on-frame part.
+/// The decision uses the bounding rect, not the individual
+/// rects: separated small rects present as one region spanning
+/// the gap, matching the single-region platform form. Pure
+/// arithmetic over the set — no allocation.
+pub fn partial_present_region(
+    damage: &DamageSet,
+    pw: u32,
+    ph: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if damage.covers_frame(pw, ph) {
+        return None;
+    }
+    let region = damage.bounding_rect()?.to_present_region(pw, ph)?;
+    let area = u64::from(region.2) * u64::from(region.3);
+    (area < u64::from(pw) * u64::from(ph) * 3 / 4).then_some(region)
+}
+
 /// Frame pacing + redraw coalescing for app main loops.
 ///
 /// Suite apps historically repainted, reallocated and fully
@@ -930,6 +972,74 @@ mod tests {
         assert!(fb
             .compute_damage(&Framebuffer::new(0, 0))
             .covers_frame(20, 10));
+    }
+
+    #[test]
+    fn partial_present_region_shared_policy() {
+        // Ported from the identical Paint/Editor
+        // `shared_damage_drives_partial_present` copies (Editor
+        // additionally pinned full+small and caret-blink cases).
+        // Empty damage: no partial region (caller skips present).
+        assert!(DamageSet::new().is_empty());
+        assert_eq!(partial_present_region(&DamageSet::new(), 100, 100), None);
+        // Stroke/caret-sized damage presents as its bounding
+        // region, coalesced by the shared set.
+        let mut dmg = DamageSet::new();
+        dmg.add_rect(DamageRect::new(10, 10, 20, 10));
+        dmg.add_rect(DamageRect::new(50, 5, 10, 10));
+        assert_eq!(
+            partial_present_region(&dmg, 100, 100),
+            Some((10, 5, 50, 15))
+        );
+        // Caret-blink-sized damage at a real window size stays
+        // a bounded region, never a surprise full frame.
+        let mut caret = DamageSet::new();
+        caret.add_rect(DamageRect::new(640, 400, 2, 16));
+        assert_eq!(
+            partial_present_region(&caret, 1280, 800),
+            Some((640, 400, 2, 16))
+        );
+        // Partially off-frame damage clamps instead of wrapping,
+        // on both the far and near edges.
+        let mut off = DamageSet::new();
+        off.add_rect(DamageRect::new(90, 90, 50, 50));
+        assert_eq!(
+            partial_present_region(&off, 100, 100),
+            Some((90, 90, 10, 10))
+        );
+        let mut neg = DamageSet::new();
+        neg.add_rect(DamageRect::new(-5, 5, 20, 20));
+        assert_eq!(partial_present_region(&neg, 100, 100), Some((0, 5, 15, 20)));
+        // Entirely off-frame damage has no region to present.
+        let mut outside = DamageSet::new();
+        outside.add_rect(DamageRect::new(200, 0, 5, 5));
+        assert_eq!(partial_present_region(&outside, 100, 100), None);
+        // Full damage is never downgraded to a region, even
+        // with a small rect coalesced in afterwards.
+        let mut full = DamageSet::new();
+        full.add_rect(DamageRect::new(0, 0, 100, 100));
+        full.add_rect(DamageRect::new(10, 10, 4, 4));
+        assert!(full.covers_frame(100, 100));
+        assert_eq!(partial_present_region(&full, 100, 100), None);
+        // Near-full damage takes the full-present path; the
+        // 3/4 threshold is strict (exactly 3/4 is full, just
+        // under it is a region).
+        let mut near = DamageSet::new();
+        near.add_rect(DamageRect::new(0, 0, 100, 80));
+        assert_eq!(partial_present_region(&near, 100, 100), None);
+        let mut exact = DamageSet::new();
+        exact.add_rect(DamageRect::new(0, 0, 100, 75));
+        assert_eq!(partial_present_region(&exact, 100, 100), None);
+        let mut under = DamageSet::new();
+        under.add_rect(DamageRect::new(0, 0, 100, 74));
+        assert_eq!(
+            partial_present_region(&under, 100, 100),
+            Some((0, 0, 100, 74))
+        );
+        // Degenerate frame dimensions never yield a region.
+        assert_eq!(partial_present_region(&dmg, 0, 100), None);
+        assert_eq!(partial_present_region(&dmg, 100, 0), None);
+        assert_eq!(partial_present_region(&dmg, 0, 0), None);
     }
 
     #[test]

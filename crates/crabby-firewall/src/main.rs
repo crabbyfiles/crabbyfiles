@@ -64,6 +64,24 @@ impl AccentChoice {
             Self::Amber => "amber",
         }
     }
+    /// Shared `appearance.accent` family this choice maps to;
+    /// Amber is this app's extra cycle stop with no shared
+    /// family, so it keeps its local warn token.
+    fn shared(self) -> Option<crabby_suite_ui::AccentChoice> {
+        match self {
+            Self::Coral => Some(crabby_suite_ui::AccentChoice::Coral),
+            Self::Teal => Some(crabby_suite_ui::AccentChoice::Teal),
+            Self::Navy => Some(crabby_suite_ui::AccentChoice::Navy),
+            Self::Amber => None,
+        }
+    }
+    fn from_shared(shared: crabby_suite_ui::AccentChoice) -> Self {
+        match shared {
+            crabby_suite_ui::AccentChoice::Coral => Self::Coral,
+            crabby_suite_ui::AccentChoice::Teal => Self::Teal,
+            crabby_suite_ui::AccentChoice::Navy => Self::Navy,
+        }
+    }
 }
 #[derive(Clone, Copy)]
 struct Tokens {
@@ -96,11 +114,15 @@ fn tokens(kind: ThemeKind, accent: AccentChoice) -> Tokens {
     // theme), so rail labels are white, not content ink tokens.
     let app = crabby_suite_ui::app_palette(kind);
     let pal = suite::palette(kind);
-    let (a_fill, a_ink) = match accent {
-        AccentChoice::Coral => (app.accent, app.accent_ink),
-        AccentChoice::Teal => (app.teal, app.teal),
-        AccentChoice::Navy => (app.chrome_bottom, app.chrome_bottom),
-        AccentChoice::Amber => (pal.warn, pal.warn),
+    // Coral/teal/navy resolve through the shared
+    // app_palette_with_accent; Amber (no shared family)
+    // keeps the semantic warn token.
+    let (a_fill, a_ink) = match accent.shared() {
+        Some(shared) => {
+            let accented = crabby_suite_ui::app_palette_with_accent(kind, shared);
+            (accented.accent, accented.accent_ink)
+        }
+        None => (pal.warn, pal.warn),
     };
     Tokens {
         bg_top: app.bg_top,
@@ -3081,9 +3103,11 @@ fn main() {
         app.profile_filter = prefs.profile;
         app.invalidate_cache();
     }
-    if let Some(v) = env_string("CRABBY_FW_ACCENT") {
-        app.accent = AccentChoice::parse(&v).unwrap_or(AccentChoice::Coral);
-    }
+    // Shared appearance.accent seeds; per-app env wins
+    // (validated strict above).
+    app.accent = env_string("CRABBY_FW_ACCENT")
+        .and_then(|v| AccentChoice::parse(&v))
+        .unwrap_or_else(|| AccentChoice::from_shared(crabby_suite_ui::load_shared_accent()));
     match state_env.as_deref() {
         Some("loading") => app.ui_state = UiState::Loading,
         Some("empty") => {
@@ -3541,8 +3565,15 @@ mod firewall_ui_tests {
             assert_eq!(teal.accent, app.teal);
             assert_eq!(teal.accent_ink, app.teal);
             let navy = tokens(kind, AccentChoice::Navy);
-            assert_eq!(navy.accent, app.chrome_bottom);
-            assert_eq!(navy.accent_ink, app.chrome_bottom);
+            // Navy is the shared family: sidebar fill, palette
+            // ink (never the rail colour as ink).
+            assert_eq!(navy.accent, app.sidebar);
+            assert_eq!(navy.accent_ink, app.ink);
+            assert_eq!(
+                AccentChoice::from_shared(crabby_suite_ui::AccentChoice::Teal),
+                AccentChoice::Teal
+            );
+            assert_eq!(AccentChoice::Amber.shared(), None);
             let amber = tokens(kind, AccentChoice::Amber);
             assert_eq!(amber.accent, pal.warn);
             assert_eq!(amber.accent_ink, pal.warn);
