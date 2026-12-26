@@ -6,6 +6,28 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Files UI overhaul 2026-12-26: distinct Crabby design
+
+- Files: new design system (`crates/app/src/design.rs`) derived
+  from the shared theme, so accent colour (any colour), density,
+  radius and font settings all flow through. Deep navy sidebar
+  card with coral active pill, warm cream canvas in Light, navy
+  identity kept in Dark, translucent navy Glass, floating
+  command pill (nav/address/search), listing and preview as
+  rounded cards, status pill, grid cells as cards.
+- Files: small 20px crab mark (sidebar header + identity card
+  with real folder/item count); the oversized logo tile is gone.
+  The whole frame is clipped to the 14px window radius, so the
+  background never paints square corners inside a rounded host
+  window.
+- Files: geometry and hit-testing unchanged; sidebar sections
+  (places, pinned, network, saved searches, tags) re-inked for
+  navy with AA contrast verified for every accent in tests.
+  Design tokens are cached per theme, not recomputed per row.
+- Honest limits: screenshot-verified headlessly in Light/Dark/
+  Glass at desktop and laptop sizes; real Windows/macOS
+  retest still owed, dialogs keep the shared theme surfaces.
+
 ### Browser flagship 2026-12-26: arena DOM + Boa page wiring
 
 - Browser: arena/index DOM (`dom_arena.rs`) — script-facing

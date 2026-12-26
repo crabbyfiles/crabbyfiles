@@ -534,23 +534,20 @@ impl App {
         }
         self.ensure_preview();
         let t = &self.theme;
+        let d = self.design();
         let x = if i18n::is_rtl() { 0.0 } else { w - PREVIEW_W };
         let top = TABS_H + TOOLBAR_H;
         let bottom = h - STATUS_H - self.terminal.height();
-        p.fill_rect(Rect::new(x, top, PREVIEW_W, bottom - top), t.surface);
-        p.fill_rect(
-            Rect::new(
-                if i18n::is_rtl() {
-                    x + PREVIEW_W - 1.0
-                } else {
-                    x
-                },
-                top,
-                1.0,
-                bottom - top,
-            ),
-            t.border,
+        // Preview floats as a rounded card on the canvas.
+        let pane = Rect::new(
+            x + 6.0,
+            top + 8.0,
+            PREVIEW_W - 12.0,
+            (bottom - top - 16.0).max(0.0),
         );
+        p.shadow(pane, d.radius_card, Point::new(0.0, 2.0), 10.0, t.shadow);
+        p.rounded_rect(pane, d.radius_card, d.card);
+        p.border(pane, d.radius_card, 1.0, d.card_border);
         text.draw(
             p,
             &i18n::t("top.preview"),
@@ -907,8 +904,9 @@ impl App {
     pub(crate) fn draw_breadcrumbs(&self, p: &mut Painter, text: &TextRenderer, w: f32) {
         let t = &self.theme;
         let rect = address_rect(w);
-        p.rounded_rect(rect, 9.0, t.background);
-        p.border(rect, 9.0, 1.0, t.border);
+        let d = self.design();
+        p.rounded_rect(rect, d.radius_pill, d.field);
+        p.border(rect, d.radius_pill, 1.0, d.command_border);
         let segs = self.breadcrumb_rects(text, w);
         let n = segs.len();
         for (i, (r, _, lab)) in segs.iter().enumerate() {
@@ -1058,9 +1056,18 @@ impl App {
                 "view-columns" => (i18n::t("view.columns"), self.view == ViewMode::Columns),
                 _ => (i18n::t("view.gallery"), self.view == ViewMode::Gallery),
             };
-            p.rounded_rect(r, 6.0, if on { t.surface_selected } else { t.background });
+            let d = self.design();
+            p.rounded_rect(
+                r,
+                12.0,
+                if on {
+                    d.sidebar_active
+                } else {
+                    d.canvas_bottom
+                },
+            );
             if !on {
-                self.draw_hover(p, r, 6.0, format!("top:{id}"), r.contains(self.hover));
+                self.draw_hover(p, r, 12.0, format!("top:{id}"), r.contains(self.hover));
             }
             let glyph = match id {
                 "theme" => Some(if t.is_dark() {
@@ -1087,7 +1094,7 @@ impl App {
                         p,
                         Rect::new(r.center().x - 9.0, r.center().y - 9.0, 18.0, 18.0),
                         g,
-                        if on { t.accent } else { t.text },
+                        if on { d.sidebar_active_ink } else { t.text },
                     );
                 }
             } else {
@@ -1099,10 +1106,21 @@ impl App {
                         p,
                         Rect::new(gx, r.center().y - 8.0, 16.0, 16.0),
                         g,
-                        if on { t.accent } else { t.text_muted },
+                        if on {
+                            d.sidebar_active_ink
+                        } else {
+                            t.text_muted
+                        },
                     );
                 }
-                text.draw(p, &label, gx + 22.0, r.center().y + 4.5, 12.5, t.text);
+                text.draw(
+                    p,
+                    &label,
+                    gx + 22.0,
+                    r.center().y + 4.5,
+                    12.5,
+                    if on { d.sidebar_active_ink } else { t.text },
+                );
             }
         }
     }

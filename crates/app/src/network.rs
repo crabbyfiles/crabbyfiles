@@ -3911,6 +3911,7 @@ impl App {
     // ---- drawing -------------------------------------------------------------
     pub(crate) fn draw_network_sidebar(&self, p: &mut Painter, text: &TextRenderer, h: f32) {
         let t = &self.theme;
+        let d = self.design();
         let (header_y, rows) = self.network_sidebar_rows(h);
         let header = text.fit(&i18n::t("sidebar.network"), 11.0, SIDEBAR_W - 36.0);
         text.draw(
@@ -3919,7 +3920,7 @@ impl App {
             sidebar_text_x(text, &header, 11.0, self.win_w, 18.0),
             header_y + 12.0,
             11.0,
-            t.text_muted,
+            d.sidebar_muted,
         );
         for (r, idx) in rows {
             let (label, active) = match idx {
@@ -3938,11 +3939,11 @@ impl App {
             if active || r.contains(self.hover) {
                 p.rounded_rect(
                     r,
-                    8.0,
+                    12.0,
                     if active {
-                        t.surface_selected
+                        d.sidebar_active
                     } else {
-                        t.surface_hover
+                        d.sidebar_hover
                     },
                 );
             }
@@ -3960,7 +3961,11 @@ impl App {
                     20.0,
                 ),
                 crate::icons::Glyph::Globe,
-                t.accent,
+                if active {
+                    d.sidebar_active_ink
+                } else {
+                    d.sidebar_ink
+                },
             );
             let fitted = text.fit(&label, t.font_size, r.width() - 48.0);
             text.draw(
@@ -3973,7 +3978,11 @@ impl App {
                 },
                 r.top() + 24.0,
                 t.font_size,
-                t.text,
+                if active {
+                    d.sidebar_active_ink
+                } else {
+                    d.sidebar_ink
+                },
             );
         }
     }

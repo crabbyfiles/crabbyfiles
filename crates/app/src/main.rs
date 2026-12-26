@@ -129,6 +129,7 @@ mod cleanup_ui;
 mod compare_depth;
 mod crash;
 mod depth_ui;
+mod design;
 mod explorer_depth;
 mod features;
 mod folder_tools;
@@ -2739,6 +2740,10 @@ fn grid_cols(avail_w: f32) -> usize {
 }
 
 impl App {
+    pub(crate) fn design(&self) -> design::FilesDesign {
+        design::FilesDesign::from_theme(&self.theme)
+    }
+
     fn draw_field(
         &self,
         p: &mut Painter,
@@ -2753,10 +2758,12 @@ impl App {
             // window anchor) after this frame.
             *self.ime_anchor.borrow_mut() = Some(rect);
         }
-        p.rounded_rect(rect, 6.0, t.control);
+        let d = self.design();
+        let fr = (rect.height() / 2.0).min(d.radius_pill);
+        p.rounded_rect(rect, fr, d.field);
         p.border(
             rect,
-            6.0,
+            fr,
             if focused { 2.0 } else { 1.0 },
             if focused { t.accent } else { t.border },
         );
@@ -2945,15 +2952,22 @@ impl App {
         let t = &self.theme;
         let tab = self.tab_ref();
         let mut p = painter;
-        p.clear(t.background);
+        let d = self.design();
+        // Rounded window clip first: no square background corners
+        // inside the host window's rounded frame, in any theme.
+        p.push_rounded_clip(
+            Rect::new(0.0, 0.0, w, h),
+            render::CornerRadii::uniform(design::WINDOW_RADIUS),
+        );
+        p.clear(d.canvas);
+        p.rounded_rect_gradient(
+            Rect::new(0.0, 0.0, w, h),
+            design::WINDOW_RADIUS,
+            d.canvas,
+            d.canvas_bottom,
+        );
         if t.is_glass() {
             // Deep-sea backdrop the glass chrome refracts/blurs.
-            p.rounded_rect_gradient(
-                Rect::new(0.0, 0.0, w, h),
-                0.0,
-                Color::rgb(0x1e, 0x3a, 0x5f),
-                Color::rgb(0x0d, 0x1a, 0x2e),
-            );
             // Cool glows only: a warm orange disc over the blue
             // gradient read as a brown stain through the preview
             // pane's translucent surface.
@@ -2969,31 +2983,33 @@ impl App {
             );
         }
 
-        // Tabs bar
+        // Tabs bar: sits on the canvas; the active tab is a card.
         if t.is_glass() {
             p.glass_panel(
                 Rect::new(6.0, 4.0, w - 12.0, TABS_H - 4.0),
                 14.0,
-                t.surface,
+                d.command,
                 14.0,
             );
-        } else {
-            p.fill_rect(Rect::new(0.0, 0.0, w, TABS_H), t.surface_hover);
         }
         for (id, r, close) in tab_rects(self, w) {
             let active = self.tabs.active_id() == Some(id);
-            p.rounded_rect(r, 8.0, if active { t.surface } else { t.background });
+            if active {
+                p.shadow(r, 10.0, Point::new(0.0, 2.0), 8.0, t.shadow);
+            }
+            p.rounded_rect(r, 10.0, if active { d.card } else { d.canvas_bottom });
             if !active {
                 self.draw_hover(&mut p, r, 8.0, format!("tab:{id}"), r.contains(self.hover));
             }
             if active {
-                p.border(r, 8.0, 1.0, t.border);
+                p.border(r, 10.0, 1.0, d.card_border);
                 // Crab accent underline, the same active-tab
                 // language as the suite apps' tab strips.
                 if r.width() > 32.0 {
-                    p.fill_rect(
-                        Rect::new(r.left() + 12.0, r.bottom() - 3.0, r.width() - 24.0, 3.0),
-                        t.accent,
+                    p.rounded_rect(
+                        Rect::new(r.left() + 12.0, r.bottom() - 4.0, r.width() - 24.0, 3.0),
+                        1.5,
+                        d.accent,
                     );
                 }
             }
@@ -3028,7 +3044,7 @@ impl App {
         // Drawn last (on top) and hit-tested first (tab_bar_hit);
         // `nt` is the same rect for both.
         let nt = new_tab_rect(self, w);
-        p.rounded_rect(nt, 8.0, t.background);
+        p.rounded_rect(nt, 10.0, d.canvas_bottom);
         self.draw_hover(&mut p, nt, 8.0, "new-tab".into(), nt.contains(self.hover));
         icons::glyph(
             &mut p,
@@ -3037,19 +3053,18 @@ impl App {
             t.text_muted,
         );
 
-        // Toolbar
+        // Toolbar: one floating command pill (nav + address +
+        // search), the distinct Crabby chrome. Hit geometry inside
+        // is unchanged; only the surface floats.
         let ty = toolbar_y();
+        let pill = Rect::new(10.0, ty + 5.0, (w - 20.0).max(0.0), TOOLBAR_H - 10.0);
+        p.shadow(pill, d.radius_pill, Point::new(0.0, 3.0), 12.0, t.shadow);
         if t.is_glass() {
-            p.glass_panel(
-                Rect::new(6.0, ty + 2.0, w - 12.0, TOOLBAR_H - 4.0),
-                14.0,
-                t.surface,
-                14.0,
-            );
+            p.glass_panel(pill, d.radius_pill, d.command, 14.0);
         } else {
-            p.fill_rect(Rect::new(0.0, ty, w, TOOLBAR_H), t.surface);
+            p.rounded_rect(pill, d.radius_pill, d.command);
         }
-        p.fill_rect(Rect::new(0.0, ty + TOOLBAR_H - 1.0, w, 1.0), t.border);
+        p.border(pill, d.radius_pill, 1.0, d.command_border);
         let can_back = tab.hist_idx > 0;
         let can_fwd = tab.hist_idx + 1 < tab.history.len();
         for (i, glyph) in [
@@ -3071,7 +3086,7 @@ impl App {
             self.draw_hover(
                 &mut p,
                 r,
-                6.0,
+                16.0,
                 format!("nav:{i}"),
                 enabled && r.contains(self.hover),
             );
@@ -3107,62 +3122,59 @@ impl App {
         if sidebar_visible(w) {
             let side_top = ty + TOOLBAR_H;
             let sx = sidebar_x(w);
-            if t.is_glass() {
-                p.glass_panel(
-                    Rect::new(
-                        sx + 6.0,
-                        side_top + 6.0,
-                        SIDEBAR_W - 12.0,
-                        h - side_top - STATUS_H - self.terminal.height() - 12.0,
-                    ),
-                    16.0,
-                    t.surface,
-                    16.0,
-                );
-            } else {
-                p.fill_rect(
-                    Rect::new(
-                        sx,
-                        side_top,
-                        SIDEBAR_W,
-                        h - side_top - STATUS_H - self.terminal.height(),
-                    ),
-                    t.surface,
-                );
-            }
-            p.fill_rect(
-                Rect::new(
-                    if rtl { sx } else { sx + SIDEBAR_W - 1.0 },
-                    side_top,
-                    1.0,
-                    h - side_top - STATUS_H - self.terminal.height(),
-                ),
-                t.border,
+            // Navy sidebar card, inset from the canvas.
+            let side_rect = Rect::new(
+                sx + 8.0,
+                side_top + 8.0,
+                SIDEBAR_W - 16.0,
+                (h - side_top - STATUS_H - self.terminal.height() - 16.0).max(0.0),
             );
-            let qa = text.fit(&i18n::t("sidebar.quick_access"), 11.0, SIDEBAR_W - 36.0);
+            p.shadow(side_rect, 16.0, Point::new(0.0, 3.0), 12.0, t.shadow);
+            if t.is_glass() {
+                p.glass_panel(side_rect, 16.0, d.sidebar_top, 16.0);
+            } else {
+                p.rounded_rect_gradient(side_rect, 16.0, d.sidebar_top, d.sidebar_bottom);
+            }
+            p.border(side_rect, 16.0, 1.0, d.command_border.with_alpha(90));
+            // Small crab mark + section label (never a big tile).
+            let logo_x = if rtl {
+                sx + SIDEBAR_W - 18.0 - design::LOGO_PX
+            } else {
+                sx + 18.0
+            };
+            design::draw_crab_mark(
+                &mut p,
+                Rect::new(logo_x, side_top + 14.0, design::LOGO_PX, design::LOGO_PX),
+                d.accent,
+            );
+            let qa = text.fit(&i18n::t("sidebar.quick_access"), 11.0, SIDEBAR_W - 70.0);
             text.draw(
                 p,
                 &qa,
-                sidebar_text_x(text, &qa, 11.0, w, 18.0),
-                side_top + 30.0,
+                if rtl {
+                    sx + SIDEBAR_W - 46.0 - text.width(&qa, 11.0)
+                } else {
+                    sx + 46.0
+                },
+                side_top + 28.0,
                 11.0,
-                t.text_muted,
+                d.sidebar_muted,
             );
             for (i, place) in self.places.iter().enumerate() {
                 let y = side_top + 48.0 + i as f32 * 42.0;
                 let row = Rect::new(sx + 10.0, y, SIDEBAR_W - 20.0, 36.0);
-                if place.path == tab.current {
-                    p.rounded_rect(row, 6.0, t.surface_selected);
-                    p.rounded_rect(Rect::new(sx + 10.0, y + 10.0, 3.0, 16.0), 1.5, t.accent);
+                let active_place = place.path == tab.current;
+                if active_place {
+                    p.rounded_rect(row, 12.0, d.sidebar_active);
                 }
                 if self.drop_highlight_dest().as_ref() == Some(&place.path) {
-                    p.rounded_rect(row, 6.0, t.accent.with_alpha(40));
-                    p.border(row, 6.0, 2.0, t.accent);
+                    p.rounded_rect(row, 12.0, d.accent.with_alpha(60));
+                    p.border(row, 12.0, 2.0, d.accent);
                 } else if place.path != tab.current {
                     self.draw_hover(
                         &mut p,
                         row,
-                        6.0,
+                        12.0,
                         format!("place:{}", place.path.display()),
                         row.contains(self.hover),
                     );
@@ -3178,9 +3190,16 @@ impl App {
                     _ => None,
                 };
                 match place_glyph {
-                    Some(g) => {
-                        icons::glyph(&mut p, Rect::new(icon_x, y + 8.0, 20.0, 20.0), g, t.accent)
-                    }
+                    Some(g) => icons::glyph(
+                        &mut p,
+                        Rect::new(icon_x, y + 8.0, 20.0, 20.0),
+                        g,
+                        if active_place {
+                            d.sidebar_active_ink
+                        } else {
+                            d.sidebar_ink
+                        },
+                    ),
                     None => icons::folder(&mut p, Rect::new(icon_x, y + 8.0, 20.0, 20.0), t),
                 }
                 let label = text.fit(
@@ -3193,22 +3212,118 @@ impl App {
                 } else {
                     sx + 52.0
                 };
-                text.draw(p, &label, lx, y + 24.0, t.font_size, t.text);
+                text.draw(
+                    p,
+                    &label,
+                    lx,
+                    y + 24.0,
+                    t.font_size,
+                    if active_place {
+                        d.sidebar_active_ink
+                    } else {
+                        d.sidebar_ink
+                    },
+                );
             }
             self.draw_pinned_sidebar(&mut p, text, h);
             self.draw_network_sidebar(&mut p, text, h);
             self.draw_collections_sidebar(&mut p, text, h);
             self.draw_tags_sidebar(&mut p, text, h);
+            // Identity card in the reserved sidebar footer: small
+            // mark, app name, current folder + item count. Real
+            // state only, no invented storage numbers.
+            let card_y = h - STATUS_H - self.terminal.height() - 96.0;
+            if card_y > side_top + 220.0 {
+                let card = Rect::new(sx + 18.0, card_y, SIDEBAR_W - 36.0, 80.0);
+                p.rounded_rect(card, 14.0, Color::WHITE.with_alpha(18));
+                p.border(card, 14.0, 1.0, Color::WHITE.with_alpha(36));
+                design::draw_crab_mark(
+                    &mut p,
+                    Rect::new(
+                        card.left() + 14.0,
+                        card.top() + 12.0,
+                        design::LOGO_PX,
+                        design::LOGO_PX,
+                    ),
+                    d.accent,
+                );
+                text.draw(
+                    p,
+                    "Crabby Files",
+                    card.left() + 42.0,
+                    card.top() + 27.0,
+                    13.5,
+                    d.sidebar_ink,
+                );
+                let folder = tab
+                    .current
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| tab.current.display().to_string());
+                let sub = text.fit(
+                    &format!("{folder} · {}", i18n::tn("status.shown", tab.visible.len())),
+                    11.5,
+                    card.width() - 28.0,
+                );
+                text.draw(
+                    p,
+                    &sub,
+                    card.left() + 14.0,
+                    card.top() + 52.0,
+                    11.5,
+                    d.sidebar_muted,
+                );
+                p.rounded_rect(
+                    Rect::new(
+                        card.left() + 14.0,
+                        card.top() + 62.0,
+                        card.width() - 28.0,
+                        4.0,
+                    ),
+                    2.0,
+                    Color::WHITE.with_alpha(36),
+                );
+                p.rounded_rect(
+                    Rect::new(
+                        card.left() + 14.0,
+                        card.top() + 62.0,
+                        (card.width() - 28.0) * 0.35,
+                        4.0,
+                    ),
+                    2.0,
+                    d.accent,
+                );
+            }
         }
         // Header / view toggles
         let list_x = self.content_left(w);
         let right = self.content_right(w);
         let list_w = right - list_x;
         let header_y = ty + TOOLBAR_H;
-        p.fill_rect(Rect::new(list_x, header_y, list_w, HEADER_H), t.content);
+        // Listing lives on a rounded card over the canvas.
+        let list_card = Rect::new(
+            list_x + 6.0,
+            header_y + 4.0,
+            (list_w - 12.0).max(0.0),
+            (h - header_y - STATUS_H - self.terminal.height() - 10.0).max(0.0),
+        );
+        p.shadow(
+            list_card,
+            d.radius_card,
+            Point::new(0.0, 2.0),
+            10.0,
+            t.shadow,
+        );
+        p.rounded_rect(list_card, d.radius_card, d.card);
+        p.border(list_card, d.radius_card, 1.0, d.card_border);
         p.fill_rect(
-            Rect::new(list_x, header_y + HEADER_H - 1.0, list_w, 1.0),
-            t.border,
+            Rect::new(
+                list_x + 14.0,
+                header_y + HEADER_H - 1.0,
+                (list_w - 28.0).max(0.0),
+                1.0,
+            ),
+            d.card_border,
         );
         if let Some(label) = self.archive_header_label() {
             text.draw(
@@ -3349,11 +3464,11 @@ impl App {
         for (r, label, on) in [(hidden_btn, hdr_label, hdr_on)] {
             p.rounded_rect(
                 r,
-                7.0,
+                13.0,
                 if on {
-                    t.surface_selected
+                    d.sidebar_active
                 } else {
-                    t.surface_hover
+                    d.canvas_bottom
                 },
             );
             let tw = text.width(&label, 12.0);
@@ -3379,15 +3494,6 @@ impl App {
 
         // Content
         let top = content_top();
-        p.fill_rect(
-            Rect::new(
-                list_x,
-                top,
-                list_w,
-                h - top - STATUS_H - self.terminal.height(),
-            ),
-            t.content,
-        );
         let content_h = h - top - STATUS_H - self.terminal.height();
         if self.archive.session.is_some() {
             p.push_clip(Rect::new(list_x, top, list_w, content_h));
@@ -3415,10 +3521,15 @@ impl App {
 
         // Status bar
         let sy = h - STATUS_H;
-        p.fill_rect(Rect::new(0.0, sy, w, STATUS_H), t.surface);
-        // Accent hairline over the status bar, matching the suite
-        // apps' status bars (drawn, never a hit target).
-        p.fill_rect(Rect::new(0.0, sy, w, 2.0), t.accent.with_alpha(190));
+        // Status floats as a quiet pill strip on the canvas.
+        let status_pill = Rect::new(10.0, sy + 3.0, (w - 20.0).max(0.0), STATUS_H - 6.0);
+        p.rounded_rect(
+            status_pill,
+            14.0,
+            d.command.with_alpha(if d.is_light() { 235 } else { 255 }),
+        );
+        p.border(status_pill, 14.0, 1.0, d.command_border);
+        p.circle(Point::new(24.0, sy + STATUS_H / 2.0), 3.5, d.accent);
         let sel_count = self.selected_count();
         let sel_one = if sel_count == 1 {
             self.single_selected_entry()
@@ -3531,7 +3642,7 @@ impl App {
         let left_x = if rtl {
             w - 16.0 - text.width(&left_fit, 12.5)
         } else {
-            16.0
+            36.0
         };
         text.draw(p, &left_fit, left_x, sy + 22.0, 12.5, t.text_muted);
         let right = if let Some(s) = &self.archive.session {
@@ -3579,6 +3690,7 @@ impl App {
             menu.render(&mut p, t, text);
         }
         self.draw_drag_ghost(&mut p, text);
+        p.pop_clip();
     }
 
     fn draw_list(&self, p: &mut Painter, text: &TextRenderer, w: f32, top: f32, content_h: f32) {
@@ -3674,16 +3786,22 @@ impl App {
                 continue;
             };
             let row = Rect::new(list_x + 6.0, y + 2.0, list_w - 12.0, self.row_h() - 4.0);
+            let d = self.design();
             if self.drop_highlight_dest().as_ref() == Some(&entry.path) {
-                p.rounded_rect(row, 6.0, t.accent.with_alpha(40));
-                p.border(row, 6.0, 2.0, t.accent);
+                p.rounded_rect(row, d.radius_row, t.accent.with_alpha(40));
+                p.border(row, d.radius_row, 2.0, t.accent);
             } else if tab.selected.contains(&entry.path) {
-                p.rounded_rect(row, 6.0, t.surface_selected);
+                p.rounded_rect(row, d.radius_row, t.surface_selected);
+                p.rounded_rect(
+                    Rect::new(row.left() + 4.0, row.center().y - 9.0, 3.0, 18.0),
+                    1.5,
+                    d.accent,
+                );
             } else {
                 self.draw_hover(
                     p,
                     row,
-                    6.0,
+                    d.radius_row,
                     format!("row:{}", entry.path.display()),
                     row.contains(self.hover),
                 );
@@ -3916,16 +4034,20 @@ impl App {
                     break;
                 }
                 let cell = Rect::new(x, y, CELL_W - 10.0, self.cell_h() - 10.0);
+                let d = self.design();
+                p.rounded_rect(cell, d.radius_card, d.card);
+                p.border(cell, d.radius_card, 1.0, d.card_border);
                 if self.drop_highlight_dest().as_ref() == Some(&entry.path) {
-                    p.rounded_rect(cell, 10.0, t.accent.with_alpha(40));
-                    p.border(cell, 10.0, 2.0, t.accent);
+                    p.rounded_rect(cell, d.radius_card, t.accent.with_alpha(40));
+                    p.border(cell, d.radius_card, 2.0, t.accent);
                 } else if tab.selected.contains(&entry.path) {
-                    p.rounded_rect(cell, 10.0, t.surface_selected);
+                    p.rounded_rect(cell, d.radius_card, t.surface_selected);
+                    p.border(cell, d.radius_card, 1.5, d.accent);
                 } else {
                     self.draw_hover(
                         p,
                         cell,
-                        10.0,
+                        d.radius_card,
                         format!("cell:{}", entry.path.display()),
                         cell.contains(self.hover),
                     );

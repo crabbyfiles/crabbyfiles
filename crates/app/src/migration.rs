@@ -1753,6 +1753,7 @@ impl App {
             return;
         }
         let t = &self.theme;
+        let d = self.design();
         let (header_y, rows) = self.pinned_sidebar_rows(h);
         let header = text.fit(&i18n::t("mig.pinned_header"), 11.0, SIDEBAR_W - 36.0);
         text.draw(
@@ -1761,7 +1762,7 @@ impl App {
             sidebar_text_x(text, &header, 11.0, self.win_w, 18.0),
             header_y + 12.0,
             11.0,
-            t.text_muted,
+            d.sidebar_muted,
         );
         let sx = self.sidebar_x();
         let rtl = i18n::is_rtl();
@@ -1769,8 +1770,11 @@ impl App {
             let Some(path) = self.library.favorites.items.get(idx) else {
                 continue;
             };
-            if *path == self.tab_ref().current {
-                p.rounded_rect(r, 8.0, t.surface_selected);
+            let active = *path == self.tab_ref().current;
+            if active {
+                p.rounded_rect(r, 12.0, d.sidebar_active);
+            } else if r.contains(self.hover) {
+                p.rounded_rect(r, 12.0, d.sidebar_hover);
             }
             let label = text.fit(&label_for_path(path), 13.0, SIDEBAR_W - 64.0);
             crate::icons::folder(
@@ -1798,7 +1802,13 @@ impl App {
                 lx,
                 r.center().y + 5.0,
                 13.0,
-                if path.is_dir() { t.text } else { t.text_muted },
+                if active {
+                    d.sidebar_active_ink
+                } else if path.is_dir() {
+                    d.sidebar_ink
+                } else {
+                    d.sidebar_muted
+                },
             );
         }
     }

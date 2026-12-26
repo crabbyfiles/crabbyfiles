@@ -423,7 +423,7 @@ impl App {
     }
 
     pub(crate) fn draw_collections_sidebar(&self, p: &mut Painter, text: &TextRenderer, h: f32) {
-        let t = &self.theme;
+        let d = self.design();
         let (header_y, rows) = self.collections_sidebar_rows(h);
         let header = text.fit(&i18n::t("sidebar.saved_searches"), 11.0, SIDEBAR_W - 36.0);
         text.draw(
@@ -432,7 +432,7 @@ impl App {
             sidebar_text_x(text, &header, 11.0, self.win_w, 18.0),
             header_y + 12.0,
             11.0,
-            t.text_muted,
+            d.sidebar_muted,
         );
         if rows.is_empty() {
             let hint = text.fit("Ctrl+Shift+F, then Ctrl+S", 11.5, SIDEBAR_W - 36.0);
@@ -442,7 +442,7 @@ impl App {
                 sidebar_text_x(text, &hint, 11.5, self.win_w, 18.0),
                 header_y + 36.0,
                 11.5,
-                t.text_muted.with_alpha(170),
+                d.sidebar_muted.with_alpha(200),
             );
             return;
         }
@@ -458,11 +458,11 @@ impl App {
             if active || r.contains(self.hover) {
                 p.rounded_rect(
                     r,
-                    8.0,
+                    12.0,
                     if active {
-                        t.surface_selected
+                        d.sidebar_active
                     } else {
-                        t.surface_hover
+                        d.sidebar_hover
                     },
                 );
             }
@@ -480,7 +480,11 @@ impl App {
                 sidebar_row_label_x(r, text.width(&name, 13.0), rtl),
                 r.center().y + 5.0,
                 13.0,
-                t.text,
+                if active {
+                    d.sidebar_active_ink
+                } else {
+                    d.sidebar_ink
+                },
             );
             if r.contains(self.hover) {
                 text.draw(
@@ -489,7 +493,7 @@ impl App {
                     sidebar_row_trailing_x(r, rtl),
                     r.center().y + 5.0,
                     12.0,
-                    t.text_muted,
+                    d.sidebar_muted,
                 );
             }
         }
@@ -550,7 +554,7 @@ impl App {
     }
 
     pub(crate) fn draw_tags_sidebar(&self, p: &mut Painter, text: &TextRenderer, h: f32) {
-        let t = &self.theme;
+        let d = self.design();
         let (header_y, rows) = self.tags_sidebar_rows(h);
         let counts: HashMap<String, usize> = self.library.all_tags().into_iter().collect();
         let header = text.fit(&i18n::t("sidebar.tags"), 11.0, SIDEBAR_W - 36.0);
@@ -560,7 +564,7 @@ impl App {
             sidebar_text_x(text, &header, 11.0, self.win_w, 18.0),
             header_y + 12.0,
             11.0,
-            t.text_muted,
+            d.sidebar_muted,
         );
         if rows.is_empty() {
             let hint = text.fit(&i18n::t("sidebar.tags_hint"), 11.5, SIDEBAR_W - 36.0);
@@ -570,7 +574,7 @@ impl App {
                 sidebar_text_x(text, &hint, 11.5, self.win_w, 18.0),
                 header_y + 36.0,
                 11.5,
-                t.text_muted.with_alpha(170),
+                d.sidebar_muted.with_alpha(200),
             );
             return;
         }
@@ -582,11 +586,11 @@ impl App {
             if active || r.contains(self.hover) {
                 p.rounded_rect(
                     r,
-                    8.0,
+                    12.0,
                     if active {
-                        t.surface_selected
+                        d.sidebar_active
                     } else {
-                        t.surface_hover
+                        d.sidebar_hover
                     },
                 );
             }
@@ -604,7 +608,7 @@ impl App {
                         sidebar_row_plain_label_x(r, text.width(&label, 13.0), rtl),
                         r.center().y + 5.0,
                         13.0,
-                        t.text,
+                        d.sidebar_ink,
                     );
                 }
                 Some(tag) => {
@@ -621,7 +625,7 @@ impl App {
                         sidebar_row_label_x(r, text.width(&label, 13.0), rtl),
                         r.center().y + 5.0,
                         13.0,
-                        t.text,
+                        d.sidebar_ink,
                     );
                 }
             }
