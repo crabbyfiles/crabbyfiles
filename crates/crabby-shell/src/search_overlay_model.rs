@@ -238,6 +238,14 @@ pub struct SearchCorpus {
     /// (builtin/agent corpus) offers no journal action: a
     /// labels-only corpus must not promise a host write.
     pub settings_journal: Option<(bool, bool)>,
+    /// Private session (Settings > Search history): recents
+    /// are suppressed, history is neither shown nor recorded,
+    /// and the federation planner gets the private policy.
+    pub private_mode: bool,
+    /// Pinned app ids (Start/taskbar) for the federation
+    /// within-tier boost. Host-supplied, never from a store
+    /// file the search layer trusts blindly.
+    pub pinned_ids: Vec<String>,
 }
 
 impl SearchCorpus {
@@ -252,6 +260,8 @@ impl SearchCorpus {
             include_suite_apps: true,
             include_actions: true,
             settings_journal: None,
+            private_mode: false,
+            pinned_ids: Vec::new(),
         }
     }
 }
@@ -274,11 +284,24 @@ pub fn builtin_settings_rows() -> Vec<(Category, Row)> {
 // ---------------------------------------------------------------- scoring
 
 fn tokens(query: &str) -> Vec<String> {
-    fold(&query.chars().take(MAX_QUERY_CHARS).collect::<String>())
-        .split_whitespace()
-        .take(MAX_TOKENS)
-        .map(str::to_string)
-        .collect()
+    // Refuse, never truncate (proof34, matching the settings
+    // registry search): an over-long query or more than
+    // MAX_TOKENS distinct tokens returns no tokens, so the
+    // search is empty instead of silently broader. Duplicate
+    // tokens dedupe so they cannot inflate scores.
+    if query.chars().count() > MAX_QUERY_CHARS {
+        return Vec::new();
+    }
+    let mut toks: Vec<String> = Vec::new();
+    for tok in fold(query).split_whitespace() {
+        if !toks.iter().any(|t| t == tok) {
+            toks.push(tok.to_string());
+            if toks.len() > MAX_TOKENS {
+                return Vec::new();
+            }
+        }
+    }
+    toks
 }
 
 /// Score one candidate, or `None` when any token misses (AND
@@ -336,9 +359,20 @@ pub fn highlight_ranges(title: &str, query: &str) -> Vec<(usize, usize)> {
     // <=256 chars by `search`, but this is a public helper —
     // a hostile title must not make highlighting quadratic
     // over megabytes. Ranges past the cap are simply absent.
-    let folded: Vec<char> = fold(&title.chars().take(1024).collect::<String>())
-        .chars()
-        .collect();
+    // Fold with a map back to original char indices: folding
+    // expands (`ß` -> `ss`, `œ` -> `oe`) and contracts
+    // (combining marks), so folded indices are not title
+    // indices — using them directly highlighted the wrong
+    // letters and could run past the end of the title.
+    let title_chars: Vec<char> = title.chars().take(1024).collect();
+    let mut folded: Vec<char> = Vec::new();
+    let mut map: Vec<usize> = Vec::new();
+    for (idx, c) in title_chars.iter().enumerate() {
+        for fc in fold(&c.to_string()).chars() {
+            folded.push(fc);
+            map.push(idx);
+        }
+    }
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for tok in &toks {
         let needle: Vec<char> = tok.chars().collect();
@@ -347,7 +381,16 @@ pub fn highlight_ranges(title: &str, query: &str) -> Vec<(usize, usize)> {
         }
         for start in 0..=(folded.len() - needle.len()) {
             if folded[start..start + needle.len()] == needle[..] {
-                ranges.push((start, start + needle.len()));
+                let orig_start = map[start];
+                let mut orig_end = map[start + needle.len() - 1] + 1;
+                // Include combining marks on the last matched
+                // letter, so the accent highlights with it.
+                while title_chars.get(orig_end).is_some_and(|c| {
+                    matches!(c, '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{20d0}'..='\u{20ff}')
+                }) {
+                    orig_end += 1;
+                }
+                ranges.push((orig_start, orig_end));
             }
         }
     }
@@ -378,9 +421,37 @@ pub fn frecency_boost(opens: u32, last_opened_unix: i64, now_unix: i64) -> u32 {
 }
 
 fn clean(s: &str, max: usize) -> Option<String> {
+    // Spoof chars strip (proof34); a spoof-only string cleans
+    // to nothing and refuses like a blank one.
+    let s: String = s
+        .chars()
+        .filter(|c| !crate::notification_center_model::is_spoof_char(*c))
+        .collect();
     let s = s.trim();
     let ok = !s.is_empty() && s.chars().count() <= max && !s.chars().any(|c| c.is_control());
     ok.then(|| s.to_string())
+}
+
+/// Installed-app ids are opaque launch tokens, never URLs or
+/// another result kind's namespace (proof34).
+fn valid_app_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    !id.contains("://")
+        && !lower.starts_with("panel:")
+        && !lower.starts_with("history:")
+        && !lower.starts_with("settings:")
+}
+
+/// Settings row ids become deep links, so they must be plain
+/// dotted tokens (proof34): no path traversal, spaces, or
+/// scheme smuggling into `settings://` links.
+fn valid_row_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= 256
+        && !id.starts_with('.')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
 }
 
 // ---------------------------------------------------------------- search
@@ -428,6 +499,9 @@ pub fn search(
             let (Some(id), Some(name)) = (clean(&app.id, 256), clean(&app.name, 128)) else {
                 continue;
             };
+            if !valid_app_id(&id) {
+                continue;
+            }
             if let Some(score) = score_candidate(&toks, &name, &app.keywords, "Installed app") {
                 push(SearchResult {
                     kind: ResultKind::App,
@@ -458,6 +532,9 @@ pub fn search(
             let Some(title) = clean(&hit.row.label, 256) else {
                 continue;
             };
+            if !valid_row_id(&hit.row.id) {
+                continue;
+            }
             let link = crate::settings_registry::deep_link(hit.category, &hit.row.id);
             push(SearchResult {
                 kind: ResultKind::Setting,
@@ -549,7 +626,11 @@ pub fn search(
             // subtitle degrades to a plain label, not a drop.
             let subtitle = clean(&item.subtitle, 256).unwrap_or_else(|| "Recent".to_string());
             if let Some(base) = score_candidate(&toks, &title, "", &subtitle) {
-                let score = base + frecency_boost(item.opens, item.last_opened_unix, now_unix);
+                let score = base.saturating_add(frecency_boost(
+                    item.opens,
+                    item.last_opened_unix,
+                    now_unix,
+                ));
                 push(SearchResult {
                     kind: ResultKind::Recent,
                     id: id.clone(),
@@ -563,16 +644,84 @@ pub fn search(
         }
     }
 
+    // Federation layer (shell-next13): the Start/search
+    // federation planner was agent-only while the overlay kept
+    // its own ranking. The plan now orders results within
+    // each group as the score-tiebreak (tier, pinned
+    // within-tier boost, cross-source dedup) and enforces the privacy
+    // policy; overlay-only matches the planner's matcher does
+    // not rank keep their score order after planned rows, so
+    // recall never shrinks. Private mode suppresses recents
+    // entirely (count only, no titles leak into the plan).
+    if corpus.private_mode {
+        for (kind, results) in by_kind.iter_mut() {
+            if *kind == ResultKind::Recent {
+                results.clear();
+            }
+        }
+    }
+    let pinned_refs: Vec<&str> = corpus.pinned_ids.iter().map(String::as_str).collect();
+    let candidates =
+        crate::start_search_federation::candidates_from_corpus(corpus, &[], &pinned_refs);
+    let policy = crate::start_search_federation::PrivacyPolicy {
+        private_mode: corpus.private_mode,
+        ..crate::start_search_federation::PrivacyPolicy::default()
+    };
+    let plan = crate::start_search_federation::plan_federation(
+        query,
+        &candidates,
+        &policy,
+        crate::start_search_federation::Caps {
+            per_source: [50, 50, 50, 50, 50],
+            total: 100,
+        },
+        now_unix,
+    );
+    let plan_rank = |r: &SearchResult| -> usize {
+        let source = match r.kind {
+            ResultKind::App => crate::start_search_federation::Source::Apps,
+            ResultKind::Setting => crate::start_search_federation::Source::Settings,
+            ResultKind::Action => crate::start_search_federation::Source::Commands,
+            ResultKind::Recent => crate::start_search_federation::Source::Recent,
+        };
+        // Overlay action ids are bare; federation prefixes them.
+        let fed_id = if r.kind == ResultKind::Action && !r.id.starts_with("panel:") {
+            format!("action:{}", r.id)
+        } else {
+            r.id.clone()
+        };
+        plan.flat
+            .iter()
+            .position(|p| p.source == source && p.id == fed_id)
+            .unwrap_or(usize::MAX)
+    };
+    // Cross-source dedup: a recent that is the same app as an
+    // app result collapses into the app row (merged source),
+    // instead of showing the same target twice.
+    let app_ids: std::collections::BTreeSet<String> = by_kind
+        .iter()
+        .filter(|(k, _)| *k == ResultKind::App)
+        .flat_map(|(_, rs)| rs.iter().map(|r| r.id.clone()))
+        .collect();
+    for (kind, results) in by_kind.iter_mut() {
+        if *kind == ResultKind::Recent {
+            results.retain(|r| !app_ids.contains(&r.id));
+        }
+    }
     let cap = filter.cap();
     let mut groups = Vec::new();
     for (kind, mut results) in by_kind {
         if results.is_empty() {
             continue;
         }
-        // Deterministic: score desc, then title, then id.
+        // Overlay score (match quality + frecency) stays
+        // primary so a frequent fresh recent still outranks a
+        // stale prefix match; federation tier/pinned order
+        // breaks score ties deterministically.
         results.sort_by(|a, b| {
             b.score
                 .cmp(&a.score)
+                .then_with(|| plan_rank(a).cmp(&plan_rank(b)))
                 .then_with(|| a.title.cmp(&b.title))
                 .then_with(|| a.id.cmp(&b.id))
         });
@@ -615,14 +764,24 @@ fn panel_label(panel: Panel) -> &'static str {
 /// (Apps before Settings before Actions before Recents), then
 /// the in-group ranking, so it is stable across renders.
 pub fn best_match(groups: &[ResultGroup]) -> Option<&SearchResult> {
-    groups
-        .iter()
-        .filter_map(|g| g.results.first())
-        .max_by(|a, b| {
-            a.score
-                .cmp(&b.score)
-                .then_with(|| kind_rank(b.kind).cmp(&kind_rank(a.kind)))
-        })
+    // Every result is a candidate (proof34), not just group
+    // heads: a forged/unsorted group must not hide its best
+    // row. Ties keep the earlier row; kind order breaks
+    // cross-kind ties.
+    let mut best: Option<&SearchResult> = None;
+    for result in groups.iter().flat_map(|g| g.results.iter()) {
+        let better = match best {
+            None => true,
+            Some(b) => {
+                result.score > b.score
+                    || (result.score == b.score && kind_rank(result.kind) < kind_rank(b.kind))
+            }
+        };
+        if better {
+            best = Some(result);
+        }
+    }
+    best
 }
 
 fn kind_rank(kind: ResultKind) -> usize {
@@ -635,7 +794,12 @@ fn kind_rank(kind: ResultKind) -> usize {
 /// Match counts per filter tab, for tab badges. Counts are
 /// pre-cap totals.
 pub fn tab_counts(groups: &[ResultGroup]) -> Vec<(SearchFilter, usize)> {
-    let total: usize = groups.iter().map(|g| g.total).sum();
+    // Aggregate every group of a kind and never report fewer
+    // than the rows present (proof34); saturate forged sums.
+    let effective = |g: &ResultGroup| g.total.max(g.results.len());
+    let total: usize = groups
+        .iter()
+        .fold(0usize, |acc, g| acc.saturating_add(effective(g)));
     SearchFilter::TABS
         .iter()
         .map(|tab| {
@@ -643,9 +807,8 @@ pub fn tab_counts(groups: &[ResultGroup]) -> Vec<(SearchFilter, usize)> {
                 SearchFilter::All => total,
                 SearchFilter::Only(k) => groups
                     .iter()
-                    .find(|g| g.kind == *k)
-                    .map(|g| g.total)
-                    .unwrap_or(0),
+                    .filter(|g| g.kind == *k)
+                    .fold(0usize, |acc, g| acc.saturating_add(effective(g))),
             };
             (*tab, n)
         })
@@ -746,21 +909,41 @@ impl SearchHistory {
     /// history must not be folded line by line at startup).
     pub fn parse(text: &str) -> SearchHistory {
         // File order is most-recent-first, so collect forward
-        // and stop at MAX_HISTORY valid distinct entries;
-        // scanning is capped so a planted file with millions
-        // of corrupt/duplicate lines is not folded whole.
+        // and stop at MAX_HISTORY valid distinct entries.
+        // The v1 header is mandatory: foreign text is not
+        // search history and must not become searchable rows.
+        // Junk/comment lines do not crowd out valid entries
+        // (proof34); the total scan stays bounded, and a line
+        // with a malformed % escape is corrupt, not a query.
+        fn valid_escapes(line: &str) -> bool {
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' {
+                    match line.get(i + 1..i + 3) {
+                        Some("23" | "09" | "0A" | "0D" | "25") => i += 3,
+                        _ => return false,
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            true
+        }
+        let mut lines = text.lines();
+        if lines.next() != Some("# crabby search history v1") {
+            return SearchHistory::new();
+        }
         let mut history = SearchHistory::new();
-        let mut scanned = 0usize;
-        for line in text.lines() {
+        for line in lines.take(100_000) {
             if history.entries.len() >= MAX_HISTORY {
                 break;
             }
-            scanned += 1;
-            if scanned > MAX_HISTORY * 16 {
-                break;
+            if line.len() > 4_096 {
+                continue;
             }
             let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            if line.is_empty() || line.starts_with('#') || !valid_escapes(line) {
                 continue;
             }
             let Some(q) = clean(&unesc(line), MAX_QUERY_CHARS) else {
@@ -943,12 +1126,15 @@ impl SearchOverlay {
             return Vec::new();
         }
         let mut groups = Vec::new();
-        if self.filter.accepts(ResultKind::Action) && !self.history.is_empty() {
+        if !corpus.private_mode
+            && self.filter.accepts(ResultKind::Action)
+            && !self.history.is_empty()
+        {
             let results = self
                 .history
                 .entries()
                 .iter()
-                .take(GROUP_CAP_ALL)
+                .take(self.filter.cap())
                 .map(|q| SearchResult {
                     kind: ResultKind::Action,
                     id: format!("history:{q}"),
@@ -965,7 +1151,10 @@ impl SearchOverlay {
                 results,
             });
         }
-        if self.filter.accepts(ResultKind::Recent) && !corpus.recents.is_empty() {
+        if !corpus.private_mode
+            && self.filter.accepts(ResultKind::Recent)
+            && !corpus.recents.is_empty()
+        {
             // Same bounds and cleaning as `search`: capped
             // scan, cleaned display fields (never the raw
             // caller strings), duplicate ids collapsed to
@@ -989,7 +1178,7 @@ impl SearchOverlay {
             let total = items.len();
             let results = items
                 .into_iter()
-                .take(GROUP_CAP_ALL)
+                .take(self.filter.cap())
                 .map(|r| {
                     let id = clean(&r.id, 512).unwrap_or_default();
                     SearchResult {
@@ -1038,7 +1227,7 @@ impl SearchOverlay {
             return None;
         }
         let cur = self.selected.min(count - 1) as isize;
-        self.selected = (cur + delta).rem_euclid(count as isize) as usize;
+        self.selected = (cur as i128 + delta as i128).rem_euclid(count as i128) as usize;
         Some(self.selected)
     }
 
@@ -1080,8 +1269,18 @@ impl SearchOverlay {
             return None;
         }
         let result = self.selected_result(corpus, now_unix)?;
-        if !matches!(result.intent, Intent::RunQuery { .. }) {
-            self.history.record(&self.query);
+        if !corpus.private_mode {
+            // Re-running a history row refreshes its recency
+            // (proof34) instead of leaving the home order stale.
+            match &result.intent {
+                Intent::RunQuery { query } => {
+                    let query = query.clone();
+                    self.history.record(&query);
+                }
+                _ => {
+                    self.history.record(&self.query);
+                }
+            }
         }
         let intent = result.intent;
         self.close();
@@ -1532,5 +1731,330 @@ mod tests {
         c.settings_rows = vec![(cat, evil)];
         let groups = search(&c, "brightness", SearchFilter::Only(ResultKind::Setting), 0);
         assert!(groups.is_empty(), "evil label must not render: {groups:?}");
+    }
+
+    #[test]
+    fn federation_private_mode_suppresses_recents_and_history() {
+        let mut c = corpus();
+        c.recents.push(RecentItem {
+            id: "path:/tmp/secret-plan.txt".into(),
+            title: "secret-plan".into(),
+            subtitle: "Desktop".into(),
+            opens: 9,
+            last_opened_unix: 1_700_000_000,
+        });
+        let groups = search(&c, "secret", SearchFilter::All, 1_700_000_000);
+        assert!(groups.iter().any(|g| g.kind == ResultKind::Recent));
+        c.private_mode = true;
+        let groups = search(&c, "secret", SearchFilter::All, 1_700_000_000);
+        assert!(
+            !groups.iter().any(|g| g.kind == ResultKind::Recent),
+            "private mode must suppress recents: {groups:?}"
+        );
+        let mut overlay = SearchOverlay::new(SearchHistory::default());
+        overlay.open();
+        overlay.set_query("files");
+        assert!(overlay.activate(&c, 1_700_000_000).is_some());
+        assert!(overlay.history.is_empty(), "private mode records nothing");
+        // Cross-source dedup: recent with same id as an app
+        // result collapses.
+        let mut c2 = corpus();
+        c2.private_mode = false;
+        if let Some(app) = SUITE_APPS.first() {
+            c2.recents.push(RecentItem {
+                id: app.id.to_string(),
+                title: app.name.to_string(),
+                subtitle: "Recently used".into(),
+                opens: 3,
+                last_opened_unix: 1_700_000_000,
+            });
+            let groups = search(&c2, app.name, SearchFilter::All, 1_700_000_000);
+            let recent_dup = groups
+                .iter()
+                .filter(|g| g.kind == ResultKind::Recent)
+                .flat_map(|g| g.results.iter())
+                .any(|r| r.id == app.id);
+            assert!(!recent_dup, "app/recent duplicate must collapse");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+    #[test]
+    fn proof11_highlight_ranges_original_indices() {
+        // ß folds to ss: ranges must index the original 6-char title.
+        assert_eq!(highlight_ranges("Stra\u{df}e", "strasse"), vec![(0, 6)]);
+        assert_eq!(highlight_ranges("Stra\u{df}e", "ss"), vec![(4, 5)]);
+        assert_eq!(highlight_ranges("Hello", "ell"), vec![(1, 4)]);
+    }
+}
+
+#[cfg(test)]
+mod proof12_tests {
+    use super::*;
+
+    #[test]
+    fn proof12_history_header_and_selection_extreme_delta() {
+        assert!(
+            SearchHistory::parse("password hunter2\n")
+                .entries()
+                .is_empty(),
+            "headerless history accepted"
+        );
+        let c = SearchCorpus::builtin();
+        let mut overlay = SearchOverlay::new(SearchHistory::new());
+        overlay.open();
+        overlay.set_query("workspace");
+        let count: usize = overlay.groups(&c, 0).iter().map(|g| g.results.len()).sum();
+        assert!(count > 1);
+        assert!(
+            overlay.move_selection(&c, 0, isize::MIN).is_some(),
+            "extreme delta panicked/wrapped"
+        );
+        assert!(overlay.move_selection(&c, 0, isize::MAX).is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    fn corpus() -> SearchCorpus {
+        let mut c = SearchCorpus::default();
+        c.include_suite_apps = false;
+        c.include_actions = false;
+        c
+    }
+    #[test]
+    fn proof34_search_token_cap_and_duplicates_not_silent() {
+        let mut c = corpus();
+        c.installed_apps = vec![InstalledApp {
+            id: "firefox".into(),
+            name: "Firefox".into(),
+            keywords: "a b c d e f g h i j k l m n o".into(),
+        }];
+        // 17th distinct token must not be dropped into a
+        // broader AND match.
+        let q = "firefox a b c d e f g h i j k l m n o zzz";
+        assert!(
+            search(&c, q, SearchFilter::All, 0).is_empty(),
+            "17-token query silently truncated"
+        );
+        // Duplicate tokens must not inflate the score.
+        let single = search(&c, "firefox", SearchFilter::All, 0);
+        let triple = search(&c, "firefox firefox firefox", SearchFilter::All, 0);
+        assert_eq!(
+            single[0].results[0].score, triple[0].results[0].score,
+            "duplicate tokens inflated score"
+        );
+        // Over-long query refuses instead of truncating.
+        let long = "f".repeat(MAX_QUERY_CHARS + 1);
+        assert!(search(&c, &long, SearchFilter::All, 0).is_empty());
+    }
+    #[test]
+    fn proof34_search_spoof_text_cleaned_or_dropped() {
+        let mut c = corpus();
+        c.installed_apps = vec![
+            InstalledApp {
+                id: "spoof".into(),
+                name: "\u{202e}\u{200b}".into(),
+                keywords: "spoof".into(),
+            },
+            InstalledApp {
+                id: "firefox".into(),
+                name: "Fire\u{202e}fox".into(),
+                keywords: String::new(),
+            },
+            InstalledApp {
+                id: "settings://display/brightness".into(),
+                name: "Hijack".into(),
+                keywords: String::new(),
+            },
+        ];
+        c.recents = vec![RecentItem {
+            id: "doc:1".into(),
+            title: "Report\u{202e}evil".into(),
+            subtitle: "Docs".into(),
+            opens: 1,
+            last_opened_unix: 0,
+        }];
+        let groups = search(&c, "spoof", SearchFilter::All, 0);
+        assert!(groups.is_empty(), "spoof-only app shown: {groups:?}");
+        let groups = search(&c, "firefox", SearchFilter::All, 0);
+        assert_eq!(groups[0].results[0].title, "Firefox");
+        let groups = search(&c, "hijack", SearchFilter::All, 0);
+        assert!(groups.is_empty(), "scheme-id app shown: {groups:?}");
+        let groups = search(&c, "report", SearchFilter::All, 0);
+        assert!(
+            !groups[0].results[0].title.contains('\u{202e}'),
+            "spoof recent title: {groups:?}"
+        );
+        let mut h = SearchHistory::new();
+        assert!(!h.record("\u{202e}\u{200b}"), "spoof-only history recorded");
+        assert!(h.record("cafe\u{202e}"));
+        assert_eq!(h.entries(), ["cafe"]);
+    }
+    #[test]
+    fn proof34_search_hostile_settings_row_id_dropped() {
+        let (cat, proto) = builtin_settings_rows().into_iter().next().unwrap();
+        let mut c = corpus();
+        let mut evil = proto.clone();
+        evil.id = "../../etc/passwd".into();
+        evil.label = "Brightness".into();
+        evil.desc = String::new();
+        let mut good = proto;
+        good.id = "display.brightness".into();
+        good.label = "Brightness".into();
+        good.desc = String::new();
+        c.settings_rows = vec![(cat, evil), (cat, good)];
+        let groups = search(&c, "brightness", SearchFilter::Only(ResultKind::Setting), 0);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].total, 1, "hostile row id linked: {groups:?}");
+        assert_eq!(
+            groups[0].results[0].id,
+            "settings://display/display.brightness"
+        );
+    }
+    #[test]
+    fn proof34_home_filtered_tabs_show_filtered_cap() {
+        let mut c = corpus();
+        c.recents = (0..20)
+            .map(|i| RecentItem {
+                id: format!("doc:{i}"),
+                title: format!("Doc {i}"),
+                subtitle: "Docs".into(),
+                opens: 1,
+                last_opened_unix: i,
+            })
+            .collect();
+        let mut history = SearchHistory::new();
+        for i in 0..20 {
+            history.record(&format!("query {i}"));
+        }
+        let mut overlay = SearchOverlay::new(history);
+        overlay.open();
+        overlay.set_filter(SearchFilter::Only(ResultKind::Action));
+        let home = overlay.home(&c, 100);
+        assert_eq!(
+            home[0].results.len(),
+            20,
+            "filtered history capped at All cap"
+        );
+        overlay.set_filter(SearchFilter::Only(ResultKind::Recent));
+        let home = overlay.home(&c, 100);
+        assert_eq!(
+            home[0].results.len(),
+            20,
+            "filtered recents capped at All cap"
+        );
+        overlay.set_filter(SearchFilter::All);
+        let home = overlay.home(&c, 100);
+        assert_eq!(home[0].results.len(), GROUP_CAP_ALL);
+    }
+    #[test]
+    fn proof34_history_parse_junk_prefix_and_bad_escapes() {
+        let mut text = String::from("# crabby search history v1\n%zzquery\n");
+        for i in 0..600 {
+            text.push_str(&format!("# junk {i}\n"));
+        }
+        text.push_str("brightness\nwifi\n");
+        let parsed = SearchHistory::parse(&text);
+        assert_eq!(
+            parsed.entries(),
+            ["brightness", "wifi"],
+            "junk prefix crowded out history or bad escape kept"
+        );
+    }
+    #[test]
+    fn proof34_activate_history_row_moves_it_to_front() {
+        let c = corpus();
+        let mut history = SearchHistory::new();
+        history.record("brightness");
+        history.record("wifi");
+        let mut overlay = SearchOverlay::new(history);
+        overlay.open();
+        assert_eq!(overlay.select(&c, 0, 1), Some(1));
+        let intent = overlay.activate(&c, 0).expect("intent");
+        assert_eq!(
+            intent,
+            Intent::RunQuery {
+                query: "brightness".into()
+            }
+        );
+        assert_eq!(
+            overlay.history.entries(),
+            ["brightness", "wifi"],
+            "re-run search did not refresh recency"
+        );
+    }
+    #[test]
+    fn proof34_tab_counts_and_best_match_forged_groups() {
+        let mk = |kind: ResultKind, id: &str, score: u32| SearchResult {
+            kind,
+            id: id.into(),
+            title: id.into(),
+            subtitle: String::new(),
+            score,
+            highlights: Vec::new(),
+            intent: Intent::RunQuery { query: id.into() },
+        };
+        let groups = vec![
+            ResultGroup {
+                kind: ResultKind::App,
+                results: vec![
+                    mk(ResultKind::App, "low", 10),
+                    mk(ResultKind::App, "high", 99),
+                ],
+                total: 1,
+            },
+            ResultGroup {
+                kind: ResultKind::App,
+                results: vec![mk(ResultKind::App, "more", 50)],
+                total: 5,
+            },
+        ];
+        assert_eq!(
+            best_match(&groups).map(|r| r.id.as_str()),
+            Some("high"),
+            "best_match only looked at group heads"
+        );
+        let counts = tab_counts(&groups);
+        let apps = counts
+            .iter()
+            .find(|(t, _)| *t == SearchFilter::Only(ResultKind::App))
+            .map(|(_, n)| *n);
+        assert_eq!(apps, Some(7), "tab count inconsistent: {counts:?}");
+        assert_eq!(counts[0].1, 7);
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5_tests {
+    use super::*;
+    #[test]
+    fn chief1541_highlight_ranges_address_original_title() {
+        // Fold expansions (ß -> ss) must not push highlight
+        // ranges past the end of the title or onto the wrong
+        // letters: ranges address the original title.
+        assert_eq!(highlight_ranges("Straße", "strasse"), vec![(0, 6)]);
+        assert_eq!(highlight_ranges("Straße", "sse"), vec![(4, 6)]);
+        assert_eq!(highlight_ranges("Æsop", "aesop"), vec![(0, 4)]);
+        assert_eq!(highlight_ranges("Œuvre", "oeuvre"), vec![(0, 5)]);
+        // Decomposed accents fold like composed ones.
+        assert_eq!(highlight_ranges("Cafe\u{301} Menu", "cafe"), vec![(0, 5)]);
+        let corpus = SearchCorpus {
+            installed_apps: vec![InstalledApp {
+                id: "app:resume".into(),
+                name: "Re\u{301}sume\u{301} Builder".into(),
+                keywords: String::new(),
+            }],
+            ..SearchCorpus::default()
+        };
+        let groups = search(&corpus, "resume", SearchFilter::All, 0);
+        assert!(
+            groups.iter().any(|g| !g.results.is_empty()),
+            "decomposed title must be findable: {groups:?}"
+        );
     }
 }

@@ -175,14 +175,17 @@ pub fn classify_cluster(cluster: &str) -> ClusterShape {
     if has(&|cp| cp == 0x20E3) {
         return ClusterShape::Keycap;
     }
+    // U+FE0E is an explicit text-presentation request: it
+    // wins over skin tone and over an earlier U+FE0F
+    // (proof22, chief-call on precedence).
+    if has(&|cp| cp == 0xFE0E) {
+        return ClusterShape::TextPresentation;
+    }
     if has(&|cp| (0x1F3FB..=0x1F3FF).contains(&cp)) {
         return ClusterShape::SkinTone;
     }
     if has(&|cp| cp == 0xFE0F) {
         return ClusterShape::EmojiPresentation;
-    }
-    if has(&|cp| cp == 0xFE0E) {
-        return ClusterShape::TextPresentation;
     }
     if has(&|cp| (0xFE00..=0xFE0D).contains(&cp) || (0xE0100..=0xE01EF).contains(&cp)) {
         return ClusterShape::VariationSelector;
@@ -191,7 +194,19 @@ pub fn classify_cluster(cluster: &str) -> ClusterShape {
 }
 
 /// One font face in a fallback chain, as a coverage model.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Debug carries counts/lengths only (proof28).
+impl std::fmt::Debug for FontFace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FontFace")
+            .field("name_len", &self.name.len())
+            .field("coverage", &self.coverage.len())
+            .field("colour_emoji", &self.colour_emoji)
+            .field("double_width", &self.double_width)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct FontFace {
     pub name: String,
     /// Inclusive codepoint ranges, sorted, non-overlapping
@@ -209,13 +224,20 @@ impl FontFace {
         colour_emoji: bool,
         double_width: bool,
     ) -> Self {
-        coverage.truncate(MAX_RANGES);
+        // Normalise before truncating (proof22): taking
+        // the first MAX_RANGES raw ranges dropped a low
+        // range sitting after 512 high ones unseen.
+        // Examined input stays bounded; after sorting,
+        // the lowest ranges survive the cap. Chief-call.
+        coverage.truncate(MAX_RANGES * 16);
         for range in &mut coverage {
             if range.0 > range.1 {
                 std::mem::swap(&mut range.0, &mut range.1);
             }
             range.1 = range.1.min(0x10_FFFF);
         }
+        // Ranges entirely past Unicode claim no coverage.
+        coverage.retain(|&(lo, hi)| lo <= hi && lo <= 0x10_FFFF);
         coverage.sort_unstable();
         // Merge overlapping/adjacent ranges.
         let mut merged: Vec<(u32, u32)> = Vec::new();
@@ -227,6 +249,7 @@ impl FontFace {
                 _ => merged.push((lo, hi)),
             }
         }
+        merged.truncate(MAX_RANGES);
         Self {
             name: name.into().chars().take(128).collect(),
             coverage: merged,
@@ -236,26 +259,49 @@ impl FontFace {
     }
     pub fn covers(&self, c: char) -> bool {
         let cp = c as u32;
+        // Fields are public: a forged face may carry unsorted
+        // or overlapping ranges the constructor would have
+        // normalised. A bounded linear scan cannot be lied
+        // to by ordering (proof 12).
         self.coverage
-            .binary_search_by(|&(lo, hi)| {
-                if cp < lo {
-                    std::cmp::Ordering::Greater
-                } else if cp > hi {
-                    std::cmp::Ordering::Less
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
-            .is_ok()
+            .iter()
+            .take(MAX_RANGES)
+            .any(|&(lo, hi)| lo <= cp && cp <= hi)
     }
-    /// A cluster is covered when its base scalar is covered;
-    /// combining marks / ZWJ / selectors are presentation glue a
-    /// face either handles or ignores, not separate glyphs.
+    /// A cluster is covered when every component scalar is
+    /// covered; ZWJ / variation selectors / the keycap
+    /// enclosing mark are presentation glue, but the second
+    /// half of a ZWJ sequence, flag, or skin-tone pair is a
+    /// real glyph that tofus when uncovered (proof 19:
+    /// base-only coverage claimed whole sequences).
     pub fn covers_cluster(&self, cluster: &str) -> bool {
-        match cluster.chars().next() {
-            Some(base) => self.covers(base),
-            None => false,
+        // Examined bound, matching classify_cluster: a
+        // hostile mega-cluster was scanned whole per face.
+        // Past the cap coverage is unproven, so false
+        // (proof 20).
+        if cluster.chars().take(65).count() > 64 {
+            return false;
         }
+        let mut any = false;
+        for c in cluster.chars() {
+            // Tag sequences (subdivision flags) and
+            // variation selectors are glue like ZWJ/FE0E:
+            // the base glyph is what a face must cover
+            // (proof22).
+            let cp = c as u32;
+            if matches!(c, '\u{200d}' | '\u{20e3}')
+                || (0xFE00..=0xFE0F).contains(&cp)
+                || (0xE0100..=0xE01EF).contains(&cp)
+                || (0xE0020..=0xE007F).contains(&cp)
+            {
+                continue;
+            }
+            any = true;
+            if !self.covers(c) {
+                return false;
+            }
+        }
+        any
     }
 }
 
@@ -336,6 +382,17 @@ pub fn segment_runs(text: &str, chain: &[FontFace], amb: Ambiguous) -> SegmentRe
         let script = script_of(base);
         let face = resolve_cluster(cluster, chain);
         let cells = cluster_width(cluster, amb);
+        // Totals describe the returned runs: decide the run
+        // cap before counting a cluster that would be
+        // omitted by it (proof14 late audit).
+        let extends = matches!(
+            report.runs.last(),
+            Some(run) if run.face == face && run.script == script && run.end == start
+        );
+        if !extends && report.runs.len() >= MAX_RUNS {
+            report.truncated = true;
+            break;
+        }
         report.total_cells = report.total_cells.saturating_add(cells);
         if face == Resolution::Missing {
             report.missing_clusters += 1;
@@ -358,10 +415,6 @@ pub fn segment_runs(text: &str, chain: &[FontFace], amb: Ambiguous) -> SegmentRe
                 run.clusters += 1;
             }
             _ => {
-                if report.runs.len() >= MAX_RUNS {
-                    report.truncated = true;
-                    break;
-                }
                 report.runs.push(FontRun {
                     start,
                     end,
@@ -413,28 +466,43 @@ pub fn default_chain() -> Vec<FontFace> {
 
 /// Counts-only summary; never includes the segmented text.
 pub fn summary(report: &SegmentReport) -> String {
+    // Cap forged counters/runs to the producer domain
+    // and fold inconsistency into truncated (proof34):
+    // clusters are bounded by the segment cap, cells by
+    // two per cluster, faces by the chain cap.
+    let runs = &report.runs[..report.runs.len().min(MAX_RUNS)];
     let faces_used = {
-        let mut v: Vec<usize> = report
-            .runs
+        let mut v: Vec<usize> = runs
             .iter()
             .filter_map(|r| match r.face {
-                Resolution::Face(i) => Some(i),
-                Resolution::Missing => None,
+                Resolution::Face(i) if i < MAX_FACES => Some(i),
+                _ => None,
             })
             .collect();
         v.sort_unstable();
         v.dedup();
         v.len()
     };
+    let forged = report.runs.len() > MAX_RUNS
+        || report.total_cells > 2 * MAX_SEGMENT_CHARS
+        || report.missing_clusters > MAX_SEGMENT_CHARS
+        || report.emoji_clusters > MAX_SEGMENT_CHARS
+        || report.shaping_clusters > MAX_SEGMENT_CHARS
+        || runs.iter().any(|r| {
+            matches!(r.face, Resolution::Face(i) if i >= MAX_FACES)
+                || r.end < r.start
+                || r.clusters > MAX_SEGMENT_CHARS
+                || r.cells > 2 * MAX_SEGMENT_CHARS
+        });
     format!(
         "font runs: {} run(s), {} cell(s), {} face(s) used, {} missing cluster(s), {} emoji cluster(s), {} shaping cluster(s), truncated={}",
-        report.runs.len(),
-        report.total_cells,
+        runs.len(),
+        report.total_cells.min(2 * MAX_SEGMENT_CHARS),
         faces_used,
-        report.missing_clusters,
-        report.emoji_clusters,
-        report.shaping_clusters,
-        report.truncated
+        report.missing_clusters.min(MAX_SEGMENT_CHARS),
+        report.emoji_clusters.min(MAX_SEGMENT_CHARS),
+        report.shaping_clusters.min(MAX_SEGMENT_CHARS),
+        report.truncated || forged
     )
 }
 

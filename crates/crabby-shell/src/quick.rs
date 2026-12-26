@@ -42,6 +42,8 @@ pub fn tiles(s: &Settings, interfaces_up: usize) -> Vec<TileState> {
             label: "Wi-Fi",
             detail: if s.airplane_mode {
                 "Off (airplane mode)".into()
+            } else if s.wifi && interfaces_up == 0 {
+                "On, no interface up".into()
             } else if s.wifi {
                 format!("{interfaces_up} interface(s) up")
             } else {
@@ -53,7 +55,13 @@ pub fn tiles(s: &Settings, interfaces_up: usize) -> Vec<TileState> {
         TileState {
             tile: Tile::Bluetooth,
             label: "Bluetooth",
-            detail: if s.bluetooth_enabled { "On" } else { "Off" }.into(),
+            detail: if s.airplane_mode {
+                "Off (airplane mode)".into()
+            } else if s.bluetooth_enabled {
+                "On".into()
+            } else {
+                "Off".into()
+            },
             on: s.bluetooth_enabled && !s.airplane_mode,
             apply_id: "network.bluetooth",
         },
@@ -92,7 +100,7 @@ pub fn tiles(s: &Settings, interfaces_up: usize) -> Vec<TileState> {
             detail: if s.muted {
                 "Muted".into()
             } else {
-                format!("Volume {}%", s.volume_pct)
+                format!("Volume {}%", s.volume_pct.min(100))
             },
             on: s.muted,
             apply_id: "sound.muted",
@@ -175,5 +183,37 @@ mod tests {
         assert_eq!(wifi_commands(true)[0], ["nmcli", "radio", "wifi", "on"]);
         assert_eq!(airplane_commands(true)[0][3], "off");
         assert_eq!(bluetooth_commands(false)[1][0], "rfkill");
+    }
+}
+
+#[cfg(test)]
+mod proof25_tests {
+    use super::*;
+    #[test]
+    fn proof25_tiles_airplane_bluetooth_and_forged_volume() {
+        let mut s = Settings::default();
+        s.airplane_mode = true;
+        s.bluetooth_enabled = true;
+        s.volume_pct = 250;
+        s.muted = false;
+        let t = tiles(&s, 0);
+        let bt = t.iter().find(|x| x.tile == Tile::Bluetooth).unwrap();
+        assert!(!bt.on);
+        assert_eq!(bt.detail, "Off (airplane mode)");
+        let mute = t.iter().find(|x| x.tile == Tile::Muted).unwrap();
+        assert_eq!(mute.detail, "Volume 100%");
+    }
+}
+
+#[cfg(test)]
+mod proof33_tests {
+    use super::*;
+    #[test]
+    fn proof33_legacy_wifi_no_interface_not_connected() {
+        let s = Settings::default();
+        let t = tiles(&s, 0);
+        let wifi = t.iter().find(|x| x.tile == Tile::Wifi).unwrap();
+        assert!(wifi.on);
+        assert_eq!(wifi.detail, "On, no interface up");
     }
 }
