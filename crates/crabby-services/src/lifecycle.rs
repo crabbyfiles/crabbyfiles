@@ -632,6 +632,7 @@ pub fn parse_restart_policy_checked(show_text: &str) -> (RestartPolicy, bool) {
     // key later in hostile `show` text must not replace the real
     // restart mode/delay with a spoofed one.
     let mut seen: HashSet<&str> = HashSet::new();
+    let mut unparseable_restart_sec = false;
     let mut lines = show_text.split('\n');
     for line in lines.by_ref().take(4096) {
         let Some((key, value)) = line.split_once('=') else {
@@ -649,6 +650,12 @@ pub fn parse_restart_policy_checked(show_text: &str) -> (RestartPolicy, bool) {
                 }
             }
             "RestartSec" => {
+                if parse_systemd_span_secs_clamped(value).is_none() && !value.is_empty() {
+                    // Present but unparseable: signal incomplete
+                    // (the checked bool) instead of silently
+                    // keeping the 1s default restart loop.
+                    unparseable_restart_sec = true;
+                }
                 // Clamped variant: a syntactically valid huge span
                 // must not collapse to the 1s default (rapid loop).
                 if let Some(secs) = parse_systemd_span_secs_clamped(value) {
@@ -662,7 +669,7 @@ pub fn parse_restart_policy_checked(show_text: &str) -> (RestartPolicy, bool) {
             _ => {}
         }
     }
-    let truncated = lines.any(|l| !l.is_empty());
+    let truncated = lines.any(|l| !l.is_empty()) || unparseable_restart_sec;
     (policy, truncated)
 }
 
@@ -733,6 +740,34 @@ fn parse_systemd_span_secs_inner(s: &str) -> Option<(u64, bool)> {
             (n, "year", 31_557_600)
         } else if let Some(n) = part.strip_suffix("year") {
             (n, "year", 31_557_600)
+        } else if let Some(n) = part.strip_suffix("seconds") {
+            (n, "s", 1)
+        } else if let Some(n) = part.strip_suffix("second") {
+            (n, "s", 1)
+        } else if let Some(n) = part.strip_suffix("sec") {
+            (n, "s", 1)
+        } else if let Some(n) = part.strip_suffix("minutes") {
+            (n, "min", 60)
+        } else if let Some(n) = part.strip_suffix("minute") {
+            (n, "min", 60)
+        } else if let Some(n) = part.strip_suffix("hours") {
+            (n, "h", 3600)
+        } else if let Some(n) = part.strip_suffix("hour") {
+            (n, "h", 3600)
+        } else if let Some(n) = part.strip_suffix("hr") {
+            (n, "h", 3600)
+        } else if let Some(n) = part.strip_suffix("days") {
+            (n, "d", 86_400)
+        } else if let Some(n) = part.strip_suffix("day") {
+            (n, "d", 86_400)
+        } else if let Some(n) = part.strip_suffix("weeks") {
+            (n, "w", 604_800)
+        } else if let Some(n) = part.strip_suffix("week") {
+            (n, "w", 604_800)
+        } else if let Some(n) = part.strip_suffix("usec") {
+            (n, "us", 0)
+        } else if let Some(n) = part.strip_suffix("msec") {
+            (n, "ms", 0)
         } else if let Some(n) = part.strip_suffix("min") {
             (n, "min", 60)
         } else if let Some(n) = part.strip_suffix("ms") {
@@ -743,6 +778,8 @@ fn parse_systemd_span_secs_inner(s: &str) -> Option<(u64, bool)> {
             (n, "month", 2_630_016)
         } else if let Some(n) = part.strip_suffix('y') {
             (n, "year", 31_557_600)
+        } else if let Some(n) = part.strip_suffix('m') {
+            (n, "min", 60)
         } else if let Some(n) = part.strip_suffix('s') {
             (n, "s", 1)
         } else if let Some(n) = part.strip_suffix('h') {

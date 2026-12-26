@@ -208,6 +208,20 @@ fn split_list(v: &str) -> (Vec<String>, bool) {
 /// Redact credential-looking ExecStart arguments before display:
 /// unit files routinely carry `--password=...` / `--token ...`.
 /// Environment= lines are never parsed at all.
+/// Free-text variant: `redact_exec` normalises whitespace and
+/// strips format chars, which would mangle ordinary display
+/// text (CSV formula guards, bidi marks) on every export.
+/// Only when a credential shape is actually detected does the
+/// redacted form replace the original.
+pub(crate) fn redact_free_text(text: &str) -> String {
+    let redacted = redact_exec(text);
+    if redacted.contains("[redacted]") {
+        redacted
+    } else {
+        text.to_string()
+    }
+}
+
 pub(crate) fn redact_exec(exec: &str) -> String {
     // Fold an argument for credential detection, keeping a map
     // from every folded byte index back to the original byte
@@ -820,6 +834,12 @@ fn normalize_triggered_unit(value: &str) -> Option<String> {
     }
     let candidate = if value.ends_with(".service") {
         value.to_string()
+    } else if value.contains('.') {
+        // `foo.bar` is an unknown dotted suffix, not a bare
+        // stem: completing it minted `foo.bar.service`, a
+        // different unit than the socket/timer triggers.
+        // (Instance stems contain '@', never a bare dot.)
+        return None;
     } else {
         format!("{value}.service")
     };
@@ -1100,9 +1120,12 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
             }
             ("Socket", "Accept") => {
                 // An invalid boolean is ignored by systemd; it
-                // must not erase a previously parsed value.
+                // must not erase a previously parsed value, but
+                // the merged definition is not fully known.
                 if let Some(b) = systemd_bool(value) {
                     u.socket_accept = Some(b);
+                } else if !value.is_empty() {
+                    u.incomplete = true;
                 }
             }
             ("Socket", "Service") | ("Timer", "Unit") | ("Path", "Unit") => {
@@ -1111,6 +1134,10 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
                     u.triggered_unit.clear();
                 } else if let Some(unit) = normalize_triggered_unit(value) {
                     u.triggered_unit = unit;
+                } else {
+                    // Refused trigger target: the same-stem
+                    // default below must not read as proven.
+                    u.incomplete = true;
                 }
             }
             ("Timer", "OnCalendar") => {
@@ -1144,9 +1171,12 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
                 }
             }
             ("Timer", "Persistent") => {
-                // Invalid boolean ignored, previous value kept.
+                // Invalid boolean ignored, previous value kept,
+                // but the definition is not fully known.
                 if let Some(b) = systemd_bool(value) {
                     u.timer_persistent = b;
+                } else if !value.is_empty() {
+                    u.incomplete = true;
                 }
             }
             ("Path", "PathExists")
@@ -1329,6 +1359,13 @@ pub fn enumerate_unit_files_report_in_kinds(
     let mut enabled: HashSet<String> = HashSet::new();
     for dir in dirs {
         let mut candidates: Vec<Candidate> = Vec::new();
+        // An unreadable search dir is not an absent one: a
+        // shadowed vendor definition must not resurrect as
+        // complete. Only NotFound is silent.
+        match std::fs::read_dir(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => truncated = true,
+            _ => {}
+        }
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd {
                 scanned += 1;
@@ -1350,6 +1387,11 @@ pub fn enumerate_unit_files_report_in_kinds(
                         .is_ok_and(|n| n.kind == crate::units::UnitKind::Target);
                     if !owner_is_target || is_symlink {
                         continue;
+                    }
+                    if std::fs::read_dir(e.path())
+                        .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+                    {
+                        truncated = true;
                     }
                     if let Ok(inner) = std::fs::read_dir(e.path()) {
                         for link in inner {
@@ -1388,6 +1430,13 @@ pub fn enumerate_unit_files_report_in_kinds(
                 {
                     continue;
                 }
+                // Bound retained candidates before MAX_UNITS
+                // applies later: alias floods must not grow
+                // per-dir vectors without limit.
+                if candidates.len() >= MAX_UNITS * 2 {
+                    truncated = true;
+                    continue;
+                }
                 candidate_names.insert(name.clone());
                 candidates.push(Candidate {
                     name,
@@ -1408,10 +1457,11 @@ pub fn enumerate_unit_files_report_in_kinds(
     // Alias symlinks (`alias.service -> real.service` in the
     // search path) are not second units: they name the target.
     let mut alias_links: Vec<(String, String, PathBuf)> = Vec::new();
+    let mut alias_names: HashSet<String> = HashSet::new();
     for candidates in &per_dir {
         for cand in candidates {
             let name = &cand.name;
-            if seen.contains_key(name) || alias_links.iter().any(|(a, _, _)| a == name) {
+            if seen.contains_key(name) || alias_names.contains(name) {
                 continue;
             }
             if cand.is_symlink {
@@ -1429,6 +1479,11 @@ pub fn enumerate_unit_files_report_in_kinds(
                         && target_in_path
                         && crate::validate_service_id(&target_name).is_ok()
                     {
+                        if alias_links.len() >= MAX_UNITS {
+                            truncated = true;
+                            continue;
+                        }
+                        alias_names.insert(name.clone());
                         alias_links.push((name.clone(), target_name, cand.path.clone()));
                         continue;
                     }
@@ -1492,8 +1547,16 @@ pub fn enumerate_unit_files_report_in_kinds(
                                             u.incomplete = true;
                                             continue;
                                         }
-                                        let Ok(rd) = std::fs::read_dir(&dropin_dir) else {
-                                            continue;
+                                        let rd = match std::fs::read_dir(&dropin_dir) {
+                                            Ok(rd) => rd,
+                                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                                                // Unreadable drop-in dir
+                                                // may override anything.
+                                                u.incomplete = true;
+                                                truncated = true;
+                                                continue;
+                                            }
+                                            Err(_) => continue,
                                         };
                                         for e in rd {
                                             scanned += 1;
@@ -1515,6 +1578,13 @@ pub fn enumerate_unit_files_report_in_kinds(
                                                 )
                                                 .is_err()
                                             {
+                                                continue;
+                                            }
+                                            if dropins.len() >= MAX_DROPINS * 4
+                                                && !dropins.contains_key(&fname)
+                                            {
+                                                truncated = true;
+                                                u.incomplete = true;
                                                 continue;
                                             }
                                             dropins.entry(fname).or_insert_with(|| e.path());
@@ -1789,9 +1859,10 @@ pub fn apply_proc_evidence(
             continue;
         }
         unit_by_id.insert(u.id.as_str(), u);
-        if u.masked || u.incomplete || !proc_evidence_eligible(u) {
-            continue;
-        }
+        // Ownership counts every unit claiming the binary,
+        // including masked/incomplete ones: excluding them
+        // let a process be uniquely attributed to a complete
+        // unit when an incomplete twin could own it.
         let mut bases: HashSet<String> = HashSet::new();
         for bin in unit_binaries(u) {
             bases.insert(basename(&bin).to_string());
@@ -1870,6 +1941,7 @@ pub fn apply_proc_evidence(
                 let argv0_exact = argv0 == bin.as_str();
                 let argv0_custom = !u.exec_argv0.is_empty() && argv0 == u.exec_argv0.as_str();
                 let same_basename = basename(argv0) == base
+                    || p.argv.get(1).is_some_and(|a| a == bin.as_str())
                     || exe.is_some_and(|e| basename(e) == base)
                     || (!u.exec_argv0.is_empty() && basename(argv0) == basename(&u.exec_argv0));
                 if !same_basename && !exe_verified {
@@ -1877,7 +1949,10 @@ pub fn apply_proc_evidence(
                 }
                 if exe_verified {
                     candidates.push(p.pid);
-                } else if argv0_exact || argv0_custom {
+                } else if argv0_exact
+                    || argv0_custom
+                    || p.argv.get(1).is_some_and(|a| a == bin.as_str())
+                {
                     // Exact-path argv0 with unreadable exe
                     // (another user's daemon) is a weak
                     // candidate. Exact argv0 with a proven
@@ -1885,9 +1960,13 @@ pub fn apply_proc_evidence(
                     // /usr/sbin/sshd sleep`) unless the exe is
                     // a script interpreter (shebang daemon:
                     // exe is /bin/sh, argv0 the script path).
+                    // Shebang shape is argv = [interpreter,
+                    // script, ...]: argv0 is the interpreter,
+                    // argv1 the script. argv0 == script with an
+                    // interpreter exe is `exec -a` spoofing.
                     let interpreter = exe.is_some_and(|e| {
                         let b = basename(e);
-                        matches!(
+                        (matches!(
                             b,
                             "sh" | "bash"
                                 | "dash"
@@ -1898,7 +1977,9 @@ pub fn apply_proc_evidence(
                                 | "php"
                                 | "python"
                                 | "python3"
-                        ) || b.starts_with("python3.")
+                        ) || b.starts_with("python3."))
+                            && basename(argv0) == b
+                            && p.argv.get(1).is_some_and(|a| a == bin.as_str())
                     });
                     if exe.is_none() || interpreter {
                         candidates.push(p.pid);

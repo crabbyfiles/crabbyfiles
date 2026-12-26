@@ -183,10 +183,26 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
         } else {
             in_dependencies = false;
             if !seen.insert(key.to_string()) {
+                if matches!(
+                    key,
+                    "START_TYPE" | "BINARY_PATH_NAME" | "DISPLAY_NAME" | "SERVICE_START_NAME"
+                ) {
+                    cfg.incomplete = true;
+                }
                 continue;
             }
         }
         let Some(value) = value else {
+            if matches!(
+                key,
+                "START_TYPE"
+                    | "BINARY_PATH_NAME"
+                    | "DISPLAY_NAME"
+                    | "SERVICE_START_NAME"
+                    | "DEPENDENCIES"
+            ) {
+                cfg.incomplete = true;
+            }
             continue;
         };
         match key {
@@ -286,12 +302,14 @@ fn sc_identity(value: &str) -> String {
 /// additionally credential-redacted. Raw OS strings never reach
 /// the UI, JSON/CSV export, or logs uncleaned.
 fn clean_display(value: &str) -> String {
-    crate::bundle::sanitize_text(value, 300)
+    // Display text reaches GUI/JSON/CSV: credential shapes in
+    // a display name are redacted like exec text.
+    crate::bundle::sanitize_text(&crate::unitfiles::redact_free_text(value), 300)
 }
 
 fn clean_account(value: &str) -> String {
     let identity = sc_identity(value);
-    crate::bundle::sanitize_text(&identity, 256)
+    crate::bundle::sanitize_text(&crate::unitfiles::redact_free_text(&identity), 256)
 }
 
 fn clean_exec(value: &str) -> String {
@@ -299,7 +317,7 @@ fn clean_exec(value: &str) -> String {
     if identity.is_empty() {
         String::new()
     } else {
-        crate::unitfiles::redact_exec(&identity)
+        crate::unitfiles::redact_free_text(&identity)
     }
 }
 
@@ -442,6 +460,7 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
             continue;
         };
         if !seen.insert(key) {
+            out.incomplete = true;
             continue;
         }
         let value: &str = if after == " =" {
@@ -495,12 +514,22 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
                 crate::bundle::sanitize_text(v, cap)
             }
         };
+        if value.is_empty() {
+            // Known key with malformed/empty value: the block
+            // is not a complete reading of the job.
+            out.incomplete = true;
+        }
         match key {
             "state" => out.state = identity(value, 64),
             // Program text is executable text: redact any
             // credential-looking arguments before display.
             "program" => out.program = clean_exec(&identity(value, 1024)),
-            "pid" => out.pid = canonical_u32(value),
+            "pid" => {
+                out.pid = canonical_u32(value);
+                if out.pid.is_none() {
+                    out.incomplete = true;
+                }
+            }
             "last exit code" => {
                 out.last_exit_code = if value == "0"
                     || (value
@@ -524,6 +553,13 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
     if lines.next().is_some() || depth != 0 {
         // Cut by the line cap, or the header block never
         // closed: fields are a prefix, not the whole job.
+        out.incomplete = true;
+    }
+    // A bound block with no state, or running without a pid,
+    // is not a complete detail.
+    if !out.target.is_empty()
+        && (out.state.is_empty() || (out.state == "running" && out.pid.is_none()))
+    {
         out.incomplete = true;
     }
     out
@@ -636,14 +672,15 @@ fn scm_accept_id(
              refusing an incomplete list"
         ));
     }
-    if crate::validate_service_id(id).is_err() {
+    if crate::validate_for_backend(crate::Backend::WindowsScm, id).is_err() {
         return Err(
             "partial listing: SCM returned a service with an invalid name; \
              refusing an incomplete list"
                 .into(),
         );
     }
-    if !seen.insert(id.to_string()) {
+    // SCM names are case-insensitive.
+    if !seen.insert(id.to_ascii_lowercase()) {
         return Err(format!(
             "partial listing: SCM returned duplicate service {id:?}; \
              refusing an ambiguous list"
@@ -1159,7 +1196,14 @@ pub(crate) fn discover_scm() -> Result<Vec<Service>, String> {
     let mut services: Vec<Service> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut resume: u32 = 0;
+    let mut chunks = 0usize;
     loop {
+        chunks += 1;
+        if chunks > 1024 {
+            return Err("partial listing: SCM enumeration did not terminate; \
+                 refusing an incomplete list"
+                .into());
+        }
         // First call sizes the buffer; grow on ERROR_MORE_DATA.
         let mut needed: u32 = 0;
         let mut returned: u32 = 0;
@@ -1178,10 +1222,9 @@ pub(crate) fn discover_scm() -> Result<Vec<Service>, String> {
             );
         }
         if needed == 0 {
-            if services.is_empty() {
-                return Err(win_error("EnumServicesStatusExW (sizing)"));
-            }
-            break;
+            // Sizing failure after some chunks is a partial
+            // listing, never a complete one.
+            return Err(win_error("EnumServicesStatusExW (sizing)"));
         }
         if needed > 64 * 1024 * 1024 {
             return Err(
@@ -1255,7 +1298,7 @@ pub(crate) fn discover_scm() -> Result<Vec<Service>, String> {
         }
         // ERROR_MORE_DATA with no resume progress would loop or
         // silently truncate: the list is incomplete, say so.
-        if resume == resume_before {
+        if resume == resume_before || returned == 0 {
             return Err("partial listing: SCM enumeration made no progress; \
                  refusing an incomplete list"
                 .into());

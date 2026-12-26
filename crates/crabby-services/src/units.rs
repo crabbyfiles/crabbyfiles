@@ -292,30 +292,47 @@ pub fn instantiate_template(
     // Preview text must not carry secrets verbatim: credential
     // directives are replaced whole, ExecStart/Description go
     // through the same redaction as every other display path.
-    let text = out
-        .lines()
-        .map(|line| {
-            let trimmed = line.trim_start_matches([' ', '\t']);
-            if let Some((key, _)) = trimmed.split_once('=') {
-                match key.trim_end_matches([' ', '\t']) {
-                    "Environment"
-                    | "LoadCredential"
-                    | "SetCredential"
-                    | "SetCredentialEncrypted"
-                    | "ImportCredential" => {
-                        return format!("{key}=<redacted>");
-                    }
-                    "ExecStart" | "ExecStartPre" | "ExecStartPost" | "ExecStop" | "ExecReload"
-                    | "Description" => {
-                        return crate::unitfiles::redact_exec(line);
-                    }
-                    _ => {}
+    // Logical lines: a credential directive continued with
+    // `\` carries its secret on the next physical line, and
+    // comment lines can quote credentials verbatim. Both are
+    // redacted, not just exact-key physical lines.
+    let mut redacted: Vec<String> = Vec::new();
+    let mut in_credential_continuation = false;
+    for line in out.lines() {
+        if in_credential_continuation {
+            redacted.push("<redacted>".to_string());
+            in_credential_continuation = line.trim_end_matches([' ', '\t']).ends_with('\\');
+            continue;
+        }
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        let comment_body = trimmed
+            .strip_prefix('#')
+            .or_else(|| trimmed.strip_prefix(';'))
+            .map(|b| b.trim_start_matches([' ', '\t']));
+        let probe = comment_body.unwrap_or(trimmed);
+        let mut replaced = None;
+        if let Some((key, _)) = probe.split_once('=') {
+            match key.trim_end_matches([' ', '\t']) {
+                "Environment"
+                | "LoadCredential"
+                | "SetCredential"
+                | "SetCredentialEncrypted"
+                | "ImportCredential" => {
+                    replaced = Some(format!("{key}=<redacted>"));
+                    in_credential_continuation = line.trim_end_matches([' ', '\t']).ends_with('\\');
                 }
+                "ExecStart" | "ExecStartPre" | "ExecStartPost" | "ExecStop" | "ExecReload"
+                | "Description" => {
+                    replaced = Some(crate::unitfiles::redact_exec(line));
+                }
+                _ => {}
             }
-            line.to_string()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+        }
+        // Any other credential-shaped assignment (including in
+        // comments) goes through exec redaction.
+        redacted.push(replaced.unwrap_or_else(|| crate::unitfiles::redact_free_text(line)));
+    }
+    let text = redacted.join("\n");
     Ok(InstantiatedUnit {
         id,
         text,
@@ -482,7 +499,15 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
     let mut budget = MAX_GRAPH_DEPS_TOTAL;
     let mut input_truncated = false;
     let mut capped_units: Vec<GraphUnit<'_>> = Vec::new();
+    let mut examined = 0usize;
     for u in units {
+        examined += 1;
+        if examined > MAX_GRAPH_UNITS * 2 {
+            // Invalid/duplicate floods are examined work too;
+            // cap total input, not only accepted units.
+            input_truncated = true;
+            break;
+        }
         if capped_units.len() >= MAX_GRAPH_UNITS {
             // Units past the cap were not analysed; flag it
             // (conservatively, even if they might all be
@@ -513,7 +538,7 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
         }
         capped_units.push(GraphUnit {
             id: u.id.as_str(),
-            aliases: &u.aliases,
+            aliases: capped(&u.aliases, &mut budget, &mut input_truncated),
             requires: capped(&u.requires, &mut budget, &mut input_truncated),
             wants: capped(&u.wants, &mut budget, &mut input_truncated),
             after: capped(&u.after, &mut budget, &mut input_truncated),
