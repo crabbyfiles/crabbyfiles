@@ -2946,7 +2946,7 @@ fn main() {
 
     if let Some(path) = render {
         let (w, h) = match std::env::var("CRABBY_SETTINGS_RENDER_SIZE") {
-            Ok(v) => match design::parse_render_size(&v) {
+            Ok(v) => match chrome::parse_render_size(&v) {
                 Some(size) => size,
                 None => {
                     eprintln!(
