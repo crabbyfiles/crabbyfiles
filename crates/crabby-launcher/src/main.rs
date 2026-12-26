@@ -24,7 +24,7 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    content, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
+    breakpoint, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
     wash_alpha, HoverFades,
 };
 
@@ -213,7 +213,7 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
-    let sidebar_w = if w >= 1100.0 {
+    let sidebar_w = if w >= breakpoint::SIDEBAR_W {
         crabby_suite_ui::density_metrics()
             .sidebar_w
             .clamp(232.0, 300.0)
@@ -222,7 +222,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     };
     let sidebar = (sidebar_w > 0.0).then(|| Rect::new(0.0, 0.0, sidebar_w, h));
     let avail = (w - sidebar_w - 48.0).max(320.0);
-    let content_w = avail.min(content::STANDARD);
+    let content_w = avail.min(1720.0);
     let content_x = sidebar_w + 24.0 + (avail - content_w) / 2.0;
     let refresh_btn = Rect::new(content_x + content_w - 84.0, 20.0, 84.0, 36.0);
     let tx = refresh_btn.x() - 12.0 - 192.0;
@@ -882,7 +882,7 @@ fn draw_clipped(
 ) {
     let app_pal = app_palette(app.kind);
     let pal = launcher_pal(app.kind, app.accent);
-    if w < 720.0 || h < 520.0 {
+    if w < breakpoint::COMPACT_W || h < breakpoint::COMPACT_H {
         app.hits.clear();
         app.visible.clear();
         let mut p = Painter::new(fb);
@@ -3551,14 +3551,16 @@ mod stroke_token_tests {
 }
 
 #[cfg(test)]
-mod content_token_tests {
-    use super::content;
+mod breakpoint_token_tests {
+    use super::breakpoint;
 
     #[test]
-    fn content_max_width_level_pinned() {
-        // Shared layout.content.max-width.* level pins the
-        // exact nominal cap this app used before adoption;
-        // density does not scale a readability measure.
-        assert_eq!(content::STANDARD, 1720.0);
+    fn breakpoint_levels_pinned() {
+        // Shared layout.breakpoint.* levels pin the exact
+        // thresholds this app compared against before
+        // adoption; nominal logical pixels.
+        assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
+        assert_eq!(breakpoint::COMPACT_W, 720.0);
+        assert_eq!(breakpoint::COMPACT_H, 520.0);
     }
 }
