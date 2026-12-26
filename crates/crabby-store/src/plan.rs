@@ -245,7 +245,16 @@ pub fn build_install_plan_with_space(
     }
 
     if let (Some(inst), Some(tgt)) = (&installed, &target) {
-        if inst == tgt && !state.is_busy() {
+        // Failed / UpdateAvailable states are never masked
+        // as plain "installed, no newer version" even when
+        // the catalog target equals the installed build.
+        if inst == tgt
+            && !state.is_busy()
+            && !matches!(
+                state,
+                InstallState::Failed { .. } | InstallState::UpdateAvailable { .. }
+            )
+        {
             steps.push(step(
                 "Installed",
                 format!("v{inst} is installed and matches the catalog version."),
@@ -416,6 +425,25 @@ pub fn build_install_plan_with_space(
         ));
     }
 
+    // Signed relations are part of the install decision:
+    // a verified entry with dependencies/conflicts/range
+    // relations this single-app plan cannot evaluate is
+    // not "can proceed" until the resolver has run.
+    if let Some(m) = verified_entry {
+        if !m.depends_on.is_empty() || !m.conflicts_with.is_empty() || !m.range_relations.is_empty()
+        {
+            blockers.push(
+                "Manifest entry carries dependency/conflict relations; resolve them before installing (single-app plan does not evaluate relations)."
+                    .into(),
+            );
+            steps.push(step(
+                "Resolve relations",
+                "Dependency/conflict relations must be resolved against the installed set first."
+                    .into(),
+                PlanStepStatus::Blocked,
+            ));
+        }
+    }
     let simulated_only = verified_entry.is_none() && manifest.is_none();
     InstallPlan {
         headline: if is_update {

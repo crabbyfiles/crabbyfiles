@@ -345,7 +345,24 @@ pub fn plan_offline_bundle_ranged(
     now_unix: u64,
 ) -> Result<OfflineBundlePlan, String> {
     policy.validate()?;
-    if requested.len() > MAX_BUNDLE_ITEMS || offered.len() > MAX_BUNDLE_ITEMS {
+    // Every input collection is capped, not just
+    // requested/offered: relations, ranged edges and the
+    // installed set are caller-sized too, and each offered
+    // entry's signed range relations count toward the
+    // edge total before any closure work runs.
+    let signed_edges: usize = offered.iter().map(|e| e.range_relations.len()).sum();
+    if requested.len() > MAX_BUNDLE_ITEMS
+        || offered.len() > MAX_BUNDLE_ITEMS
+        || relations.len() > MAX_BUNDLE_ITEMS
+        || ranged.len() > MAX_BUNDLE_ITEMS
+        || installed.len() > MAX_BUNDLE_ITEMS
+        || signed_edges > MAX_BUNDLE_ITEMS
+        || relations
+            .iter()
+            .map(|r| r.depends_on.len() + r.conflicts_with.len())
+            .sum::<usize>()
+            > MAX_BUNDLE_ITEMS
+    {
         return Err(format!("over the {MAX_BUNDLE_ITEMS}-item bundle cap"));
     }
     let mut blockers: Vec<BundleBlocker> = Vec::new();
@@ -373,13 +390,11 @@ pub fn plan_offline_bundle_ranged(
     // both is a duplicate, not two artifacts. The first
     // offer is kept; the blocker stops the plan either way.
     let mut offered_by_id: BTreeMap<String, &ManifestEntry> = BTreeMap::new();
+    let mut duplicate_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     for entry in offered {
         let key = entry.app_id.to_lowercase();
         if offered_by_id.contains_key(&key) {
-            if !blockers.iter().any(|b| {
-                matches!(b, BundleBlocker::DuplicateOffered { app_id }
-                    if app_id.to_lowercase() == key)
-            }) {
+            if duplicate_keys.insert(key) {
                 blockers.push(BundleBlocker::DuplicateOffered {
                     app_id: entry.app_id.clone(),
                 });
@@ -616,7 +631,7 @@ pub fn verify_bundle_contents(
     plan: &OfflineBundlePlan,
     present: &[PresentArtifact],
 ) -> Result<BundleContentsReport, String> {
-    if present.len() > MAX_BUNDLE_ITEMS {
+    if present.len() > MAX_BUNDLE_ITEMS || plan.items.len() > MAX_BUNDLE_ITEMS {
         return Err(format!("over the {MAX_BUNDLE_ITEMS}-item bundle cap"));
     }
     let mut report = BundleContentsReport::default();

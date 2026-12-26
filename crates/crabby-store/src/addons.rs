@@ -418,13 +418,15 @@ impl AddonsBook {
             ));
         }
         let mut lines = vec![format!("Complete-the-collection quote for {app_id:?}:")];
-        let mut totals: Vec<(String, u64)> = Vec::new();
+        let mut totals: Vec<(String, u64, usize)> = Vec::new();
         let mut missing = 0usize;
+        let mut unavailable = 0usize;
         for addon in &mine {
             let owned = self.ownership_of(&addon.id) == Some(OwnershipState::Owned);
             if owned {
                 lines.push(format!("  owned: {} ({:?})", addon.id, addon.title));
             } else if addon.state != AddonState::Listed {
+                unavailable += 1;
                 lines.push(format!(
                     "  unavailable ({}): {} ({:?})",
                     addon.state.key(),
@@ -439,19 +441,29 @@ impl AddonsBook {
                     addon.title,
                     money(addon.price_cents, &addon.currency)
                 ));
-                match totals.iter_mut().find(|(c, _)| *c == addon.currency) {
-                    Some((_, total)) => *total += addon.price_cents,
-                    None => totals.push((addon.currency.clone(), addon.price_cents)),
+                match totals.iter_mut().find(|(c, _, _)| *c == addon.currency) {
+                    Some((_, total, count)) => {
+                        *total = total.checked_add(addon.price_cents).ok_or_else(|| {
+                            "collection quote total overflow; refusing".to_string()
+                        })?;
+                        *count += 1;
+                    }
+                    None => totals.push((addon.currency.clone(), addon.price_cents, 1)),
                 }
             }
         }
-        if missing == 0 {
+        if missing == 0 && unavailable == 0 {
             lines.push("Collection complete on recorded facts: nothing missing.".into());
         } else {
-            for (currency, total) in &totals {
+            for (currency, total, count) in &totals {
                 lines.push(format!(
-                    "Total to complete: {} for {missing} addon(s).",
+                    "Total to complete: {} for {count} addon(s).",
                     money(*total, currency)
+                ));
+            }
+            if unavailable > 0 {
+                lines.push(format!(
+                    "{unavailable} addon(s) unavailable (retired/unlisted): the collection cannot be completed on recorded facts."
                 ));
             }
         }

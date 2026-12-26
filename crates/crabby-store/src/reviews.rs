@@ -198,7 +198,7 @@ impl Reviews {
             ));
         }
         if self.entries.iter().any(|r| {
-            r.app_id == app_id
+            r.app_id.eq_ignore_ascii_case(app_id)
                 && r.author.eq_ignore_ascii_case(author)
                 && r.state != ReviewState::Rejected
         }) {
@@ -275,7 +275,11 @@ impl Reviews {
             distribution: [0; 5],
         };
         let mut stars_total = 0u64;
-        for review in self.entries.iter().filter(|r| r.app_id == app_id) {
+        for review in self
+            .entries
+            .iter()
+            .filter(|r| r.app_id.eq_ignore_ascii_case(app_id))
+        {
             match review.state {
                 ReviewState::Approved => {
                     summary.approved += 1;

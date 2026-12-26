@@ -531,7 +531,11 @@ enum RollbackOffer {
 /// is under the OS temp dir because staging is a verified cache,
 /// not a system install (nothing here executes an installer).
 fn store_home() -> PathBuf {
+    // Empty env (common in CI/wrappers) is unset, never
+    // the current directory: state/journals/recovery must
+    // not act in whatever directory launched the process.
     std::env::var_os("CRABBY_STORE_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("crabby-store"))
 }
@@ -12877,6 +12881,210 @@ const VALUE_FLAGS: &[&str] = &[
     "--wishlist-toggle",
 ];
 
+/// Every flag this binary understands (CLI + GUI).
+/// An unknown `--flag` (typo, or `--flag=value` form)
+/// refuses instead of being silently ignored while the
+/// command runs with defaults / dropped safety gates.
+const KNOWN_FLAGS: &[&str] = &[
+    "--addon-own",
+    "--addon-plan",
+    "--addon-record",
+    "--addons",
+    "--addons-quote",
+    "--alt",
+    "--app-detail",
+    "--app-id",
+    "--apply",
+    "--apply-delta",
+    "--artifact",
+    "--audit-library",
+    "--author",
+    "--auto-download",
+    "--base-dir",
+    "--base-file",
+    "--battery-pct",
+    "--body",
+    "--budget-bytes",
+    "--bundle-depth",
+    "--bundle-depth-record",
+    "--bundle-plan",
+    "--bundle-quote",
+    "--bundle-record",
+    "--bundles",
+    "--cache-dir",
+    "--cascade-dependents",
+    "--category",
+    "--channel",
+    "--charging",
+    "--check-manifest",
+    "--check-remote",
+    "--check-updates",
+    "--collection",
+    "--compat",
+    "--compat-check",
+    "--compat-device",
+    "--compat-require",
+    "--confirm",
+    "--conflicts",
+    "--currency",
+    "--decision",
+    "--delta-url",
+    "--denomination",
+    "--depends",
+    "--detail-media",
+    "--detail-permission",
+    "--detail-plan",
+    "--detail-privacy",
+    "--dev-responses",
+    "--dev-verif-record",
+    "--developer-verification",
+    "--dl-hist-record",
+    "--download",
+    "--download-history",
+    "--download-queue",
+    "--download-queue-apply",
+    "--edition",
+    "--editorial",
+    "--editorial-add",
+    "--editorial-plan",
+    "--editorial-record",
+    "--editorial-transition",
+    "--export-state",
+    "--facets-filter",
+    "--facets-record",
+    "--family-approvals",
+    "--family-record",
+    "--free-disk-bytes",
+    "--from-version",
+    "--generate-signing-key",
+    "--gift-plan",
+    "--gift-plans",
+    "--gift-validate",
+    "--grant-record",
+    "--grants-as-of",
+    "--height",
+    "--help",
+    "--history",
+    "--home",
+    "--host-conditions",
+    "--import-state",
+    "--install-batch-execute",
+    "--install-dir",
+    "--install-staged",
+    "--installed",
+    "--installed-version",
+    "--key-fingerprint",
+    "--kind",
+    "--label",
+    "--locale",
+    "--make-delta",
+    "--manifest-file",
+    "--manifest-url",
+    "--max-manifest-age-days",
+    "--member",
+    "--members",
+    "--metered",
+    "--name",
+    "--new-notes",
+    "--no-recommended",
+    "--notes-app",
+    "--notes-record",
+    "--now",
+    "--offline-bundle",
+    "--old-notes",
+    "--on-battery",
+    "--once",
+    "--opt-in",
+    "--out",
+    "--owned",
+    "--owner",
+    "--parental",
+    "--parental-approve",
+    "--parental-check",
+    "--parental-profile",
+    "--parental-rating",
+    "--parental-request",
+    "--pending",
+    "--plan-updates",
+    "--policy",
+    "--policy-file",
+    "--preorder",
+    "--preorder-cancel",
+    "--preorder-offer",
+    "--preorder-plan",
+    "--preorder-reserve",
+    "--preorder-transition",
+    "--present",
+    "--price-alert",
+    "--price-cents",
+    "--price-history",
+    "--price-record",
+    "--probe-host",
+    "--pubkey",
+    "--pubkey-from-seed-file",
+    "--purpose",
+    "--range-depends",
+    "--ratings-hist-record",
+    "--ratings-histogram",
+    "--reclaim",
+    "--recover-install-batch",
+    "--recover-installs",
+    "--recover-uninstalls",
+    "--region-pricing",
+    "--region-record",
+    "--remove-orphans",
+    "--render",
+    "--request",
+    "--required",
+    "--resolve-install",
+    "--response-record",
+    "--review-moderate",
+    "--review-submit",
+    "--reviews",
+    "--sandbox-grants",
+    "--search-facets",
+    "--seed-file",
+    "--sharing",
+    "--sharing-plan",
+    "--sharing-record",
+    "--sign-manifest",
+    "--sizes",
+    "--source",
+    "--stage-dir",
+    "--stars",
+    "--state",
+    "--storage",
+    "--storage-clear",
+    "--storage-clear-plan",
+    "--storage-measure",
+    "--storage-record",
+    "--subs-record",
+    "--subscriptions",
+    "--target-cents",
+    "--target-free-bytes",
+    "--theme",
+    "--throughput-bps",
+    "--title",
+    "--to-version",
+    "--today",
+    "--uninstall-execute",
+    "--uninstall-plan",
+    "--upd-sched-record",
+    "--update-notes-diff",
+    "--update-scheduling",
+    "--updates-report",
+    "--use",
+    "--user-active",
+    "--utc-offset-minutes",
+    "--version",
+    "--view",
+    "--volume-bytes",
+    "--width",
+    "--wishlist",
+    "--wishlist-toggle",
+    "--write-test-manifest",
+];
+
 fn installed_set(args: &[String]) -> Result<Vec<(String, Version)>, String> {
     // Real persisted installs only; the GUI preview seed is never
     // presented to the update checker as an installed set.
@@ -12912,6 +13120,9 @@ fn installed_set(args: &[String]) -> Result<Vec<(String, Version)>, String> {
 }
 
 fn cli_pubkey(args: &[String]) -> Result<[u8; 32], String> {
+    if args.iter().filter(|a| *a == "--pubkey").count() > 1 {
+        return Err("--pubkey given more than once".into());
+    }
     let hex = arg_value(args, "--pubkey").ok_or("--pubkey <64 hex> is required")?;
     let key = parse_pubkey_hex(hex).map_err(|e| e.to_string())?;
     // Once a production key is pinned, a user-typed key that
@@ -13138,9 +13349,22 @@ fn format_queue_plan(policy: &AutoUpdatePolicy, plan: &QueuePlan) -> Vec<String>
 /// own caps at the call site.
 fn parse_relation_specs(args: &[String]) -> Result<Vec<AppRelations>, String> {
     fn id_ok(id: &str) -> bool {
+        // Colon/@ are grammar separators here; whitespace
+        // and a leading dash mint phantom/flag-like apps.
         !id.is_empty()
             && id.chars().count() <= 128
-            && !id.chars().any(|c| c.is_control() || is_format_char(c))
+            && !id.starts_with('-')
+            && !id.chars().any(|c| {
+                c.is_control() || c.is_whitespace() || is_format_char(c) || matches!(c, ':' | '@')
+            })
+    }
+    if args
+        .iter()
+        .filter(|a| matches!(a.as_str(), "--depends" | "--conflicts"))
+        .count()
+        > crabby_store::deps::MAX_RELATIONS
+    {
+        return Err("too many relation specs; refusing".into());
     }
     let mut rows: Vec<AppRelations> = Vec::new();
     let row_for = |rows: &mut Vec<AppRelations>, app: &str| -> usize {
@@ -13215,9 +13439,14 @@ fn parse_relation_specs(args: &[String]) -> Result<Vec<AppRelations>, String> {
 /// fails before any planning.
 fn parse_ranged_specs(args: &[String]) -> Result<(Vec<RangedRelation>, OptionalPolicy), String> {
     fn id_ok(id: &str) -> bool {
+        // Colon/@ are grammar separators here; whitespace
+        // and a leading dash mint phantom/flag-like apps.
         !id.is_empty()
             && id.chars().count() <= 128
-            && !id.chars().any(|c| c.is_control() || is_format_char(c))
+            && !id.starts_with('-')
+            && !id.chars().any(|c| {
+                c.is_control() || c.is_whitespace() || is_format_char(c) || matches!(c, ':' | '@')
+            })
     }
     let mut ranged: Vec<RangedRelation> = Vec::new();
     let mut policy = OptionalPolicy::new();
@@ -13388,6 +13617,17 @@ fn format_offline_bundle(plan: &OfflineBundlePlan) -> Vec<String> {
 fn run_cli(args: &[String]) -> Option<i32> {
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let result: Result<(), String> = (|| {
+        for arg in args {
+            if arg.starts_with("--") && !KNOWN_FLAGS.contains(&arg.as_str()) {
+                let name = arg.split('=').next().unwrap_or(arg);
+                return Err(format!(
+                    "unknown argument {name:?}; refusing (typo or --flag=value form?)"
+                ));
+            }
+        }
+        if arg_value(args, "--home") == Some("") {
+            return Err("--home must not be empty".into());
+        }
         // Value flags must have a non-flag value, and
         // record/plan singletons given twice refuse instead
         // of silently applying the first.
@@ -13442,6 +13682,16 @@ fn run_cli(args: &[String]) -> Option<i32> {
             "--max-manifest-age-days",
             "--target-free-bytes",
             "--budget-bytes",
+            "--members",
+            "--collection",
+            "--currency",
+            "--denomination",
+            "--author",
+            "--title",
+            "--body",
+            "--today",
+            "--edition",
+            "--sizes",
         ] {
             if args.iter().filter(|a| *a == flag).count() > 1 {
                 return Err(format!("{flag} given more than once"));
@@ -15202,7 +15452,11 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 println!("developers: set CRABBY_STORE_MANIFEST_URL + CRABBY_STORE_PUBKEY in a debug build, or use --check-remote");
                 return Ok(());
             };
-            println!("{}: {}", config.source_label, config.manifest_url);
+            println!(
+                "{}: {}",
+                config.source_label,
+                redact_url_for_display(&config.manifest_url)
+            );
             let client = crabby_core::net::HttpClient::default();
             let home = store_home();
             let mut state = load_state(&home)?.unwrap_or_default();
@@ -15363,7 +15617,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 entry.app_id,
                 entry.version,
                 format_bytes(entry.size_bytes),
-                entry.url
+                redact_url_for_display(&entry.url)
             );
             let client = crabby_core::net::HttpClient::default();
             let base_dir = arg_value(args, "--base-dir").map(std::path::Path::new);
@@ -15925,19 +16179,25 @@ fn main() {
                     eprintln!("crabby-store: --check-manifest needs a path");
                     std::process::exit(2);
                 };
-                let pubkey_hex = args
-                    .windows(2)
-                    .find(|w| w[0] == "--pubkey")
-                    .map(|w| w[1].clone());
-                let Some(pubkey) = pubkey_hex
-                    .as_deref()
-                    .and_then(hex_decode)
-                    .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-                else {
-                    eprintln!("crabby-store: --check-manifest needs --pubkey <64 hex>");
-                    std::process::exit(2);
+                // Same trust gates as every other CLI path:
+                // pinned-key agreement, duplicate --pubkey
+                // refusal, freshness and channel. A
+                // self-signed or expired manifest must not
+                // print "manifest OK".
+                let pubkey = match cli_pubkey(&args) {
+                    Ok(key) => key,
+                    Err(e) => {
+                        eprintln!("crabby-store: --check-manifest: {e}");
+                        std::process::exit(2);
+                    }
                 };
-                match load_signed_manifest_file(std::path::Path::new(&path), &pubkey) {
+                match load_signed_manifest_file(std::path::Path::new(&path), &pubkey)
+                    .map_err(|e| e.to_string())
+                    .and_then(|manifest| {
+                        cli_manifest_freshness(&manifest)?;
+                        cli_channel_gate(&args, &manifest)?;
+                        Ok(manifest)
+                    }) {
                     Ok(manifest) => {
                         println!(
                             "manifest OK: channel={} generated-at={} entries={} rollout={}% (device bucket not evaluated by --check-manifest)",
@@ -15946,7 +16206,13 @@ fn main() {
                             manifest.entries.len(),
                             manifest.effective_rollout_percent()
                         );
-                        let installed = installed_set(&args).unwrap_or_default();
+                        let installed = match installed_set(&args) {
+                            Ok(installed) => installed,
+                            Err(e) => {
+                                eprintln!("crabby-store: {e}");
+                                std::process::exit(1);
+                            }
+                        };
                         print_offers(&check_updates(&installed, &manifest));
                         print_revoked_warnings(&installed, &manifest);
                     }
@@ -17697,6 +17963,19 @@ mod gui_wiring_tests {
             vec!["--present".to_string(), spec.clone()],
             vec!["--volume-bytes".to_string(), "100".to_string()],
             vec!["--purpose".to_string(), "fresh".to_string()],
+            // Unknown/typo'd and --flag=value arguments refuse
+            // instead of running with dropped safety gates.
+            vec![
+                "--uninstall-execute".to_string(),
+                "--manifest-fiel".to_string(),
+                "m.txt".to_string(),
+            ],
+            vec!["--wishlist".to_string(), "--home=/tmp/x".to_string()],
+            vec![
+                "--wishlist".to_string(),
+                "--home".to_string(),
+                "".to_string(),
+            ],
         ] {
             assert_eq!(run_cli(&args), Some(1), "{args:?}");
         }

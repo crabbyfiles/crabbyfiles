@@ -1166,6 +1166,10 @@ pub fn save_state(home: &Path, state: &StoreState) -> Result<PathBuf, String> {
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
+            // O_NOFOLLOW|O_NONBLOCK: a planted FIFO at the
+            // lock path must refuse promptly, not block the
+            // open (and every save) forever. flock semantics
+            // are unaffected by O_NONBLOCK.
             #[cfg(any(
                 target_os = "macos",
                 target_os = "freebsd",
@@ -1173,7 +1177,7 @@ pub fn save_state(home: &Path, state: &StoreState) -> Result<PathBuf, String> {
                 target_os = "openbsd",
                 target_os = "dragonfly"
             ))]
-            options.custom_flags(0x0100); // O_NOFOLLOW (BSD)
+            options.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW|O_NONBLOCK (BSD)
             #[cfg(not(any(
                 target_os = "macos",
                 target_os = "freebsd",
@@ -1181,7 +1185,7 @@ pub fn save_state(home: &Path, state: &StoreState) -> Result<PathBuf, String> {
                 target_os = "openbsd",
                 target_os = "dragonfly"
             )))]
-            options.custom_flags(0o400_000); // O_NOFOLLOW (Linux)
+            options.custom_flags(0o400_000 | 0o4_000); // O_NOFOLLOW|O_NONBLOCK (Linux)
         }
         options
             .open(&lock_path)
