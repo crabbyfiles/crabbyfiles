@@ -45,5 +45,5 @@
   "owner_todo": [
     "Confirm accent color (proposal)."
   ],
-  "long_description": "Crabby PDF opens, searches, annotates, fills forms in, signs, organizes pages and prints PDFs with Crabby's own pure-Rust engine. It handles encrypted and linearized files, optional-content layers, embedded attachments (including inline filespecs), AcroForms, page labels, named destinations and link annotations, with document properties (Info + XMP), keyboard/screen-reader semantics and en/fr/de/es chrome. Editor-lite by design."
+  "long_description": "Crabby PDF opens, searches, annotates, fills forms in, signs, organizes pages and prints PDFs with Crabby's own pure-Rust engine. It handles encrypted and linearized files, optional-content layers, embedded attachments (including inline filespecs), AcroForms, page labels, named destinations and link annotations, with document properties (Info + XMP), keyboard/screen-reader semantics and en/fr/de/es chrome. Editor-lite by design. The 2026-12-26 unified UI overhaul restyled PDF with a command-pill toolbar, glass sidebar and framed rounded canvas."
 }
