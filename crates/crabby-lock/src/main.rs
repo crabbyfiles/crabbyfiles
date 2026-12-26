@@ -29,8 +29,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
-    shadow_alpha, stroke, wash_alpha, HoverFades,
+    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
+    scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -379,7 +379,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
     let status_bar = Rect::new(content_x, h - 48.0, content_w, 36.0);
     let avail_h = (h - 68.0 - 60.0).max(420.0);
-    let panel_h = avail_h.min(980.0);
+    let panel_h = avail_h.min(panel_size::PANEL_MAX_H);
     let panel_y = 68.0 + (avail_h - panel_h) / 2.0;
     Layout {
         sidebar,
@@ -1780,9 +1780,9 @@ fn draw_clipped(
     );
     draw_command_bar(app, text, &mut p, &l);
     let left_w = if l.content_w >= breakpoint::CONTENT_WIDE_W {
-        560.0
+        panel_size::CREDENTIAL_W
     } else {
-        (l.content_w * 0.46).clamp(420.0, 540.0)
+        (l.content_w * 0.46).clamp(panel_size::CREDENTIAL_W_MIN, panel_size::CREDENTIAL_W_MAX)
     };
     draw_lock_panel(
         app,
@@ -2041,7 +2041,12 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
 fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let app_pal = app_palette(app.kind);
     let cx = l.content_x + l.content_w / 2.0;
-    let card = Rect::new(cx - 300.0, l.panel_y + 120.0, 600.0, 220.0);
+    let card = Rect::new(
+        cx - panel_size::STATE_W / 2.0,
+        l.panel_y + 120.0,
+        panel_size::STATE_W,
+        panel_size::STATE_H,
+    );
     p.rounded_rect(card, radius_token(18.0), app_pal.content.with_alpha(255));
     p.border(card, radius_token(18.0), stroke::HAIRLINE, app_pal.line);
     chrome::crab_mark(
@@ -2402,7 +2407,12 @@ fn draw_lock_panel(
             app.hits.push(r, id);
         }
     } else {
-        let panel = Rect::new(cx - 164.0, pad_y, 328.0, 188.0 * sc);
+        let panel = Rect::new(
+            cx - panel_size::PIN_PANEL_W / 2.0,
+            pad_y,
+            panel_size::PIN_PANEL_W,
+            188.0 * sc,
+        );
         p.rounded_rect(panel, radius_token(10.0), pal.chip);
         p.border(panel, radius_token(10.0), stroke::HAIRLINE, pal.border);
         let lines: [&str; 7] = if app.auth_chkpwd {
@@ -2441,7 +2451,12 @@ fn draw_lock_panel(
 
     // Unlock button, with lockout countdown when throttled.
     let remaining = app.controller.current_lockout().remaining_secs(now);
-    let unlock = Rect::new(cx - 164.0, yy(584.0), 328.0, 46.0 * sc);
+    let unlock = Rect::new(
+        cx - panel_size::PIN_PANEL_W / 2.0,
+        yy(584.0),
+        panel_size::PIN_PANEL_W,
+        46.0 * sc,
+    );
     if remaining > 0 {
         p.rounded_rect(unlock, radius_token(9.0), pal.chip);
         p.border(unlock, radius_token(9.0), stroke::FINE, pal.border);
@@ -4964,5 +4979,23 @@ mod dialog_token_tests {
         assert_eq!(dialog::UNLOCKED.width, 520.0);
         assert_eq!(dialog::UNLOCKED.height, 248.0);
         assert_eq!(dialog::EDGE_MARGIN, 48.0);
+    }
+}
+
+#[cfg(test)]
+mod panel_token_tests {
+    use crabby_suite_ui::panel_size;
+
+    #[test]
+    fn panel_levels_pinned() {
+        // layout.panel.size.* levels pin the exact fixed
+        // panel/card dimensions this app drew before
+        // adoption; nominal, not density-scaled.
+        assert_eq!(panel_size::PANEL_MAX_H, 980.0);
+        assert_eq!(panel_size::CREDENTIAL_W, 560.0);
+        assert_eq!(panel_size::CREDENTIAL_W_MIN, 420.0);
+        assert_eq!(panel_size::CREDENTIAL_W_MAX, 540.0);
+        assert_eq!(panel_size::PIN_PANEL_W, 328.0);
+        assert_eq!(panel_size::STATE_H, 220.0);
     }
 }
