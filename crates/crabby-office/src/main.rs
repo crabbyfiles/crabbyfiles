@@ -37,7 +37,7 @@ use crabby_office::import::{import_path, ImportedOffice};
 use crabby_office::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintSeverity};
 use crabby_office::ui::{draw, AppMode, OfficeApp};
 use crabby_office::{Deck, Document, Sheet};
-use crabby_suite_ui::chrome::{self, Text};
+use crabby_suite_ui::chrome::{self, DamagePresenter, PresentDecision, Text};
 use foundation::Point;
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
 use render::Framebuffer;
@@ -4317,6 +4317,10 @@ fn main() {
     window.set_min_size(720, 450);
     let (mut w, mut h) = window.size();
     let mut dirty = true;
+    // Shared damage presenter: reused buffers hoisted above
+    // the loop (was a fresh Framebuffer per dirty frame),
+    // identical frames skip present.
+    let mut presenter = DamagePresenter::new(w, h);
     let mut shown_title = String::new();
     loop {
         match window.next_event(Duration::from_millis(120)) {
@@ -4465,9 +4469,22 @@ fn main() {
             }
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            draw(
+                &mut app,
+                &text,
+                presenter.frame(pw, ph),
+                w as f32,
+                h as f32,
+                scale,
+            );
+            let (decision, pixels) = presenter.finish(pw, ph);
+            match decision {
+                PresentDecision::Skip => {}
+                PresentDecision::Region(x, y, rw, rh) => {
+                    window.present_region(pixels, pw, ph, (x, y, rw, rh))
+                }
+                PresentDecision::Full => window.present(pixels, pw, ph),
+            }
             dirty = false;
         }
     }
