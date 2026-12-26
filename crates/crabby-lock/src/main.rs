@@ -29,8 +29,9 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    row_pitch, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha, HoverFades,
+    breakpoint, content, control_token, dialog, elevation, hover_fill, icon_token, panel_size,
+    radius_token, row_pitch, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha,
+    HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -368,18 +369,23 @@ fn layout_content(w: f32, h: f32) -> Layout {
             16.0,
             124.0 + i as f32 * row_pitch::NAV,
             sidebar_w - 32.0,
-            42.0,
+            control_token(42.0),
         );
     }
     let avail = (w - sidebar_w - 48.0).max(320.0);
     let content_w = avail.min(content::STANDARD);
     let content_x = sidebar_w + 24.0 + (avail - content_w) / 2.0;
-    let refresh_btn = Rect::new(content_x + content_w - 84.0, 20.0, 84.0, 36.0);
+    let refresh_btn = Rect::new(
+        content_x + content_w - 84.0,
+        20.0,
+        84.0,
+        control_token(36.0),
+    );
     let tx = refresh_btn.x() - 12.0 - 192.0;
     let theme_btns = [
-        Rect::new(tx, 20.0, 64.0, 36.0),
-        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
-        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+        Rect::new(tx, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 64.0, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 128.0, 20.0, 64.0, control_token(36.0)),
     ];
     let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
     let status_bar = Rect::new(content_x, h - 48.0, content_w, 36.0);
@@ -1682,7 +1688,12 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
 /// Caps Lock state everywhere, so clicking toggles a labelled
 /// simulation rather than pretending to sense the keyboard.
 fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal: &Pal) -> Rect {
-    let chip = Rect::new(field.right() - 68.0, field.y() + 11.0, 56.0, 26.0);
+    let chip = Rect::new(
+        field.right() - 68.0,
+        field.y() + 11.0,
+        56.0,
+        control_token(26.0),
+    );
     if caps_on {
         p.rounded_rect(
             chip,
@@ -1934,7 +1945,7 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         l.accent_btn.x() - 8.0,
         16.0,
         l.refresh_btn.right() - l.accent_btn.x() + 16.0,
-        44.0,
+        control_token(44.0),
     );
     p.rounded_rect(pill_r, radius_token(22.0), app_pal.content.with_alpha(255));
     p.border(pill_r, radius_token(22.0), stroke::HAIRLINE, app_pal.line);
@@ -2143,7 +2154,7 @@ fn draw_lock_panel(
         "LIVE FEEDS"
     };
     let cw = text.width(chip_label, 11.5) + 24.0;
-    let chip = Rect::new(x + 18.0, yy(14.0), cw, 24.0);
+    let chip = Rect::new(x + 18.0, yy(14.0), cw, control_token(24.0));
     p.rounded_rect(
         chip,
         radius_token(11.0),
@@ -2165,7 +2176,7 @@ fn draw_lock_panel(
         true,
     );
     // 12/24h toggle, top-right.
-    let toggle = Rect::new(x + w - 18.0 - 94.0, yy(12.0), 94.0, 28.0);
+    let toggle = Rect::new(x + w - 18.0 - 94.0, yy(12.0), 94.0, control_token(28.0));
     chrome::button(
         text,
         p,
@@ -2250,7 +2261,12 @@ fn draw_lock_panel(
         .shake_started
         .map(|t| shake_offset_ms(t.elapsed().as_millis() as u64, app.a11y.reduce_motion))
         .unwrap_or(0.0);
-    let field = Rect::new(cx - 180.0 + shake, yy(258.0), 360.0, 48.0 * sc);
+    let field = Rect::new(
+        cx - 180.0 + shake,
+        yy(258.0),
+        360.0,
+        control_token(48.0) * sc,
+    );
     p.shadow(
         field,
         radius_token(10.0),
@@ -2306,7 +2322,7 @@ fn draw_lock_panel(
     // (demo is unrestricted); otherwise the label states
     // the configured method instead of inviting entry the
     // policy would refuse.
-    let kind_btn = Rect::new(cx - 180.0, yy(318.0), 176.0, 34.0);
+    let kind_btn = Rect::new(cx - 180.0, yy(318.0), 176.0, control_token(34.0));
     if app.controller.method_allowed(entry.kind().other()) && !app.auth_chkpwd {
         chrome::button(
             text,
@@ -2336,7 +2352,7 @@ fn draw_lock_panel(
         );
     }
     if app.demo {
-        let r = Rect::new(cx + 4.0, yy(318.0), 176.0, 34.0);
+        let r = Rect::new(cx + 4.0, yy(318.0), 176.0, control_token(34.0));
         chrome::button(
             text,
             p,
@@ -2505,7 +2521,7 @@ fn draw_lock_panel(
         };
         let label = label_owned.as_str();
         let bw = text.width(label, 13.0) + 42.0;
-        let r = Rect::new(ux, uy, bw, 34.0);
+        let r = Rect::new(ux, uy, bw, control_token(34.0));
         let selected = i == app.controller.selected;
         let style = if selected {
             chrome::Btn::Selected
@@ -2603,7 +2619,7 @@ fn draw_side_cards(
     chrome::heading(text, p, "Notifications", x + 20.0, y + 30.0, pal);
     let priv_label = app.policy.privacy.label();
     let pw = text.width(priv_label, 12.5) + 68.0;
-    let priv_btn = Rect::new(x + w - 20.0 - pw, y + 12.0, pw, 32.0);
+    let priv_btn = Rect::new(x + w - 20.0 - pw, y + 12.0, pw, control_token(32.0));
     text.draw(
         p,
         &text.fit(
@@ -2671,7 +2687,7 @@ fn draw_side_cards(
         let previews = app.cached_previews();
         let mut ry = y + 54.0 * sc;
         for (n, preview) in app.notifications.iter().take(3).zip(previews.iter()) {
-            let row = Rect::new(x + 16.0, ry, w - 32.0, 44.0 * sc);
+            let row = Rect::new(x + 16.0, ry, w - 32.0, control_token(44.0) * sc);
             p.rounded_rect(row, radius_token(8.0), pal.chip);
             // App tile with initial.
             let tile = Rect::new(row.x() + 9.0, ry + 7.0, 30.0, 30.0);
@@ -2853,7 +2869,7 @@ fn draw_side_cards(
         let controls_y = media_y + 48.0;
         let mut bx = x + w - 20.0 - 52.0 * 3.0 - 16.0;
         for (id, kind) in [("media-prev", 0), ("media-play", 1), ("media-next", 2)] {
-            let r = Rect::new(bx, controls_y, 52.0, 44.0);
+            let r = Rect::new(bx, controls_y, 52.0, control_token(44.0));
             chrome::button(
                 text,
                 p,
@@ -2888,8 +2904,8 @@ fn draw_side_cards(
         }
         // Volume.
         let vy = media_y + 102.0;
-        let plus = Rect::new(x + w - 58.0, vy, 38.0, 32.0);
-        let minus = Rect::new(x + w - 146.0, vy, 38.0, 32.0);
+        let plus = Rect::new(x + w - 58.0, vy, 38.0, control_token(32.0));
+        let minus = Rect::new(x + w - 146.0, vy, 38.0, control_token(32.0));
         chrome::button(
             text,
             p,
@@ -2971,7 +2987,12 @@ fn draw_side_cards(
     };
     if fill_w > 0.0 {
         p.rounded_rect(
-            Rect::new(batt.x() + 2.0, by + 2.0, fill_w.max(2.0), 22.0),
+            Rect::new(
+                batt.x() + 2.0,
+                by + 2.0,
+                fill_w.max(2.0),
+                control_token(22.0),
+            ),
             radius_token(4.0),
             fill_color,
         );
@@ -3029,7 +3050,7 @@ fn draw_side_cards(
     );
     // Explicit logind lock request (request-only; the system
     // owns the real lock surface).
-    let lock_btn = Rect::new(x + 20.0, ny + 84.0 * sc, col_w - 8.0, 34.0);
+    let lock_btn = Rect::new(x + 20.0, ny + 84.0 * sc, col_w - 8.0, control_token(34.0));
     chrome::button(
         text,
         p,
@@ -3062,8 +3083,8 @@ fn draw_side_cards(
     let mut ry = sy + 42.0 * sc;
     // Idle timeout stepper.
     text.draw(p, "Lock after idle", px, ry + 21.0, 13.0, pal.muted);
-    let minus = Rect::new(px + col_w - 158.0, ry, 36.0, 32.0);
-    let plus = Rect::new(px + col_w - 36.0, ry, 36.0, 32.0);
+    let minus = Rect::new(px + col_w - 158.0, ry, 36.0, control_token(32.0));
+    let plus = Rect::new(px + col_w - 36.0, ry, 36.0, control_token(32.0));
     chrome::button(
         text,
         p,
@@ -3135,18 +3156,20 @@ fn draw_side_cards(
         draw_switch(
             app,
             p,
-            Rect::new(px + col_w - 52.0, ry + 2.0, 52.0, 28.0),
+            Rect::new(px + col_w - 52.0, ry + 2.0, 52.0, control_token(28.0)),
             on,
             pal,
         );
-        app.hits
-            .push(Rect::new(px + col_w - 52.0, ry + 2.0, 52.0, 28.0), id);
+        app.hits.push(
+            Rect::new(px + col_w - 52.0, ry + 2.0, 52.0, control_token(28.0)),
+            id,
+        );
         ry += row_pitch::TOGGLE * sc;
     }
     text.draw(p, "Require credential", px, ry + 21.0, 13.0, pal.muted);
     let grace_label = app.policy.grace_label();
     let gw = text.width(&grace_label, 12.5) + 68.0;
-    let grace = Rect::new(px + col_w - gw, ry, gw, 32.0);
+    let grace = Rect::new(px + col_w - gw, ry, gw, control_token(32.0));
     chrome::button(
         text,
         p,
@@ -3181,7 +3204,7 @@ fn draw_side_cards(
         ("Announcements", app.a11y.announcements, "a11y-announce"),
     ] {
         let bw = text.width(label, 12.5) + a11y_pad;
-        let r = Rect::new(ax, ay + 22.0, bw, 34.0);
+        let r = Rect::new(ax, ay + 22.0, bw, control_token(34.0));
         // Surface + centred label directly: chrome::button's
         // internal fit truncates these labels at laptop widths
         // even though the measured width fits.
@@ -3314,7 +3337,12 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
             Color::WHITE.with_alpha(205),
         );
     }
-    let relock = Rect::new(r.x() + dw - 16.0 - 150.0, r.y() + dh - 58.0, 150.0, 42.0);
+    let relock = Rect::new(
+        r.x() + dw - 16.0 - 150.0,
+        r.y() + dh - 58.0,
+        150.0,
+        control_token(42.0),
+    );
     // Opaque accent button on the navy dialog.
     p.rounded_rect(relock, radius_token(9.0), pal.accent);
     text.draw_center(
@@ -5047,5 +5075,33 @@ mod sidebar_token_tests {
             );
         }
         assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod control_token_tests {
+    #[test]
+    fn control_heights_preserve_nominal_and_scale() {
+        // Shared control.height.* bands pin the exact
+        // heights this app drew before adoption:
+        // pixel-identical at default density, scaling
+        // with the UI slider instead of freezing literals.
+        let at = |ui_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                ui_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [22.0, 24.0, 26.0, 28.0, 32.0, 34.0, 36.0, 42.0, 44.0, 48.0] {
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
     }
 }
