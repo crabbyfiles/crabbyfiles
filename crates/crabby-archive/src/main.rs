@@ -156,7 +156,7 @@ impl DrawCtx {
 
 /// Density-scaled (was const 52.0 at 100%).
 fn title_h() -> f32 {
-    52.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
+    suite::density_scaled(52.0, 56.0, crabby_suite_ui::density_metrics().title_h)
 }
 /// Density-scaled (was const 48.0 at 100%).
 fn cmd_h() -> f32 {
@@ -166,7 +166,7 @@ fn cmd_h() -> f32 {
 }
 /// Density-scaled (was const 30.0 at 100%).
 fn status_h() -> f32 {
-    30.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
+    suite::density_scaled(30.0, 32.0, crabby_suite_ui::density_metrics().status_h)
 }
 /// Effective layout scale: UI scale and text scale compose in
 /// `text()`, so spacing derived from it tracks both sliders.
@@ -203,7 +203,7 @@ fn render_dimensions_for(logical: (u32, u32), ui_scale_pct: u16) -> (u32, u32, f
 }
 /// Density-scaled (was const 34.0 at 100%).
 fn row_h() -> f32 {
-    34.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    suite::density_scaled(34.0, 40.0, crabby_suite_ui::density_metrics().row_h)
 }
 
 // Text rendering uses the shared `crabby_suite_ui::Text`
