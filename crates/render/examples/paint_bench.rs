@@ -195,6 +195,67 @@ fn scene_corners_polygon(fb: &mut Framebuffer, w: f32, h: f32) {
     }
 }
 
+// Checkpoint-2 focused scenes: isolate the three named hot
+// spots (shadow falloff band, glass edge refraction band,
+// image bilinear) from the composite scenes above.
+fn scene_shadow_only(fb: &mut Framebuffer, w: f32, h: f32) {
+    let mut p = Painter::new(fb);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgb(245, 246, 248));
+    let cw = (w - 110.0) / 10.0;
+    let ch = (h - 110.0) / 10.0;
+    for i in 0..100 {
+        let x = 10.0 + (i % 10) as f32 * (cw + 10.0);
+        let y = 10.0 + (i / 10) as f32 * (ch + 10.0);
+        p.shadow(
+            Rect::new(x, y, cw, ch),
+            8.0,
+            Point::new(0.0, 2.0),
+            12.0,
+            Color::rgba(0, 0, 0, 40),
+        );
+    }
+    // One large soft shadow (blur 32) over the centre.
+    p.shadow(
+        Rect::new(w * 0.3, h * 0.3, w * 0.4, h * 0.4),
+        16.0,
+        Point::new(0.0, 6.0),
+        32.0,
+        Color::rgba(0, 0, 0, 60),
+    );
+}
+
+fn scene_glass_edge(fb: &mut Framebuffer, w: f32, h: f32) {
+    let mut p = Painter::new(fb);
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, h),
+        0.0,
+        Color::rgb(24, 32, 48),
+        Color::rgb(10, 14, 24),
+    );
+    // Grid of small glass panels: the 12px refraction/rim
+    // edge band is most of each panel's area.
+    let (pw, ph) = (150.0f32, 100.0f32);
+    let mut y = 12.0;
+    while y + ph < h {
+        let mut x = 12.0;
+        while x + pw < w {
+            p.glass_panel(
+                Rect::new(x, y, pw, ph),
+                12.0,
+                Color::rgba(52, 60, 78, 140),
+                7.0,
+            );
+            x += pw + 12.0;
+        }
+        y += ph + 12.0;
+    }
+}
+
+fn scene_image_up(fb: &mut Framebuffer, w: f32, h: f32, img: &Image) {
+    let mut p = Painter::new(fb);
+    p.image_rect(img, Rect::new(0.0, 0.0, w, h));
+}
+
 fn bench(name: &str, w: u32, h: u32, iters: u32, mut scene: impl FnMut(&mut Framebuffer)) {
     let mut fb = Framebuffer::new(w, h);
     scene(&mut fb); // warmup (caches, scratch buffers)
@@ -234,6 +295,9 @@ fn main() {
         bench("corners+polygon", w, h, scale, |fb| {
             scene_corners_polygon(fb, wf, hf)
         });
+        bench("shadow-only", w, h, scale, |fb| scene_shadow_only(fb, wf, hf));
+        bench("glass-edge-grid", w, h, scale, |fb| scene_glass_edge(fb, wf, hf));
+        bench("image-full-up", w, h, scale, |fb| scene_image_up(fb, wf, hf, &img));
         // App main-loop pattern audit: fresh framebuffer per frame
         // (allocation + zeroing) vs reusing one buffer.
         bench("alloc+fill/frame", w, h, scale * 2, |fb| {
