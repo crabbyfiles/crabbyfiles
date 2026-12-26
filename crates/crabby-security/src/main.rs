@@ -33,7 +33,7 @@ use crabby_suite_ui::{
     app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
     wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, SuiteA11y,
 };
-use crabby_suite_ui::{elevation, hover_fill, icon_token, radius_token, HoverFades};
+use crabby_suite_ui::{control_token, elevation, hover_fill, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -1424,22 +1424,22 @@ struct Layout {
 fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar = Rect::new(0.0, 0.0, 248.0, h);
     let nav = [
-        Rect::new(16.0, 132.0, 216.0, 46.0),
-        Rect::new(16.0, 184.0, 216.0, 46.0),
-        Rect::new(16.0, 236.0, 216.0, 46.0),
-        Rect::new(16.0, 288.0, 216.0, 46.0),
-        Rect::new(16.0, 340.0, 216.0, 46.0),
+        Rect::new(16.0, 132.0, 216.0, control_token(46.0)),
+        Rect::new(16.0, 184.0, 216.0, control_token(46.0)),
+        Rect::new(16.0, 236.0, 216.0, control_token(46.0)),
+        Rect::new(16.0, 288.0, 216.0, control_token(46.0)),
+        Rect::new(16.0, 340.0, 216.0, control_token(46.0)),
     ];
     let avail = (w - 248.0 - 48.0).max(320.0);
     let cw = avail.min(1720.0);
     let cx = 248.0 + 24.0 + (avail - cw) / 2.0;
     let content = Rect::new(cx, 0.0, cw, h);
-    let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
+    let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, control_token(36.0));
     let tx = refresh_btn.x() - 12.0 - 192.0;
     let theme_btns = [
-        Rect::new(tx, 20.0, 64.0, 36.0),
-        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
-        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+        Rect::new(tx, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 64.0, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 128.0, 20.0, 64.0, control_token(36.0)),
     ];
     Layout {
         sidebar,
@@ -1448,7 +1448,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
         accent_btn: Rect::new(tx - 48.0, 20.0, 36.0, 36.0),
         theme_btns,
         refresh_btn,
-        about_btn: Rect::new(16.0, h - 116.0, 216.0, 40.0),
+        about_btn: Rect::new(16.0, h - 116.0, 216.0, control_token(40.0)),
         status_bar: Rect::new(content.x(), h - 40.0, content.width(), 28.0),
     }
 }
@@ -1510,9 +1510,9 @@ fn icon_status(kind: ThemeKind, p: &mut Painter, cx: f32, cy: f32, s: Status) {
     match s {
         Status::Protected => {
             p.circle(Point::new(cx, cy), 11.0, c);
-            icon_check(p, cx, cy, icon_token(8.0), Color::WHITE);
+            icon_check(p, cx, cy, 8.0, Color::WHITE);
         }
-        Status::Attention => icon_warn(p, cx, cy, icon_token(12.0), c),
+        Status::Attention => icon_warn(p, cx, cy, 12.0, c),
         Status::AtRisk => {
             p.circle(Point::new(cx, cy), 11.0, c);
             p.line(
@@ -1677,7 +1677,7 @@ fn icon_category(p: &mut Painter, cat: Category, cx: f32, cy: f32, color: Color)
             );
         }
         Category::MalwareScan => {
-            icon_shield(p, cx, cy, icon_token(13.0), color);
+            icon_shield(p, cx, cy, 13.0, color);
             p.circle_border(Point::new(cx + 1.0, cy - 1.0), 4.5, 2.2, Color::WHITE);
             p.line(
                 Point::new(cx + 4.5, cy + 2.5),
@@ -1690,7 +1690,7 @@ fn icon_category(p: &mut Painter, cat: Category, cx: f32, cy: f32, color: Color)
 }
 fn icon_nav(p: &mut Painter, page: Page, cx: f32, cy: f32, color: Color) {
     match page {
-        Page::Overview => icon_shield(p, cx, cy, icon_token(11.0), color),
+        Page::Overview => icon_shield(p, cx, cy, 11.0, color),
         Page::Scan => icon_category(p, Category::MalwareScan, cx, cy, color),
         Page::Privacy => icon_category(p, Category::DiskEncryption, cx, cy, color),
         Page::Agent => icon_category(p, Category::AgentApi, cx, cy, color),
@@ -1719,7 +1719,7 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
 
 fn pill(text: &Text, p: &mut Painter, label: &str, right: f32, cy: f32, color: Color) -> Rect {
     let w = text.width(label, 12.0) + 38.0;
-    let r = Rect::new(right - w, cy - 13.0, w, 26.0);
+    let r = Rect::new(right - w, cy - 13.0, w, control_token(26.0));
     p.rounded_rect(r, radius_token(13.0), color.with_alpha(wash_alpha::PILL));
     p.border(r, radius_token(13.0), 1.0, color.with_alpha(160));
     p.circle(Point::new(r.x() + 13.0, cy), 4.0, color);
@@ -1768,7 +1768,7 @@ fn toggle_switch(
     accent: Color,
     track_off: Color,
 ) {
-    let r = Rect::new(right - 52.0, cy - 15.0, 52.0, 30.0);
+    let r = Rect::new(right - 52.0, cy - 15.0, 52.0, control_token(30.0));
     let track = if on { accent } else { track_off };
     p.rounded_rect(
         r,
@@ -2154,7 +2154,7 @@ fn draw_clipped(
     // Deep navy sidebar in every theme (shared sidebar token):
     // small 18px crab mark, no tile, coral-active nav.
     p.rounded_rect_gradient(l.sidebar, 0.0, pal.chrome, pal.chrome_bottom);
-    suite::crab_mark(&mut p, Point::new(34.0, 36.0), icon_token(9.0), accent_fill);
+    suite::crab_mark(&mut p, Point::new(34.0, 36.0), 9.0, accent_fill);
     text.draw(
         &mut p,
         tr(app.locale, "title"),
@@ -2304,7 +2304,7 @@ fn draw_clipped(
         l.status_bar.x(),
         l.status_bar.y() - 2.0,
         l.status_bar.width(),
-        32.0,
+        control_token(32.0),
     );
     p.rounded_rect(fr, radius_token(16.0), pal.card);
     p.border(fr, radius_token(16.0), 1.0, pal.line);
@@ -2340,7 +2340,7 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         l.accent_btn.x() - 8.0,
         16.0,
         l.refresh_btn.right() - l.accent_btn.x() + 16.0,
-        44.0,
+        control_token(44.0),
     );
     p.rounded_rect(pill_r, radius_token(22.0), pal.card);
     p.border(pill_r, radius_token(22.0), 1.0, pal.line);
@@ -2391,13 +2391,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let accent_fill = pal.accent;
     let card = Rect::new(l.content.center().x - 300.0, 220.0, 600.0, 220.0);
     panel(app, p, card, radius_token(18.0));
-    icon_shield(
-        p,
-        card.center().x,
-        card.y() + 58.0,
-        icon_token(26.0),
-        accent_fill,
-    );
+    icon_shield(p, card.center().x, card.y() + 58.0, 26.0, accent_fill);
     let (title, body) = match app.ui_state {
         UiState::Empty => (
             "Nothing to show yet",
@@ -2661,9 +2655,9 @@ fn scan_layout(l: &Layout) -> ScanLayout {
     let c = l.content;
     let y = 84.0 + 132.0 + 16.0;
     ScanLayout {
-        hash_btn: Rect::new(c.x() + 20.0, y + 118.0, 196.0, 40.0),
-        scan_btn: Rect::new(c.x() + 228.0, y + 118.0, 216.0, 40.0),
-        quarantine_btn: Rect::new(c.x() + 456.0, y + 118.0, 216.0, 40.0),
+        hash_btn: Rect::new(c.x() + 20.0, y + 118.0, 196.0, control_token(40.0)),
+        scan_btn: Rect::new(c.x() + 228.0, y + 118.0, 216.0, control_token(40.0)),
+        quarantine_btn: Rect::new(c.x() + 456.0, y + 118.0, 216.0, control_token(40.0)),
     }
 }
 
@@ -3137,8 +3131,18 @@ fn dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
 }
 fn buttons_for(d: Rect) -> (Rect, Rect) {
     (
-        Rect::new(d.right() - 292.0, d.bottom() - 64.0, 132.0, 42.0),
-        Rect::new(d.right() - 148.0, d.bottom() - 64.0, 132.0, 42.0),
+        Rect::new(
+            d.right() - 292.0,
+            d.bottom() - 64.0,
+            132.0,
+            control_token(42.0),
+        ),
+        Rect::new(
+            d.right() - 148.0,
+            d.bottom() - 64.0,
+            132.0,
+            control_token(42.0),
+        ),
     )
 }
 
@@ -3169,7 +3173,7 @@ fn totp_field_rects(mode: totp_gui::TotpFormMode, d: Rect) -> Vec<(totp_gui::Tot
                     d.x() + 28.0,
                     d.y() + 144.0 + i as f32 * 78.0,
                     d.width() - 56.0,
-                    42.0,
+                    control_token(42.0),
                 ),
             )
         })
@@ -3210,7 +3214,7 @@ fn vault_field_rects(
                         d.x() + 28.0,
                         d.y() + 348.0 + i as f32 * 66.0,
                         d.width() - 56.0,
-                        42.0,
+                        control_token(42.0),
                     ),
                 )
             })
@@ -3230,7 +3234,7 @@ fn vault_field_rects(
                     d.x() + 28.0,
                     d.y() + 144.0 + i as f32 * 78.0,
                     d.width() - 56.0,
-                    42.0,
+                    control_token(42.0),
                 ),
             )
         })
@@ -3240,7 +3244,7 @@ fn vault_field_rects(
 /// Third button slot on the unlocked panel (Close), opposite
 /// the Lock / Add entry pair from `buttons_for`.
 fn vault_close_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 28.0, d.bottom() - 64.0, 132.0, 42.0)
+    Rect::new(d.x() + 28.0, d.bottom() - 64.0, 132.0, control_token(42.0))
 }
 
 /// Visible entry rows on the unlocked panel: at most five,
@@ -3259,7 +3263,7 @@ fn vault_entry_row_rects(form: &vault_gui::VaultForm, d: Rect) -> Vec<(u64, Rect
                     d.x() + 20.0,
                     d.y() + 140.0 + i as f32 * 26.0,
                     d.width() - 40.0,
-                    24.0,
+                    control_token(24.0),
                 ),
             )
         })
@@ -3272,9 +3276,9 @@ fn vault_action_rects(d: Rect) -> (Rect, Rect, Rect) {
     let w = (d.width() - 56.0 - 16.0) / 3.0;
     let y = d.y() + 294.0;
     (
-        Rect::new(d.x() + 28.0, y, w, 34.0),
-        Rect::new(d.x() + 36.0 + w, y, w, 34.0),
-        Rect::new(d.x() + 44.0 + 2.0 * w, y, w, 34.0),
+        Rect::new(d.x() + 28.0, y, w, control_token(34.0)),
+        Rect::new(d.x() + 36.0 + w, y, w, control_token(34.0)),
+        Rect::new(d.x() + 44.0 + 2.0 * w, y, w, control_token(34.0)),
     )
 }
 
@@ -3282,14 +3286,29 @@ fn vault_action_rects(d: Rect) -> (Rect, Rect, Rect) {
 /// Keep / Delete entry buttons. Shown instead of the
 /// message line while a deletion is armed.
 fn vault_delete_bar_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 28.0, d.bottom() - 116.0, d.width() - 56.0, 40.0)
+    Rect::new(
+        d.x() + 28.0,
+        d.bottom() - 116.0,
+        d.width() - 56.0,
+        control_token(40.0),
+    )
 }
 
 fn vault_delete_confirm_rects(d: Rect) -> (Rect, Rect) {
     let bar = vault_delete_bar_rect(d);
     (
-        Rect::new(bar.right() - 236.0, bar.y() + 5.0, 110.0, 30.0),
-        Rect::new(bar.right() - 118.0, bar.y() + 5.0, 110.0, 30.0),
+        Rect::new(
+            bar.right() - 236.0,
+            bar.y() + 5.0,
+            110.0,
+            control_token(30.0),
+        ),
+        Rect::new(
+            bar.right() - 118.0,
+            bar.y() + 5.0,
+            110.0,
+            control_token(30.0),
+        ),
     )
 }
 
@@ -3333,37 +3352,37 @@ fn vault_layout(l: &Layout) -> VaultLayout {
             vault_card.x() + 24.0,
             vault_card.bottom() - 64.0,
             196.0,
-            44.0,
+            control_token(44.0),
         ),
         unlock_btn: Rect::new(
             vault_card.x() + 236.0,
             vault_card.bottom() - 64.0,
             196.0,
-            44.0,
+            control_token(44.0),
         ),
         passkey_btn: Rect::new(
             passkey_card.x() + 24.0,
             passkey_card.bottom() - 64.0,
             196.0,
-            44.0,
+            control_token(44.0),
         ),
         generate_btn: Rect::new(
             generator_card.right() - 24.0 - 220.0,
             generator_card.bottom() - 64.0,
             220.0,
-            44.0,
+            control_token(44.0),
         ),
         totp_enroll_btn: Rect::new(
             totp_card.x() + 24.0,
             totp_card.bottom() - 64.0,
             (half - 48.0 - 12.0) / 2.0,
-            44.0,
+            control_token(44.0),
         ),
         totp_verify_btn: Rect::new(
             totp_card.x() + 24.0 + (half - 48.0 - 12.0) / 2.0 + 12.0,
             totp_card.bottom() - 64.0,
             (half - 48.0 - 12.0) / 2.0,
-            44.0,
+            control_token(44.0),
         ),
         vault_card,
         totp_card,
@@ -3659,7 +3678,12 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         card.y() + 32.0,
         sem(t.kind).0,
     );
-    let field = Rect::new(card.x() + 24.0, card.y() + 52.0, card.width() - 48.0, 48.0);
+    let field = Rect::new(
+        card.x() + 24.0,
+        card.y() + 52.0,
+        card.width() - 48.0,
+        control_token(48.0),
+    );
     p.rounded_rect(field, radius_token(10.0), t.control);
     p.border(field, radius_token(10.0), 1.0, t.border);
     match &app.generated_password {
@@ -3738,16 +3762,10 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         p,
         d.x() + 44.0,
         d.y() + 44.0,
-        icon_token(17.0),
+        17.0,
         app_palette_with_accent(t.kind, app.accent).accent,
     );
-    icon_check(
-        p,
-        d.x() + 44.0,
-        d.y() + 44.0,
-        icon_token(10.0),
-        Color::WHITE,
-    );
+    icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
     let title = tr(
         app.locale,
         match form.mode() {
@@ -3883,16 +3901,10 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         p,
         d.x() + 44.0,
         d.y() + 44.0,
-        icon_token(17.0),
+        17.0,
         app_palette_with_accent(t.kind, app.accent).accent,
     );
-    icon_check(
-        p,
-        d.x() + 44.0,
-        d.y() + 44.0,
-        icon_token(10.0),
-        Color::WHITE,
-    );
+    icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
     let unlocked = form.is_unlocked();
     let title = if unlocked {
         tr(app.locale, "vault.unlocked")
@@ -4271,16 +4283,10 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         p,
         d.x() + 44.0,
         d.y() + 44.0,
-        icon_token(17.0),
+        17.0,
         app_palette_with_accent(t.kind, app.accent).accent,
     );
-    icon_check(
-        p,
-        d.x() + 44.0,
-        d.y() + 44.0,
-        icon_token(10.0),
-        Color::WHITE,
-    );
+    icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
     text.draw(
         p,
         &text.fit(&title, 19.0, d.width() - 110.0),
@@ -5916,26 +5922,31 @@ mod elevation_token_tests {
 }
 
 #[cfg(test)]
-mod icon_token_tests {
+mod control_token_tests {
     #[test]
-    fn icon_token_preserves_nominal_sizes_and_scales() {
-        // Shared icon.* tokens pin the exact nominal sizes
-        // this app drew before adoption; pixel-identical at
-        // default density, icon slider scales token+offset.
-        let at = |icon_scale_pct: u16| {
+    fn control_heights_preserve_nominal_and_scale() {
+        // Shared control.height.* bands pin the exact
+        // heights this app drew before adoption:
+        // pixel-identical at default density, scaling
+        // with the UI slider instead of freezing literals.
+        let at = |ui_scale_pct: u16| {
             crabby_suite_ui::UiDensity {
-                icon_scale_pct,
+                ui_scale_pct,
                 ..Default::default()
             }
             .metrics()
         };
-        for nominal in [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 17.0, 26.0] {
-            assert_eq!(crabby_suite_ui::icon_token_with(at(100), nominal), nominal);
+        for nominal in [
+            24.0, 26.0, 30.0, 32.0, 34.0, 36.0, 40.0, 42.0, 44.0, 46.0, 48.0,
+        ] {
             assert_eq!(
-                crabby_suite_ui::icon_token_with(at(200), nominal),
+                crabby_suite_ui::control_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(200), nominal),
                 nominal * 2.0
             );
         }
-        assert_eq!(crabby_suite_ui::icon_token_with(at(100), f32::NAN), 0.0);
     }
 }
