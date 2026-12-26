@@ -51,7 +51,7 @@
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
     breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
+    row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -147,7 +147,7 @@ fn accent_fill(app: &App) -> Color {
 
 /// Density-scaled result row pitch (was const 60 at 100%).
 fn row_pitch() -> f32 {
-    60.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+    row_pitch_token(row_pitch::RESULT)
 }
 
 /// Pending redraw flags hoisted outside the event loop: hover
@@ -261,7 +261,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar = (sidebar_w > 0.0).then(|| Rect::new(0.0, 0.0, sidebar_w, h));
     let mut nav = [Rect::ZERO; 8];
     for (i, r) in nav.iter_mut().enumerate() {
-        *r = Rect::new(16.0, 124.0 + i as f32 * 48.0, 232.0, 42.0);
+        *r = Rect::new(16.0, 124.0 + i as f32 * row_pitch::NAV, 232.0, 42.0);
     }
     let avail = (w - sidebar_w - 48.0).max(320.0);
     let content_w = avail.min(content::STANDARD);
@@ -4342,5 +4342,20 @@ mod panel_token_tests {
         assert_eq!(panel_size::LIST_W_MAX, 760.0);
         assert_eq!(panel_size::STATE_W, 600.0);
         assert_eq!(panel_size::STATE_H, 220.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::NAV, 48.0);
+        assert_eq!(row_pitch::RESULT, 60.0);
     }
 }
