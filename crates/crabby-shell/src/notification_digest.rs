@@ -46,7 +46,7 @@
 //! plan (ids, app, and truncated titles only), so a digest
 //! plan cannot leak more than the center list already shows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::settings_notifications::Weekday;
 use crate::{Notification, Urgency};
@@ -97,6 +97,10 @@ impl DigestSchedule {
         }
     }
     pub fn label(&self) -> String {
+        // A forged minute is not a time of day (proof34).
+        if self.minute_of_day >= 1_440 {
+            return "invalid".to_string();
+        }
         format!(
             "{:02}:{:02}",
             self.minute_of_day / 60,
@@ -283,7 +287,9 @@ pub struct DigestPlan {
 
 impl DigestPlan {
     pub fn digest_item_count(&self) -> usize {
-        self.sections.iter().map(|s| s.items.len()).sum()
+        self.sections
+            .iter()
+            .fold(0usize, |acc, s| acc.saturating_add(s.items.len()))
     }
     pub fn excluded_count(&self, reason: ExcludeReason) -> usize {
         self.excluded
@@ -334,7 +340,10 @@ impl DigestPlan {
 // ------------------------------------------------------------------ validation
 
 fn clean_label(raw: &str, max_chars: usize) -> String {
+    // Spoof chars strip like the center banners (proof34);
+    // controls become spaces so words stay separated.
     raw.chars()
+        .filter(|c| !crate::notification_center_model::is_spoof_char(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .split_whitespace()
@@ -355,10 +364,19 @@ impl DigestPolicy {
     /// silently repaired here.
     pub fn to_text(&self) -> String {
         fn esc(v: &str) -> String {
-            v.replace('%', "%25")
-                .replace('\t', "%09")
-                .replace('\n', "%0A")
-                .replace('\r', "%0D")
+            // Every control char escapes as %XX (proof34), so
+            // no raw escape/control byte reaches the store.
+            let mut out = String::new();
+            for c in v.chars() {
+                if c == '%' {
+                    out.push_str("%25");
+                } else if c.is_control() {
+                    out.push_str(&format!("%{:02X}", c as u32));
+                } else {
+                    out.push(c);
+                }
+            }
+            out
         }
         let mut out = String::from("crabby-notification-digest\t1\n");
         out.push_str(&format!(
@@ -391,11 +409,40 @@ impl DigestPolicy {
         out
     }
     pub fn from_text(text: &str) -> DigestPolicy {
-        fn unesc(v: &str) -> String {
-            v.replace("%09", "\t")
-                .replace("%0A", "\n")
-                .replace("%0D", "\r")
-                .replace("%25", "%")
+        // Strict unescape (proof34): only %XX for '%' or a
+        // control char is an escape; anything else refuses
+        // the row instead of being kept verbatim.
+        fn unesc(v: &str) -> Option<String> {
+            let bytes = v.as_bytes();
+            let mut out = String::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' {
+                    let hex = v.get(i + 1..i + 3)?;
+                    let byte = u8::from_str_radix(hex, 16).ok()?;
+                    let c = char::from(byte);
+                    if c != '%' && !c.is_control() {
+                        return None;
+                    }
+                    out.push(c);
+                    i += 3;
+                } else {
+                    let c = v[i..].chars().next()?;
+                    out.push(c);
+                    i += c.len_utf8();
+                }
+            }
+            Some(out)
+        }
+        // Canonical decimal only (proof34): "+50"/"050" refuse.
+        fn canonical_usize(v: &str) -> Option<usize> {
+            if v.is_empty()
+                || !v.bytes().all(|b| b.is_ascii_digit())
+                || (v.len() > 1 && v.starts_with('0'))
+            {
+                return None;
+            }
+            v.parse().ok()
         }
         let mut policy = DigestPolicy {
             enabled: false,
@@ -405,23 +452,23 @@ impl DigestPolicy {
         };
         let mut policy_seen = false;
         let mut schedules_explicitly_empty = false;
+        let mut saw_schedule_line = false;
         // Exact v1 header first (proof14): a 999/headerless
         // store applied its policy line anyway.
         let mut lines = text.lines();
         if lines.next() != Some("crabby-notification-digest\t1") {
             return DigestPolicy::surface_default();
         }
-        // Cap relevant lines, not total lines (proof20): a
-        // junk prefix must not crowd out the real policy.
-        // Total scan stays bounded.
-        let mut relevant = 0usize;
+        // Junk must not crowd out the real policy (proof20,
+        // proof34: relevant-looking junk counted too). Total
+        // scan and per-line length stay bounded; accepted
+        // rows are capped by their own limits below.
         for line in lines.take(100_000) {
-            let head = line.split('\t').next().unwrap_or("");
-            if matches!(head, "policy" | "schedule" | "rule" | "schedules") {
-                relevant += 1;
-                if relevant > MAX_SCHEDULES + MAX_APP_RULES + 16 {
-                    break;
-                }
+            if line.len() > 4_096 {
+                continue;
+            }
+            if line.split('\t').next() == Some("schedule") {
+                saw_schedule_line = true;
             }
             let parts: Vec<&str> = line.split('\t').collect();
             match parts.as_slice() {
@@ -446,16 +493,11 @@ impl DigestPolicy {
                         flag(enabled),
                         flag(critical),
                         flag(read),
-                        max_items
-                            .parse::<usize>()
-                            .ok()
-                            .filter(|v| (1..=MAX_DIGEST_ITEMS).contains(v)),
-                        max_per_app
-                            .parse::<usize>()
-                            .ok()
+                        canonical_usize(max_items).filter(|v| (1..=MAX_DIGEST_ITEMS).contains(v)),
+                        canonical_usize(max_per_app)
                             .filter(|v| (1..=MAX_PER_APP_ITEMS).contains(v)),
-                        due.parse::<u32>()
-                            .ok()
+                        canonical_usize(due)
+                            .and_then(|v| u32::try_from(v).ok())
                             .filter(|v| *v <= MAX_DUE_WINDOW_MINS),
                     );
                     // max_per_app past max_items is invalid
@@ -480,12 +522,21 @@ impl DigestPolicy {
                 ["schedule", id, minute, mask, enabled]
                     if policy.schedules.len() < MAX_SCHEDULES =>
                 {
-                    if let (Ok(minute), Ok(mask)) = (minute.parse::<u16>(), mask.parse::<u8>()) {
-                        let id = unesc(id);
+                    let parsed = (
+                        canonical_usize(minute).filter(|v| *v < 1440),
+                        canonical_usize(mask).filter(|v| (1..=0x7f).contains(v)),
+                        unesc(id),
+                    );
+                    if let (Some(minute), Some(mask), Some(id)) = parsed {
+                        // Canonical identity (proof34): trimmed,
+                        // no control/spoof chars, trimmed
+                        // case-insensitive duplicates refuse.
+                        let id = id.trim().to_string();
                         if !id.is_empty()
                             && id.chars().count() <= MAX_SCHEDULE_ID_CHARS
-                            && minute < 1440
-                            && (1..=0x7f).contains(&mask)
+                            && !id.chars().any(|c| {
+                                c.is_control() || crate::notification_center_model::is_spoof_char(c)
+                            })
                             && matches!(*enabled, "0" | "1")
                             && !policy
                                 .schedules
@@ -494,22 +545,26 @@ impl DigestPolicy {
                         {
                             policy.schedules.push(DigestSchedule {
                                 id,
-                                minute_of_day: minute,
-                                weekday_mask: mask,
+                                minute_of_day: minute as u16,
+                                weekday_mask: mask as u8,
                                 enabled: *enabled == "1",
                             });
                         }
                     }
                 }
                 ["rule", app, mode] if policy.app_rules.len() < MAX_APP_RULES => {
-                    let app = unesc(app);
-                    if let Some(mode) = AppDigestMode::from_id(mode) {
-                        // Case-insensitive identity
-                        // (proof32), matching validate();
-                        // escaped control chars round-trip
-                        // by design and stay legal.
-                        if !app.trim().is_empty()
+                    if let (Some(app), Some(mode)) = (unesc(app), AppDigestMode::from_id(mode)) {
+                        // Trimmed case-insensitive identity
+                        // (proof32/proof34), matching validate();
+                        // escaped control chars round-trip by
+                        // design and stay legal, spoof chars do
+                        // not.
+                        let app = app.trim().to_string();
+                        if !app.is_empty()
                             && app.chars().count() <= MAX_APP_CHARS
+                            && !app
+                                .chars()
+                                .any(crate::notification_center_model::is_spoof_char)
                             && !policy
                                 .app_rules
                                 .iter()
@@ -527,7 +582,11 @@ impl DigestPolicy {
         // never resurrects releases the marker cancelled.
         if schedules_explicitly_empty {
             policy.schedules.clear();
-        } else if policy.schedules.is_empty() {
+        } else if policy.schedules.is_empty() && !saw_schedule_line {
+            // Only a file with no schedule lines at all (legacy
+            // policy-only store) restores defaults; schedule
+            // lines that all refused stay empty (proof34)
+            // instead of resurrecting default releases.
             policy.schedules = DigestPolicy::default().schedules;
         }
         policy
@@ -574,8 +633,15 @@ pub fn validate_digest_policy(policy: &DigestPolicy, clock: &DigestClock) -> Vec
         let id = s.id.trim();
         if id.is_empty() || id.chars().count() > MAX_SCHEDULE_ID_CHARS {
             errors.push(format!("schedule id {id:?} is empty or too long"));
-        } else if id.chars().any(|c| c.is_control()) {
-            errors.push(format!("schedule id {id:?} contains control characters"));
+        } else if s.id != id {
+            errors.push(format!("schedule id {:?} is padded", s.id));
+        } else if id
+            .chars()
+            .any(|c| c.is_control() || crate::notification_center_model::is_spoof_char(c))
+        {
+            errors.push(format!(
+                "schedule id {id:?} contains control or spoof characters"
+            ));
         } else if seen_ids.iter().any(|x| x.eq_ignore_ascii_case(id)) {
             errors.push(format!("duplicate schedule id {id:?}"));
         } else {
@@ -609,8 +675,16 @@ pub fn validate_digest_policy(policy: &DigestPolicy, clock: &DigestClock) -> Vec
         let app = r.app.trim();
         if app.is_empty() || app.chars().count() > MAX_APP_CHARS {
             errors.push(format!("app rule {app:?} is empty or too long"));
-        } else if app.chars().any(|c| c.is_control()) {
-            errors.push(format!("app rule {app:?} contains control characters"));
+        } else if r.app != app {
+            errors.push(format!("app rule {:?} is padded", r.app));
+        } else if app
+            .chars()
+            .any(crate::notification_center_model::is_spoof_char)
+        {
+            // Escaped control chars in an app name round-trip
+            // by design (proof32) and stay legal; invisible
+            // spoof chars never do (proof34).
+            errors.push(format!("app rule {app:?} contains spoof characters"));
         } else if seen_apps.iter().any(|x| x.eq_ignore_ascii_case(app)) {
             errors.push(format!("duplicate app rule for {app:?}"));
         } else {
@@ -674,7 +748,12 @@ pub fn next_release(policy: &DigestPolicy, clock: &DigestClock) -> Option<(i64, 
                 continue;
             }
             let secs = diff_mins * 60;
-            if best.as_ref().is_none_or(|(b, _)| secs < *b) {
+            // Ties break by schedule id (proof34), like
+            // due_schedule, not by list order.
+            if best
+                .as_ref()
+                .is_none_or(|(b, bid)| secs < *b || (secs == *b && s.id < *bid))
+            {
                 best = Some((secs, s.id.clone()));
             }
             break; // first future occurrence of this schedule
@@ -779,19 +858,25 @@ pub fn plan_notification_digest(
     let bump = |reason: ExcludeReason, excluded: &mut BTreeMap<_, _>| {
         excluded.entry(reason.id()).or_insert((reason, 0)).1 += 1;
     };
+    let bump_n = |reason: ExcludeReason,
+                  n: usize,
+                  excluded: &mut BTreeMap<&'static str, (ExcludeReason, usize)>| {
+        let entry = excluded.entry(reason.id()).or_insert((reason, 0));
+        entry.1 = entry.1.saturating_add(n);
+    };
 
     // Eligible digest candidates, before collapse/caps.
     let mut candidates: Vec<&Notification> = Vec::new();
-    let mut seen_ids: Vec<u64> = Vec::new();
+    let mut seen_ids: HashSet<u64> = HashSet::new();
     for n in items {
-        // Duplicate ids collapse first-wins (proof24).
-        if seen_ids.contains(&n.id) {
-            bump(ExcludeReason::DuplicateCollapsed, &mut excluded);
-            continue;
-        }
-        seen_ids.push(n.id);
         let app = n.app.trim();
-        if app.is_empty() || app.chars().count() > MAX_APP_CHARS {
+        // Blank/spoof-only app or title is invalid (proof34):
+        // a digest row must say something.
+        if app.is_empty()
+            || app.chars().count() > MAX_APP_CHARS
+            || clean_label(app, MAX_APP_CHARS).is_empty()
+            || clean_label(&n.title, MAX_TITLE_CHARS).is_empty()
+        {
             bump(ExcludeReason::InvalidItem, &mut excluded);
             continue;
         }
@@ -813,6 +898,14 @@ pub fn plan_notification_digest(
             bump(ExcludeReason::Read, &mut excluded);
             continue;
         }
+        // Duplicate ids collapse first-wins among classifiable
+        // items (proof24/proof34): an excluded replay (read,
+        // transient, expired, future, invalid) must not block
+        // a later live copy of the same id.
+        if !seen_ids.insert(n.id) {
+            bump(ExcludeReason::DuplicateCollapsed, &mut excluded);
+            continue;
+        }
         let rule = policy
             .app_rules
             .iter()
@@ -822,12 +915,15 @@ pub fn plan_notification_digest(
             bump(ExcludeReason::AppExcluded, &mut excluded);
             continue;
         }
+        // Read items are never re-delivered now (proof34),
+        // even with include_read: they belong in the digest
+        // body, not back on the banner path.
         let critical_bypass = n.urgency == Urgency::Critical && policy.critical_bypass;
-        if critical_bypass || rule == Some(AppDigestMode::Immediate) {
+        if !n.read && (critical_bypass || rule == Some(AppDigestMode::Immediate)) {
             plan.deliver_now.push(n.id);
             continue;
         }
-        if !policy.enabled && rule != Some(AppDigestMode::Digest) {
+        if !n.read && !policy.enabled && rule != Some(AppDigestMode::Digest) {
             plan.deliver_now.push(n.id);
             continue;
         }
@@ -914,14 +1010,20 @@ pub fn plan_notification_digest(
                 }
             };
             if total >= policy.max_items || sections[idx].items.len() >= policy.max_per_app {
-                sections[idx].overflow += 1;
-                bump(ExcludeReason::OverCap, &mut excluded);
+                // Collapsed repeats count too (proof34): an
+                // over-cap row of 1+repeats is that many
+                // notifications kept out, not one.
+                let kept_out = 1usize.saturating_add(row.repeats);
+                sections[idx].overflow = sections[idx].overflow.saturating_add(kept_out);
+                bump_n(ExcludeReason::OverCap, kept_out, &mut excluded);
                 continue;
             }
-            if row.urgency == Urgency::Critical {
+            if row.urgency == Urgency::Critical && !policy.critical_bypass {
                 // Due digest containing a held critical (bypass
                 // off) still counts as critical-held until the
-                // host actually presents it.
+                // host actually presents it. A read critical in
+                // the digest (include_read, bypass on) is not
+                // held back from anyone (proof34).
                 plan.critical_held += 1;
             }
             sections[idx].items.push(row);
@@ -930,7 +1032,9 @@ pub fn plan_notification_digest(
         sections.retain(|s| !s.items.is_empty() || s.overflow > 0);
         sections.sort_by(|a, b| {
             let count = |s: &DigestSection| {
-                s.items.iter().map(|i| 1 + i.repeats).sum::<usize>() + s.overflow
+                s.items.iter().fold(s.overflow, |acc, i| {
+                    acc.saturating_add(1usize.saturating_add(i.repeats))
+                })
             };
             count(b).cmp(&count(a)).then_with(|| a.app.cmp(&b.app))
         });
@@ -1521,6 +1625,175 @@ mod proof32_tests {
         assert!(
             p.max_per_app <= p.max_items,
             "max_per_app > max_items kept: {p:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    const NOW: i64 = 1_700_000_000;
+    fn clock() -> DigestClock {
+        DigestClock {
+            now_unix: NOW,
+            weekday: Weekday::Monday,
+            minute_of_day: 8 * 60,
+        }
+    }
+    fn policy() -> DigestPolicy {
+        DigestPolicy {
+            schedules: vec![DigestSchedule::new("morning", 8, 0, 0b0001_1111)],
+            ..DigestPolicy::default()
+        }
+    }
+    fn item(id: u64, app: &str, title: &str, urgency: Urgency) -> Notification {
+        Notification::new(id, app, title, "body", urgency, NOW - 10)
+    }
+    #[test]
+    fn proof34_digest_spoof_text_and_blank_title_not_presented() {
+        let items = vec![
+            item(1, "Mail\u{202e}evil", "Hi\u{200b} there", Urgency::Normal),
+            item(2, "Chat", "\u{202e}\u{200b}", Urgency::Normal),
+            item(3, "\u{202e}", "Hello", Urgency::Normal),
+        ];
+        let plan = plan_notification_digest(&items, &policy(), &clock());
+        assert_eq!(plan.digest_item_count(), 1, "{plan:?}");
+        let section = &plan.sections[0];
+        assert!(
+            !section.app.contains('\u{202e}') && !section.items[0].title.contains('\u{200b}'),
+            "spoof chars in digest: {section:?}"
+        );
+        assert_eq!(
+            plan.excluded_count(ExcludeReason::InvalidItem),
+            2,
+            "blank/spoof rows not counted invalid: {plan:?}"
+        );
+    }
+    #[test]
+    fn proof34_digest_over_cap_repeats_counted_honestly() {
+        let mut p = policy();
+        p.max_items = 1;
+        p.max_per_app = 1;
+        let mut items = Vec::new();
+        for id in 1..=3 {
+            items.push(item(id, "Mail", "Invoice", Urgency::Normal));
+        }
+        for id in 4..=6 {
+            let mut v = item(id, "Chat", "Ping", Urgency::Normal);
+            v.created_unix = NOW - 100;
+            items.push(v);
+        }
+        let plan = plan_notification_digest(&items, &p, &clock());
+        assert_eq!(plan.digest_item_count(), 1);
+        assert_eq!(
+            plan.excluded_count(ExcludeReason::OverCap),
+            3,
+            "collapsed repeats vanished from over-cap count: {plan:?}"
+        );
+        let chat = plan.sections.iter().find(|s| s.app == "Chat").unwrap();
+        assert_eq!(chat.summary(), "Chat: 3 notifications");
+    }
+    #[test]
+    fn proof34_digest_from_text_canonical_numbers_and_identities() {
+        // Non-canonical numbers refuse the policy line whole.
+        let p = DigestPolicy::from_text(
+            "crabby-notification-digest\t1\npolicy\t1\t1\t0\t+50\t010\t30\n",
+        );
+        assert!(!p.enabled, "non-canonical caps accepted: {p:?}");
+        // Padded duplicate identities do not both survive into
+        // a policy validate() then rejects; control-char
+        // schedule ids are refused, while an escaped-tab app
+        // rule (round-trip contract) stays valid.
+        let p = DigestPolicy::from_text(
+            "crabby-notification-digest\t1\npolicy\t1\t1\t0\t50\t10\t30\nschedule\tmorning\t480\t31\t1\nschedule\t morning \t600\t31\t1\nschedule\tbad%09id\t700\t31\t1\nrule\tMail\timmediate\nrule\t mail \tdigest\nrule\tMail%09App\timmediate\n",
+        );
+        assert_eq!(p.schedules.len(), 1, "{:?}", p.schedules);
+        assert_eq!(p.app_rules.len(), 2, "{:?}", p.app_rules);
+        assert!(
+            validate_digest_policy(&p, &clock()).is_empty(),
+            "loaded policy invalid: {:?}",
+            validate_digest_policy(&p, &clock())
+        );
+    }
+    #[test]
+    fn proof34_digest_invalid_schedules_do_not_resurrect_defaults() {
+        let p = DigestPolicy::from_text(
+            "crabby-notification-digest\t1\npolicy\t1\t1\t0\t50\t10\t30\nschedule\tbroken\t480\t0\t1\n",
+        );
+        assert!(
+            p.schedules.is_empty(),
+            "default releases resurrected: {:?}",
+            p.schedules
+        );
+        // Relevant-looking junk must not crowd out the real
+        // policy/schedule later in the file.
+        let mut text = String::from("crabby-notification-digest\t1\n");
+        for i in 0..400 {
+            text.push_str(&format!("rule\tjunk{i}\tbogus-mode\n"));
+        }
+        text.push_str("policy\t1\t1\t0\t50\t10\t30\nschedule\tcustom\t600\t127\t1\n");
+        let p = DigestPolicy::from_text(&text);
+        assert!(p.enabled, "policy crowded out by junk rules");
+        assert_eq!(p.schedules.len(), 1);
+        assert_eq!(p.schedules[0].id, "custom");
+    }
+    #[test]
+    fn proof34_digest_label_and_validate_spoof_identity() {
+        let forged = DigestSchedule {
+            id: "x".into(),
+            minute_of_day: 1500,
+            weekday_mask: 31,
+            enabled: true,
+        };
+        assert_eq!(
+            forged.label(),
+            "invalid",
+            "forged minute labelled as a time"
+        );
+        let mut p = policy();
+        p.schedules[0].id = "morn\u{202e}ing".into();
+        p.app_rules.push(AppDigestRule {
+            app: "Ma\u{200b}il".into(),
+            mode: AppDigestMode::Immediate,
+        });
+        let errors = validate_digest_policy(&p, &clock());
+        assert!(errors.len() >= 2, "spoof identities valid: {errors:?}");
+    }
+    #[test]
+    fn proof34_digest_read_first_duplicate_does_not_block_critical() {
+        let mut read = item(7, "Mail", "old", Urgency::Normal);
+        read.read = true;
+        let critical = item(7, "Bank", "alert", Urgency::Critical);
+        let plan = plan_notification_digest(&[read, critical], &policy(), &clock());
+        assert_eq!(
+            plan.deliver_now,
+            vec![7],
+            "read replay blocked critical: {plan:?}"
+        );
+        // include_read must not re-deliver a read critical now.
+        let mut p = policy();
+        p.include_read = true;
+        let mut read_critical = item(8, "Bank", "alert", Urgency::Critical);
+        read_critical.read = true;
+        let plan = plan_notification_digest(&[read_critical], &p, &clock());
+        assert!(
+            plan.deliver_now.is_empty(),
+            "read critical re-delivered: {plan:?}"
+        );
+    }
+    #[test]
+    fn proof34_digest_next_release_tie_breaks_by_id() {
+        // Both fire Monday 09:00 (different masks, so no
+        // duplicate-slot error); list order must not decide.
+        let mut p = policy();
+        p.schedules = vec![
+            DigestSchedule::new("zeta", 9, 0, 0b0000_0011),
+            DigestSchedule::new("alpha", 9, 0, 0b0000_0001),
+        ];
+        assert_eq!(
+            next_release(&p, &clock()),
+            Some((3600, "alpha".to_string())),
+            "tie broke by list order, not id"
         );
     }
 }
