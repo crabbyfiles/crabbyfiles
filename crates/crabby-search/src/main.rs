@@ -50,7 +50,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    border_alpha, hover_fill, ink_alpha, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    HoverFades,
 };
 
 use std::path::PathBuf;
@@ -1137,8 +1138,8 @@ fn draw_clipped(
         p.shadow(
             field,
             radius_token(16.0),
-            elevation::FIELD.offset(),
-            elevation::FIELD.blur,
+            Point::new(0.0, 3.0),
+            8.0,
             app_pal.shadow,
         );
         p.rounded_rect(field, radius_token(16.0), app_pal.content.with_alpha(255));
@@ -1182,7 +1183,12 @@ fn draw_clipped(
     }
     let badge_r = Rect::new(x + width - badge_w - 14.0, y + 19.0, badge_w, 24.0);
     p.rounded_rect(badge_r, radius_token(12.0), pal.accent_soft);
-    p.border(badge_r, radius_token(12.0), 1.0, pal.accent.with_alpha(160));
+    p.border(
+        badge_r,
+        radius_token(12.0),
+        1.0,
+        pal.accent.with_alpha(border_alpha::STANDARD),
+    );
     text.draw_center(
         &mut p,
         badge,
@@ -1363,9 +1369,9 @@ fn draw_sidebar(
         28.0,
         72.0,
         12.5,
-        Color::WHITE.with_alpha(200),
+        Color::WHITE.with_alpha(ink_alpha::STRONG),
     );
-    let white_a = Color::WHITE.with_alpha(200);
+    let white_a = Color::WHITE.with_alpha(ink_alpha::STRONG);
     text.draw(p, "CATEGORIES", 28.0, 112.0, 12.0, white_a);
     for (i, chip) in CHIPS.iter().enumerate() {
         let r = l.nav[i];
@@ -1710,21 +1716,25 @@ fn draw_confirm_dialog(
 /// severity colour; the rest stay quiet chrome.
 fn chip_colors(tone: ChipTone, pal: &Pal) -> (Color, Color, Color) {
     match tone {
-        ChipTone::Scope => (pal.accent_soft, pal.accent.with_alpha(160), pal.accent_ink),
+        ChipTone::Scope => (
+            pal.accent_soft,
+            pal.accent.with_alpha(border_alpha::STANDARD),
+            pal.accent_ink,
+        ),
         ChipTone::Term | ChipTone::Phrase | ChipTone::Overflow => (pal.chip, pal.border, pal.muted),
         ChipTone::Exclusion => (
             pal.danger.with_alpha(wash_alpha::CHIP),
-            pal.danger.with_alpha(120),
+            pal.danger.with_alpha(border_alpha::CHIP_SOFT),
             pal.danger,
         ),
         ChipTone::Operator => (
             pal.warn.with_alpha(wash_alpha::CHIP),
-            pal.warn.with_alpha(120),
+            pal.warn.with_alpha(border_alpha::CHIP_SOFT),
             pal.warn,
         ),
         ChipTone::Conversion => (
             pal.good.with_alpha(wash_alpha::CHIP),
-            pal.good.with_alpha(120),
+            pal.good.with_alpha(border_alpha::CHIP_SOFT),
             pal.good,
         ),
         ChipTone::Error => (
@@ -1735,7 +1745,7 @@ fn chip_colors(tone: ChipTone, pal: &Pal) -> (Color, Color, Color) {
         ChipTone::Warning => (pal.warn.with_alpha(wash_alpha::TINT), pal.warn, pal.warn),
         ChipTone::Info => (
             pal.info.with_alpha(wash_alpha::CHIP),
-            pal.info.with_alpha(120),
+            pal.info.with_alpha(border_alpha::CHIP_SOFT),
             pal.info,
         ),
         ChipTone::Fix | ChipTone::Relaxation | ChipTone::Suggestion => {
@@ -1907,7 +1917,12 @@ fn draw_list(
             // Teal-soft wash + accent edge (shared selection
             // ideology), clipped to the rounded card.
             p.rounded_rect(r, radius_token(12.0), pal.selected);
-            p.border(r, radius_token(12.0), 1.0, pal.accent.with_alpha(160));
+            p.border(
+                r,
+                radius_token(12.0),
+                1.0,
+                pal.accent.with_alpha(border_alpha::STANDARD),
+            );
             p.rounded_rect(
                 Rect::new(r.x(), r.y() + 8.0, 4.0, r.height() - 16.0),
                 2.0,
@@ -2055,8 +2070,8 @@ fn draw_preview(
         p.shadow(
             panel,
             radius_token(12.0),
-            elevation::RAISED_SM.offset(),
-            elevation::RAISED_SM.blur,
+            Point::new(0.0, 3.0),
+            9.0,
             Color::BLACK.with_alpha(shadow_alpha::RAISED),
         );
         p.rounded_rect(panel, radius_token(12.0), pal.paper);
@@ -4162,6 +4177,13 @@ mod search6_tests {
     }
 
     #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(border_alpha::STANDARD, 160);
+        assert_eq!(ink_alpha::STRONG, 200);
+        assert_eq!(border_alpha::CHIP_SOFT, 120);
+    }
+
+    #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
@@ -4182,25 +4204,5 @@ mod search6_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
-    }
-}
-
-#[cfg(test)]
-mod elevation_token_tests {
-    use super::elevation;
-
-    #[test]
-    fn elevation_levels_preserve_shadow_pairs() {
-        // Shared elevation.* levels pin the exact nominal
-        // (offset, blur) pairs this app drew before adoption;
-        // the painter applies UI scale downstream.
-        for (level, offset_y, blur) in [
-            (elevation::FIELD, 3.0, 8.0),
-            (elevation::RAISED_SM, 3.0, 9.0),
-        ] {
-            assert_eq!(level.offset_y, offset_y);
-            assert_eq!(level.blur, blur);
-            assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
-        }
     }
 }
