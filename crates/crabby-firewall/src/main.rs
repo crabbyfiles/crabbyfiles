@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    breakpoint, content, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
-    shadow_alpha, stroke, wash_alpha, HoverFades,
+    content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha,
+    stroke, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1174,11 +1174,7 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
-    let sidebar_w = if w >= breakpoint::SIDEBAR_WIDE_W {
-        236.0
-    } else {
-        204.0
-    };
+    let sidebar_w = if w >= 1500.0 { 236.0 } else { 204.0 };
     let sidebar = Rect::new(0.0, 0.0, sidebar_w, h);
     let sidebar_btns = [
         Rect::new(16.0, 132.0, sidebar_w - 32.0, 40.0),
@@ -1285,8 +1281,13 @@ fn visible_count(l: &Layout) -> usize {
 
 /// Dialog geometry (opaque modal, centered).
 fn dialog_rect(w: f32, h: f32, tall: bool) -> Rect {
-    let dw = 560.0_f32.min(w - 48.0);
-    let dh = (if tall { 560.0f32 } else { 340.0f32 }).min(h - 48.0);
+    let dw = dialog::CONFIRM_TALL.width.min(w - dialog::EDGE_MARGIN);
+    let dh = (if tall {
+        dialog::FORM_TALL.height
+    } else {
+        dialog::CONFIRM_TALL.height
+    })
+    .min(h - dialog::EDGE_MARGIN);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
@@ -4026,14 +4027,17 @@ mod content_token_tests {
 }
 
 #[cfg(test)]
-mod breakpoint_token_tests {
-    use super::breakpoint;
+mod dialog_token_tests {
+    use super::dialog;
 
     #[test]
-    fn breakpoint_levels_pinned() {
-        // Shared layout.breakpoint.* levels pin the exact
-        // thresholds this app compared against before
-        // adoption; nominal logical pixels.
-        assert_eq!(breakpoint::SIDEBAR_WIDE_W, 1500.0);
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::CONFIRM_TALL.width, 560.0);
+        assert_eq!(dialog::CONFIRM_TALL.height, 340.0);
+        assert_eq!(dialog::FORM_TALL.height, 560.0);
+        assert_eq!(dialog::EDGE_MARGIN, 48.0);
     }
 }
