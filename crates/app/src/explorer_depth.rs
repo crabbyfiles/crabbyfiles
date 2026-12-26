@@ -2976,6 +2976,15 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
         dim("CRABBY_RENDER_H", 820.0),
     );
     app.win_w = w;
+    // Screenshot view selection (grid/list/columns/gallery).
+    if let Ok(view) = std::env::var("CRABBY_RENDER_VIEW") {
+        app.view = match view.as_str() {
+            "grid" => ViewMode::Grid,
+            "columns" => ViewMode::Columns,
+            "gallery" => ViewMode::Gallery,
+            _ => ViewMode::List,
+        };
+    }
     match scene {
         "explorer-home" => {
             // The everyday list view: preview pane open, one file
@@ -4198,6 +4207,21 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
         }
         _ => return false,
     }
+    // Warm-up frame: grid/gallery thumbnails enqueue on first
+    // paint; poll briefly so screenshots show real thumbnails,
+    // not placeholder icons, then paint the settled frame.
+    {
+        let mut warm = Framebuffer::new(w as u32, h as u32);
+        let mut painter = Painter::new(&mut warm);
+        app.draw(&mut painter, w, h, &text);
+    }
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(900) {
+        if !app.poll_thumbs() {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    app.poll_thumbs();
     let mut fb = Framebuffer::new(w as u32, h as u32);
     {
         let mut painter = Painter::new(&mut fb);

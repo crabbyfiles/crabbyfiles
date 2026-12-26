@@ -221,6 +221,8 @@ pub struct ResolvedTheme {
     pub ink: Color,
     pub muted: Color,
     pub accent: Color,
+    /// Accent safe as text on canvas/card (AA-adjusted).
+    pub accent_text: Color,
     pub active: Color,
     pub active_ink: Color,
     pub selected: Color,
@@ -251,6 +253,26 @@ fn aa_pill(accent: Color) -> Color {
             break;
         }
         c = c.lerp(Color::BLACK, 0.08);
+    }
+    c
+}
+
+/// Adjust `color` toward black or white (whichever direction
+/// gains contrast on `bg`) until it clears `target` on `bg`.
+/// Used for focus rings / selected edges / accent-as-text so a
+/// pale custom accent can never make them invisible.
+fn ensure_contrast(color: Color, bg: Color, target: f32) -> Color {
+    let mut c = Color::rgb(color.r, color.g, color.b);
+    let toward = if Color::BLACK.contrast_ratio(bg) >= Color::WHITE.contrast_ratio(bg) {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    };
+    for _ in 0..64 {
+        if c.contrast_ratio(bg) >= target {
+            break;
+        }
+        c = c.lerp(toward, 0.08);
     }
     c
 }
@@ -644,7 +666,7 @@ fn base(id: ThemeId, kind: ThemeKind) -> Base {
             sidebar_top: 0xbfe3d8,
             sidebar_bottom: 0x8fc9b8,
             sidebar_ink: 0x173b33,
-            sidebar_muted: 0x38655a,
+            sidebar_muted: 0x1e4d40,
             command: 0xffffff,
             command_border: 0xe4d5bd,
             field: 0xfdf6ec,
@@ -883,11 +905,12 @@ pub fn resolve(
         ink: hex(b.ink),
         muted: hex(b.muted),
         accent,
+        accent_text: ensure_contrast(accent, hex(b.card), 4.5),
         active: aa_pill(accent),
         active_ink: Color::WHITE,
         selected: hex(b.selected),
-        selected_edge: accent,
-        focus: accent,
+        selected_edge: ensure_contrast(accent, hex(b.card), 3.0),
+        focus: ensure_contrast(accent, hex(b.canvas), 3.0),
         shadow: Color::BLACK.with_alpha(70),
         radius_card: b.radius_card,
         radius_row: b.radius_row,
@@ -939,7 +962,8 @@ pub fn resolve(
         r.accent = accent_hc;
         r.active = accent_hc;
         r.active_ink = if dark { Color::BLACK } else { Color::WHITE };
-        r.selected = ink.with_alpha(40).blend_over(bg);
+        r.selected = ink.with_alpha(24).blend_over(bg);
+        r.accent_text = accent_hc;
         r.selected_edge = accent_hc;
         r.focus = accent_hc;
         r.border_width = r.border_width.max(2.0);
@@ -1032,6 +1056,47 @@ mod tests {
                         "{id:?} {kind:?} active pill"
                     );
                     assert!(r.row_height >= 28.0);
+                    // Remy review: muted/sidebar_muted on both
+                    // gradient ends, ink on card/selected,
+                    // focus/selected-edge non-text contrast.
+                    for bg in [r.canvas, r.card.blend_over(r.canvas)] {
+                        assert!(
+                            r.muted.contrast_ratio(bg) >= 4.5,
+                            "{id:?} {kind:?} muted {:.2}",
+                            r.muted.contrast_ratio(bg)
+                        );
+                        assert!(r.ink.contrast_ratio(bg) >= 4.5, "{id:?} {kind:?} ink");
+                    }
+                    for bg in [
+                        r.sidebar_top.blend_over(r.canvas),
+                        r.sidebar_bottom.blend_over(r.canvas),
+                    ] {
+                        assert!(
+                            r.sidebar_muted.contrast_ratio(bg) >= 4.5,
+                            "{id:?} {kind:?} sidebar_muted {:.2}",
+                            r.sidebar_muted.contrast_ratio(bg)
+                        );
+                        assert!(r.sidebar_ink.contrast_ratio(bg) >= 4.5);
+                    }
+                    assert!(
+                        r.ink.contrast_ratio(r.selected) >= 4.5,
+                        "{id:?} {kind:?} ink/selected {:.2}",
+                        r.ink.contrast_ratio(r.selected)
+                    );
+                    assert!(
+                        r.focus.contrast_ratio(r.canvas) >= 3.0,
+                        "{id:?} {kind:?} focus {:.2}",
+                        r.focus.contrast_ratio(r.canvas)
+                    );
+                    assert!(
+                        r.selected_edge.contrast_ratio(r.card.blend_over(r.canvas)) >= 3.0,
+                        "{id:?} {kind:?} selected_edge"
+                    );
+                    assert!(
+                        r.accent_text.contrast_ratio(r.card.blend_over(r.canvas)) >= 4.5,
+                        "{id:?} {kind:?} accent_text {:.2}",
+                        r.accent_text.contrast_ratio(r.card.blend_over(r.canvas))
+                    );
                 }
             }
         }
@@ -1112,6 +1177,29 @@ mod tests {
                 false,
             );
             assert!(r.active_ink.contrast_ratio(r.active) >= 4.5);
+            assert!(
+                r.focus.contrast_ratio(r.canvas) >= 3.0,
+                "pale focus visible"
+            );
+            assert!(r.selected_edge.contrast_ratio(r.card) >= 3.0);
+            assert!(r.accent_text.contrast_ratio(r.card) >= 4.5);
         }
+        // Per-theme accent identity when no user accent:
+        // Sleek teal, Swiss red, Soft coral — not one orange.
+        let sleek = resolve_default_accent(
+            ThemeId::Sleek,
+            ThemeKind::Dark,
+            ThemeDensity::Comfortable,
+            false,
+        );
+        let swiss = resolve_default_accent(
+            ThemeId::Swiss,
+            ThemeKind::Light,
+            ThemeDensity::Comfortable,
+            false,
+        );
+        assert_ne!(sleek.accent, swiss.accent);
+        assert!(sleek.accent.g > sleek.accent.r, "sleek teal");
+        assert!(swiss.accent.r > swiss.accent.g, "swiss red");
     }
 }

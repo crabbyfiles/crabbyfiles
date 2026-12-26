@@ -366,6 +366,7 @@ pub enum Glyph {
     Split,
     Preview,
     Gauge,
+    Search,
 }
 
 pub fn glyph(p: &mut Painter, r: Rect, g: Glyph, color: Color) {
@@ -659,6 +660,15 @@ pub fn glyph(p: &mut Painter, r: Rect, g: Glyph, color: Color) {
                 color,
             );
             p.circle(pt(c.x, c.y + s * 0.12), s * 0.07, color);
+        }
+        Glyph::Search => {
+            p.circle_border(pt(c.x - s * 0.08, c.y - s * 0.08), s * 0.24, w, color);
+            p.line(
+                pt(c.x + s * 0.10, c.y + s * 0.10),
+                pt(c.x + s * 0.34, c.y + s * 0.34),
+                w,
+                color,
+            );
         }
         Glyph::Preview => {
             let body = Rect::new(c.x - s * 0.36, c.y - s * 0.28, s * 0.72, s * 0.56);

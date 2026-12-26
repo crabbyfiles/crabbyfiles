@@ -43,6 +43,12 @@ pub(crate) struct FilesDesign {
     pub sidebar_active_ink: Color,
     /// Coral/accent for sparing marks (underline, dots, focus).
     pub accent: Color,
+    pub accent_text: Color,
+    pub ink: Color,
+    pub muted: Color,
+    pub selected: Color,
+    pub selected_edge: Color,
+    pub focus: Color,
     pub radius_card: f32,
     pub radius_pill: f32,
     pub radius_row: f32,
@@ -75,30 +81,45 @@ impl FilesDesign {
     /// (kind, accent, radii); a settings change misses and
     /// recomputes exactly once.
     pub(crate) fn from_theme(t: &Theme) -> Self {
-        Self::from_theme_id(t, "auto", false, false)
+        Self::from_theme_id(t, "auto", false, false, false, false)
     }
 
     /// Resolve through the shared theme engine. Env
     /// `CRABBY_THEME_ID`/`CRABBY_DENSITY` override for live
     /// switching/screenshots; settings id otherwise.
+    /// `accent_customized`: only an explicitly chosen accent
+    /// overrides the theme's own accent identity. The default
+    /// accent (#EA580C) must not flatten Sleek teal / Swiss red /
+    /// Brutalist coral into one orange (Remy review #1522).
+    /// `compact`: the user's real density setting, not env-only.
     pub(crate) fn from_theme_id(
         t: &Theme,
         theme_id: &str,
         high_contrast: bool,
         reduce_motion: bool,
+        accent_customized: bool,
+        compact: bool,
     ) -> Self {
         use crabby_suite_ui::theme::{resolve, ThemeDensity, ThemeId};
-        let (env_id, env_density) = crabby_suite_ui::theme::from_env();
-        let id = if std::env::var_os("CRABBY_THEME_ID").is_some() {
-            env_id
-        } else {
-            ThemeId::from_id(theme_id).unwrap_or(ThemeId::Auto)
-        };
-        let density = if std::env::var_os("CRABBY_DENSITY").is_some() {
-            env_density
+        // Env read once per process, not per design() call.
+        use std::sync::OnceLock;
+        static ENV: OnceLock<(Option<ThemeId>, Option<ThemeDensity>)> = OnceLock::new();
+        let (env_id, env_density) = *ENV.get_or_init(|| {
+            (
+                std::env::var("CRABBY_THEME_ID")
+                    .ok()
+                    .and_then(|v| ThemeId::from_id(&v)),
+                std::env::var("CRABBY_DENSITY")
+                    .ok()
+                    .and_then(|v| ThemeDensity::from_id(&v)),
+            )
+        });
+        let id = env_id.unwrap_or_else(|| ThemeId::from_id(theme_id).unwrap_or(ThemeId::Auto));
+        let density = env_density.unwrap_or(if compact {
+            ThemeDensity::Compact
         } else {
             ThemeDensity::Comfortable
-        };
+        });
         // Cached resolve: draw asks per element; key covers
         // theme/mode/density/accent/a11y. Perf: one resolve per
         // appearance change, never per row/frame.
@@ -112,9 +133,12 @@ impl FilesDesign {
             | ((density as u64) << 50)
             | ((high_contrast as u64) << 49)
             | ((reduce_motion as u64) << 48)
-            | ((t.accent.r as u64) << 32)
-            | ((t.accent.g as u64) << 16)
-            | t.accent.b as u64;
+            | ((accent_customized as u64) << 47)
+            | if accent_customized {
+                ((t.accent.r as u64) << 32) | ((t.accent.g as u64) << 16) | t.accent.b as u64
+            } else {
+                0
+            };
         let r = match CACHE.with(|c| c.get()) {
             Some((k, r)) if k == key => r,
             _ => {
@@ -122,7 +146,7 @@ impl FilesDesign {
                     id,
                     t.kind,
                     density,
-                    Some(t.accent),
+                    accent_customized.then_some(t.accent),
                     high_contrast,
                     reduce_motion,
                 );
@@ -147,6 +171,12 @@ impl FilesDesign {
             sidebar_active: r.active,
             sidebar_active_ink: r.active_ink,
             accent: r.accent,
+            accent_text: r.accent_text,
+            ink: r.ink,
+            muted: r.muted,
+            selected: r.selected,
+            selected_edge: r.selected_edge,
+            focus: r.focus,
             radius_card: r.radius_card,
             radius_pill: r.radius_pill,
             radius_row: r.radius_row,
@@ -395,7 +425,8 @@ mod tests {
         assert!(g.command.a < 255, "glass translucent");
         // Every built-in resolves in Files with AA sidebar ink.
         for id in ThemeId::BUILTINS {
-            let d = FilesDesign::from_theme_id(&Theme::light(), id.id(), false, false);
+            let d =
+                FilesDesign::from_theme_id(&Theme::light(), id.id(), false, false, false, false);
             assert_eq!(d.resolved.id, id);
             assert!(
                 d.sidebar_ink
@@ -418,10 +449,40 @@ mod tests {
 
     #[test]
     fn accent_choice_recolors_active_pill() {
-        let orange =
-            FilesDesign::from_theme(&Theme::light().with_accent(Color::rgb(0xea, 0x58, 0x0c)));
-        let violet =
-            FilesDesign::from_theme(&Theme::light().with_accent(Color::rgb(0x7c, 0x3a, 0xed)));
+        let orange = FilesDesign::from_theme_id(
+            &Theme::light().with_accent(Color::rgb(0xea, 0x58, 0x0c)),
+            "auto",
+            false,
+            false,
+            true,
+            false,
+        );
+        let violet = FilesDesign::from_theme_id(
+            &Theme::light().with_accent(Color::rgb(0x7c, 0x3a, 0xed)),
+            "auto",
+            false,
+            false,
+            true,
+            false,
+        );
+        // Default (uncustomized) accent keeps per-theme identity:
+        // Sleek stays teal even though Theme accent is orange.
+        let sleek = FilesDesign::from_theme_id(
+            &Theme::dark().with_accent(Color::rgb(0xea, 0x58, 0x0c)),
+            "crabby.sleek",
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            sleek.accent.g > sleek.accent.r,
+            "sleek teal, not default orange"
+        );
+        // Density setting reaches resolution.
+        let compact =
+            FilesDesign::from_theme_id(&Theme::light(), "auto", false, false, false, true);
+        assert!(compact.resolved.row_height < orange.resolved.row_height);
         assert_ne!(orange.sidebar_active, violet.sidebar_active);
         assert!(orange.sidebar_active.r > orange.sidebar_active.b);
         assert!(violet.sidebar_active.b > violet.sidebar_active.r);

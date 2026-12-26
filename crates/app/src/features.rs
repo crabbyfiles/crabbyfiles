@@ -140,7 +140,7 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("quick-look", "cmd.quick_look", "Space"),
     ("toggle-preview", "cmd.toggle_preview", "Ctrl+Shift+V"),
     ("toggle-theme", "cmd.toggle_theme", ""),
-    ("cycle-theme", "cmd.cycle_theme", "Ctrl+Shift+T"),
+    ("cycle-theme", "cmd.cycle_theme", ""), // palette-only: Ctrl+Shift+T reopens closed tab
     ("toggle-dual", "cmd.toggle_dual", ""),
     ("switch-pane", "cmd.switch_pane", "F6"),
     ("batch-rename", "cmd.batch_rename", ""),
@@ -571,13 +571,16 @@ impl App {
         p.shadow(pane, d.radius_card, Point::new(0.0, 2.0), 10.0, t.shadow);
         p.rounded_rect(pane, d.radius_card, d.card);
         p.border(pane, d.radius_card, 1.0, d.card_border);
-        text.draw(
-            p,
-            &i18n::t("top.preview"),
-            x + 18.0,
-            top + 30.0,
-            11.0,
-            t.text_muted,
+        let preview_label = i18n::t("top.preview");
+        let preview_label = if d.resolved.uppercase_labels {
+            preview_label.to_uppercase()
+        } else {
+            preview_label
+        };
+        text.draw(p, &preview_label, x + 18.0, top + 30.0, 11.0, d.muted);
+        p.fill_rect(
+            Rect::new(x + 18.0, top + 38.0, PREVIEW_W - 36.0, 1.0),
+            d.card_border,
         );
         let cache = self.preview_cache.borrow();
         let Some(prev) = cache.as_ref() else {
@@ -627,16 +630,11 @@ impl App {
             );
             return;
         };
-        let mut y = top + 58.0;
-        text.draw(
-            p,
-            &text.fit(&prev.title, 16.0, PREVIEW_W - 36.0),
-            x + 18.0,
-            y,
-            16.0,
-            t.text,
-        );
-        y += 16.0;
+        let mut y = top + 66.0;
+        let title = text.fit(&prev.title, 18.0, PREVIEW_W - 36.0);
+        text.draw(p, &title, x + 18.0, y, 18.0, d.ink);
+        text.draw(p, &title, x + 18.45, y, 18.0, d.ink);
+        y += 18.0;
         if let Some(img) = &prev.image {
             let ih = Self::blit(p, img, x + 18.0, y, PREVIEW_W - 36.0, 210.0);
             p.border(
@@ -646,6 +644,24 @@ impl App {
                 t.border,
             );
             y += ih + 16.0;
+        } else if prev.lines.is_empty() {
+            // Details hero: big icon on a tinted stage instead
+            // of fields floating in a blank pane.
+            let stage = Rect::new(x + 18.0, y, PREVIEW_W - 36.0, 150.0);
+            p.rounded_rect_gradient(
+                stage,
+                14.0,
+                d.selected.with_alpha(190),
+                d.selected.with_alpha(110),
+            );
+            if let Some(entry) = self.single_selected_entry() {
+                self.draw_entry_icon(
+                    p,
+                    Rect::new(stage.center().x - 44.0, stage.center().y - 44.0, 88.0, 88.0),
+                    &entry,
+                );
+            }
+            y += 166.0;
         } else if !prev.lines.is_empty() {
             let box_h = (prev.lines.len().min(12) as f32) * 18.0 + 18.0;
             p.rounded_rect(
@@ -675,10 +691,15 @@ impl App {
             if y > bottom - 24.0 {
                 break;
             }
-            text.draw(p, label, x + 18.0, y + 14.0, 12.0, t.text_muted);
+            text.draw(p, label, x + 18.0, y + 15.0, 12.0, d.muted);
             let v = text.fit(value, 12.5, PREVIEW_W - 118.0);
-            text.draw(p, &v, x + 104.0, y + 14.0, 12.5, t.text);
-            y += 24.0;
+            let vw = text.width(&v, 12.5);
+            text.draw(p, &v, x + PREVIEW_W - 18.0 - vw, y + 15.0, 12.5, d.ink);
+            p.fill_rect(
+                Rect::new(x + 18.0, y + 23.0, PREVIEW_W - 36.0, 1.0),
+                d.card_border.with_alpha(120),
+            );
+            y += 26.0;
         }
         if let Some(handler) = prev.handler {
             let mut line = i18n::tf("preview.handler", &[("handler", handler.label())]);
@@ -981,7 +1002,7 @@ impl App {
                 );
             } else {
                 if last {
-                    p.rounded_rect(*r, 7.0, t.surface_selected);
+                    p.rounded_rect(*r, 8.0, d.selected);
                 } else {
                     self.draw_hover(
                         p,
@@ -991,14 +1012,13 @@ impl App {
                         r.contains(self.hover),
                     );
                 }
-                text.draw(
-                    p,
-                    lab,
-                    r.left() + 9.0,
-                    r.center().y + 5.0,
-                    13.5,
-                    if last { t.text } else { t.accent },
-                );
+                let ink = if last { d.ink } else { d.muted };
+                text.draw(p, lab, r.left() + 9.0, r.center().y + 5.0, 13.5, ink);
+                if last {
+                    // Faux-semibold current folder (no bold face
+                    // in the embedded subset): 0.45px offset pass.
+                    text.draw(p, lab, r.left() + 9.45, r.center().y + 5.0, 13.5, ink);
+                }
             }
             if !last {
                 text.draw(
@@ -1073,6 +1093,32 @@ impl App {
     }
     pub(crate) fn draw_top_buttons(&self, p: &mut Painter, text: &TextRenderer, w: f32) {
         let t = &self.theme;
+        // View switcher reads as one segmented control, not
+        // four loose pills (native toolbar language).
+        {
+            let d = self.design();
+            let views: Vec<Rect> = Self::top_buttons(w)
+                .into_iter()
+                .filter(|(id, _)| id.starts_with("view-"))
+                .map(|(_, r)| r)
+                .collect();
+            if views.len() > 1 {
+                let x0 = views.iter().map(|r| r.left()).fold(f32::MAX, f32::min) - 3.0;
+                let x1 = views.iter().map(|r| r.right()).fold(f32::MIN, f32::max) + 3.0;
+                let y0 = views[0].top() - 3.0;
+                p.rounded_rect(
+                    Rect::new(x0, y0, x1 - x0, views[0].height() + 6.0),
+                    14.0,
+                    d.canvas_bottom,
+                );
+                p.border(
+                    Rect::new(x0, y0, x1 - x0, views[0].height() + 6.0),
+                    14.0,
+                    1.0,
+                    d.command_border,
+                );
+            }
+        }
         for (id, r) in Self::top_buttons(w) {
             let (label, on) = match id {
                 // Label/glyph name the CURRENT theme (like the view
@@ -1095,15 +1141,11 @@ impl App {
                 _ => (i18n::t("view.gallery"), self.view == ViewMode::Gallery),
             };
             let d = self.design();
-            p.rounded_rect(
-                r,
-                12.0,
-                if on {
-                    d.sidebar_active
-                } else {
-                    d.canvas_bottom
-                },
-            );
+            if on {
+                p.shadow(r, 11.0, Point::new(0.0, 1.0), 6.0, t.shadow);
+                p.rounded_rect(r, 11.0, d.card);
+                p.border(r, 11.0, 1.0, d.card_border);
+            }
             if !on {
                 self.draw_hover(p, r, 12.0, format!("top:{id}"), r.contains(self.hover));
             }
@@ -1142,7 +1184,7 @@ impl App {
                         p,
                         Rect::new(r.center().x - 9.0, r.center().y - 9.0, 18.0, 18.0),
                         g,
-                        if on { d.sidebar_active_ink } else { t.text },
+                        if on { d.accent_text } else { t.text },
                     );
                 }
             } else {
@@ -1153,11 +1195,7 @@ impl App {
                         p,
                         Rect::new(gx, r.center().y - 8.0, 16.0, 16.0),
                         g,
-                        if on {
-                            d.sidebar_active_ink
-                        } else {
-                            t.text_muted
-                        },
+                        if on { d.accent_text } else { t.text_muted },
                     );
                 }
                 text.draw(
@@ -1166,7 +1204,7 @@ impl App {
                     gx + 22.0,
                     r.center().y + 4.5,
                     12.5,
-                    if on { d.sidebar_active_ink } else { t.text },
+                    if on { d.accent_text } else { t.text },
                 );
             }
         }

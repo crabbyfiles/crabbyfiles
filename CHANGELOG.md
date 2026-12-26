@@ -23,6 +23,21 @@ version (currently 0.2.0, pre-release).
   switcher: command palette "Cycle Unified Theme" persists
   `appearance.theme_id`; `CRABBY_THEME_ID`/`CRABBY_DENSITY`
   env for screenshots. Resolve cached per appearance change.
+- Polish pass (Roshan: first proof "still way too raw"):
+  folder heading + count, segmented view control, soft active
+  states (no saturated pills), sidebar title/icon tiles/white
+  active card, roomier grid cards with tinted thumbnail stage,
+  real thumbnails in screenshots (warm-up frame), name + meta
+  lines, selected check badge, list icon tiles/zebra, preview
+  details hierarchy, search glyph, fill/material/typography/
+  layout/motion primitives now paint. Review fixes: cycle-theme
+  palette-only (Ctrl+Shift+T stays reopen-tab), Coastal Light
+  sidebar_muted AA + expanded AA tests (muted/sidebar_muted/
+  ink-on-card/selected, focus/selected-edge/accent_text),
+  per-theme accent identity (default #EA580C no longer
+  overrides Sleek teal/Swiss red; customized accent still
+  wins, focus/selected AA-adjusted), real density setting
+  wired, env read once.
 - Screenshots: `crates/app/screenshots/files-*.png` A-I+HC,
   Auto Light/Dark/Glass, compact, laptop. Headless renders;
   real Windows/macOS native-feel proof still owed. Other
