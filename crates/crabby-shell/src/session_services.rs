@@ -366,6 +366,10 @@ pub struct SessionServices {
     /// family-gate publish. Only updated on success, so a
     /// failed publish retries next tick.
     last_family_gate_text: Option<String>,
+    /// Full rendered seam text of the last successful
+    /// publish, so dedup can verify the file on disk still
+    /// holds it (proof36).
+    last_family_gate_rendered: Option<String>,
     /// Tick epoch of the last successful publish; an
     /// unchanged verdict is republished once the stamp is
     /// [`crate::family_gate::GATE_REFRESH_SECS`] old
@@ -413,6 +417,7 @@ impl SessionServices {
             actuator_options: config.actuator_options,
             publish_family_gate: config.publish_family_gate,
             last_family_gate_text: None,
+            last_family_gate_rendered: None,
             last_family_gate_publish_secs: None,
             idle: IdleWatcher::new(timeouts, config.lock_idle_timeout_secs, config.on_ac),
             foreground_app_feed: resolve_foreground_feed(
@@ -668,11 +673,27 @@ impl SessionServices {
                     Ok(key)
                         if self.last_family_gate_text.as_deref() == Some(key.as_str())
                             && self.last_family_gate_publish_secs.is_some_and(|last| {
-                                input.now_secs.saturating_sub(last)
-                                    < crate::family_gate::GATE_REFRESH_SECS as i64
-                            }) =>
+                                // A backwards clock step is not a
+                                // young stamp (proof36): readers
+                                // fail closed on the future stamp,
+                                // so republish with the current one.
+                                (0..crate::family_gate::GATE_REFRESH_SECS as i64)
+                                    .contains(&input.now_secs.saturating_sub(last))
+                            })
+                            // The seam on disk must still hold
+                            // what we published (proof36): an
+                            // externally deleted/tampered file
+                            // is rewritten, not deduped against.
+                            && self.last_family_gate_rendered.as_deref().is_some_and(
+                                |rendered| {
+                                    std::fs::read_to_string(
+                                        crate::family_gate::family_gate_file(&roots),
+                                    )
+                                    .is_ok_and(|on_disk| on_disk == rendered)
+                                },
+                            ) =>
                     {
-                        // Unchanged and stamp still young: dedup.
+                        // Unchanged, stamp young, seam intact: dedup.
                     }
                     Ok(key) => match match &launch_decision {
                         Some(launch) => crate::family_gate::publish_family_gate_launch_decision_at(
@@ -697,7 +718,8 @@ impl SessionServices {
                             input.now_secs.max(0) as u64,
                         ),
                     } {
-                        Ok(_) => {
+                        Ok(rendered) => {
+                            self.last_family_gate_rendered = Some(rendered);
                             self.last_family_gate_text = Some(key);
                             self.last_family_gate_publish_secs = Some(input.now_secs);
                             family_gate_published = true;
@@ -1461,13 +1483,16 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
 
-        // Identical tick: deduped, no rewrite (proved by the
-        // externally deleted file staying deleted).
-        std::fs::remove_file(&gate).unwrap();
+        // Identical tick with the seam intact: deduped.
         let report = svc.tick(&family_input(1_000_000), &mut exec);
         assert!(!report.family_gate_published);
         assert_eq!(report.family_gate_error, None);
-        assert!(!gate.exists(), "unchanged snapshot is not rewritten");
+        // Externally deleted seam is rewritten even though
+        // the verdict is unchanged (proof36).
+        std::fs::remove_file(&gate).unwrap();
+        let report = svc.tick(&family_input(1_000_000), &mut exec);
+        assert!(report.family_gate_published);
+        assert!(gate.exists(), "deleted snapshot is rewritten");
 
         // Stamp refresh: by GATE_REFRESH_SECS the seam is
         // republished with a fresh stamp (here usage accrual
@@ -1569,24 +1594,25 @@ mod tests {
 
     #[test]
     fn family_gate_render_error_surfaced_not_fatal() {
-        // Category "none" is reserved in the seam format, so
-        // rendering fails every tick: surfaced, not fatal,
-        // nothing written, decision still reported.
+        // Category "none" is reserved (proof36): the watcher
+        // refuses the junk identity before accruing, surfaced
+        // as the family error, not fatal, nothing written and
+        // no decision fabricated.
         let temp = TempRoots::new("gate-render-error");
         seed_family(&temp.roots);
         let mut svc = family_services_with(temp.roots.clone(), true, Some("none"));
         let mut exec = FakeExecutor::default();
         for _ in 0..2 {
             let report = svc.tick(&family_input(1_000_000), &mut exec);
-            assert!(report.family_decision.is_some());
+            assert_eq!(report.family_decision, None);
             assert!(!report.family_gate_published);
             assert!(
                 report
-                    .family_gate_error
+                    .family_error
                     .as_deref()
                     .is_some_and(|e| e.contains("none")),
                 "{:?}",
-                report.family_gate_error
+                report.family_error
             );
             assert!(!crate::family_gate::family_gate_file(&temp.roots).exists());
         }
@@ -1855,5 +1881,107 @@ mod tests {
         ));
         let report = svc.tick(&family_input(1_000_000), &mut exec);
         assert_eq!(report.family_app.as_deref(), Some("Paint"));
+    }
+}
+
+#[cfg(test)]
+mod proof36_tests {
+    use super::*;
+    #[derive(Default)]
+    struct FakeExec;
+    impl ActuatorExecutor for FakeExec {
+        fn run(&mut self, _plan: &ActuatorPlan) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    fn setup(tag: &str) -> (BackendRoots, SessionServices) {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-proof36-svc-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let roots = BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        };
+        let mut settings = crate::settings_family::FamilySettings::default();
+        let mut jo = crate::settings_family::ChildProfile::new(
+            "Jo",
+            crate::settings_family::AgeBand::Under13,
+        )
+        .unwrap();
+        jo.screen_time_daily_limit_mins = Some(15);
+        settings.add_child(jo).unwrap();
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&roots, "family"),
+            settings.to_text(),
+        )
+        .unwrap();
+        let zero = EffectiveTimeouts {
+            display_mins: 0,
+            sleep_mins: 0,
+            hibernate_mins: 0,
+        };
+        let mut config = SessionServicesConfig::new(zero, zero, 0, true, SessionKind::X11);
+        config.family = Some(FamilyConfig::new("Jo", None));
+        config.roots = Some(roots.clone());
+        (roots, SessionServices::new(config))
+    }
+    fn input(now: i64) -> TickInput<'static> {
+        let mut i = TickInput::new(now, true);
+        i.date = "2026-12-18";
+        i.hour = 12;
+        i
+    }
+    #[test]
+    fn proof36_deleted_or_tampered_gate_seam_republished() {
+        let (roots, mut svc) = setup("seam");
+        let mut exec = FakeExec;
+        let report = svc.tick(&input(1_000_000), &mut exec);
+        assert!(report.family_gate_published, "{report:?}");
+        let gate = crate::family_gate::family_gate_file(&roots);
+        let published = std::fs::read_to_string(&gate).unwrap();
+        // Externally deleted: an unchanged verdict must still
+        // rewrite the seam login/lock consult, not dedup
+        // against a file that is no longer there.
+        std::fs::remove_file(&gate).unwrap();
+        let report = svc.tick(&input(1_000_010), &mut exec);
+        assert!(
+            report.family_gate_published,
+            "deleted gate seam not republished: {report:?}"
+        );
+        assert!(gate.exists());
+        // Externally tampered to a different verdict: rewrite.
+        std::fs::write(&gate, "tampered\n").unwrap();
+        let report = svc.tick(&input(1_000_020), &mut exec);
+        assert!(
+            report.family_gate_published,
+            "tampered gate seam not republished: {report:?}"
+        );
+        let text = std::fs::read_to_string(&gate).unwrap();
+        assert!(text.starts_with("crabby-family-gate 3\n"), "{text:?}");
+        assert!(text.contains("updated-epoch-secs\t1000020\n"), "{text:?}");
+        let _ = published;
+    }
+    #[test]
+    fn proof36_backwards_clock_refreshes_gate_stamp() {
+        let (roots, mut svc) = setup("clock");
+        let mut exec = FakeExec;
+        assert!(svc.tick(&input(1_000_000), &mut exec).family_gate_published);
+        // Clock steps back well past reader skew tolerance: the
+        // unchanged verdict must republish with the current
+        // stamp instead of deduping on a negative age while
+        // readers fail closed on the future stamp.
+        let report = svc.tick(&input(900_000), &mut exec);
+        assert!(
+            report.family_gate_published,
+            "backwards clock deduped against a future stamp: {report:?}"
+        );
+        let text = std::fs::read_to_string(crate::family_gate::family_gate_file(&roots)).unwrap();
+        assert!(text.contains("updated-epoch-secs\t900000\n"), "{text:?}");
     }
 }
