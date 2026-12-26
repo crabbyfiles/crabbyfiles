@@ -18,9 +18,7 @@ pub mod scene;
 pub mod svg;
 pub mod webp;
 
-pub use framebuffer::{
-    DamageRect, DamageSet, FramePacer, Framebuffer, MAX_FRAMEBUFFER_PIXELS,
-};
+pub use framebuffer::{DamageRect, DamageSet, FramePacer, Framebuffer, MAX_FRAMEBUFFER_PIXELS};
 pub use image::{decode_image, Image, ImageError};
 pub use painter::{CornerRadii, Painter};
 pub use pdf::{is_pdf, render_pdf_first_page, PdfDocument, PdfOptionalContentGroup};

@@ -354,12 +354,7 @@ impl Framebuffer {
             || self.is_empty()
             || prev.is_empty()
         {
-            damage.add(DamageRect::new(
-                0,
-                0,
-                self.width as i32,
-                self.height as i32,
-            ));
+            damage.add(DamageRect::new(0, 0, self.width as i32, self.height as i32));
             return damage;
         }
         let w = self.width as usize;
@@ -400,7 +395,6 @@ impl Framebuffer {
         damage
     }
 }
-
 
 /// One damaged device-pixel rectangle (`w`/`h` <= 0 is empty).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -539,10 +533,7 @@ impl DamageSet {
         if self.rects.len() >= Self::MAX_RECTS {
             // Collapse: one bounding region beats unbounded
             // bookkeeping (and most backends present one rect).
-            let bounds = self
-                .rects
-                .iter()
-                .fold(merged, |acc, r| acc.union(*r));
+            let bounds = self.rects.iter().fold(merged, |acc, r| acc.union(*r));
             self.rects.clear();
             self.rects.push(bounds);
         } else {
@@ -910,7 +901,10 @@ mod tests {
         pacer.request_redraw();
         assert!(!pacer.due(t0 + Duration::from_millis(508)));
         // Hostile fps values clamp instead of panicking.
-        assert_eq!(FramePacer::at_fps(f64::NAN).interval(), FramePacer::at_fps(60.0).interval());
+        assert_eq!(
+            FramePacer::at_fps(f64::NAN).interval(),
+            FramePacer::at_fps(60.0).interval()
+        );
         assert!(FramePacer::at_fps(1e9).interval() >= Duration::from_millis(1));
     }
 }

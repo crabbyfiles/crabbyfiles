@@ -329,6 +329,10 @@ impl<'a> Painter<'a> {
 
     /// Rasterize a shape defined by a signed-distance function.
     /// `bounds` is the region to scan; `sdf` returns negative inside.
+    /// Test-only reference: every production shape now has an
+    /// interval/span path, and the tests pin those paths
+    /// bit-identical to this per-pixel scan.
+    #[cfg(test)]
     fn rasterize<F: Fn(f32, f32) -> f32>(&mut self, bounds: Rect, color: Color, sdf: F) {
         if self.cpu_empty()
             || color.a == 0
@@ -828,10 +832,7 @@ impl<'a> Painter<'a> {
         let right_rx = tr.0.max(br.0);
         let top_ry = tl.1.max(tr.1);
         let bottom_ry = bl.1.max(br.1);
-        let full_x = range_px(
-            rect.left() + left_rx + 0.52,
-            rect.right() - right_rx - 0.52,
-        );
+        let full_x = range_px(rect.left() + left_rx + 0.52, rect.right() - right_rx - 0.52);
         for y in cy0..cy1 {
             let py = y as f32 + 0.5;
             let central =
@@ -1420,9 +1421,7 @@ impl<'a> Painter<'a> {
             let (fw, fh) = (fb.width() as i32, fb.height() as i32);
             let pixels = fb.pixels();
             // Snapshot columns whose source x is inside the frame.
-            let vx0 = (0..sw)
-                .find(|&x| sx0 + x as i32 * step >= 0)
-                .unwrap_or(sw);
+            let vx0 = (0..sw).find(|&x| sx0 + x as i32 * step >= 0).unwrap_or(sw);
             let vx1 = (0..sw)
                 .rev()
                 .find(|&x| sx0 + x as i32 * step < fw)
@@ -2034,9 +2033,7 @@ impl<'a> Painter<'a> {
         }
         dh as f32
     }
-
 }
-
 
 /// `n / 9` for a 3x3 tap sum (`n <= 9 * 255`), exact
 /// multiply-shift instead of a division per channel.
@@ -2060,7 +2057,11 @@ fn bilinear_px(c00: u32, c10: u32, c01: u32, c11: u32, fx: f32, fy: f32) -> u32 
     // skip the alpha channel's float work.
     let alpha_eq = (c00 ^ c10) >> 24 == 0 && (c00 ^ c01) >> 24 == 0 && (c00 ^ c11) >> 24 == 0;
     let mut px = if alpha_eq { c00 & 0xff00_0000 } else { 0 };
-    let shifts: &[u32] = if alpha_eq { &[16, 8, 0] } else { &[24, 16, 8, 0] };
+    let shifts: &[u32] = if alpha_eq {
+        &[16, 8, 0]
+    } else {
+        &[24, 16, 8, 0]
+    };
     for &shift in shifts {
         let v00 = ((c00 >> shift) & 0xff) as f32;
         let v10 = ((c10 >> shift) & 0xff) as f32;
@@ -3232,9 +3233,15 @@ mod tests {
     fn corners_glyph_image_bit_identical_to_reference() {
         // Per-corner fill/border row bands vs the full SDF scan.
         let radii_sets = [
-            CornerRadii { corners: [(24.0, 16.0), (8.0, 8.0), (32.0, 20.0), (0.0, 0.0)] },
-            CornerRadii { corners: [(60.0, 40.0), (60.0, 40.0), (60.0, 40.0), (60.0, 40.0)] },
-            CornerRadii { corners: [(4.0, 30.0), (0.0, 0.0), (4.0, 30.0), (0.0, 0.0)] },
+            CornerRadii {
+                corners: [(24.0, 16.0), (8.0, 8.0), (32.0, 20.0), (0.0, 0.0)],
+            },
+            CornerRadii {
+                corners: [(60.0, 40.0), (60.0, 40.0), (60.0, 40.0), (60.0, 40.0)],
+            },
+            CornerRadii {
+                corners: [(4.0, 30.0), (0.0, 0.0), (4.0, 30.0), (0.0, 0.0)],
+            },
         ];
         for radii in radii_sets {
             for color in [Color::rgb(30, 90, 160), Color::rgba(30, 90, 160, 100)] {
@@ -3334,11 +3341,7 @@ mod tests {
                 let a = px >> 24;
                 if a > 0 {
                     let dst = slow.get_pixel(fx, fy);
-                    slow.set_pixel_raw(
-                        fx,
-                        fy,
-                        Color::from_argb_u32(px).blend_over(dst),
-                    );
+                    slow.set_pixel_raw(fx, fy, Color::from_argb_u32(px).blend_over(dst));
                 }
             }
         }

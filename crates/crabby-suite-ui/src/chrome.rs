@@ -45,17 +45,45 @@ pub mod type_scale {
     pub const SUBTITLE: f32 = 12.0;
     pub const HEADING: f32 = 14.0;
     pub const BODY: f32 = 14.0;
+    /// Tab labels / dialog body (was a bare type_scale::BODY_SM literal in
+    /// tab_strip and draw_dialog).
+    pub const BODY_SM: f32 = 13.5;
     pub const BODY_LG: f32 = 16.0;
     pub const CAPTION: f32 = 12.0;
     pub const MICRO: f32 = 11.0;
 }
 
 /// Corner-radius scale: controls < cards < dialogs.
+///
+/// The constants are the nominal 100%-density values, kept for
+/// compatibility; they do not follow the user's radius/UI-scale
+/// sliders. Drawing code should use the scaled accessors
+/// (`radius::control()` etc.), which read the same density
+/// metrics every shared component uses. (`PILL` was also simply
+/// wrong: chips/pills are `chip_h / 2` = 13 at default density,
+/// not 11.)
 pub mod radius {
+    #[deprecated(note = "nominal 100% value; use radius::control() for density-scaled")]
     pub const CONTROL: f32 = 6.0;
+    #[deprecated(note = "nominal 100% value; use radius::card() for density-scaled")]
     pub const CARD: f32 = 8.0;
+    #[deprecated(note = "nominal 100% value; use radius::dialog() for density-scaled")]
     pub const DIALOG: f32 = 12.0;
+    #[deprecated(note = "stale value; use radius::pill() (chip_h / 2)")]
     pub const PILL: f32 = 11.0;
+
+    pub fn control() -> f32 {
+        crate::density::metrics().radius_md
+    }
+    pub fn card() -> f32 {
+        crate::density::metrics().radius_lg
+    }
+    pub fn dialog() -> f32 {
+        crate::density::metrics().radius_xl
+    }
+    pub fn pill() -> f32 {
+        crate::density::metrics().pill_radius()
+    }
 }
 
 pub fn hex(v: u32) -> Color {
@@ -272,23 +300,24 @@ impl Text {
             return;
         }
         let mut pen = x;
+        // One cache borrow + one hash lookup per glyph for the
+        // whole string (was borrow + contains + index per char).
+        let mut cache = self.cache.borrow_mut();
         for ch in s.chars().take(16_384) {
             if ch == '\n' {
                 continue;
             }
             let key = (ch, (ds * 16.0).round() as u32, real_bold);
-            let mut cache = self.cache.borrow_mut();
-            if !cache.contains_key(&key) {
+            if cache.len() >= 4096 && !cache.contains_key(&key) {
                 // Bound the glyph cache: hostile text at many
                 // sizes must not grow it for the process life.
-                if cache.len() >= 4096 {
-                    cache.clear();
-                }
+                cache.clear();
+            }
+            let (bmp, adv) = cache.entry(key).or_insert_with(|| {
                 let gid = font.glyph_id(ch);
                 let adv = font.advance(gid) * size / font.units_per_em() as f32;
-                cache.insert(key, (font.rasterize(gid, ds), adv));
-            }
-            let (bmp, adv) = &cache[&key];
+                (font.rasterize(gid, ds), adv)
+            });
             let adv = *adv;
             p.glyph_at(
                 bmp,
@@ -307,7 +336,6 @@ impl Text {
                     color,
                 );
             }
-            drop(cache);
             pen += adv;
         }
     }
@@ -360,14 +388,18 @@ impl Text {
         if self.width_styled("…", size, true) > max {
             return String::new();
         }
+        // Incremental widths, exactly as `fit`: advance widths
+        // sum (no kerning in `measure`).
+        let ellipsis_w = self.width_styled("…", size, true);
         let mut out = String::new();
+        let mut out_w = 0.0f32;
         for ch in s.chars() {
-            let mut trial = out.clone();
-            trial.push(ch);
-            trial.push('…');
-            if self.width_styled(&trial, size, true) > max {
+            let mut buf = [0u8; 4];
+            let ch_w = self.width_styled(ch.encode_utf8(&mut buf), size, true);
+            if out_w + ch_w + ellipsis_w > max {
                 break;
             }
+            out_w += ch_w;
             out.push(ch);
         }
         out.push('…');
@@ -962,28 +994,37 @@ impl Hits {
         // frame, after clear) clips everything: treating it as
         // "all pre-mark" left hidden hits clickable.
         let mark = if mark > self.items.len() { 0 } else { mark };
-        let mut kept = Vec::with_capacity(self.items.len());
-        let mut kept_meta = Vec::with_capacity(self.meta.len());
-        let items = std::mem::take(&mut self.items);
-        let meta = std::mem::take(&mut self.meta);
-        for (i, ((r, id), m)) in items.into_iter().zip(meta).enumerate() {
-            if i < mark {
-                kept.push((r, id));
-                kept_meta.push(m);
-                continue;
-            }
-            let x0 = r.x().max(view.x());
-            let y0 = r.y().max(view.y());
-            let x1 = (r.x() + r.width()).min(view.x() + view.width());
-            let y1 = (r.y() + r.height()).min(view.y() + view.height());
-            if x1 > x0 && y1 > y0 {
-                kept.push((Rect::new(x0, y0, x1 - x0, y1 - y0), id));
-                kept_meta.push(m);
+        // In-place compaction (was two fresh Vecs + a rebuilt
+        // id HashSet of clones on every call).
+        let len = self.items.len();
+        let mut write = 0usize;
+        for read in 0..len {
+            let r = self.items[read].0;
+            let kept = if read < mark {
+                Some(r)
+            } else {
+                let x0 = r.x().max(view.x());
+                let y0 = r.y().max(view.y());
+                let x1 = (r.x() + r.width()).min(view.x() + view.width());
+                let y1 = (r.y() + r.height()).min(view.y() + view.height());
+                (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
+            };
+            if let Some(r) = kept {
+                self.items[read].0 = r;
+                if write != read {
+                    self.items.swap(write, read);
+                    self.meta.swap(write, read);
+                }
+                write += 1;
             }
         }
-        self.ids = kept.iter().map(|(_, id)| id.clone()).collect();
-        self.items = kept;
-        self.meta = kept_meta;
+        if write < len {
+            self.items.truncate(write);
+            self.meta.truncate(write);
+            let kept: std::collections::HashSet<&str> =
+                self.items.iter().map(|(_, id)| id.as_str()).collect();
+            self.ids.retain(|id| kept.contains(id.as_str()));
+        }
     }
     /// Keep only hits whose id starts with `prefix` (modal
     /// dialogs: keyboard/AT/pointer see dialog controls only,
@@ -995,16 +1036,20 @@ impl Hits {
             self.clear();
             return;
         }
-        let items = std::mem::take(&mut self.items);
-        let meta = std::mem::take(&mut self.meta);
-        self.ids.clear();
-        for ((r, id), m) in items.into_iter().zip(meta) {
-            if id.starts_with(prefix) {
-                self.ids.insert(id.clone());
-                self.items.push((r, id));
-                self.meta.push(m);
+        let len = self.items.len();
+        let mut write = 0usize;
+        for read in 0..len {
+            if self.items[read].1.starts_with(prefix) {
+                if write != read {
+                    self.items.swap(write, read);
+                    self.meta.swap(write, read);
+                }
+                write += 1;
             }
         }
+        self.items.truncate(write);
+        self.meta.truncate(write);
+        self.ids.retain(|id| id.starts_with(prefix));
     }
     /// Topmost (last pushed) hit wins.
     pub fn hit(&self, pt: Point) -> Option<&str> {
@@ -1077,8 +1122,22 @@ pub fn card_selected(p: &mut Painter, r: Rect, pal: &Pal, glass: bool) {
         p.rounded_rect(r, rad, pal.card_sel);
     }
     p.border(r, rad, 1.0, pal.accent_ink);
+    accent_bar(p, r, pal);
+}
+
+/// The suite selection accent bar, shared by selected cards
+/// and list rows (they previously disagreed: 4/8px insets on
+/// cards, 3/6px on rows). Density spacing tokens; identical
+/// to the old card geometry at default density.
+fn accent_bar(p: &mut Painter, r: Rect, pal: &Pal) {
+    let m = crate::density::metrics();
     p.rounded_rect(
-        Rect::new(r.x() + 4.0, r.y() + 8.0, 3.0, (r.height() - 16.0).max(4.0)),
+        Rect::new(
+            r.x() + m.space_xs,
+            r.y() + m.space_sm,
+            3.0,
+            (r.height() - m.space_sm * 2.0).max(4.0),
+        ),
         1.5,
         pal.accent_ink,
     );
@@ -1091,11 +1150,7 @@ pub fn list_row(p: &mut Painter, r: Rect, pal: &Pal, hover: bool, selected: bool
     let rad = crate::density::metrics().radius_md;
     if selected {
         p.rounded_rect(r, rad, pal.accent_soft);
-        p.rounded_rect(
-            Rect::new(r.x() + 3.0, r.y() + 6.0, 3.0, (r.height() - 12.0).max(4.0)),
-            1.5,
-            pal.accent_ink,
-        );
+        accent_bar(p, r, pal);
     } else if hover {
         p.rounded_rect(r, rad, pal.hover);
     }
@@ -1498,9 +1553,11 @@ pub fn draw_os_header_ex(
     let _ = kind;
     p.fill_rect(Rect::new(0.0, 0.0, w, BAND_H), pal.chrome);
     p.fill_rect(Rect::new(0.0, BAND_H - 1.0, w, 1.0), pal.divider);
-    // Crab app tile.
+    // Crab app tile. (Band geometry stays the apps' fixed
+    // 68px layout; radii follow density like every component.)
+    let m = crate::density::metrics();
     let tile = Rect::new(24.0, 14.0, 40.0, 40.0);
-    p.rounded_rect(tile, 8.0, pal.accent);
+    p.rounded_rect(tile, m.radius_lg, pal.accent);
     crab_mark(
         p,
         Point::new(tile.center().x, tile.center().y + 1.0),
@@ -1515,14 +1572,22 @@ pub fn draw_os_header_ex(
         if text_width(s, size) <= max {
             return s.to_string();
         }
+        // Incremental widths (advance widths sum), not a
+        // format+remeasure of the whole trial per char.
+        let ellipsis_w = text_width("…", size);
         let mut out = String::new();
+        let mut out_w = 0.0f32;
         for ch in s.chars() {
-            if text_width(&format!("{out}{ch}…"), size) > max {
+            let mut buf = [0u8; 4];
+            let ch_w = text_width(ch.encode_utf8(&mut buf), size);
+            if out_w + ch_w + ellipsis_w > max {
                 break;
             }
+            out_w += ch_w;
             out.push(ch);
         }
-        format!("{out}…")
+        out.push('…');
+        out
     };
     let max_w = (title_limit_x - 88.0).max(0.0);
     draw_text(p, &fit(title, 20.0, max_w), 76.0, 34.0, 20.0, pal.on_chrome);
@@ -1541,8 +1606,8 @@ pub fn draw_os_header_ex(
         theme_btns[2].right() - theme_btns[0].x(),
         theme_btns[0].height(),
     );
-    p.rounded_rect(seg, 8.0, pal.key_op);
-    p.border(seg, 8.0, 1.0, pal.divider);
+    p.rounded_rect(seg, m.radius_lg, pal.key_op);
+    p.border(seg, m.radius_lg, 1.0, pal.divider);
     for (i, (label, k)) in [
         ("Light", ThemeKind::Light),
         ("Dark", ThemeKind::Dark),
@@ -1555,8 +1620,8 @@ pub fn draw_os_header_ex(
         let active = kind == *k;
         if active {
             let inner = Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0);
-            p.rounded_rect(inner, 6.0, pal.surface3);
-            p.border(inner, 6.0, 1.0, pal.border);
+            p.rounded_rect(inner, m.radius_md, pal.surface3);
+            p.border(inner, m.radius_md, 1.0, pal.border);
         }
         let tw = text_width(label, 13.0);
         draw_text(
@@ -1576,11 +1641,15 @@ pub fn draw_os_header_ex(
     // the app's primary action (e.g. Backup's Run demo backup).
     if let Some((label, rect, hover, accent)) = action {
         let ink = if accent {
-            p.rounded_rect(rect, 6.0, if hover { pal.accent_top } else { pal.accent });
+            p.rounded_rect(
+                rect,
+                m.radius_md,
+                if hover { pal.accent_top } else { pal.accent },
+            );
             Color::WHITE
         } else {
-            p.rounded_rect(rect, 6.0, if hover { pal.hover } else { pal.key });
-            p.border(rect, 6.0, 1.0, pal.border);
+            p.rounded_rect(rect, m.radius_md, if hover { pal.hover } else { pal.key });
+            p.border(rect, m.radius_md, 1.0, pal.border);
             pal.on_chrome
         };
         let label = fit(label, 13.0, rect.width() - 24.0);
@@ -1683,6 +1752,9 @@ pub fn button_ex(
 /// [`button`] with explicit density/scale settings (label padding
 /// follows `settings`; plain `button`/`button_ex` follow the
 /// process-global density sliders).
+#[deprecated(
+    note = "zero callers and inconsistent (surface radius ignored settings); use button/button_ex with the process-global density"
+)]
 #[allow(clippy::too_many_arguments)]
 pub fn button_with_density(
     text: &Text,
@@ -1867,8 +1939,8 @@ pub fn chip(text: &Text, p: &mut Painter, label: &str, x: f32, y: f32, pal: &Pal
     let m = crate::density::metrics();
     let w = text.width(label, type_scale::CAPTION) + m.button_pad_x * 1.5;
     let r = Rect::new(x, y, w, m.chip_h);
-    p.rounded_rect(r, m.chip_h / 2.0, pal.chip);
-    p.border(r, m.chip_h / 2.0, 1.0, pal.divider);
+    p.rounded_rect(r, m.pill_radius(), pal.chip);
+    p.border(r, m.pill_radius(), 1.0, pal.divider);
     text.draw(
         p,
         label,
@@ -1898,7 +1970,7 @@ pub fn tab_strip(
     let m = crate::density::metrics();
     let mut cx = x;
     for (i, label) in tabs.iter().enumerate() {
-        let w = text.width(label, 13.5) + m.button_pad_x * 2.0;
+        let w = text.width(label, type_scale::BODY_SM) + m.button_pad_x * 2.0;
         let r = Rect::new(cx, y, w, m.tab_h);
         let is_active = i == active;
         if is_active {
@@ -1921,8 +1993,8 @@ pub fn tab_strip(
             p,
             label,
             cx + w / 2.0,
-            y + m.tab_h / 2.0 + text.scaled(13.5) * 0.36,
-            13.5,
+            y + m.tab_h / 2.0 + text.scaled(type_scale::BODY_SM) * 0.36,
+            type_scale::BODY_SM,
             if is_active { pal.ink } else { pal.muted },
             is_active,
         );
@@ -1986,15 +2058,21 @@ pub fn status_pill(
             };
             let text_ink = ink;
             let m = crate::density::metrics();
-            let w = text.width(label, type_scale::MICRO) + m.button_pad_x * 1.5 + 12.0;
+            // Dot + label insets from the spacing scale (were
+            // bare 11/19/12 literals; identical at default).
+            let w = text.width(label, type_scale::MICRO) + m.button_pad_x * 1.5 + m.space_md;
             let r = Rect::new(x, y, w, m.chip_h);
-            p.rounded_rect(r, m.chip_h / 2.0, ink.with_alpha(30));
-            p.border(r, m.chip_h / 2.0, 1.0, ink.with_alpha(140));
-            p.circle(Point::new(x + 11.0, y + m.chip_h / 2.0), 3.2, ink);
+            p.rounded_rect(r, m.pill_radius(), ink.with_alpha(30));
+            p.border(r, m.pill_radius(), 1.0, ink.with_alpha(140));
+            p.circle(
+                Point::new(x + m.space_md - 1.0, y + m.chip_h / 2.0),
+                3.2,
+                ink,
+            );
             text.draw_bold(
                 p,
                 label,
-                x + 19.0,
+                x + m.space_md + 7.0,
                 y + m.chip_h / 2.0 + text.scaled(type_scale::MICRO) * 0.36,
                 type_scale::MICRO,
                 text_ink,
@@ -2122,10 +2200,10 @@ pub fn draw_dialog(
         p,
         &title_fit,
         d.x() + m.card_pad,
-        d.y() + m.card_pad + text.scaled(13.5),
+        d.y() + m.card_pad + text.scaled(type_scale::BODY_SM),
         pal,
     );
-    let lines = text.wrap(body, 13.5, d.width() - m.card_pad * 2.0, 8);
+    let lines = text.wrap(body, type_scale::BODY_SM, d.width() - m.card_pad * 2.0, 8);
     for (i, line) in lines.iter().enumerate() {
         text.draw(
             p,
@@ -2133,10 +2211,10 @@ pub fn draw_dialog(
             d.x() + m.card_pad,
             d.y()
                 + m.card_pad
-                + text.scaled(13.5)
+                + text.scaled(type_scale::BODY_SM)
                 + m.space_lg
-                + i as f32 * text.scaled(13.5) * 1.45,
-            13.5,
+                + i as f32 * text.scaled(type_scale::BODY_SM) * 1.45,
+            type_scale::BODY_SM,
             pal.muted,
         );
     }

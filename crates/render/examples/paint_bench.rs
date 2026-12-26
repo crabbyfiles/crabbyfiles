@@ -15,8 +15,8 @@ use std::time::Instant;
 
 use crabby_text::AlphaBitmap;
 use foundation::{Color, Point, Rect};
-use render::{CornerRadii, Framebuffer, Painter};
 use render::image::Image;
+use render::{CornerRadii, Framebuffer, Painter};
 
 fn glyph() -> AlphaBitmap {
     // Synthetic 12x16 glyph coverage (diagonal strokes + stem),
