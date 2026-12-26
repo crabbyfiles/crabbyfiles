@@ -1260,10 +1260,10 @@ fn proof13_cpio_trailer_residual_identity() {
 fn proof13_agent_sensitive_name_fold_spellings() {
     // The sensitive-name gate matched ASCII-lowercase
     // exactly, while the destination fold equates long-s
-    // with s (and Kelvin with k): `.ſsh/authorized_keys`
+    // with s (and Kelvin with k): `.ſsh/hosts`
     // read out through the agent facade.
     use crate::agent::{AgentApi, AgentPermissions};
-    for name in [".ſsh/authorized_keys", "Kubeconfig", ".ſſh/config"] {
+    for name in [".ſsh/hosts", "Kubeconfig", ".ſſh/config"] {
         let bytes = create_archive(CreateSpec::default(), &[item(name, b"SECRET")]).unwrap();
         let doc = ArchiveDoc::open_bytes("x.zip".into(), bytes).unwrap();
         let perms = AgentPermissions {
