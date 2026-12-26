@@ -137,9 +137,15 @@ fn kind(decision: &FamilyDecision) -> DecisionKind {
 }
 
 fn is_blocked(decision: &FamilyDecision) -> bool {
+    // NoProfile is blocked too: a profile deleted or renamed
+    // mid-session must raise the same lock signal as bedtime,
+    // not silently stop enforcing.
     matches!(
         kind(decision),
-        DecisionKind::Bedtime | DecisionKind::ScreenTimeExhausted | DecisionKind::CategoryBlocked
+        DecisionKind::Bedtime
+            | DecisionKind::ScreenTimeExhausted
+            | DecisionKind::CategoryBlocked
+            | DecisionKind::NoProfile
     )
 }
 
@@ -210,6 +216,7 @@ impl FamilySessionWatcher {
         // (proof24), not only clearing to None.
         if self.app.as_deref() != app {
             self.last_launch_decision = None;
+            self.last_decision = None;
         }
         self.app = app.map(str::to_string);
     }
@@ -377,6 +384,14 @@ impl FamilySessionWatcher {
         date: &str,
         hour: u8,
     ) -> io::Result<SessionTick> {
+        // An out-of-range hour is not "not bedtime": refuse
+        // before accruing or deciding, never allow.
+        if hour > 23 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid hour {hour}: must be 0..=23"),
+            ));
+        }
         self.accrue_to(now_secs);
         let recorded = match self.record_accrued(roots, date) {
             Ok(recorded) => recorded,
@@ -444,6 +459,15 @@ impl FamilySessionWatcher {
     ) -> io::Result<u32> {
         self.accrue_to(now_secs);
         let flushed = self.record_accrued(roots, date)?;
+        // Switching to the identical child/category/app is a
+        // no-op, not a reset: the sub-minute remainder,
+        // decision history, warnings and queued events all
+        // survive, so ping-ponging switch cannot discard
+        // accrual and evade the cap.
+        if self.child == child && self.category.as_deref() == category && self.app.as_deref() == app
+        {
+            return Ok(flushed);
+        }
         self.child = child.to_string();
         self.category = category.map(str::to_string);
         self.app = app.map(str::to_string);

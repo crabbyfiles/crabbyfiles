@@ -2409,7 +2409,10 @@ impl LockSurface {
     pub fn redact(&self, sender: &str, title: &str, body: &str) -> (String, String) {
         match self.policy.preview_mode {
             PreviewMode::HideAll => ("Notification".into(), String::new()),
-            PreviewMode::ShowSenderOnly => (sender.to_string(), String::new()),
+            PreviewMode::ShowSenderOnly => (
+                crate::lock_screen_policy::clean_lock_sender(sender),
+                String::new(),
+            ),
             PreviewMode::ShowAll => (title.to_string(), body.to_string()),
         }
     }
@@ -2454,6 +2457,15 @@ impl LockSurface {
             LockAction::SetDynamicLock { on } if !*on && self.policy.dynamic_lock => {
                 Some("turning off dynamic lock")
             }
+            // Lock-screen exposure is weakening, like wider
+            // previews: agents may turn media/widgets off,
+            // never on.
+            LockAction::SetMediaControls { on } if *on && !self.policy.media_controls_on_lock => {
+                Some("enabling lock-screen media controls")
+            }
+            LockAction::SetWidgets { on } if *on && !self.policy.widgets_on_lock => {
+                Some("enabling lock-screen widgets")
+            }
             _ => None,
         }
     }
@@ -2463,6 +2475,20 @@ impl LockSurface {
                 "lock policy refused: a negative auto-lock timeout is invalid, not clamped to never",
             );
         }
+        if matches!(&action, LockAction::SetIdleTimeout { secs } if *secs > crate::lock_screen_policy::MAX_IDLE_TIMEOUT_SECS)
+        {
+            return SurfaceOutcome::refused(
+                "lock policy refused: auto-lock timeout beyond the supported range, not clamped",
+            );
+        }
+        if matches!(&action, LockAction::SetDynamicLock { on: true })
+            && (!(-120..=-30).contains(&self.policy.dynamic_lock_rssi_dbm)
+                || !(0..=3600).contains(&self.policy.dynamic_lock_grace_secs))
+        {
+            return SurfaceOutcome::refused(
+                "lock policy refused: dynamic-lock proximity settings are outside the supported range",
+            );
+        }
         if !allow_weaken {
             if let Some(what) = self.weakens(&action) {
                 return SurfaceOutcome::refused(format!(
@@ -2470,6 +2496,7 @@ impl LockSurface {
                 ));
             }
         }
+        let before = self.policy.clone();
         let message = match &action {
             LockAction::SetIdleTimeout { secs } => {
                 self.policy.idle_timeout_secs =
@@ -2521,6 +2548,10 @@ impl LockSurface {
         if leg.ok {
             SurfaceOutcome::applied(message)
         } else {
+            // Persist failure rolls the model back: the
+            // in-memory policy must not claim a change the
+            // lock/login file does not hold.
+            self.policy = before;
             SurfaceOutcome::from_legs(
                 "lock policy",
                 vec![
@@ -21565,7 +21596,9 @@ mod proof35_tests {
             "agent enabled lock-screen widgets"
         );
         assert!(!s.policy.widgets_on_lock);
-        assert!(s.apply(LockAction::SetMediaControls { on: false }, true).is_applied());
+        assert!(s
+            .apply(LockAction::SetMediaControls { on: false }, true)
+            .is_applied());
         assert!(
             !s.apply(LockAction::SetMediaControls { on: true }, false)
                 .is_applied(),
@@ -21574,7 +21607,9 @@ mod proof35_tests {
         assert!(!s.policy.media_controls_on_lock);
         // Turning exposure off stays allowed for agents.
         s.policy.widgets_on_lock = true;
-        assert!(s.apply(LockAction::SetWidgets { on: false }, false).is_applied());
+        assert!(s
+            .apply(LockAction::SetWidgets { on: false }, false)
+            .is_applied());
     }
     #[test]
     fn proof35_idle_timeout_over_max_refused_not_clamped() {
@@ -21594,16 +21629,17 @@ mod proof35_tests {
     }
     #[test]
     fn proof35_lock_persist_failure_rolls_back() {
-        let file = std::env::temp_dir().join(format!(
-            "crabby-proof35-lockfile-{}",
-            std::process::id()
-        ));
+        let file =
+            std::env::temp_dir().join(format!("crabby-proof35-lockfile-{}", std::process::id()));
         std::fs::write(&file, "not a directory").unwrap();
         let mut s = LockSurface::load(&file);
         let before = s.policy.clone();
-        let out = s.apply(LockAction::SetPreviewMode {
-            mode: crate::lock_screen_policy::PreviewMode::ShowAll,
-        }, true);
+        let out = s.apply(
+            LockAction::SetPreviewMode {
+                mode: crate::lock_screen_policy::PreviewMode::ShowAll,
+            },
+            true,
+        );
         assert!(!out.is_applied(), "persist failure reported applied");
         assert_eq!(s.policy, before, "policy mutated despite persist failure");
         let _ = std::fs::remove_file(&file);

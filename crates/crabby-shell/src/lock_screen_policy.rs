@@ -229,8 +229,21 @@ impl LockPolicy {
         if self.configured_methods.is_empty() {
             w.push("No sign-in method is configured; unlock will be impossible".into());
         }
-        if self.configured_methods.iter().all(|m| m.needs_fallback()) {
+        if !self.configured_methods.is_empty()
+            && self.configured_methods.iter().all(|m| m.needs_fallback())
+        {
             w.push("Only hardware sign-in is configured; add a password or PIN fallback".into());
+        }
+        if self.require_sign_in_after_sleep == RequireSignIn::IfAway && self.idle_timeout_secs <= 0
+        {
+            w.push(
+                "Sign-in after sleep is set to if-away but auto-lock is off, \
+                 so no sign-in will be required after sleep"
+                    .into(),
+            );
+        }
+        if self.widgets_on_lock {
+            w.push("Lock-screen widgets are visible before sign-in".into());
         }
         if self.preview_mode == PreviewMode::ShowAll {
             w.push("Notification contents are visible on the lock screen".into());
@@ -327,7 +340,10 @@ impl LockPolicy {
         // line must not block a later stricter valid one
         // (`idle garbage` then `idle 60`) either.
         let mut seen: BTreeSet<&str> = BTreeSet::new();
-        for line in lines.take(256) {
+        for line in lines {
+            if seen.len() >= 9 {
+                break;
+            }
             let parts: Vec<&str> = line.split('\t').collect();
             if let Some(key) = parts.first() {
                 if matches!(
@@ -532,6 +548,12 @@ impl LockSession {
         &self.audit
     }
     fn log(&mut self, at_unix: i64, event: &str) {
+        // Coalesce consecutive repeats: spamming attempts
+        // during a lockout (or re-locking) must not flood
+        // the bounded audit and evict the lockout record.
+        if self.audit.last().is_some_and(|e| e.event == event) {
+            return;
+        }
         self.audit.push(LockAuditEntry {
             at_unix,
             event: event.to_string(),
@@ -644,7 +666,11 @@ impl LockSession {
             && match self.policy.require_sign_in_after_sleep {
                 RequireSignIn::Always => true,
                 RequireSignIn::IfAway => {
-                    self.policy.idle_timeout_secs > 0 && away_secs >= self.policy.idle_timeout_secs
+                    // A negative away duration is unknown, not
+                    // a short sleep: fail closed and lock.
+                    away_secs < 0
+                        || (self.policy.idle_timeout_secs > 0
+                            && away_secs >= self.policy.idle_timeout_secs)
                 }
                 RequireSignIn::Never => false,
             };
@@ -662,9 +688,12 @@ impl LockSession {
         if !self.policy.dynamic_lock || self.state != LockState::Unlocked {
             return false;
         }
-        let weak = rssi_dbm
-            .map(|r| r < self.policy.dynamic_lock_rssi_dbm)
-            .unwrap_or(true);
+        // A positive dBm sample is not a real paired-device
+        // signal and counts as weak, never as strong; a
+        // forged out-of-range threshold clamps to the
+        // supported band for the comparison.
+        let threshold = self.policy.dynamic_lock_rssi_dbm.clamp(-120, -30);
+        let weak = rssi_dbm.map(|r| r > 0 || r < threshold).unwrap_or(true);
         if !weak {
             self.weak_since_unix = None;
             return false;
@@ -692,9 +721,25 @@ impl LockSession {
     pub fn redact_notification(&self, sender: &str, title: &str, body: &str) -> (String, String) {
         match self.policy.preview_mode {
             PreviewMode::HideAll => ("Notification".into(), String::new()),
-            PreviewMode::ShowSenderOnly => (sender.to_string(), String::new()),
+            PreviewMode::ShowSenderOnly => (clean_lock_sender(sender), String::new()),
             PreviewMode::ShowAll => (title.to_string(), body.to_string()),
         }
+    }
+}
+
+/// Sender shown on the lock screen: spoof/control chars are
+/// stripped (a bidi override must not rename the sender) and
+/// a blank/spoof-only sender falls back to the generic label.
+pub(crate) fn clean_lock_sender(sender: &str) -> String {
+    let cleaned: String = sender
+        .chars()
+        .filter(|c| !c.is_control() && !crate::notification_center_model::is_spoof_char(*c))
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "Notification".into()
+    } else {
+        cleaned.to_string()
     }
 }
 
@@ -1127,9 +1172,19 @@ mod proof35_tests {
         let mut p = LockPolicy::default();
         p.max_attempts = 1;
         let mut s = LockSession::new(p, 0);
-        s.attempt(AuthMethod::Password, AuthOutcome::WrongCredential, &avail(), 0);
+        s.attempt(
+            AuthMethod::Password,
+            AuthOutcome::WrongCredential,
+            &avail(),
+            0,
+        );
         for t in 1..400 {
-            s.attempt(AuthMethod::Password, AuthOutcome::Success, &avail(), t % 29 + 1);
+            s.attempt(
+                AuthMethod::Password,
+                AuthOutcome::Success,
+                &avail(),
+                t % 29 + 1,
+            );
         }
         assert!(
             s.audit().iter().any(|e| e.event == "lockout-started"),
