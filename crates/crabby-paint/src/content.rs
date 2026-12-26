@@ -2,7 +2,8 @@
 //! adjust) and the canvas pixel blit.
 
 use super::*;
-use crate::chrome::small_button;
+use crate::chrome::{begin_card, draw_field, draw_section_heading, end_card, small_button};
+use crate::theme::PaintDesign;
 
 pub(crate) fn draw_palette(
     app: &mut PaintState,
@@ -13,22 +14,31 @@ pub(crate) fn draw_palette(
     w: f32,
     h: f32,
     pal: &Pal,
-    glass: bool,
+    design: &PaintDesign,
 ) {
+    // Inspector card (translucent in Glass; the canvas card
+    // beside it stays opaque), contents clipped to radius.
     let panel = Rect::new(x, y, w, h);
-    suite::card(p, panel, pal, glass);
-    suite::heading(
+    begin_card(
+        p,
+        panel,
+        design.radius_card,
+        design.surface_card,
+        design.is_glass(),
+    );
+    draw_section_heading(
         text,
         p,
         crabby_paint::strings::tr(&app.lang, "colour"),
         x + 16.0,
         y + 28.0,
-        pal,
+        pal.ink,
+        pal.accent_ink,
     );
     // Primary / secondary swatches (gradient ends) + swap.
     let swatch = Rect::new(x + 16.0, y + 36.0, 52.0, 30.0);
     p.rounded_rect(swatch, 9.0, Color::from_argb_u32(app.color));
-    p.border(swatch, 9.0, 1.6, CRAB);
+    p.border(swatch, 9.0, 1.8, pal.accent_ink);
     let swatch2 = Rect::new(x + 76.0, y + 36.0, 52.0, 30.0);
     p.rounded_rect(swatch2, 9.0, Color::from_argb_u32(app.color2));
     p.border(swatch2, 9.0, 1.0, pal.border);
@@ -67,13 +77,7 @@ pub(crate) fn draw_palette(
     );
     // Hex field.
     let field = Rect::new(x + 16.0, y + 86.0, w - 32.0, 30.0);
-    p.rounded_rect(field, 9.0, pal.field);
-    p.border(
-        field,
-        9.0,
-        if app.focus_hex { 1.8 } else { 1.0 },
-        if app.focus_hex { CRAB } else { pal.border },
-    );
+    draw_field(p, field, pal, app.focus_hex);
     let shown = if app.focus_hex {
         app.hex_text.clone()
     } else {
@@ -111,7 +115,7 @@ pub(crate) fn draw_palette(
         );
         p.rounded_rect(r, 7.0, Color::from_argb_u32(*color));
         if *color == app.color {
-            p.border(r, 7.0, 2.2, CRAB);
+            p.border(r, 7.0, 2.2, pal.accent_ink);
         } else {
             p.border(r, 7.0, 1.0, pal.border);
         }
@@ -184,13 +188,14 @@ pub(crate) fn draw_palette(
     cy += 23.0;
 
     // Layers (top layer first).
-    suite::heading(
+    draw_section_heading(
         text,
         p,
         crabby_paint::strings::tr(&app.lang, "layers"),
         x + 16.0,
         cy + 14.0,
-        pal,
+        pal.ink,
+        pal.accent_ink,
     );
     let tr = |key: &str| crabby_paint::strings::tr(&app.lang, key);
     let layer_btns: [(&str, &str); 6] = [
@@ -243,7 +248,7 @@ pub(crate) fn draw_palette(
         let active = idx == app.doc.active;
         if active {
             p.rounded_rect(r, 9.0, pal.card_sel);
-            p.border(r, 9.0, 1.5, CRAB);
+            p.border(r, 9.0, 1.5, pal.accent_ink);
         } else if r.contains(app.hover) {
             p.rounded_rect(r, 9.0, pal.chip);
         }
@@ -253,7 +258,7 @@ pub(crate) fn draw_palette(
         let eye_color = if layer.visible { pal.ink } else { pal.faint };
         p.circle_border(ec, 7.0, 1.8, eye_color);
         if layer.visible {
-            p.circle(ec, 3.0, CRAB);
+            p.circle(ec, 3.0, pal.accent);
         } else {
             p.line(
                 Point::new(ec.x - 8.0, ec.y + 8.0),
@@ -465,13 +470,14 @@ pub(crate) fn draw_palette(
     // Adjustments (active layer, or adjustment layers with
     // the As layer toggle) + whole-document transforms.
     if cy + 155.0 < y + h {
-        suite::heading(
+        draw_section_heading(
             text,
             p,
             crabby_paint::strings::tr(&app.lang, "adjust"),
             x + 16.0,
             cy + 14.0,
-            pal,
+            pal.ink,
+            pal.accent_ink,
         );
         // Heading-row controls: Hue (no grid slot left) and
         // the destructive / adjustment-layer mode toggle.
@@ -558,6 +564,7 @@ pub(crate) fn draw_palette(
             );
         }
     }
+    end_card(p, panel, design.radius_card, design.surface_card_border);
 }
 
 pub(crate) fn blit_canvas(app: &PaintState, fb: &mut Framebuffer, scale: f32) {

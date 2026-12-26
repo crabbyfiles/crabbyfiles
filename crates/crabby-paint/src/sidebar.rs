@@ -2,7 +2,10 @@
 //! selection/transform actions, contextual text controls).
 
 use super::*;
-use crate::chrome::small_button;
+use crate::chrome::{
+    begin_card, draw_field, draw_section_heading, draw_slider, end_card, small_button,
+};
+use crate::theme::PaintDesign;
 
 pub(crate) fn draw_tools(
     app: &mut PaintState,
@@ -13,17 +16,33 @@ pub(crate) fn draw_tools(
     w: f32,
     h: f32,
     pal: &Pal,
-    glass: bool,
+    design: &PaintDesign,
 ) {
+    // Navy tool rail: gradient card, contents clipped to
+    // the corner radius. `pal` is the sidebar palette
+    // variant (ink/fills that stay AA on navy).
     let panel = Rect::new(x, y, w, h);
-    suite::card(p, panel, pal, glass);
-    suite::heading(
+    begin_card(
+        p,
+        panel,
+        design.radius_card,
+        design.surface_sidebar_top,
+        design.is_glass(),
+    );
+    p.rounded_rect_gradient(
+        panel,
+        design.radius_card,
+        design.surface_sidebar_top,
+        design.surface_sidebar_bottom,
+    );
+    draw_section_heading(
         text,
         p,
         crabby_paint::strings::tr(&app.lang, "tools"),
         x + 14.0,
         y + 26.0,
-        pal,
+        pal.ink,
+        pal.accent_ink,
     );
     // Two-column tool grid, icon over label. Cells are a touch
     // tighter than the original 14-tool grid so all 15 tools
@@ -40,12 +59,16 @@ pub(crate) fn draw_tools(
             40.0,
         );
         let active = *tool == app.tool;
-        suite::list_row(p, r, pal, r.contains(app.hover), active);
+        if active {
+            p.rounded_rect(r, design.radius_control, design.sidebar_active);
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, design.radius_control, design.sidebar_hover);
+        }
         tool_icon(
             p,
             *tool,
             Point::new(r.x() + cell_w / 2.0, r.y() + 14.0),
-            if active { CRAB } else { pal.muted },
+            if active { Color::WHITE } else { pal.muted },
         );
         // Long tool names (Seleccionar/Sélectionner/
         // Cuentagotas) shrink to the cell instead of
@@ -129,7 +152,8 @@ pub(crate) fn draw_tools(
     cy += 37.0;
     app.text_slider_rect = None;
     if app.tool == Tool::Text {
-        draw_text_controls(app, text, p, x, cy, w, pal);
+        draw_text_controls(app, text, p, x, cy, w, pal, design);
+        end_card(p, panel, design.radius_card, Color::WHITE.with_alpha(40));
         return;
     }
     // Brush size presets. The Select tool swaps this block
@@ -165,11 +189,15 @@ pub(crate) fn draw_tools(
                 32.0,
             );
             let active = (app.brush_radius - radius).abs() < 0.1;
-            suite::list_row(p, r, pal, r.contains(app.hover), active);
+            if active {
+                p.rounded_rect(r, design.radius_control, design.sidebar_active);
+            } else if r.contains(app.hover) {
+                p.rounded_rect(r, design.radius_control, design.sidebar_hover);
+            }
             p.circle(
                 Point::new(r.x() + cell / 2.0, r.y() + 17.0),
                 (radius * 0.42).clamp(1.5, 13.0),
-                if active { CRAB } else { pal.muted },
+                if active { Color::WHITE } else { pal.muted },
             );
             app.hits.push_semantic(
                 r,
@@ -185,13 +213,14 @@ pub(crate) fn draw_tools(
     }
     // Selection actions.
     if cy + 96.0 < y + h {
-        suite::heading(
+        draw_section_heading(
             text,
             p,
             crabby_paint::strings::tr(&app.lang, "selection"),
             x + 14.0,
             cy + 14.0,
-            pal,
+            pal.ink,
+            pal.accent_ink,
         );
         cy += 24.0;
         let tr = |key: &str| crabby_paint::strings::tr(&app.lang, key);
@@ -237,13 +266,14 @@ pub(crate) fn draw_tools(
     // (they take the brush-size block's space). They act on
     // the selection's contents on the active layer.
     if app.tool == Tool::Select && cy + 96.0 < y + h {
-        suite::heading(
+        draw_section_heading(
             text,
             p,
             crabby_paint::strings::tr(&app.lang, "transform"),
             x + 14.0,
             cy + 14.0,
-            pal,
+            pal.ink,
+            pal.accent_ink,
         );
         cy += 24.0;
         let actions: [(&str, &str); 10] = [
@@ -306,6 +336,7 @@ pub(crate) fn draw_tools(
             );
         }
     }
+    end_card(p, panel, design.radius_card, Color::WHITE.with_alpha(40));
 }
 
 /// Contextual Text-tool controls in the tools panel: size
@@ -321,14 +352,16 @@ pub(crate) fn draw_text_controls(
     mut cy: f32,
     w: f32,
     pal: &Pal,
+    _design: &PaintDesign,
 ) {
-    suite::heading(
+    draw_section_heading(
         text,
         p,
         crabby_paint::strings::tr(&app.lang, "tool_text"),
         x + 14.0,
         cy + 14.0,
-        pal,
+        pal.ink,
+        pal.accent_ink,
     );
     text.draw_right(
         p,
@@ -344,8 +377,15 @@ pub(crate) fn draw_text_controls(
     // chosen family (or the UI-font default) with a chevron,
     // Windows combo-box style.
     let font_r = Rect::new(x + 14.0, cy, w - 28.0, 34.0);
-    suite::field_surface(p, font_r, pal, app.font_picker_open);
-    text.draw(p, "Aa", font_r.x() + 10.0, font_r.y() + 23.0, 15.0, CRAB);
+    draw_field(p, font_r, pal, app.font_picker_open);
+    text.draw(
+        p,
+        "Aa",
+        font_r.x() + 10.0,
+        font_r.y() + 23.0,
+        15.0,
+        pal.accent_ink,
+    );
     let label = text.fit(app.text_family_label(), 12.5, font_r.width() - 58.0);
     text.draw(
         p,
@@ -372,17 +412,7 @@ pub(crate) fn draw_text_controls(
     // Size slider, same visual language as Brush dynamics.
     let track = Rect::new(x + 14.0, cy + 6.0, w - 28.0, 6.0);
     let frac = ((app.text_size - TEXT_SIZE_MIN) / (TEXT_SIZE_MAX - TEXT_SIZE_MIN)).clamp(0.0, 1.0);
-    p.rounded_rect(track, 3.0, pal.border.with_alpha(150));
-    if frac > 0.01 {
-        p.rounded_rect(
-            Rect::new(track.x(), track.y(), track.width() * frac, track.height()),
-            3.0,
-            CRAB,
-        );
-    }
-    let knob_x = (track.x() + track.width() * frac).clamp(track.x() + 8.0, track.right() - 8.0);
-    p.circle(Point::new(knob_x, track.center().y), 8.0, Color::WHITE);
-    p.circle_border(Point::new(knob_x, track.center().y), 8.0, 1.6, CRAB);
+    draw_slider(p, track, frac, pal);
     app.text_slider_rect = Some(track);
     app.hits.push_semantic(
         Rect::new(track.x(), track.y() - 8.0, track.width(), 22.0),

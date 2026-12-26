@@ -304,7 +304,7 @@ impl PaintDesign {
             radius_control,
             radius_card,
             radius_dialog,
-            radius_pill: 19.0,
+            radius_pill: 25.0,
             control_h: m.control_h,
             chip_h: m.chip_h,
             motion_fast_ms,
@@ -687,7 +687,7 @@ mod tests {
         for d in designs() {
             assert!((12.0..=18.0).contains(&d.radius_card));
             assert!((8.0..=12.0).contains(&d.radius_control));
-            assert_eq!(d.radius_pill, 19.0);
+            assert_eq!(d.radius_pill, 25.0);
         }
         assert_eq!(WINDOW_RADIUS, 14.0);
     }

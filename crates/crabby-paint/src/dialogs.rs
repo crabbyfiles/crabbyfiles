@@ -2,7 +2,11 @@
 //! panel, font picker (modal), IME candidate popup helpers.
 
 use super::*;
-use crate::chrome::small_button;
+use crate::chrome::{
+    begin_card, begin_dialog, draw_crab_mark, draw_field, draw_section_heading, draw_slider,
+    end_card, end_dialog, small_button,
+};
+use crate::theme::PaintDesign;
 
 /// Brush dynamics panel: overlay card over the canvas wiring
 /// paint_ops (opacity / velocity thinning / taper / stabilizer /
@@ -14,7 +18,7 @@ pub(crate) fn draw_dynamics_panel(
     p: &mut Painter,
     canvas_area: Rect,
     pal: &Pal,
-    glass: bool,
+    design: &PaintDesign,
 ) {
     app.dyn_slider_rects.clear();
     app.dynamics_panel_rect = None;
@@ -30,22 +34,15 @@ pub(crate) fn draw_dynamics_panel(
         h.min(canvas_area.height() - 56.0),
     );
     app.dynamics_panel_rect = Some(panel);
-    p.shadow(
-        panel,
-        14.0,
-        Point::new(0.0, 4.0),
-        16.0,
-        Color::BLACK.with_alpha(70),
-    );
-    suite::card(p, panel, pal, glass);
-    p.border(panel, 14.0, 1.0, pal.border);
-    suite::heading(
+    begin_dialog(p, panel, design);
+    draw_section_heading(
         text,
         p,
         crabby_paint::strings::tr(&app.lang, "brush_dynamics"),
         panel.x() + 16.0,
         panel.y() + 28.0,
-        pal,
+        pal.ink,
+        pal.accent_ink,
     );
     text.draw(
         p,
@@ -97,17 +94,7 @@ pub(crate) fn draw_dynamics_panel(
         );
         let track = Rect::new(panel.x() + 16.0, row_y + 12.0, panel.width() - 32.0, 6.0);
         let frac = ((value - min) / (max - min)).clamp(0.0, 1.0);
-        p.rounded_rect(track, 3.0, pal.border.with_alpha(150));
-        if frac > 0.01 {
-            p.rounded_rect(
-                Rect::new(track.x(), track.y(), track.width() * frac, track.height()),
-                3.0,
-                CRAB,
-            );
-        }
-        let knob_x = (track.x() + track.width() * frac).clamp(track.x() + 8.0, track.right() - 8.0);
-        p.circle(Point::new(knob_x, track.center().y), 8.0, Color::WHITE);
-        p.circle_border(Point::new(knob_x, track.center().y), 8.0, 1.6, CRAB);
+        draw_slider(p, track, frac, pal);
         app.dyn_slider_rects.push((track, i));
         app.hits.push_semantic(
             Rect::new(track.x(), track.y() - 8.0, track.width(), 22.0),
@@ -134,6 +121,7 @@ pub(crate) fn draw_dynamics_panel(
         11.0,
         pal.faint,
     );
+    end_dialog(p, panel, design);
 }
 
 /// Image panel: canvas resize (steppers + anchor + apply),
@@ -145,7 +133,7 @@ pub(crate) fn draw_image_panel(
     p: &mut Painter,
     canvas_area: Rect,
     pal: &Pal,
-    glass: bool,
+    design: &PaintDesign,
 ) {
     app.image_panel_rect = None;
     if !app.image_open {
@@ -160,22 +148,15 @@ pub(crate) fn draw_image_panel(
         h.min(canvas_area.height() - 56.0),
     );
     app.image_panel_rect = Some(panel);
-    p.shadow(
-        panel,
-        14.0,
-        Point::new(0.0, 4.0),
-        16.0,
-        Color::BLACK.with_alpha(70),
-    );
-    suite::card(p, panel, pal, glass);
-    p.border(panel, 14.0, 1.0, pal.border);
-    suite::heading(
+    begin_dialog(p, panel, design);
+    draw_section_heading(
         text,
         p,
         crabby_paint::strings::tr(&app.lang, "image"),
         panel.x() + 16.0,
         panel.y() + 28.0,
-        pal,
+        pal.ink,
+        pal.accent_ink,
     );
     text.draw(
         p,
@@ -297,22 +278,17 @@ pub(crate) fn draw_image_panel(
     }
     // Layer rename.
     let y = panel.y() + 196.0;
-    suite::heading(
+    draw_section_heading(
         text,
         p,
         crabby_paint::strings::tr(&app.lang, "layer_name"),
         panel.x() + 16.0,
         y,
-        pal,
+        pal.ink,
+        pal.accent_ink,
     );
     let field = Rect::new(panel.x() + 16.0, y + 10.0, w - 32.0 - 76.0, 32.0);
-    p.rounded_rect(field, 8.0, pal.field);
-    p.border(
-        field,
-        8.0,
-        if app.focus_rename { 1.8 } else { 1.0 },
-        if app.focus_rename { CRAB } else { pal.border },
-    );
+    draw_field(p, field, pal, app.focus_rename);
     let shown = text.fit(&app.rename_text.clone(), 12.5, field.width() - 20.0);
     text.draw(p, &shown, field.x() + 10.0, y + 31.0, 12.5, pal.ink);
     app.hits.push_semantic(
@@ -337,13 +313,14 @@ pub(crate) fn draw_image_panel(
     );
     // Recent files.
     let y = panel.y() + 262.0;
-    suite::heading(
+    draw_section_heading(
         text,
         p,
         crabby_paint::strings::tr(&app.lang, "recent_files"),
         panel.x() + 16.0,
         y,
-        pal,
+        pal.ink,
+        pal.accent_ink,
     );
     if app.recent_files.is_empty() {
         text.draw(
@@ -357,7 +334,9 @@ pub(crate) fn draw_image_panel(
     }
     for (i, path) in app.recent_files.iter().take(5).enumerate() {
         let r = Rect::new(panel.x() + 16.0, y + 10.0 + i as f32 * 34.0, w - 32.0, 30.0);
-        suite::list_row(p, r, pal, r.contains(app.hover), false);
+        if r.contains(app.hover) {
+            p.rounded_rect(r, design.radius_control, pal.hover);
+        }
         let shown = text.fit(path, 12.0, r.width() - 20.0);
         text.draw(p, &shown, r.x() + 10.0, r.y() + 20.0, 12.0, pal.ink);
         app.hits.push_semantic(
@@ -366,6 +345,7 @@ pub(crate) fn draw_image_panel(
             HitMeta::button(format!("Open recent file {path}")).group("Recent files"),
         );
     }
+    end_dialog(p, panel, design);
 }
 
 /// Draw `s` in a specific face (picker rows, sample pane,
@@ -444,6 +424,7 @@ pub(crate) fn draw_font_picker(
     w: f32,
     h: f32,
     pal: &Pal,
+    design: &PaintDesign,
 ) {
     if !app.font_picker_open {
         return;
@@ -471,28 +452,18 @@ pub(crate) fn draw_font_picker(
 
     // Modal backdrop + opaque dialog panel (Glass rule:
     // dialogs carry reading material, never translucent).
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(138));
-    let d = suite::dialog_rect(w, h, 580.0, 624.0);
-    p.shadow(
-        d,
-        16.0,
-        Point::new(0.0, 10.0),
-        26.0,
-        Color::BLACK.with_alpha(90),
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::rgb(0x07, 0x16, 0x33).with_alpha(150),
     );
-    let top = if pal.card_top.a < 255 {
-        pal.paper.lerp(Color::WHITE, 0.07)
-    } else {
-        pal.card_top
-    };
-    p.rounded_rect_gradient(d, 16.0, top, pal.paper);
-    p.border(d, 16.0, 1.0, pal.border_strong);
+    let d = suite::dialog_rect(w, h, 580.0, 624.0);
+    begin_dialog(p, d, design);
 
     let pad = 22.0;
     let ix = d.x() + pad;
     let iw = d.width() - pad * 2.0;
-    suite::crab_mark(p, Point::new(ix + 13.0, d.y() + 30.0), 13.0, CRAB);
-    text.draw(p, "Font", ix + 36.0, d.y() + 38.0, 19.0, pal.ink);
+    draw_crab_mark(p, Rect::new(ix, d.y() + 20.0, 20.0, 20.0), design.accent);
+    text.draw(p, "Font", ix + 30.0, d.y() + 38.0, 19.0, pal.ink);
     text.draw(
         p,
         &format!(
@@ -500,7 +471,7 @@ pub(crate) fn draw_font_picker(
             plural(families.len(), "family", "families"),
             plural(face_total, "face", "faces")
         ),
-        ix + 36.0,
+        ix + 30.0,
         d.y() + 57.0,
         11.5,
         pal.muted,
@@ -557,8 +528,7 @@ pub(crate) fn draw_font_picker(
     let row_h = 40.0;
     let list_h = FONT_PICKER_ROWS as f32 * row_h + 12.0;
     let list_r = Rect::new(ix, list_y, iw, list_h);
-    p.rounded_rect(list_r, 12.0, pal.field);
-    p.border(list_r, 12.0, 1.0, pal.border);
+    begin_card(p, list_r, design.radius_control + 2.0, pal.field, false);
     if app.embedded_font.is_none() {
         app.embedded_font = crabby_text::embedded_fallback_font();
     }
@@ -593,14 +563,14 @@ pub(crate) fn draw_font_picker(
             p.rounded_rect(
                 Rect::new(r.x(), r.y() + 7.0, 4.0, r.height() - 14.0),
                 2.0,
-                CRAB,
+                pal.accent,
             );
         } else if r.contains(hover) {
             p.rounded_rect(r, 9.0, pal.hover);
         }
         // Dot marks the family currently in effect.
         if confirmed.as_deref() == Some(family.name.as_str()) {
-            p.circle(Point::new(r.x() + 14.0, r.center().y), 4.0, CRAB);
+            p.circle(Point::new(r.x() + 14.0, r.center().y), 4.0, pal.accent);
         }
         let meta = if family.embedded {
             "embedded".to_string()
@@ -679,6 +649,7 @@ pub(crate) fn draw_font_picker(
                 .group("Font families"),
         );
     }
+    end_card(p, list_r, design.radius_control + 2.0, pal.border);
     // Scroll buttons + scrollbar in the list's right rail.
     let rail_x = ix + iw - 36.0;
     for (id, ry, up) in [
@@ -732,8 +703,7 @@ pub(crate) fn draw_font_picker(
     // family (entry text when typing, else a fixed sample).
     let sample_y = list_y + list_h + 14.0;
     let sample_r = Rect::new(ix, sample_y, iw, 94.0);
-    p.rounded_rect(sample_r, 12.0, pal.field);
-    p.border(sample_r, 12.0, 1.0, pal.border);
+    begin_card(p, sample_r, design.radius_control + 2.0, pal.field, false);
     text.draw(p, "PREVIEW", ix + 14.0, sample_y + 20.0, 10.0, pal.faint);
     if !has_match {
         text.draw(
@@ -821,6 +791,7 @@ pub(crate) fn draw_font_picker(
         }
     }
 
+    end_card(p, sample_r, design.radius_control + 2.0, pal.border);
     // Footer: honest notes + Cancel / Use font.
     let foot_y = sample_y + 94.0 + 14.0;
     text.draw(
@@ -876,4 +847,5 @@ pub(crate) fn draw_font_picker(
         })
         .disabled(!has_match),
     );
+    end_dialog(p, d, design);
 }

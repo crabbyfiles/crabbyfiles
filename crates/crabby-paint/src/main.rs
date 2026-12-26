@@ -123,7 +123,7 @@ use platform::{
     WindowConfig,
 };
 use render::{Framebuffer, Painter};
-use suite::{Btn, Hits, Pal, Text, CRAB};
+use suite::{Btn, Hits, Pal, Text};
 use ui::ThemeKind;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3584,16 +3584,22 @@ fn clamp_pan_axis(pan: f32, home: f32, dest_len: f32, vp_origin: f32, vp_len: f3
 
 fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let design = app.design();
-    let pal = design.pal(app.a11y.palette(app.kind), app.high_contrast());
-    let glass = app.kind == ThemeKind::Glass;
+    let base_pal = app.a11y.palette(app.kind);
+    let pal = design.pal(base_pal, app.high_contrast());
+    let sidebar_pal = design.sidebar_pal(base_pal, app.high_contrast());
     app.hits.clear();
 
-    // Layout regions.
-    let toolbar_y = suite::title_h() + 10.0;
-    let content_y = toolbar_y + 50.0;
+    // Layout regions. Rail/inspector widths follow the
+    // density UI scale (hit targets grow with the user's
+    // density choice), clamped so narrow windows keep a
+    // usable canvas; identical to the tested geometry at
+    // 100% density.
+    let ui_scale = crabby_suite_ui::current_density().ui();
+    let toolbar_y = suite::title_h() + 16.0;
+    let content_y = toolbar_y + command_bar::COMMAND_H + 6.0;
     let content_h = h - suite::status_h() - content_y - 12.0;
-    let tools_w = 156.0;
-    let palette_w = 236.0;
+    let tools_w = (156.0 * ui_scale).clamp(140.0, 196.0).min(w * 0.24);
+    let palette_w = (236.0 * ui_scale).clamp(220.0, 288.0).min(w * 0.32);
     let canvas_area = Rect::new(
         16.0 + tools_w + 12.0,
         content_y,
@@ -3613,18 +3619,20 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
     {
         let mut p = Painter::new(fb);
         p.set_scale(scale);
-        suite::draw_background(&mut p, w, h, app.kind, &pal);
-        suite::draw_titlebar(
+        chrome::draw_background(&mut p, w, h, &design);
+        chrome::draw_titlebar(
             text,
             &mut p,
             w,
             "Crabby Paint",
             "Layered raster drawing",
             app.kind,
+            &design,
             &pal,
+            app.high_contrast(),
             &mut app.hits,
         );
-        draw_command_bar(app, text, &mut p, toolbar_y, w, &pal);
+        draw_command_bar(app, text, &mut p, toolbar_y, w, &pal, &design);
         app.hits.push_semantic(
             canvas_viewport,
             "canvas",
@@ -3638,7 +3646,15 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
             .role(ui::Role::Image),
         );
         draw_tools(
-            app, text, &mut p, 16.0, content_y, tools_w, content_h, &pal, glass,
+            app,
+            text,
+            &mut p,
+            16.0,
+            content_y,
+            tools_w,
+            content_h,
+            &sidebar_pal,
+            &design,
         );
         draw_palette(
             app,
@@ -3649,10 +3665,17 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
             palette_w,
             content_h,
             &pal,
-            glass,
+            &design,
         );
-        // Canvas backdrop panel + checkerboard (transparency).
-        suite::card(&mut p, canvas_area, &pal, glass);
+        // Canvas paper card: opaque in every theme (Glass
+        // rule), contents clipped to the corner radius.
+        chrome::begin_card(
+            &mut p,
+            canvas_area,
+            design.radius_card,
+            design.surface_paper,
+            false,
+        );
         let fit = (canvas_area.width() - 32.0) / app.canvas.width as f32;
         let fit = fit.min((canvas_area.height() - 64.0) / app.canvas.height as f32);
         let cs = (fit * app.zoom).max(0.02);
@@ -3668,42 +3691,49 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
         let dest = app.canvas_dest;
         app.canvas_scale = cs;
         p.push_clip(canvas_viewport);
-        p.shadow(
-            dest,
-            4.0,
-            Point::new(0.0, 3.0),
-            10.0,
-            Color::BLACK.with_alpha(50),
-        );
-        // Checkerboard under the canvas.
-        let cell: f32 = 12.0;
-        let mut yy = dest.y();
-        let mut row = 0;
-        while yy < dest.y() + dest.height() {
-            let mut xx = dest.x();
-            let mut col = 0;
-            while xx < dest.x() + dest.width() {
-                let shade = if (row + col) % 2 == 0 {
-                    Color::WHITE
-                } else {
-                    suite::hex(0xd8dee6)
-                };
-                p.fill_rect(
-                    Rect::new(
-                        xx,
-                        yy,
-                        cell.min(dest.x() + dest.width() - xx),
-                        cell.min(dest.y() + dest.height() - yy),
-                    ),
-                    shade,
-                );
-                xx += cell;
-                col += 1;
+        p.shadow(dest, 4.0, Point::new(0.0, 3.0), 12.0, design.shadow);
+        // Checkerboard under the canvas: one fill for the
+        // light squares, then only the dark squares (half
+        // the rects of the naive per-cell loop), clipped to
+        // the visible part of the dest.
+        if let Some(visible) = dest.intersect(canvas_viewport) {
+            p.fill_rect(visible, design.checker_a);
+            let cell: f32 = 12.0;
+            let first_col = ((visible.x() - dest.x()) / cell).floor() as i32;
+            let first_row = ((visible.y() - dest.y()) / cell).floor() as i32;
+            let mut row = first_row;
+            loop {
+                let yy = dest.y() + row as f32 * cell;
+                if yy >= visible.bottom() {
+                    break;
+                }
+                let mut col = first_col + ((row + first_col) % 2 != 0) as i32;
+                loop {
+                    let xx = dest.x() + col as f32 * cell;
+                    if xx >= visible.right() {
+                        break;
+                    }
+                    p.fill_rect(
+                        Rect::new(
+                            xx.max(visible.x()),
+                            yy.max(visible.y()),
+                            (xx + cell).min(visible.right()) - xx.max(visible.x()),
+                            (yy + cell).min(visible.bottom()) - yy.max(visible.y()),
+                        ),
+                        design.checker_b,
+                    );
+                    col += 2;
+                }
+                row += 1;
             }
-            yy += cell;
-            row += 1;
         }
         p.pop_clip();
+        chrome::end_card(
+            &mut p,
+            canvas_area,
+            design.radius_card,
+            design.surface_card_border,
+        );
     }
 
     // Blit canvas pixels (nearest neighbour, alpha over checker).
@@ -3812,7 +3842,7 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                     center,
                     (app.brush_radius * app.canvas_scale).max(2.0),
                     1.4,
-                    CRAB.with_alpha(200),
+                    design.accent.with_alpha(200),
                 );
             }
         }
@@ -3841,7 +3871,7 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                             Point::new(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0),
                             Point::new(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1),
                             1.8,
-                            CRAB,
+                            design.accent,
                         );
                     }
                 }
@@ -3863,7 +3893,7 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                 (x0, y1),
                 (x0, my),
             ] {
-                p.fill_rect(Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0), CRAB);
+                p.fill_rect(Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0), design.accent);
                 p.border(
                     Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0),
                     0.0,
@@ -3896,7 +3926,7 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                                     Point::new(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0),
                                     Point::new(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1),
                                     1.8,
-                                    CRAB,
+                                    design.accent,
                                 );
                             }
                         }
@@ -3906,7 +3936,7 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                     dash(&mut p, Point::new(x1, y1), Point::new(x0, y1));
                     dash(&mut p, Point::new(x0, y1), Point::new(x0, y0));
                     for (hx, hy) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
-                        p.fill_rect(Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0), CRAB);
+                        p.fill_rect(Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0), design.accent);
                         p.border(
                             Rect::new(hx - 3.5, hy - 3.5, 7.0, 7.0),
                             0.0,
@@ -3955,7 +3985,7 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
             let r = Rect::new(bx, by, box_w, box_h);
             app.ime_anchor = Some(r);
             p.fill_rect(r, Color::WHITE.with_alpha(52));
-            // Dashed CRAB border (same language as selection).
+            // Dashed accent border (same language as selection).
             let dash_edge = |p: &mut Painter, a: Point, b: Point| {
                 let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
                 let steps = (len / 7.0).ceil().max(1.0) as i32;
@@ -3967,7 +3997,7 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                             Point::new(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0),
                             Point::new(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1),
                             1.8,
-                            CRAB,
+                            design.accent,
                         );
                     }
                 }
@@ -3987,7 +4017,7 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                     let top = by + 6.0 + (lines.len() - 1) as f32 * line_h;
                     p.fill_rect(
                         Rect::new(bx + 8.0 + prefix_w, top + 2.0, sel_w, line_h - 4.0),
-                        CRAB.with_alpha(64),
+                        design.accent.with_alpha(64),
                     );
                 }
             }
@@ -4030,7 +4060,7 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                         measure(&comp.text),
                         (disp_size * 0.045).max(1.6),
                     ),
-                    CRAB,
+                    design.accent,
                 );
                 if let Some((sel_start, sel_end)) = comp.selection {
                     p.fill_rect(
@@ -4040,7 +4070,7 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                             measure(&comp.text[sel_start..sel_end]),
                             (disp_size * 0.09).max(3.0),
                         ),
-                        CRAB,
+                        design.accent,
                     );
                 }
             }
@@ -4059,7 +4089,7 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                 Point::new(caret_x, caret_top + 2.0),
                 Point::new(caret_x, caret_top + line_h - 2.0),
                 2.0,
-                CRAB,
+                design.accent,
             );
             if entry_blank {
                 text.draw(
@@ -4102,22 +4132,14 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                         p.pop_clip();
                         canvas_clipped = false;
                     }
-                    p.shadow(
-                        popup,
-                        8.0,
-                        Point::new(0.0, 4.0),
-                        16.0,
-                        Color::rgba(0, 0, 0, 90),
-                    );
-                    p.rounded_rect(popup, 8.0, pal.card);
-                    p.border(popup, 8.0, 1.0, pal.border_strong);
+                    chrome::begin_dialog(&mut p, popup, &design);
                     for (row, (_index, item, selected)) in page.into_iter().enumerate() {
                         let ry = py + 5.0 + row as f32 * row_h;
                         if selected {
                             p.rounded_rect(
                                 Rect::new(px + 5.0, ry, popup_w - 10.0, row_h),
                                 6.0,
-                                CRAB.with_alpha(52),
+                                design.accent.with_alpha(52),
                             );
                         }
                         text.draw(
@@ -4155,6 +4177,7 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                             ),
                         }
                     }
+                    chrome::end_dialog(&mut p, popup, &design);
                 }
             }
         }
@@ -4270,17 +4293,38 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
             let label = crabby_paint::strings::tr(&app.lang, "demo_artwork");
             let cw = text.width(label, 11.0) + 18.0;
             let r = Rect::new(canvas_area.x() + 14.0, canvas_area.y() + 12.0, cw, 22.0);
-            p.rounded_rect(r, 11.0, CRAB.with_alpha(40));
-            p.border(r, 11.0, 1.0, CRAB.with_alpha(160));
+            p.rounded_rect(r, 11.0, design.accent_soft);
+            p.border(r, 11.0, 1.0, design.accent.with_alpha(160));
             text.draw_center(
                 &mut p,
                 label,
                 r.x() + cw / 2.0,
                 canvas_area.y() + 27.0,
                 11.0,
-                CRAB,
+                design.accent_ink,
                 true,
             );
+        }
+        // Blank-canvas empty state: a quiet hint pill until
+        // the first edit (dirty), so a fresh canvas reads as
+        // an invitation, not a void. Demo art never shows it.
+        if !app.demo && !app.dirty && app.text_entry.is_none() && app.selection.is_none() {
+            let label = "Blank canvas — pick a tool and draw";
+            let cw = text.width(label, 12.0) + 52.0;
+            let r = Rect::new(
+                canvas_area.x() + (canvas_area.width() - cw) / 2.0,
+                canvas_viewport.bottom() - 44.0,
+                cw,
+                32.0,
+            );
+            p.rounded_rect(r, 16.0, design.surface_command);
+            p.border(r, 16.0, 1.0, design.surface_command_border);
+            chrome::draw_crab_mark(
+                &mut p,
+                Rect::new(r.x() + 12.0, r.y() + 7.0, 18.0, 18.0),
+                design.accent,
+            );
+            text.draw(&mut p, label, r.x() + 38.0, r.y() + 21.0, 12.0, pal.muted);
         }
         let cursor = app
             .cursor_canvas
@@ -4299,18 +4343,19 @@ fn draw(app: &mut PaintState, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
             app.color & 0xffffff,
             cursor
         );
-        draw_dynamics_panel(app, text, &mut p, canvas_area, &pal, glass);
-        draw_image_panel(app, text, &mut p, canvas_area, &pal, glass);
-        draw_font_picker(app, text, &mut p, w, h, &pal);
-        suite::draw_statusbar(
+        draw_dynamics_panel(app, text, &mut p, canvas_area, &pal, &design);
+        draw_image_panel(app, text, &mut p, canvas_area, &pal, &design);
+        draw_font_picker(app, text, &mut p, w, h, &pal, &design);
+        chrome::draw_statusbar(
             text,
             &mut p,
             w,
             h,
-            &app.status.clone(),
+            &app.status,
             &right,
-            app.kind,
+            &design,
             &pal,
+            app.high_contrast(),
         );
         if app.font_picker_open {
             // Modal: keyboard/AT see only dialog controls.
