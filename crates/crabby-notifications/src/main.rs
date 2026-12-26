@@ -25,7 +25,7 @@
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
     breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
+    row_pitch, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -220,7 +220,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     for (i, r) in nav.iter_mut().enumerate() {
         *r = Rect::new(
             16.0,
-            124.0 + i as f32 * 48.0,
+            124.0 + i as f32 * row_pitch::NAV,
             (sidebar_w - 32.0).max(0.0),
             42.0,
         );
@@ -2327,8 +2327,8 @@ fn draw_history(
         );
         return;
     }
-    let row_h = 58.0;
-    let total = app.center.history().len() as f32 * (row_h + 8.0);
+    let row_h = row_pitch::HISTORY_ROW_H;
+    let total = app.center.history().len() as f32 * (row_h + row_pitch::GAP);
     app.scroll = app.scroll.clamp(0.0, (total - list_h).max(0.0));
     p.push_clip(Rect::new(x - 4.0, list_y - 4.0, w + 8.0, list_h + 8.0));
     let mut cy = list_y - app.scroll;
@@ -2382,7 +2382,7 @@ fn draw_history(
                 false,
             );
         }
-        cy += row_h + 8.0;
+        cy += row_h + row_pitch::GAP;
     }
     p.pop_clip();
 }
@@ -2436,8 +2436,8 @@ fn draw_apps(
         );
     }
     let rows_y = list_y + 24.0;
-    let row_h = 62.0;
-    let total = app.center.permissions.len() as f32 * (row_h + 8.0);
+    let row_h = row_pitch::PERMISSION_ROW_H;
+    let total = app.center.permissions.len() as f32 * (row_h + row_pitch::GAP);
     app.scroll = app.scroll.clamp(0.0, (total - (list_h - 24.0)).max(0.0));
     p.push_clip(Rect::new(x - 4.0, rows_y - 4.0, w + 8.0, list_h - 20.0));
     let mut cy = rows_y - app.scroll;
@@ -2496,7 +2496,7 @@ fn draw_apps(
                 }
             }
         }
-        cy += row_h + 8.0;
+        cy += row_h + row_pitch::GAP;
     }
     p.pop_clip();
     if app.center.permissions.is_empty() {
@@ -5901,5 +5901,22 @@ mod panel_token_tests {
         assert_eq!(panel_size::EMPTY_CARD_H, 180.0);
         assert_eq!(panel_size::INBOX_CARD_H, 108.0);
         assert_eq!(panel_size::STATE_W, 600.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::NAV, 48.0);
+        assert_eq!(row_pitch::HISTORY_ROW_H, 58.0);
+        assert_eq!(row_pitch::PERMISSION_ROW_H, 62.0);
+        assert_eq!(row_pitch::GAP, 8.0);
     }
 }
