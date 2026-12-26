@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use crabby_diskmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    content, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
-    wash_alpha, HoverFades,
+    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke, wash_alpha,
+    HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -850,7 +850,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     // Content column caps at 1680 and centers on desktop widths;
     // laptop widths use the full frame. Density metrics drive gaps.
     let m = crabby_suite_ui::density_metrics();
-    let content_w = w.min(content::COMPACT);
+    let content_w = w.min(1680.0);
     let ox = (w - content_w) / 2.0;
     let pad = (content_w * 0.02).clamp(16.0, 32.0);
     let gap = m.card_gap.max(12.0);
@@ -3668,14 +3668,16 @@ mod stroke_token_tests {
 }
 
 #[cfg(test)]
-mod content_token_tests {
-    use super::content;
+mod breakpoint_token_tests {
+    use crabby_suite_ui::breakpoint;
 
     #[test]
-    fn content_max_width_level_pinned() {
-        // Shared layout.content.max-width.* level pins the
-        // exact nominal cap this app used before adoption;
-        // density does not scale a readability measure.
-        assert_eq!(content::COMPACT, 1680.0);
+    fn breakpoint_levels_pinned() {
+        // This app has no layout collapse breakpoint today
+        // (fixed/proportional sidebar); pin the shared
+        // layout.breakpoint.* levels a future collapse
+        // must use instead of a fresh literal.
+        assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
+        assert_eq!(breakpoint::COMPACT_W, 720.0);
     }
 }
