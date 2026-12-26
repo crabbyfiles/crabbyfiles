@@ -87,7 +87,9 @@ use crabby_media::{
     RecentlyPlayed, RepeatMode, ScanOptions, SortOrder, Track, VideoDecoder,
 };
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::chrome::{parse_render_size, DamagePresenter, PresentDecision};
+use crabby_suite_ui::chrome::{
+    parse_render_size, theme_from_str, DamagePresenter, PresentDecision,
+};
 use crabby_suite_ui::{app_palette, AppPalette, Text, CRAB, NAVY};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -4950,11 +4952,10 @@ fn main() {
         Ok("settings") => View::Settings,
         _ => View::Library,
     };
-    let kind = match std::env::var("CRABBY_MEDIA_THEME").as_deref() {
-        Ok("dark") => ThemeKind::Dark,
-        Ok("glass") => ThemeKind::Glass,
-        _ => ThemeKind::Light,
-    };
+    let kind = std::env::var("CRABBY_MEDIA_THEME")
+        .ok()
+        .and_then(|v| theme_from_str(&v))
+        .unwrap_or(ThemeKind::Light);
     let mut folders: Vec<PathBuf> = Vec::new();
     let mut state_path: Option<PathBuf> = persist::default_state_path();
     let mut it = args.iter();
