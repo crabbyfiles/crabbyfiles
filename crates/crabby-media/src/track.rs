@@ -1596,7 +1596,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// likewise defines a gamma of 2.2, so beside
 /// either a stated Gamma more than a half from
 /// 2.2 states a transfer curve that colour
-/// space denies. FocalPlaneX/YResolution state
+/// space denies. Each likewise states an RGB
+/// space, so beside either a stated IFD0
+/// InterColorProfile states an RGB data colour
+/// space, never GRAY or CMYK (uncalibrated
+/// states no space; a thumbnail or SubIFD
+/// profile states its own image).
+/// FocalPlaneX/YResolution state
 /// the pixels per FocalPlaneResolutionUnit on
 /// the focal plane, so beside the pixel
 /// dimensions they state the sensor diagonal,
@@ -1698,6 +1704,11 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // InteroperabilityIndex in its sub-IFD, so
     // their agreement is checked after every IFD.
     let (mut color_space, mut interop_r98) = (None::<u16>, false);
+    // IFD0's InterColorProfile data colour space,
+    // checked after every IFD against ColorSpace;
+    // a thumbnail or SubIFD profile states its
+    // own image.
+    let mut main_icc_space: Option<[u8; 4]> = None;
     // Gamma states in the Exif IFD beside
     // ColorSpace, so their agreement is checked
     // after every IFD with the primaries'.
@@ -2339,6 +2350,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     let exact = ty == 7 && icc_profile_exact(value).is_some();
                     if exact {
                         icc_space = value[16..20].try_into().ok();
+                        if kind == Ifd::Main0 {
+                            main_icc_space = icc_space;
+                        }
                     }
                     exact
                 }
@@ -7271,6 +7285,23 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 return false;
             }
         }
+    }
+    // ColorSpace 1 (sRGB) and 2 (Adobe RGB) each
+    // state the main image's colour space as an
+    // RGB space, and IFD0's InterColorProfile
+    // states that image's ICC profile, whose data
+    // colour space states its samples' colour
+    // model, so beside either stated colour space
+    // the profile states RGB, never GRAY or CMYK.
+    // Either alone, an RGB profile beside either,
+    // and any profile beside uncalibrated
+    // (0xFFFF), which states no colour space,
+    // state as before; a thumbnail or SubIFD
+    // profile states its own image.
+    if color_space.is_some_and(|space| matches!(space, 1 | 2))
+        && main_icc_space.is_some_and(|space| &space != b"RGB ")
+    {
+        return false;
     }
     // ImageWidth/ImageLength state the main
     // image's stored width and length and
