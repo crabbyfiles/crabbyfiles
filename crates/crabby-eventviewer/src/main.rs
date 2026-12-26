@@ -143,36 +143,48 @@ impl Text {
         if self.width(&s, size) <= max {
             return s;
         }
+        // Incremental measure: re-measuring the growing prefix
+        // per char was quadratic on long tokens.
+        let ellipsis = self.width("\u{2026}", size);
         let mut out = String::new();
+        let mut w = 0.0f32;
         for ch in s.chars() {
-            if self.width(&out, size) + self.width("…", size) > max {
+            let cw = self.width(&ch.to_string(), size);
+            if w + cw + ellipsis > max {
                 break;
             }
+            w += cw;
             out.push(ch);
         }
-        out.push('…');
+        out.push('\u{2026}');
         out
     }
     fn wrap(&self, s: &str, size: f32, max: f32, max_lines: usize) -> Vec<String> {
         let mut lines = Vec::new();
         let mut cur = String::new();
+        let mut cur_w = 0.0f32;
+        let space_w = self.width(" ", size);
         for word in s.split_whitespace() {
-            let trial = if cur.is_empty() {
-                word.to_string()
-            } else {
-                format!("{cur} {word}")
-            };
-            if self.width(&trial, size) > max && !cur.is_empty() {
-                lines.push(cur);
+            // Bound work on hostile long tokens.
+            let word: String = word.chars().take(4096).collect();
+            let word_w = self.width(&word, size);
+            if !cur.is_empty() && cur_w + space_w + word_w > max {
+                lines.push(std::mem::take(&mut cur));
                 if lines.len() == max_lines {
-                    return lines;
+                    break;
                 }
-                cur = word.to_string();
+                cur_w = 0.0;
+            }
+            if cur.is_empty() {
+                cur = word;
+                cur_w = word_w;
             } else {
-                cur = trial;
+                cur.push(' ');
+                cur.push_str(&word);
+                cur_w += space_w + word_w;
             }
         }
-        if !cur.is_empty() && lines.len() < max_lines {
+        if lines.len() < max_lines && !cur.is_empty() {
             lines.push(cur);
         }
         if lines.len() == max_lines {
@@ -335,14 +347,17 @@ impl App {
             follow: None,
         };
         if let Some(name) = &args.view {
-            match app
-                .views
-                .iter()
-                .find(|v| v.name.eq_ignore_ascii_case(name.trim()))
-                .cloned()
-            {
-                Some(v) => {
-                    if let Some(src) = &v.source {
+            match find_view_unique(&app.views, name).map(|v| v.cloned()) {
+                Ok(Some(v)) => {
+                    if matches!((&v.source, &v.filter.source), (Some(a), Some(b)) if a != b) {
+                        startup_error =
+                            Some("saved view source and filter_source disagree; refusing".into());
+                    } else if let Some(src) = v
+                        .source
+                        .clone()
+                        .or_else(|| v.filter.source.clone())
+                        .as_ref()
+                    {
                         if app.sources.iter().any(|x| &x.id == src) {
                             app.current = src.clone();
                             app.filter = v.filter.clone();
@@ -367,7 +382,7 @@ impl App {
                         );
                     }
                 }
-                None => {
+                Ok(None) => {
                     startup_error = Some(match &app.views_error {
                         Some(e) => e.clone(),
                         None => format!(
@@ -376,6 +391,7 @@ impl App {
                         ),
                     });
                 }
+                Err(e) => startup_error = Some(e),
             }
         }
         app.reload();
@@ -505,7 +521,7 @@ impl App {
 
     fn export(&mut self) {
         let rows = self.visible();
-        let text = export_events(&rows, self.export_format);
+        let (text, shown) = export_events_counted(&rows, self.export_format);
         // No-clobber, owner-only: log exports can hold secrets and
         // must never silently overwrite an existing file.
         let mut result = Err("export file name space exhausted".to_string());
@@ -563,7 +579,8 @@ impl App {
         }
         self.status = match result {
             Ok(path) => format!(
-                "Exported {} events as {} to {path}",
+                "Exported {} of {} events as {} to {path}",
+                shown,
                 rows.len(),
                 self.export_format.label()
             ),
@@ -595,17 +612,13 @@ impl App {
         // Auto-name must never silently replace an existing view
         // (existing "View 2", or queries colliding at 40 chars):
         // uniquify with a numeric suffix instead.
-        if self
-            .views
-            .iter()
-            .any(|v| v.name.eq_ignore_ascii_case(&base))
-        {
+        if self.views.iter().any(|v| same_view_name(&v.name, &base)) {
             for n in 2..=MAX_VIEWS + 1 {
                 let candidate = format!("{} ({n})", base.chars().take(56).collect::<String>());
                 if !self
                     .views
                     .iter()
-                    .any(|v| v.name.eq_ignore_ascii_case(&candidate))
+                    .any(|v| same_view_name(&v.name, &candidate))
                 {
                     base = candidate;
                     break;
@@ -621,23 +634,26 @@ impl App {
             Ok(v) => {
                 let name = sanitize_terminal_text(&v.name, 128);
                 let prior = self.views.clone();
-                match default_views_path_checked() {
+                // Resolve the path once: re-resolving could save
+                // to a different file than the one checked.
+                let resolved = match default_views_path_checked() {
                     Ok(Some(path)) => {
                         if let Err(e) = check_saved_views_unchanged(&path, &prior) {
                             self.status = sanitize_terminal_text(&e, 512);
                             return;
                         }
+                        Some(path)
                     }
-                    Ok(None) => {}
+                    Ok(None) => None,
                     Err(e) => {
                         self.status = sanitize_terminal_text(&e, 512);
                         return;
                     }
-                }
+                };
                 match upsert_view(&mut self.views, v) {
                     Ok(()) => {
-                        self.status = match default_views_path_checked() {
-                            Ok(Some(path)) => match save_views(&path, &self.views) {
+                        self.status = match resolved {
+                            Some(path) => match save_views(&path, &self.views) {
                                 Ok(()) => format!(
                                     "Saved view {name} ({} views, F6 cycles)",
                                     self.views.len()
@@ -649,13 +665,9 @@ impl App {
                                     format!("Save view failed: {}", sanitize_terminal_text(&e, 512))
                                 }
                             },
-                            Ok(None) => {
+                            None => {
                                 self.views = prior;
                                 "Save view failed: no config directory".into()
-                            }
-                            Err(e) => {
-                                self.views = prior;
-                                format!("Save view failed: {}", sanitize_terminal_text(&e, 512))
                             }
                         };
                     }
@@ -693,8 +705,17 @@ impl App {
                 return;
             }
         }
+        if matches!((&v.source, &v.filter.source), (Some(a), Some(b)) if a != b) {
+            self.status = "Saved view source and filter_source disagree; not applied".into();
+            return;
+        }
         self.view_idx = Some(next);
-        if let Some(src) = &v.source {
+        if let Some(src) = v
+            .source
+            .clone()
+            .or_else(|| v.filter.source.clone())
+            .as_ref()
+        {
             if *src != self.current {
                 self.current = src.clone();
                 self.follow = None;
@@ -705,6 +726,10 @@ impl App {
         self.sort = v.sort;
         self.scroll = 0;
         self.selected = self.visible().first().map(|e| e.id);
+        if let Some(e) = self.load_error.clone() {
+            self.status = e;
+            return;
+        }
         self.status = format!(
             "Saved view {}/{}: {}",
             next + 1,
@@ -723,10 +748,28 @@ impl App {
         let Some(src) = self.current_source().cloned() else {
             return;
         };
+        // Follow must meet the load path's guards: validated,
+        // available, absolute file/crabby source only. Place-
+        // holders (crabby:none, file:discovery-truncated) and
+        // unavailable sources previously tailed ./none etc.
+        if !src.available || validate_source(&src).is_err() {
+            self.status = format!(
+                "Follow unavailable for {} (source not a validated available log file)",
+                sanitize_terminal_text(&src.label, 128)
+            );
+            return;
+        }
         let path = src
             .id
             .strip_prefix("file:")
-            .or_else(|| src.id.strip_prefix("crabby:"));
+            .or_else(|| src.id.strip_prefix("crabby:"))
+            .filter(|p| std::path::Path::new(p).is_absolute());
+        // Crabby sources: canonical target must stay inside
+        // Crabby log roots, same as load.
+        let path = path.filter(|p| {
+            !src.id.starts_with("crabby:")
+                || std::fs::canonicalize(p).is_ok_and(|c| is_crabby_log_path(&c))
+        });
         match path {
             Some(path) => match TailWatcher::open(std::path::Path::new(path), &src.id, false) {
                 Ok(w) => {
@@ -1972,6 +2015,20 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
+fn find_view_unique<'a>(
+    views: &'a [SavedView],
+    name: &str,
+) -> Result<Option<&'a SavedView>, String> {
+    let mut matches = views
+        .iter()
+        .filter(|v| same_view_name(&v.name, name.trim()));
+    match (matches.next(), matches.next()) {
+        (Some(v), None) => Ok(Some(v)),
+        (Some(_), Some(_)) => Err("ambiguous saved view name; refusing first match".into()),
+        _ => Ok(None),
+    }
+}
+
 fn theme_from(choice: ThemeChoice) -> Theme {
     match choice {
         ThemeChoice::Light => suite::theme_for(ThemeKind::Light),
@@ -2002,7 +2059,18 @@ fn sources_text() -> Result<String, String> {
         };
         out.push_str(&format!(
             "{:<28} {:<24} {} {}\n",
-            sanitize_terminal_text(&s.id, 512),
+            {
+                let id = sanitize_terminal_text(&s.id, 4096);
+                if id.chars().count() > 512 {
+                    format!(
+                        "{}<truncated id_len={}>",
+                        id.chars().take(512).collect::<String>(),
+                        s.id.len()
+                    )
+                } else {
+                    id
+                }
+            },
             sanitize_terminal_text(&s.label, 256),
             if s.available {
                 "available"
@@ -2069,15 +2137,12 @@ fn validate_source_and_view(args: &Args) -> Result<(), String> {
         let path = default_views_path_checked()?
             .ok_or("no saved-views config directory could be resolved; cannot apply --view")?;
         let views = load_views_strict(&path).map_err(|e| sanitize_terminal_text(&e, 512))?;
-        let view = views
-            .iter()
-            .find(|v| v.name.eq_ignore_ascii_case(name.trim()))
-            .ok_or_else(|| {
-                format!(
-                    "unknown saved view (name_len={}); see --list-views",
-                    name.len()
-                )
-            })?;
+        let view = find_view_unique(&views, name)?.ok_or_else(|| {
+            format!(
+                "unknown saved view (name_len={}); see --list-views",
+                name.len()
+            )
+        })?;
         for src in [&view.source, &view.filter.source].into_iter().flatten() {
             if !sources.iter().any(|s| &s.id == src) {
                 return Err(format!(
@@ -2113,6 +2178,7 @@ fn list_views_text() -> Result<String, String> {
 /// Refusing an existing path is deliberate; pick a new name or
 /// remove the old file first.
 fn write_export_no_clobber(path: &str, text: &str) -> Result<(), String> {
+    check_render_destination(std::path::Path::new(path))?;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -2178,18 +2244,33 @@ fn print_once(args: &Args) -> Result<Option<String>, String> {
                 .ok_or("no saved-views config directory could be resolved")?;
             let views = load_views_strict(&path).map_err(|e| sanitize_terminal_text(&e, 512))?;
             Some(
-                views
-                    .into_iter()
-                    .find(|v| v.name.eq_ignore_ascii_case(name.trim()))
+                find_view_unique(&views, name)?
+                    .cloned()
                     .ok_or_else(|| format!("unknown saved view (name_len={})", name.len()))?,
             )
         }
         None => None,
     };
+    if let Some(v) = &view {
+        if let (Some(a), Some(b)) = (&v.source, &v.filter.source) {
+            if a != b {
+                return Err("saved view source and filter_source disagree; refusing".into());
+            }
+        }
+    }
     let source_id = args
         .source
         .clone()
-        .or_else(|| view.as_ref().and_then(|v| v.source.clone()))
+        .or_else(|| {
+            view.as_ref().and_then(|v| {
+                if let (Some(a), Some(b)) = (&v.source, &v.filter.source) {
+                    if a != b {
+                        return None; // handled as error below via marker
+                    }
+                }
+                v.source.clone().or_else(|| v.filter.source.clone())
+            })
+        })
         .or_else(|| args.sample.then(|| "sample".to_string()))
         .or_else(|| {
             sources
@@ -2198,7 +2279,9 @@ fn print_once(args: &Args) -> Result<Option<String>, String> {
                 .map(|s| s.id.clone())
         })
         .or_else(|| sources.iter().find(|s| s.available).map(|s| s.id.clone()))
-        .ok_or("no log sources found on this system")?;
+        .ok_or(
+            "no available log sources (all discovered sources are unavailable); see --list-sources",
+        )?;
     if !sources.iter().any(|s| s.id == source_id) {
         return Err(format!(
             "unknown source (id_len={}); see --list-sources",

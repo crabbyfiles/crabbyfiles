@@ -7,7 +7,7 @@
 //! remove, registry edits) is labelled confirmation-required and
 //! nothing here executes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::{Category, Device, Status};
 
@@ -55,12 +55,11 @@ fn device_changes(prev: &Device, d: &Device) -> Vec<String> {
     // Every interpolated value is serial-redacted against both
     // records' ids (a name/location quoting the instance serial
     // must not leak through the diff).
-    let clean_r = |s: &str| {
-        clean(&redact_win_field(
-            &d.id,
-            &redact_win_field(&prev.id, &clean(s)),
-        ))
-    };
+    // Both records' sensitive values (not win-only): a Linux
+    // serial/MAC quoted in name/location/property leaks otherwise.
+    // Redact before the 256 cap so a straddling serial is seen.
+    let redactor = crate::devices_redactor([prev, d].into_iter());
+    let clean_r = |s: &str| clean(&redactor.redact(&crate::sanitize_untrusted(s, 2048)));
     let opt_r = |v: &Option<String>| {
         v.as_deref()
             .map(|s| clean_r(s))
@@ -199,11 +198,12 @@ pub fn diff_inventories(before: &[Device], after: &[Device]) -> InventoryDiff {
         };
         new.entry(key).or_default().push(d);
     }
+    let batch = crate::devices_redactor(before.iter().chain(after.iter()));
     let label = |d: &Device| {
         format!(
             "{} ({})",
-            clean(&redact_win_field(&d.id, &clean(&d.name))),
-            clean(&redact_win_field(&d.id, &d.id))
+            clean(&batch.redact(&crate::sanitize_untrusted(&d.name, 2048))),
+            clean(&batch.redact_id(&d.id))
         )
     };
     let mut diff = InventoryDiff::default();
@@ -220,6 +220,12 @@ pub fn diff_inventories(before: &[Device], after: &[Device]) -> InventoryDiff {
                     changes.push(format!("copies: {} -> {}", prev_copies.len(), copies.len()));
                 }
                 for (i, (prev, d)) in prev_copies.iter().zip(copies.iter()).enumerate() {
+                    if prev.properties.len() > 1024 || d.properties.len() > 1024 {
+                        // Past the comparison cap "unchanged" would
+                        // be a guess; disclose instead.
+                        changes
+                            .push("properties past 1024 rows not compared; change unknown".into());
+                    }
                     for c in device_changes(prev, d) {
                         if prev_copies.len() > 1 || copies.len() > 1 {
                             changes.push(format!("copy {}: {c}", i + 1));
@@ -232,8 +238,10 @@ pub fn diff_inventories(before: &[Device], after: &[Device]) -> InventoryDiff {
                     diff.unchanged += copies.len();
                 } else {
                     diff.changed.push(DeviceChange {
-                        id: clean(&redact_win_field(&copies[0].id, &copies[0].id)),
-                        name: clean(&redact_win_field(&copies[0].id, &clean(&copies[0].name))),
+                        id: clean(&batch.redact_id(&copies[0].id)),
+                        name: clean(
+                            &batch.redact(&crate::sanitize_untrusted(&copies[0].name, 2048)),
+                        ),
                         changes,
                     });
                 }
@@ -313,6 +321,7 @@ fn normalize_path(s: &str) -> String {
 /// different ports (different location/sysfs) are not flagged,
 /// and empty name/bus rows carry no identity to compare.
 pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
+    let batch = crate::devices_redactor(devices.iter());
     let mut out: Vec<DuplicateGroup> = Vec::new();
     // Exact ids only: case/control/truncation variants are
     // different identities to every action path, so grouping them
@@ -328,9 +337,9 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
             out.push(DuplicateGroup {
                 reason: format!(
                     "device id {} enumerated {n} times",
-                    clean(&redact_win_field(id, id))
+                    clean(&batch.redact_id(id))
                 ),
-                device_ids: vec![clean(&redact_win_field(id, id))],
+                device_ids: vec![clean(&batch.redact_id(id))],
             });
         }
     }
@@ -354,12 +363,12 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
             out.push(DuplicateGroup {
                 reason: format!(
                     "same sysfs path {} claimed by {} devices",
-                    clean(&path),
+                    clean(&batch.redact(&path)),
                     raw.len()
                 ),
                 device_ids: claimants
                     .iter()
-                    .map(|d| clean(&redact_win_field(&d.id, &d.id)))
+                    .map(|d| clean(&batch.redact_id(&d.id)))
                     .collect(),
             });
         }
@@ -392,20 +401,20 @@ pub fn find_duplicates(devices: &[Device]) -> Vec<DuplicateGroup> {
         raw.dedup();
         let unique: Vec<String> = claimants
             .iter()
-            .map(|d| clean(&redact_win_field(&d.id, &d.id)))
+            .map(|d| clean(&batch.redact_id(&d.id)))
             .collect();
         if raw.len() > 1 {
             out.push(DuplicateGroup {
                 reason: format!(
                     "{} devices named {:?} in {} on bus {}{}",
                     raw.len(),
-                    clean(&name),
+                    clean(&batch.redact(&name)),
                     category.label(),
-                    clean(&bus),
+                    clean(&batch.redact(&bus)),
                     if location.is_empty() {
                         String::new()
                     } else {
-                        format!(" at {}", clean(&location))
+                        format!(" at {}", clean(&batch.redact(&location)))
                     }
                 ),
                 device_ids: unique,
@@ -573,6 +582,7 @@ pub fn stale_drivers(
     today_epoch_days: i64,
     stale_after_days: i64,
 ) -> Vec<DriverAge> {
+    let batch = crate::devices_redactor(devices.iter());
     let mut out: Vec<DriverAge> = devices
         .iter()
         .filter_map(|d| {
@@ -604,11 +614,11 @@ pub fn stale_drivers(
             };
             let age = today_epoch_days.saturating_sub(days);
             Some(DriverAge {
-                device_id: clean(&redact_win_field(&d.id, &d.id)),
+                device_id: clean(&batch.redact_id(&d.id)),
                 driver: d
                     .driver
                     .as_deref()
-                    .map(|v| clean(&redact_win_field(&d.id, v))),
+                    .map(|v| clean(&batch.redact(&crate::sanitize_untrusted(v, 2048)))),
                 age_days: age,
                 // A negative threshold is a broken policy, not
                 // "everything is stale": nothing is judged stale.
@@ -827,6 +837,7 @@ pub fn problem_code(code: u32) -> Option<ProblemCode> {
 /// Devices whose properties carry a Windows problem code, with the
 /// catalog entry when known.
 pub fn problem_code_devices(devices: &[Device]) -> Vec<(String, u32, Option<ProblemCode>)> {
+    let batch = crate::devices_redactor(devices.iter());
     let mut out: Vec<(String, u32, Option<ProblemCode>)> = devices
         .iter()
         .filter_map(|d| {
@@ -835,13 +846,7 @@ pub fn problem_code_devices(devices: &[Device]) -> Vec<(String, u32, Option<Prob
             // reported_problem_code refuses, and reject its
             // "Code 28"/hex spellings.
             let code = crate::problem::reported_problem_code(d)?;
-            (code != 0).then(|| {
-                (
-                    clean(&redact_win_field(&d.id, &d.id)),
-                    code,
-                    problem_code(code),
-                )
-            })
+            (code != 0).then(|| (clean(&batch.redact_id(&d.id)), code, problem_code(code)))
         })
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -867,6 +872,435 @@ pub(crate) fn export_field(s: &str) -> String {
     } else {
         stripped
     }
+}
+
+/// Fold a char to the ASCII alphanumeric it visually impersonates
+/// (fullwidth, mathematical/circled alphanumerics, Cyrillic/Greek
+/// homoglyphs incl. lowercase), lowercased. `None` for separators.
+pub(crate) fn fold_alnum(c: char) -> Option<char> {
+    if c.is_ascii_alphanumeric() {
+        return Some(c.to_ascii_lowercase());
+    }
+    let cp = c as u32;
+    let mapped = match cp {
+        0xff21..=0xff3a => cp - 0xff21 + 0x61,
+        0xff41..=0xff5a => cp - 0xff41 + 0x61,
+        0xff10..=0xff19 => cp - 0xff10 + 0x30,
+        0x24b6..=0x24cf => cp - 0x24b6 + 0x61,
+        0x24d0..=0x24e9 => cp - 0x24d0 + 0x61,
+        // Mathematical alphanumeric blocks are sequential A-Z/a-z
+        // runs (a few letterlike exceptions fold approximately,
+        // which only over-redacts).
+        0x1d400..=0x1d433 => cp - 0x1d400 + if cp < 0x1d41a { 0x61 } else { 0x61 - 26 },
+        0x1d434..=0x1d467 => cp - 0x1d434 + if cp < 0x1d44e { 0x61 } else { 0x61 - 26 },
+        0x1d468..=0x1d49b => cp - 0x1d468 + if cp < 0x1d482 { 0x61 } else { 0x61 - 26 },
+        0x1d49c..=0x1d4cf => cp - 0x1d49c + if cp < 0x1d4b6 { 0x61 } else { 0x61 - 26 },
+        0x1d4d0..=0x1d503 => cp - 0x1d4d0 + if cp < 0x1d4ea { 0x61 } else { 0x61 - 26 },
+        0x1d504..=0x1d537 => cp - 0x1d504 + if cp < 0x1d51e { 0x61 } else { 0x61 - 26 },
+        0x1d538..=0x1d56b => cp - 0x1d538 + if cp < 0x1d552 { 0x61 } else { 0x61 - 26 },
+        0x1d56c..=0x1d59f => cp - 0x1d56c + if cp < 0x1d586 { 0x61 } else { 0x61 - 26 },
+        0x1d5a0..=0x1d5d3 => cp - 0x1d5a0 + if cp < 0x1d5ba { 0x61 } else { 0x61 - 26 },
+        0x1d5d4..=0x1d607 => cp - 0x1d5d4 + if cp < 0x1d5ee { 0x61 } else { 0x61 - 26 },
+        0x1d608..=0x1d63b => cp - 0x1d608 + if cp < 0x1d622 { 0x61 } else { 0x61 - 26 },
+        0x1d63c..=0x1d66f => cp - 0x1d63c + if cp < 0x1d656 { 0x61 } else { 0x61 - 26 },
+        0x1d670..=0x1d6a3 => cp - 0x1d670 + if cp < 0x1d68a { 0x61 } else { 0x61 - 26 },
+        0x1d6a4..=0x1d6a5 => 0x61,
+        0x1d7ce..=0x1d7d7 => cp - 0x1d7ce + 0x30,
+        0x1d7d8..=0x1d7e1 => cp - 0x1d7d8 + 0x30,
+        0x1d7e2..=0x1d7eb => cp - 0x1d7e2 + 0x30,
+        0x1d7ec..=0x1d7f5 => cp - 0x1d7ec + 0x30,
+        0x1d7f6..=0x1d7ff => cp - 0x1d7f6 + 0x30,
+        _ => {
+            return match c {
+                '\u{0430}' | '\u{03b1}' | '\u{0410}' | '\u{0391}' => Some('a'),
+                '\u{0432}' | '\u{0412}' => Some('b'),
+                '\u{0441}' | '\u{0421}' => Some('c'),
+                '\u{0435}' | '\u{0415}' | '\u{0395}' => Some('e'),
+                '\u{043d}' | '\u{041d}' | '\u{03b7}' | '\u{0397}' => Some('h'),
+                '\u{0456}' | '\u{0454}' | '\u{0406}' | '\u{0404}' | '\u{03b9}' | '\u{0399}' => {
+                    Some('i')
+                }
+                '\u{043a}' | '\u{041a}' | '\u{03ba}' | '\u{039a}' => Some('k'),
+                '\u{043c}' | '\u{041c}' | '\u{03bc}' => Some('m'),
+                '\u{043e}' | '\u{03bf}' | '\u{041e}' | '\u{039f}' => Some('o'),
+                '\u{0440}' | '\u{0420}' | '\u{03c1}' | '\u{03a1}' => Some('p'),
+                '\u{0455}' | '\u{0405}' => Some('s'),
+                '\u{0442}' | '\u{0422}' | '\u{03c4}' | '\u{03a4}' => Some('t'),
+                '\u{0443}' | '\u{0423}' | '\u{03c5}' | '\u{03a5}' => Some('y'),
+                '\u{0445}' | '\u{0425}' | '\u{03c7}' | '\u{03a7}' => Some('x'),
+                '\u{03c9}' | '\u{03a9}' => Some('w'),
+                '\u{0433}' => Some('r'),
+                '\u{0437}' => Some('3'),
+                _ => None,
+            }
+        }
+    };
+    char::from_u32(mapped).filter(|c| c.is_ascii_alphanumeric())
+}
+
+#[derive(Default)]
+struct AcNode {
+    next: HashMap<char, usize>,
+    fail: usize,
+    depth: usize,
+    /// Longest pattern ending at this state (via fail links).
+    out_len: usize,
+}
+
+/// Aho-Corasick over folded alphanumeric needles: one pass per
+/// field regardless of needle count (the profiler/export
+/// quadratic was needles x fields with an alloc per pair).
+#[derive(Default)]
+struct Ac {
+    nodes: Vec<AcNode>,
+}
+impl Ac {
+    fn build(patterns: &[Vec<char>], reversed: bool) -> Ac {
+        let mut ac = Ac {
+            nodes: vec![AcNode::default()],
+        };
+        for pat in patterns {
+            let mut node = 0usize;
+            let iter: Box<dyn Iterator<Item = &char>> = if reversed {
+                Box::new(pat.iter().rev())
+            } else {
+                Box::new(pat.iter())
+            };
+            for &c in iter {
+                let nxt = match ac.nodes[node].next.get(&c) {
+                    Some(&n) => n,
+                    None => {
+                        let n = ac.nodes.len();
+                        let depth = ac.nodes[node].depth + 1;
+                        ac.nodes.push(AcNode {
+                            depth,
+                            ..Default::default()
+                        });
+                        ac.nodes[node].next.insert(c, n);
+                        n
+                    }
+                };
+                node = nxt;
+            }
+            ac.nodes[node].out_len = ac.nodes[node].out_len.max(pat.len());
+        }
+        // BFS fail links; propagate longest output.
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        let root_children: Vec<usize> = ac.nodes[0].next.values().copied().collect();
+        for child in root_children {
+            ac.nodes[child].fail = 0;
+            queue.push_back(child);
+        }
+        while let Some(node) = queue.pop_front() {
+            let fail_out = ac.nodes[ac.nodes[node].fail].out_len;
+            if fail_out > ac.nodes[node].out_len {
+                ac.nodes[node].out_len = fail_out;
+            }
+            let children: Vec<(char, usize)> =
+                ac.nodes[node].next.iter().map(|(&c, &n)| (c, n)).collect();
+            for (c, child) in children {
+                let mut f = ac.nodes[node].fail;
+                loop {
+                    if let Some(&n) = ac.nodes[f].next.get(&c) {
+                        ac.nodes[child].fail = n;
+                        break;
+                    }
+                    if f == 0 {
+                        ac.nodes[child].fail = 0;
+                        break;
+                    }
+                    f = ac.nodes[f].fail;
+                }
+                queue.push_back(child);
+            }
+        }
+        ac
+    }
+    fn step(&self, mut node: usize, c: char) -> usize {
+        loop {
+            if let Some(&n) = self.nodes[node].next.get(&c) {
+                return n;
+            }
+            if node == 0 {
+                return 0;
+            }
+            node = self.nodes[node].fail;
+        }
+    }
+    /// Longest suffix of the scanned text that is a proper prefix
+    /// of some pattern (>=4), via the final state's fail chain.
+    fn boundary_partial(&self, mut node: usize) -> usize {
+        loop {
+            let n = &self.nodes[node];
+            if n.depth >= 4 && !n.next.is_empty() {
+                return n.depth;
+            }
+            if node == 0 {
+                return 0;
+            }
+            node = n.fail;
+        }
+    }
+}
+
+/// Mask secret-shaped tokens (MAC/UUID/long-hex/known token
+/// prefixes/long mixed tokens) wherever they appear, even under
+/// a benign property key or in a peer device's name.
+pub(crate) fn redact_secret_shapes(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let is_hex = |b: u8| b.is_ascii_hexdigit();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // MAC: six hex pairs separated by ':' or '-'.
+        if is_hex(bytes[i])
+            && i + 17 <= bytes.len()
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let sep = bytes.get(i + 2).copied();
+            if matches!(sep, Some(b':') | Some(b'-'))
+                && (0..6).all(|g| {
+                    is_hex(bytes[i + g * 3])
+                        && is_hex(bytes[i + g * 3 + 1])
+                        && (g == 5 || bytes[i + g * 3 + 2] == sep.unwrap())
+                })
+                && bytes.get(i + 17).is_none_or(|b| !b.is_ascii_alphanumeric())
+            {
+                ranges.push((i, i + 17));
+                i += 17;
+                continue;
+            }
+        }
+        // UUID 8-4-4-4-12.
+        if is_hex(bytes[i]) && i + 36 <= bytes.len() {
+            let ok = [8usize, 13, 18, 23].iter().all(|&p| bytes[i + p] == b'-')
+                && (0..36).all(|p| [8, 13, 18, 23].contains(&p) || is_hex(bytes[i + p]));
+            if ok {
+                ranges.push((i, i + 36));
+                i += 36;
+                continue;
+            }
+        }
+        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-'))
+            {
+                i += 1;
+            }
+            let tok = &field[start..i];
+            let lower = tok.to_ascii_lowercase();
+            let known_prefix = [
+                "ghp_",
+                "gho_",
+                "ghu_",
+                "ghs_",
+                "ghr_",
+                "github_pat_",
+                "sk-",
+                "xoxb-",
+                "xoxp-",
+                "xoxa-",
+                "xoxr-",
+                "xoxs-",
+                "aiza",
+                "akia",
+                "asia",
+            ]
+            .iter()
+            .any(|p| lower.starts_with(p))
+                && tok.len() >= 12;
+            let long_hex = tok.len() >= 32
+                && tok.bytes().all(|b| b.is_ascii_hexdigit())
+                && tok.bytes().any(|b| b.is_ascii_digit())
+                && tok.bytes().any(|b| b.is_ascii_alphabetic());
+            let long_mixed = tok.len() >= 40
+                && tok.bytes().any(|b| b.is_ascii_digit())
+                && tok.bytes().any(|b| b.is_ascii_uppercase())
+                && tok.bytes().any(|b| b.is_ascii_lowercase());
+            if known_prefix || long_hex || long_mixed {
+                ranges.push((start, i));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if ranges.is_empty() {
+        return field.to_string();
+    }
+    let mut out = String::with_capacity(field.len());
+    let mut cursor = 0usize;
+    for (s, e) in ranges {
+        if s > cursor {
+            out.push_str(&field[cursor..s]);
+        }
+        out.push_str("[redacted]");
+        cursor = e;
+    }
+    out.push_str(&field[cursor..]);
+    out
+}
+
+/// Redactor over a set of sensitive values (one device, a group,
+/// or a whole export batch). Building it once and scanning each
+/// field once replaces per-value/per-device folding, which was
+/// both quadratic and blind to peer-device quoting.
+pub(crate) struct FieldRedactor {
+    ac: Ac,
+    rev_ac: Ac,
+    exact: Vec<String>,
+    exact_overflow: bool,
+}
+impl FieldRedactor {
+    pub(crate) fn from_values<'a>(values: impl Iterator<Item = &'a str>) -> FieldRedactor {
+        let mut seen: HashSet<Vec<char>> = HashSet::new();
+        let mut patterns: Vec<Vec<char>> = Vec::new();
+        let mut exact_seen: HashSet<String> = HashSet::new();
+        let mut exact: Vec<String> = Vec::new();
+        let mut exact_chars = 0usize;
+        let mut exact_overflow = false;
+        for v in values {
+            let v = v.trim();
+            if v.is_empty() {
+                continue;
+            }
+            let needle: Vec<char> = v.chars().filter_map(fold_alnum).collect();
+            if needle.is_empty() {
+                if exact_seen.insert(v.to_string()) {
+                    exact_chars += v.chars().count();
+                    if exact.len() >= 128 || exact_chars > 8192 {
+                        exact_overflow = true;
+                    } else {
+                        exact.push(v.to_string());
+                    }
+                }
+            } else if seen.insert(needle.clone()) {
+                patterns.push(needle);
+            }
+        }
+        FieldRedactor {
+            rev_ac: Ac::build(&patterns, true),
+            ac: Ac::build(&patterns, false),
+            exact,
+            exact_overflow,
+        }
+    }
+    pub(crate) fn redact(&self, field: &str) -> String {
+        if field.is_empty() {
+            return String::new();
+        }
+        if self.exact_overflow {
+            // Too many un-foldable needles to scan honestly:
+            // fail closed rather than skip some.
+            return "[redacted]".into();
+        }
+        let mut out = field.to_string();
+        for seg in &self.exact {
+            out = redact_exact_value(seg, &out);
+        }
+        // Folded scan with span map back to original bytes.
+        let mut norm: Vec<char> = Vec::new();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for (idx, c) in out.char_indices() {
+            if let Some(f) = fold_alnum(c) {
+                norm.push(f);
+                spans.push((idx, idx + c.len_utf8()));
+            }
+        }
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut state = 0usize;
+        for (pos, &c) in norm.iter().enumerate() {
+            state = self.ac.step(state, c);
+            let len = self.ac.nodes[state].out_len;
+            if len > 0 && len <= pos + 1 {
+                let start = pos + 1 - len;
+                let standalone = len >= 4 || {
+                    let (s, e) = (spans[start].0, spans[pos].1);
+                    let before_ok = out[..s]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|ch| fold_alnum(ch).is_none());
+                    let after_ok = out[e..]
+                        .chars()
+                        .next()
+                        .is_none_or(|ch| fold_alnum(ch).is_none());
+                    before_ok && after_ok
+                };
+                if standalone {
+                    ranges.push((start, pos + 1));
+                }
+            }
+        }
+        // Truncation partials at either boundary (>=4 chars).
+        let suffix_partial = self.ac.boundary_partial(state);
+        if suffix_partial >= 4 && suffix_partial <= norm.len() {
+            ranges.push((norm.len() - suffix_partial, norm.len()));
+        }
+        let mut rstate = 0usize;
+        for &c in norm.iter().rev() {
+            rstate = self.rev_ac.step(rstate, c);
+        }
+        let prefix_partial = self.rev_ac.boundary_partial(rstate);
+        if prefix_partial >= 4 && prefix_partial <= norm.len() {
+            ranges.push((0, prefix_partial));
+        }
+        if !ranges.is_empty() {
+            ranges.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for r in ranges {
+                match merged.last_mut() {
+                    Some(last) if r.0 <= last.1 => last.1 = last.1.max(r.1),
+                    _ => merged.push(r),
+                }
+            }
+            let mut built = String::with_capacity(out.len());
+            let mut cursor = 0usize;
+            for (a, b) in merged {
+                let (s, e) = (spans[a].0, spans[b - 1].1);
+                if s > cursor {
+                    built.push_str(&out[cursor..s]);
+                }
+                built.push_str("[redacted]");
+                cursor = e;
+            }
+            built.push_str(&out[cursor..]);
+            out = built;
+        }
+        redact_secret_shapes(&out)
+    }
+    /// Redact a device id: win instance segment masked whole,
+    /// then every needle/shape in the remainder.
+    pub(crate) fn redact_id(&self, id: &str) -> String {
+        if win_serial_segment(id).is_some() {
+            let trimmed = id.trim_end_matches('\\');
+            let masked = match trimmed.rfind('\\') {
+                Some(idx) => format!("{}\\[redacted]", &trimmed[..idx]),
+                None => "win:[redacted]".into(),
+            };
+            return self.redact(&masked);
+        }
+        self.redact(id)
+    }
+}
+
+fn redact_exact_value(seg: &str, field: &str) -> String {
+    let mut out = field.replace(seg, "[redacted]");
+    let seg_chars: Vec<char> = seg.chars().collect();
+    if seg_chars.len() >= 4 {
+        for k in (4..seg_chars.len()).rev() {
+            let prefix: String = seg_chars[..k].iter().collect();
+            if let Some(head) = out.strip_suffix(&prefix) {
+                out = format!("{head}[redacted]");
+                break;
+            }
+            let suffix: String = seg_chars[seg_chars.len() - k..].iter().collect();
+            if let Some(tail) = out.strip_prefix(&suffix) {
+                out = format!("[redacted]{tail}");
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// The instance-serial segment of a `win:` id (after the last
@@ -896,97 +1330,24 @@ pub(crate) fn redact_win_field(device_id: &str, field: &str) -> String {
     };
     if field == device_id {
         let trimmed = field.trim_end_matches('\\');
-        return match trimmed.rfind('\\') {
+        let masked = match trimmed.rfind('\\') {
             Some(i) => format!("{}\\[redacted]", &trimmed[..i]),
             None => "win:[redacted]".into(),
         };
+        // The serial may also appear in an earlier segment
+        // (`win:SECRET\\VID\\SECRET`): scan the masked form too.
+        return redact_value_occurrences(seg, &masked);
     }
-    // Normalized (alphanumeric, lowercase) needle + field, with a
-    // map back to original byte spans.
-    let needle: Vec<char> = seg
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if needle.is_empty() {
-        return field.to_string();
-    }
-    if needle.len() > 512 {
-        // A crafted mega-serial: never scan/copy it per field.
-        return if field.is_empty() {
-            String::new()
-        } else {
-            "[redacted]".into()
-        };
-    }
-    let mut norm: Vec<char> = Vec::new();
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    for (i, c) in field.char_indices() {
-        if c.is_ascii_alphanumeric() {
-            norm.push(c.to_ascii_lowercase());
-            spans.push((i, i + c.len_utf8()));
-        }
-    }
-    // Collect normalized match ranges (full, plus partial at the
-    // field boundaries from truncation).
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    if norm.len() >= needle.len() {
-        let mut i = 0;
-        while i + needle.len() <= norm.len() {
-            if norm[i..i + needle.len()] == needle[..] {
-                // Short serials only as a standalone token in the
-                // original text, so they do not mangle words.
-                let standalone = needle.len() >= 4 || {
-                    let (s, e) = (spans[i].0, spans[i + needle.len() - 1].1);
-                    let before_ok = field[..s]
-                        .chars()
-                        .next_back()
-                        .is_none_or(|c| !c.is_ascii_alphanumeric());
-                    let after_ok = field[e..]
-                        .chars()
-                        .next()
-                        .is_none_or(|c| !c.is_ascii_alphanumeric());
-                    before_ok && after_ok
-                };
-                if standalone {
-                    ranges.push((i, i + needle.len()));
-                    i += needle.len();
-                    continue;
-                }
-            }
-            i += 1;
-        }
-    }
-    if ranges.is_empty() && needle.len() >= 4 {
-        // Truncation straddle: field ends with a >=4-char prefix of
-        // the serial, or starts with a >=4-char suffix of it.
-        let max_partial = needle.len().saturating_sub(1).min(norm.len());
-        for k in (4..=max_partial).rev() {
-            if norm[norm.len() - k..] == needle[..k] {
-                ranges.push((norm.len() - k, norm.len()));
-                break;
-            }
-            if norm[..k] == needle[needle.len() - k..] {
-                ranges.push((0, k));
-                break;
-            }
-        }
-    }
-    if ranges.is_empty() {
-        return field.to_string();
-    }
-    let mut out = String::with_capacity(field.len());
-    let mut cursor = 0usize;
-    for (a, b) in ranges {
-        let (s, e) = (spans[a].0, spans[b - 1].1);
-        if s > cursor {
-            out.push_str(&field[cursor..s]);
-        }
-        out.push_str("[redacted]");
-        cursor = e;
-    }
-    out.push_str(&field[cursor..]);
-    out
+    redact_value_occurrences(seg, field)
+}
+
+/// Redact every occurrence of one sensitive value from a field,
+/// alphanumeric-normalized, including a >=4-char partial left at
+/// either boundary by truncation. Non-ASCII values (no ASCII
+/// alphanumeric needle) are matched as exact text, plus a
+/// boundary partial, instead of passing through unchanged.
+pub(crate) fn redact_value_occurrences(seg: &str, field: &str) -> String {
+    FieldRedactor::from_values(std::iter::once(seg)).redact(field)
 }
 fn csv_cell(s: &str) -> String {
     // Strip control/bidi/format chars first: they spoof identity
@@ -1055,12 +1416,21 @@ fn json_escape(s: &str) -> String {
 }
 
 pub fn export_inventory_csv(devices: &[Device]) -> String {
+    let batch = crate::devices_redactor(devices.iter());
     let mut out = String::from("id,name,category,status,manufacturer,driver,bus,location\n");
     for d in devices.iter().take(EXPORT_MAX_ROWS) {
-        let f = |v: &str| csv_cell(&redact_win_field(&d.id, &export_field(v)));
+        // Redact before truncation: truncating first left a
+        // serial prefix followed by the marker, which neither
+        // full nor boundary-partial matching could see.
+        let f = |v: &str| {
+            csv_cell(&export_field(
+                &batch.redact(&crate::sanitize_untrusted(v, 2048)),
+            ))
+        };
+        let fid = |v: &str| csv_cell(&export_field(&batch.redact_id(v)));
         out.push_str(&format!(
             "{},{},{},{},{},{},{},{}\n",
-            f(&d.id),
+            fid(&d.id),
             f(&d.name),
             csv_cell(d.category.label()),
             csv_cell(d.status.label()),
@@ -1080,14 +1450,20 @@ pub fn export_inventory_csv(devices: &[Device]) -> String {
 }
 
 pub fn export_inventory_json(devices: &[Device]) -> String {
+    let batch = crate::devices_redactor(devices.iter());
     let mut out = String::from("[\n");
     let capped: Vec<&Device> = devices.iter().take(EXPORT_MAX_ROWS).collect();
     let truncated = devices.len() > EXPORT_MAX_ROWS;
     for (i, d) in capped.iter().enumerate() {
-        let f = |v: &str| json_escape(&redact_win_field(&d.id, &export_field(v)));
+        let f = |v: &str| {
+            json_escape(&export_field(
+                &batch.redact(&crate::sanitize_untrusted(v, 2048)),
+            ))
+        };
+        let fid = |v: &str| json_escape(&export_field(&batch.redact_id(v)));
         out.push_str(&format!(
-            "  {{\"id\": \"{}\", \"name\": \"{}\", \"category\": \"{}\", \"status\": \"{}\", \"manufacturer\": {}, \"driver\": {}, \"bus\": \"{}\"}}{}\n",
-            f(&d.id),
+            "  {{\"id\": \"{}\", \"name\": \"{}\", \"category\": \"{}\", \"status\": \"{}\", \"manufacturer\": {}, \"driver\": {}, \"bus\": \"{}\", \"location\": \"{}\"}}{}\n",
+            fid(&d.id),
             f(&d.name),
             json_escape(d.category.label()),
             json_escape(d.status.label()),
@@ -1100,6 +1476,7 @@ pub fn export_inventory_json(devices: &[Device]) -> String {
                 .map(|m| format!("\"{}\"", f(m)))
                 .unwrap_or_else(|| "null".into()),
             f(&d.bus),
+            f(&d.location),
             if i + 1 == capped.len() && !truncated {
                 ""
             } else {
@@ -1639,5 +2016,68 @@ mod devmgr4_tests {
             groups.iter().all(|g| !g.reason.contains("enumerated")),
             "{groups:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod devmgr6_tests {
+    use super::*;
+    fn dev(id: &str, name: &str) -> Device {
+        Device {
+            id: id.into(),
+            name: name.into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: Some("drv".into()),
+            bus: "pci".into(),
+            location: "slot SECRET123".into(),
+            sysfs_path: Some("/sys/SECRET123".into()),
+            properties: vec![("Serial".into(), "SECRET123".into())],
+        }
+    }
+    #[test]
+    fn export_redacts_before_truncation_and_json_has_location() {
+        let serial = "S".repeat(100);
+        let mut d = dev(
+            &format!("win:PCI\\VID_1\\{serial}"),
+            &format!("{}{serial}", "x".repeat(450)),
+        );
+        d.properties.clear();
+        d.location = "slot".into();
+        d.sysfs_path = None;
+        let csv = export_inventory_csv(&[d.clone()]);
+        assert!(!csv.contains(&"S".repeat(20)), "{csv}");
+        let json = export_inventory_json(&[d]);
+        assert!(json.contains("\"location\""), "{json}");
+        assert!(!json.contains("SECRET123"), "{json}");
+    }
+    #[test]
+    fn redact_edges() {
+        // Serial in an earlier segment too.
+        let out = redact_win_field(
+            "win:SECRET123\\VID\\SECRET123",
+            "win:SECRET123\\VID\\SECRET123",
+        );
+        assert!(!out.contains("SECRET123"), "{out}");
+        // Non-ASCII serial exact + partial.
+        assert_eq!(
+            redact_win_field("win:PCI\\éééé", "name éééé x"),
+            "name [redacted] x"
+        );
+        // Full plus truncated partial copy.
+        let out = redact_win_field("win:PCI\\SECRET123", "SECRET123 and SECRE");
+        assert!(!out.contains("SECRE"), "{out}");
+    }
+    #[test]
+    fn duplicate_reasons_redact_serials() {
+        let a = dev("usb:1", "SECRET123");
+        let mut b = dev("usb:2", "SECRET123");
+        b.sysfs_path = a.sysfs_path.clone();
+        let groups = find_duplicates(&[a, b]);
+        assert!(!groups.is_empty());
+        for g in &groups {
+            assert!(!g.reason.contains("SECRET123"), "{}", g.reason);
+        }
     }
 }

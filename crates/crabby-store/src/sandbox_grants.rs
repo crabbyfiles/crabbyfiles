@@ -291,14 +291,26 @@ impl SandboxGrantsBook {
     pub fn parse_spec(grants: &str) -> Result<SandboxGrantsBook, String> {
         let mut book = SandboxGrantsBook::default();
         for part in grants.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record(SandboxGrant::parse_spec(part.trim())?)?;
+            book.record_inner(SandboxGrant::parse_spec(part.trim())?, true)?;
         }
         book.validate()?;
         Ok(book)
     }
 
     pub fn record(&mut self, grant: SandboxGrant) -> Result<String, String> {
+        self.record_inner(grant, false)
+    }
+
+    fn record_inner(&mut self, grant: SandboxGrant, historical: bool) -> Result<String, String> {
         grant.validate()?;
+        if !historical && grant.state != GrantState::Pending {
+            return Err(format!(
+                "sandbox grant {} {} is new; record it pending first, then decide (refusing born-{})",
+                grant.app_id,
+                grant.permission.key(),
+                grant.state.key()
+            ));
+        }
         if self.grants.len() >= MAX_GRANTS {
             return Err(format!("already {MAX_GRANTS} grants; refusing"));
         }
@@ -522,14 +534,17 @@ impl SandboxGrantsBook {
                 if parts.len() != 5 {
                     return Err(format!("sandbox grants record {line:?} is malformed"));
                 }
-                book.record(SandboxGrant {
-                    app_id: unesc(parts[0])?,
-                    permission: Permission::parse(parts[1])?,
-                    scope: GrantScope::parse(parts[2])?,
-                    state: GrantState::parse(parts[3])?,
-                    expires_day: crate::parse_canonical_u64(parts[4])
-                        .ok_or_else(|| "sandbox grants expiry day is malformed".to_string())?,
-                })?;
+                book.record_inner(
+                    SandboxGrant {
+                        app_id: unesc(parts[0])?,
+                        permission: Permission::parse(parts[1])?,
+                        scope: GrantScope::parse(parts[2])?,
+                        state: GrantState::parse(parts[3])?,
+                        expires_day: crate::parse_canonical_u64(parts[4])
+                            .ok_or_else(|| "sandbox grants expiry day is malformed".to_string())?,
+                    },
+                    true,
+                )?;
             } else {
                 return Err(format!(
                     "sandbox grants file has an unknown record {line:?}"

@@ -552,10 +552,22 @@ trait RemoteTreeOps {
     fn tree_delete(&mut self, rel: &str, is_dir: bool) -> Result<(), String>;
 }
 
-/// A server-supplied child name is safe to join onto a local or
-/// remote path only when it is a single plain component.
+/// A server-supplied child name is safe to join onto a remote
+/// path only when it is a single plain component. This looser
+/// check is for remote-only walks (recursive delete), where a
+/// Unix server may legitimately hold a Windows-illegal name.
 fn remote_child_name_ok(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0', '\r', '\n'])
+}
+
+/// A server-supplied child name is safe to join onto a *local*
+/// path only when it is legal on every platform: Win32 strips
+/// trailing dots/spaces, so `.. ` would join as the parent
+/// directory and escape the chosen download folder, and colon /
+/// reserved-device spellings change meaning on Windows. Same
+/// union validator as archive extraction and rename.
+fn remote_local_child_name_ok(name: &str) -> bool {
+    crabby_core::validate_new_name(name).is_ok()
 }
 
 #[derive(Default)]
@@ -794,7 +806,7 @@ fn download_tree_inner(
             ));
             return;
         }
-        if !remote_child_name_ok(&entry.name) {
+        if !remote_local_child_name_ok(&entry.name) {
             report.errors.push(format!(
                 "{rel}: skipped entry with unsafe name {:?}",
                 entry.name
@@ -4854,7 +4866,13 @@ mod tests {
         };
         fake.extra_listing.insert(
             "Photos".to_string(),
-            vec![row("../evil.txt"), row("x/y.txt"), row("a.txt")],
+            vec![
+                row("../evil.txt"),
+                row("x/y.txt"),
+                row(".. "),
+                row("CON.txt"),
+                row("a.txt"),
+            ],
         );
 
         let report = download_tree(&mut fake, "Photos", &local, &mut |_, _| true).unwrap();

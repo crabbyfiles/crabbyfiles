@@ -545,7 +545,16 @@ pub fn ingest_file(
     store: &Path,
     source: &Path,
 ) -> Result<(Vec<ChunkRef>, u64, String, IngestStats)> {
-    let mut file = fs::File::open(source)?;
+    // backup6: no FIFO/device/symlink swap, bounded ingest.
+    let mut file = crate::open_regular_no_follow(source).map_err(|e| {
+        BackupError::Invalid(format!(
+            "source {} is not a regular file: {e}",
+            source.display()
+        ))
+    })?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return invalid(format!("source {} is not a regular file", source.display()));
+    }
     let mut chunker = Chunker::new();
     let mut refs = Vec::new();
     let mut stats = IngestStats::default();
@@ -578,7 +587,12 @@ pub fn ingest_file(
             break;
         }
         file_hasher.update(&buf[..n]);
-        total += n as u64;
+        total = total
+            .checked_add(n as u64)
+            .ok_or_else(|| BackupError::Invalid("source size overflow during ingest".into()))?;
+        if total > (1u64 << 40) {
+            return invalid("source exceeds ingest size/chunk cap; refusing");
+        }
         chunker.feed(&buf[..n], &mut sink)?;
     }
     if total == 0 || emitted_bytes.get() < total {
@@ -743,6 +757,14 @@ impl GcPlan {
 /// set unknowable, so GC planning refuses rather than guess.
 pub(crate) fn referenced_chunks(job: &BackupJob) -> Result<(usize, BTreeSet<String>)> {
     let snapshots_dir = job.snapshots_dir();
+    // backup6: symlinked snapshots/ would import a foreign
+    // referenced set and delete this job's live chunks.
+    match fs::symlink_metadata(&snapshots_dir) {
+        Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {}
+        Ok(_) => return invalid("chunk GC refused: snapshots folder is not a real directory"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     let mut referenced = BTreeSet::new();
     let mut scanned = 0usize;
     let entries = match fs::read_dir(&snapshots_dir) {
@@ -789,6 +811,12 @@ pub(crate) fn referenced_chunks(job: &BackupJob) -> Result<(usize, BTreeSet<Stri
 
 /// On-disk chunks as hash -> length, plus unrecognized entries.
 pub(crate) fn store_chunks(store: &Path) -> Result<(BTreeMap<String, u64>, Vec<String>)> {
+    match fs::symlink_metadata(store) {
+        Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {}
+        Ok(_) => return invalid("chunk store is not a real directory; refusing"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     let mut chunks = BTreeMap::new();
     let mut invalid_entries = Vec::new();
     let fanouts = match fs::read_dir(store) {
@@ -925,6 +953,16 @@ pub fn execute_gc(job: &BackupJob, plan: &GcPlan) -> Result<GcReport> {
             continue;
         };
         let path = chunk_path(&store, &candidate.sha256_hex)?;
+        // Re-verify store + fanout are real dirs before delete.
+        let fanout_ok = path
+            .parent()
+            .and_then(|p| fs::symlink_metadata(p).ok())
+            .map(|md| md.is_dir() && !md.file_type().is_symlink())
+            .unwrap_or(false);
+        if !fanout_ok {
+            report.kept_chunks += 1;
+            continue;
+        }
         match fs::symlink_metadata(&path) {
             Ok(md) if md.is_file() && !md.file_type().is_symlink() && md.len() == len => {
                 fs::remove_file(&path)?;

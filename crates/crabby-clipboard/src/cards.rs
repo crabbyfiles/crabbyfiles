@@ -833,7 +833,11 @@ pub fn parse_vcard(text: &str) -> Result<VCard, String> {
             | "CALADRURI" | "CALURI" | "XML" | "EXPERTISE" | "HOBBY" | "INTEREST"
             | "ORG-DIRECTORY" | "CONTACT-URI" | "PRONOUNS" | "SOCIALPROFILE" | "CREATED"
             | "GRAMGENDER" | "BIRTHPLACE" | "DEATHDATE" | "DEATHPLACE" | "LANGUAGE" | "CLASS"
-            | "MAILER" | "SORT-STRING" | "LABEL" | "PROFILE" | "NAME" | "AGENT" | "DIRECTORY" => {
+            | "MAILER" | "SORT-STRING" | "LABEL" | "PROFILE" | "NAME" | "AGENT" | "DIRECTORY"
+            // Round-35: CAPURI (capability URI) and
+            // JSPROP (JSContact carrier) are meaningful
+            // and unmodelled.
+            | "CAPURI" | "JSPROP" => {
                 card.warnings
                     .push(format!("{} property not modelled", prop.name));
                 card.other_properties += 1;
@@ -1493,10 +1497,6 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                     || upper.starts_with("METHOD;")
                     || upper.starts_with("CALSCALE:")
                     || upper.starts_with("CALSCALE;")
-                    || upper.starts_with("X-WR-TIMEZONE:")
-                    || upper.starts_with("X-WR-TIMEZONE;")
-                    || upper.starts_with("X-WR-CALNAME:")
-                    || upper.starts_with("X-WR-CALNAME;")
                     || upper.starts_with("PRODID:")
                     || upper.starts_with("PRODID;")
                     || upper.starts_with("NAME:")
@@ -1515,8 +1515,6 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                     || upper.starts_with("IMAGE;")
                     || upper.starts_with("CONFERENCE:")
                     || upper.starts_with("CONFERENCE;")
-                    || upper.starts_with("X-WR-CALDESC:")
-                    || upper.starts_with("X-WR-CALDESC;")
                     || upper.starts_with("LAST-MODIFIED:")
                     || upper.starts_with("LAST-MODIFIED;")
                     || upper.starts_with("UID:")
@@ -1531,6 +1529,11 @@ pub fn parse_icalendar(text: &str) -> Result<CalendarEvent, String> {
                     || upper.starts_with("SEQUENCE;")
                     || upper.starts_with("DTSTAMP:")
                     || upper.starts_with("DTSTAMP;")
+                    // Round-35: any calendar-level X-WR-*
+                    // property (TIMEZONE/CALNAME/CALDESC
+                    // before, RELCALID and kin now) is
+                    // dropped by render.
+                    || (upper.starts_with("X-WR-") && upper.contains([':', ';']))
                 {
                     // Calendar-level semantics render
                     // would silently drop (proof27).

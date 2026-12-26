@@ -232,11 +232,11 @@ fn is_reserved_stem(stem: &str) -> bool {
     // reserves the superscript spellings COM¹..COM³ / LPT¹..LPT³.
     let upper: String = stem.chars().flat_map(|c| c.to_uppercase()).collect();
     match upper.as_str() {
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$" => true,
         _ => {
             let bytes = upper.as_bytes();
             if bytes.len() == 4 && (&bytes[..3] == b"COM" || &bytes[..3] == b"LPT") {
-                matches!(bytes[3], b'1'..=b'9')
+                matches!(bytes[3], b'0'..=b'9')
             } else {
                 // Superscript digits are multi-byte; check chars.
                 let mut chars = upper.chars();

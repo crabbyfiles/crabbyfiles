@@ -207,9 +207,22 @@ impl PriceHistory {
                 "price history already records {MAX_OBSERVATIONS} observations; refusing"
             ));
         }
+        // A backdated/stale observation is history only:
+        // it must not trigger or expire an alert from data
+        // predating the alert or older than the newest
+        // recorded price for that app/currency.
+        let newest_seen = self
+            .observations
+            .iter()
+            .filter(|o| o.app_id == observation.app_id && o.currency == observation.currency)
+            .map(|o| o.observed_unix)
+            .max();
+        let stale = newest_seen.is_some_and(|newest| observation.observed_unix < newest);
         let mut lines = vec![format!("Recorded {}", observation.line())];
         for alert in self.alerts.iter_mut() {
-            if alert.app_id != observation.app_id
+            if stale
+                || observation.observed_unix < alert.created_unix
+                || alert.app_id != observation.app_id
                 || alert.currency != observation.currency
                 || alert.state != AlertState::Armed
             {
@@ -240,6 +253,10 @@ impl PriceHistory {
     }
 
     pub fn record_alert(&mut self, alert: SaleAlert) -> Result<String, String> {
+        self.record_alert_inner(alert, false)
+    }
+
+    fn record_alert_inner(&mut self, alert: SaleAlert, historical: bool) -> Result<String, String> {
         valid_label(&alert.app_id, "app id")?;
         valid_currency(&alert.currency)?;
         valid_price(alert.target_cents, "alert target")?;
@@ -260,6 +277,15 @@ impl PriceHistory {
                     existing.state.token()
                 ));
             }
+            if existing.state == alert.state && *existing != alert {
+                // Same-state re-record must not silently
+                // rewrite target/creation/expiry terms.
+                return Err(format!(
+                    "sale alert for {} is already {}; refusing to rewrite its terms in place",
+                    alert.app_id,
+                    existing.state.token()
+                ));
+            }
             if !existing.state.can_move_to(alert.state) {
                 return Err(format!(
                     "sale alert for {} cannot move {} -> {}; record a fresh alert instead, refusing",
@@ -270,6 +296,13 @@ impl PriceHistory {
             }
             *existing = alert;
             return Ok(existing.line());
+        }
+        if !historical && alert.state != AlertState::Armed {
+            return Err(format!(
+                "sale alert for {} is new; record it armed first (refusing born-{})",
+                alert.app_id,
+                alert.state.token()
+            ));
         }
         if self.alerts.len() >= MAX_ALERTS {
             return Err(format!(
@@ -493,22 +526,26 @@ impl PriceHistory {
                         "price history file repeats the alert for {app_id:?}; refusing"
                     ));
                 }
-                history.record_alert(SaleAlert {
-                    app_id,
-                    currency: parts[1].into(),
-                    target_cents: crate::parse_canonical_u64(parts[2])
-                        .ok_or_else(|| format!("sale alert record {line:?} has a bad target"))?,
-                    state: AlertState::parse(parts[3])?,
-                    created_unix: crate::parse_canonical_u64(parts[4])
-                        .ok_or_else(|| format!("sale alert record {line:?} has a bad time"))?,
-                    expires_unix: if parts[5] == "-" {
-                        None
-                    } else {
-                        Some(crate::parse_canonical_u64(parts[5]).ok_or_else(|| {
-                            format!("sale alert record {line:?} has a bad expiry")
-                        })?)
+                history.record_alert_inner(
+                    SaleAlert {
+                        app_id,
+                        currency: parts[1].into(),
+                        target_cents: crate::parse_canonical_u64(parts[2]).ok_or_else(|| {
+                            format!("sale alert record {line:?} has a bad target")
+                        })?,
+                        state: AlertState::parse(parts[3])?,
+                        created_unix: crate::parse_canonical_u64(parts[4])
+                            .ok_or_else(|| format!("sale alert record {line:?} has a bad time"))?,
+                        expires_unix: if parts[5] == "-" {
+                            None
+                        } else {
+                            Some(crate::parse_canonical_u64(parts[5]).ok_or_else(|| {
+                                format!("sale alert record {line:?} has a bad expiry")
+                            })?)
+                        },
                     },
-                })?;
+                    true,
+                )?;
             } else {
                 return Err(format!("price history file has an unknown record {line:?}"));
             }

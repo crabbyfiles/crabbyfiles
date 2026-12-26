@@ -109,8 +109,12 @@ pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
         }
         tail = &frac[digits..];
     }
-    if tail.is_empty() || tail == "Z" {
-        return Some(epoch);
+    if tail.is_empty() {
+        // Naive timestamp: offset unknown, do not invent UTC.
+        return None;
+    }
+    if tail == "Z" {
+        return (0..=253_402_300_799).contains(&epoch).then_some(epoch);
     }
     let (sign, off) = tail.split_at(1);
     if sign != "+" && sign != "-" {
@@ -141,7 +145,7 @@ pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
     } else {
         epoch.checked_add(delta)?
     };
-    Some(epoch)
+    (0..=253_402_300_799).contains(&epoch).then_some(epoch)
 }
 
 // ---------- Windows event XML parser ----------
@@ -149,7 +153,7 @@ pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
 fn xml_bad_char(c: char) -> bool {
     (c as u32 & 0xffff) >= 0xfffe
         || c.is_control() && !matches!(c, '\t' | '\n' | '\r')
-        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}' | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{110bd}' | '\u{110cd}' | '\u{115f}'..='\u{1160}'
         | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
         | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
@@ -518,8 +522,14 @@ fn xml_elem_text(xml: &str, elem: &XmlElem, has_children: bool) -> Option<String
             out.push_str(&xml_unescape(&strip_xml_comments(before)?));
             let after = &rest[at + 9..];
             let end = after.find("]]>")?;
-            // CDATA is text, not markup; still sanitized.
-            out.push_str(&xml_unescape(&after[..end]));
+            // CDATA is literal text: entities are NOT decoded
+            // (that falsified the message); only bad chars are
+            // sanitized.
+            out.extend(
+                after[..end]
+                    .chars()
+                    .map(|c| if xml_bad_char(c) { '\u{fffd}' } else { c }),
+            );
             rest = &after[end + 3..];
         } else {
             out.push_str(&xml_unescape(&strip_xml_comments(rest)?));
@@ -546,7 +556,9 @@ fn strip_xml_comments(text: &str) -> Option<String> {
 /// 4 Information, 5 Verbose.
 pub fn windows_level(code: u32) -> Level {
     match code {
-        0 | 4 => Level::Info,
+        4 => Level::Info,
+        // 0 LogAlways: severity unknown, not Info.
+        0 => Level::Warn,
         1 => Level::Critical,
         2 => Level::Error,
         3 => Level::Warn,
@@ -578,13 +590,38 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
         }
     }
     let text_of = |idx: usize, elem: &XmlElem| xml_elem_text(xml, elem, has_children[idx]);
+    // Identity fields: single literal text run only. Comments,
+    // CDATA and character references must not mint identity
+    // (<EventID>2<!--x-->3</EventID>, &#50;, <![CDATA[1]]>).
+    let literal_of = |idx: usize, elem: &XmlElem| -> Option<String> {
+        if has_children[idx] || elem.self_closing {
+            return None;
+        }
+        let inner = &xml[elem.inner.0..elem.inner.1];
+        if inner.contains('<') || inner.contains('&') {
+            return None;
+        }
+        Some(inner.to_string())
+    };
+    let literal_attr = |elem: &XmlElem, name: &str| -> Option<String> {
+        let mut found: Option<&str> = None;
+        for (k, v) in &elem.attrs {
+            if k == name {
+                if found.is_some() || v.contains('&') {
+                    return None;
+                }
+                found = Some(v);
+            }
+        }
+        found.map(|v| v.to_string())
+    };
     // Identity scope: the singleton <System> direct child of the
     // root. No/duplicate System = no identity, honest defaults.
     let system = xml_singleton(&elems, 0, "System").map(|(idx, _)| idx);
     let sys_child = |name: &str| system.and_then(|sys| xml_singleton(&elems, sys, name));
 
     let provider = sys_child("Provider")
-        .and_then(|(_, e)| e.attr("Name"))
+        .and_then(|(_, e)| literal_attr(e, "Name"))
         .filter(|v| !v.is_empty() && v.trim() == v)
         .map(|v| cap_sanitize(&v, 256, true))
         .filter(|v| !v.trim().is_empty())
@@ -593,7 +630,7 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
     // padded, signed, leading-zero or oversized spellings mint no id.
     let canonical_num = |name: &str| {
         sys_child(name)
-            .and_then(|(idx, e)| text_of(idx, e))
+            .and_then(|(idx, e)| literal_of(idx, e))
             .filter(|v| {
                 !v.is_empty()
                     && v.bytes().all(|c| c.is_ascii_digit())
@@ -607,14 +644,14 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
         .map(windows_level)
         .unwrap_or(Level::Warn);
     let time_raw = sys_child("TimeCreated")
-        .and_then(|(_, e)| e.attr("SystemTime"))
+        .and_then(|(_, e)| literal_attr(e, "SystemTime"))
         .unwrap_or_default();
     let epoch = parse_iso8601_epoch(&time_raw);
     let pid = sys_child("Execution")
-        .and_then(|(_, e)| e.attr("ProcessID"))
+        .and_then(|(_, e)| literal_attr(e, "ProcessID"))
         .and_then(|v| crate::canonical_pid(&v));
     let channel = sys_child("Channel")
-        .and_then(|(idx, e)| text_of(idx, e))
+        .and_then(|(idx, e)| literal_of(idx, e))
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .map(|v| cap_sanitize(&v, 256, true))
@@ -623,19 +660,47 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
     // Message: RenderingInfo/Message (direct children only) when
     // the publisher supplied it, else the EventData/UserData
     // <Data> fields joined, else a structural summary.
-    let rendering_message = xml_singleton(&elems, 0, "RenderingInfo")
-        .and_then(|(ri, _)| xml_singleton(&elems, ri, "Message"))
-        .and_then(|(idx, e)| text_of(idx, e))
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty());
+    let rendering_count = xml_children(&elems, 0, "RenderingInfo").len();
+    let container_count = elems
+        .iter()
+        .filter(|e| e.parent == Some(0) && matches!(e.name.as_str(), "EventData" | "UserData"))
+        .count();
+    let ambiguous = rendering_count > 1
+        || container_count > 1
+        || xml_singleton(&elems, 0, "RenderingInfo")
+            .is_some_and(|(ri, _)| xml_children(&elems, ri, "Message").len() > 1);
+    let rendering_message = if ambiguous {
+        Some("\u{2026}(ambiguous duplicate RenderingInfo/EventData/UserData refused)".to_string())
+    } else {
+        xml_singleton(&elems, 0, "RenderingInfo")
+            .and_then(|(ri, _)| xml_singleton(&elems, ri, "Message"))
+            .and_then(|(idx, e)| text_of(idx, e))
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+    };
     let message = rendering_message
         .or_else(|| {
             const MAX_DATA_FIELDS: usize = 12;
             let mut fields: Vec<String> = Vec::new();
             let mut omitted = 0usize;
+            let mut nested = 0usize;
+            let containers = elems
+                .iter()
+                .filter(|e| {
+                    e.parent == Some(0) && matches!(e.name.as_str(), "EventData" | "UserData")
+                })
+                .count();
+            if containers > 1 {
+                // Duplicate data containers are spliced identity:
+                // refuse the payload rather than merging blocks.
+                fields.push("\u{2026}(duplicate EventData/UserData containers refused)".into());
+            }
             // Single pass over elements: rescanning all elems
             // per container was quadratic on many-container docs.
             for (di, data) in elems.iter().enumerate() {
+                if containers > 1 {
+                    break;
+                }
                 if data.name != "Data" {
                     continue;
                 }
@@ -648,6 +713,7 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
                 }
                 {
                     let Some(raw_value) = text_of(di, data) else {
+                        nested += 1;
                         continue;
                     };
                     let value = raw_value.trim();
@@ -685,6 +751,29 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
                         None => format!("\"{value}\""),
                     });
                 }
+            }
+            if nested > 0 {
+                fields.push(format!(
+                    "\u{2026}({nested} nested Data value(s) unrendered)"
+                ));
+            }
+            // Provider-defined UserData schema (non-Data
+            // children) is disclosed, not silently lost.
+            let custom: Vec<String> = elems
+                .iter()
+                .filter(|e| {
+                    e.parent.is_some_and(|pi| {
+                        elems[pi].parent == Some(0) && elems[pi].name == "UserData"
+                    }) && e.name != "Data"
+                })
+                .take(8)
+                .map(|e| cap_sanitize(&e.name, 64, true))
+                .collect();
+            if !custom.is_empty() {
+                fields.push(format!(
+                    "\u{2026}(unrendered UserData payload: {})",
+                    custom.join(", ")
+                ));
             }
             if omitted > 0 {
                 fields.push(format!("…(+{omitted} more fields)"));
@@ -746,40 +835,105 @@ pub fn mac_log_level(message_type: &str) -> Level {
 /// A missing/unknown `messageType` is `Warn`, never inferred from
 /// message keywords. Unknown time uses `sort_key = -1`.
 pub fn parse_mac_log_ndjson(text: &str, source_id: &str) -> Vec<Event> {
+    parse_mac_log_ndjson_report(text, source_id).events
+}
+
+/// Mac parse result with dropped-data accounting: callers can
+/// distinguish a complete parse from a truncated one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MacParseReport {
+    pub events: Vec<Event>,
+    pub malformed_lines: usize,
+    pub oversized_lines: usize,
+    pub empty_message_lines: usize,
+    pub ring_dropped: usize,
+    pub input_truncated: bool,
+}
+
+pub fn parse_mac_log_ndjson_report(text: &str, source_id: &str) -> MacParseReport {
     const MAX_MAC_EVENTS: usize = 20_000;
+    const MAX_MAC_LINES: usize = 1_000_000;
+    let mut report = MacParseReport::default();
     let mut out: std::collections::VecDeque<Event> =
         std::collections::VecDeque::with_capacity(MAX_MAC_EVENTS.min(1024));
-    for line in text.lines() {
+    for (line_no, line) in text.lines().enumerate() {
+        if line_no >= MAX_MAC_LINES {
+            report.input_truncated = true;
+            break;
+        }
         if line.len() > 1_048_576 {
+            report.oversized_lines += 1;
             continue;
         }
-        // Canonical ndjson: one exact JSON object per line. Padded,
-        // truncated or junk-suffixed lines mint no event (a doubled
-        // CR survives lines() as a trailing '\r' and is refused).
         if line.is_empty() {
             continue;
         }
         if !line.starts_with('{') || !line.ends_with('}') || line.ends_with("\r}") {
+            report.malformed_lines += 1;
             continue;
         }
-        // No eventMessage = no event (`{}` mints nothing).
-        let Some(message) = crate::json_string(line, "eventMessage") else {
+        // One scan for every field.
+        let Some(fields) = crate::json_fields_text(
+            line,
+            &[
+                "eventMessage",
+                "messageType",
+                "timestamp",
+                "subsystem",
+                "process",
+                "processID",
+            ],
+        ) else {
+            report.malformed_lines += 1;
+            continue;
+        };
+        let mut fields = fields.into_iter();
+        let message = fields
+            .next()
+            .flatten()
+            .and_then(|(v, is_str)| is_str.then_some(v));
+        let Some(message) = message else {
+            report.empty_message_lines += 1;
             continue;
         };
         let message = cap_sanitize(&message, crate::MAX_EVENT_MESSAGE_CHARS, false);
-        let message_type = crate::json_string(line, "messageType").unwrap_or_default();
-        let timestamp = crate::json_string(line, "timestamp").unwrap_or_default();
+        if message.trim().is_empty() {
+            report.empty_message_lines += 1;
+            continue;
+        }
+        let message_type = fields
+            .next()
+            .flatten()
+            .and_then(|(v, is_str)| is_str.then_some(v))
+            .unwrap_or_default();
+        let timestamp = fields
+            .next()
+            .flatten()
+            .and_then(|(v, is_str)| is_str.then_some(v))
+            .unwrap_or_default();
         let epoch = parse_iso8601_epoch(&timestamp);
-        let provider = crate::json_string(line, "subsystem")
+        let subsystem = fields
+            .next()
+            .flatten()
+            .and_then(|(v, is_str)| is_str.then_some(v));
+        let process = fields
+            .next()
+            .flatten()
+            .and_then(|(v, is_str)| is_str.then_some(v));
+        let provider = subsystem
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| crate::json_string(line, "process"))
+            .or_else(|| process.filter(|s| !s.trim().is_empty()))
             .unwrap_or_else(|| "macOS (unknown provider)".into());
-        let pid = crate::json_string(line, "processID").and_then(|v| crate::canonical_pid(&v));
+        let pid = fields
+            .next()
+            .flatten()
+            .and_then(|(v, _)| crate::canonical_pid(&v));
         if out.len() >= MAX_MAC_EVENTS {
             out.pop_front();
+            report.ring_dropped += 1;
         }
         out.push_back(Event {
-            id: 0, // reassigned below in retained order
+            id: 0,
             time: match epoch {
                 Some(e) => crate::format_epoch_utc(e),
                 None => cap_sanitize(&timestamp, 128, true),
@@ -790,14 +944,19 @@ pub fn parse_mac_log_ndjson(text: &str, source_id: &str) -> Vec<Event> {
             provider: cap_sanitize(provider.trim(), 256, true),
             pid,
             message,
-            raw: cap_sanitize_marker(line, crate::MAX_EVENT_RAW_CHARS, false, "\n…[truncated]"),
+            raw: cap_sanitize_marker(
+                line,
+                crate::MAX_EVENT_RAW_CHARS,
+                false,
+                "\n\u{2026}[truncated]",
+            ),
         });
     }
-    let mut out: Vec<Event> = out.into_iter().collect();
-    for (i, e) in out.iter_mut().enumerate() {
+    report.events = out.into_iter().collect();
+    for (i, e) in report.events.iter_mut().enumerate() {
         e.id = i as u64;
     }
-    out
+    report
 }
 
 // ---------- execution ----------
@@ -823,7 +982,7 @@ pub(crate) fn load_mac_unified(limit: usize) -> Result<Vec<Event>, String> {
         return Err("log show output truncated at capture cap; refusing partial log".into());
     }
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let err = cap_sanitize(String::from_utf8_lossy(&out.stderr).trim(), 512, true);
         return Err(if err.is_empty() {
             format!("log show exited with {}", out.status)
         } else {
@@ -948,11 +1107,15 @@ pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Ev
     // while errors retained the full misleading string.
     if channel.is_empty()
         || channel.len() > 256
-        || channel.chars().any(|c| c.is_control())
+        || channel
+            .chars()
+            .any(|c| c.is_control() || crate::is_format_spoof_char(c))
         || limit == 0
+        || limit > 20_000
     {
         return Err("invalid Windows event channel or limit".into());
     }
+    let channel_display = cap_sanitize(channel, 256, true);
     let path = wide(channel);
     let query = wide("*");
     let result_set = unsafe {
@@ -967,11 +1130,11 @@ pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Ev
         let code = unsafe { ffi::GetLastError() };
         return Err(if code == ffi::ERROR_ACCESS_DENIED {
             format!(
-                "EvtQuery({channel}): access denied (Win32 error 5). \
-                 The {channel} channel usually needs administrator privileges."
+                "EvtQuery({channel_display}): access denied (Win32 error 5). \
+                 The {channel_display} channel usually needs administrator privileges."
             )
         } else {
-            format!("EvtQuery({channel}) failed (Win32 error {code})")
+            format!("EvtQuery({channel_display}) failed (Win32 error {code})")
         });
     }
     let _guard = EvtGuard(result_set);
@@ -998,7 +1161,9 @@ pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Ev
                 break;
             }
             if newest_first.is_empty() {
-                return Err(format!("EvtNext({channel}) failed (Win32 error {code})"));
+                return Err(format!(
+                    "EvtNext({channel_display}) failed (Win32 error {code})"
+                ));
             }
             incomplete = true;
             break;
@@ -1007,13 +1172,14 @@ pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Ev
         // duplicate/zero handles must not double-close.
         if returned > want {
             return Err(format!(
-                "EvtNext({channel}) returned {returned} handles for {want} requested"
+                "EvtNext({channel_display}) returned {returned} handles for {want} requested"
             ));
         }
         let mut seen_handles = std::collections::HashSet::new();
         scanned = scanned.saturating_add(returned as usize);
         for &handle in &handles[..returned as usize] {
             if handle == 0 || !seen_handles.insert(handle) {
+                incomplete = true;
                 continue;
             }
             let _event_guard = EvtGuard(handle);
@@ -1032,12 +1198,12 @@ pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Ev
                 None => incomplete = true,
             }
         }
-        if returned == 0 {
+        if returned == 0 || incomplete {
             break;
         }
     }
     if incomplete {
-        return Err(format!("EvtNext({channel}) partial scan: unrenderable/truncated events; refusing partial channel"));
+        return Err(format!("EvtNext({channel_display}) partial scan: unrenderable/truncated events; refusing partial channel"));
     }
     newest_first.reverse();
     for (i, e) in newest_first.iter_mut().enumerate() {

@@ -393,7 +393,10 @@ pub fn sign_manifest(
 pub fn load_signature_text(snapshot_dir: &Path) -> Result<Option<String>> {
     let path = snapshot_dir.join(SIGNATURE_NAME);
     let meta = match fs::symlink_metadata(&path) {
-        Err(_) => return Ok(None),
+        // backup7: only NotFound means unsigned; permission/IO
+        // errors must not downgrade a sidecar to Unsigned.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
         Ok(m) => m,
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -785,9 +788,13 @@ pub fn plan_key_rotation(job: &BackupJob, new_public_key: [u8; 32]) -> RotationP
             .flatten()
             .filter(|entry| {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                !name.starts_with('.')
-                    && fs::symlink_metadata(entry.path())
-                        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                // backup7: hidden and symlinked snapshot-like
+                // directories are unlisted too; rotation must not
+                // report completeness while omitting them. Partial
+                // dirs are in-progress backups, not snapshots.
+                !name.starts_with(".partial-")
+                    && fs::metadata(entry.path())
+                        .map(|m| m.is_dir())
                         .unwrap_or(false)
                     && !listed.contains(entry.path().as_path())
             })

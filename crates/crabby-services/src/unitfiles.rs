@@ -263,26 +263,26 @@ pub(crate) fn redact_exec(exec: &str) -> String {
                     // Cyrillic/Greek homoglyphs: `pаssword=`
                     // (Cyrillic а) folded to `ssword` and leaked.
                     'а' | 'А' | 'α' | 'Α' => 'a',
-                    'В' | 'β' | 'Β' => 'b',
+                    'в' | 'В' | 'β' | 'Β' => 'b',
                     'с' | 'С' => 'c',
                     'ԁ' => 'd',
                     'е' | 'Е' | 'ε' | 'Ε' => 'e',
                     'һ' | 'Н' | 'Η' => 'h',
                     'і' | 'ι' | 'Ι' => 'i',
                     'ј' => 'j',
-                    'К' | 'κ' | 'Κ' => 'k',
-                    'М' | 'Μ' => 'm',
-                    'η' | 'Ν' => 'n',
+                    'к' | 'К' | 'κ' | 'Κ' => 'k',
+                    'м' | 'М' | 'Μ' => 'm',
+                    'η' | 'н' | 'Ν' => 'n',
                     'о' | 'О' | 'ο' | 'Ο' => 'o',
                     'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
                     'ѕ' => 's',
-                    'Т' | 'τ' | 'Τ' => 't',
+                    'т' | 'Т' | 'τ' | 'Τ' => 't',
                     'μ' | 'υ' => 'u',
                     'ν' => 'v',
                     'ω' => 'w',
                     'х' | 'Х' | 'χ' | 'Χ' => 'x',
                     'у' => 'y',
-                    'Ζ' => 'z',
+                    'ζ' | 'Ζ' => 'z',
                     c if c.is_whitespace() => ' ',
                     c => c.to_ascii_lowercase(),
                 })
@@ -377,6 +377,8 @@ pub(crate) fn redact_exec(exec: &str) -> String {
     let mut redact_quote: Option<char> = None;
     // `-u`/`--user`/`--proxy-user`: the next arg is user:pass.
     let mut pending_user = false;
+    let mut cookie_mode = false;
+    let mut quote_tail: Option<char> = None;
     macro_rules! push_out {
         ($s:expr) => {{
             let v: String = $s;
@@ -417,6 +419,58 @@ pub(crate) fn redact_exec(exec: &str) -> String {
         };
         let (folded, map) = fold(arg);
         let orig = |fi: usize| map[fi.min(folded.len())];
+        if let Some(q) = quote_tail.take() {
+            // `'don't secret'` split at the space: first arg
+            // looked quote-closed, tail arg ends with quote.
+            if arg.ends_with(q) && !arg.starts_with('-') {
+                push_out!("[redacted]".into());
+                continue;
+            }
+        }
+        if cookie_mode {
+            push_out!("[redacted]".into());
+            if !arg.ends_with(';') {
+                cookie_mode = false;
+            }
+            continue;
+        }
+        if matches!(folded.trim_end_matches([':', '=']), "cookie" | "set-cookie")
+            && folded.contains([':', '='])
+        {
+            push_out!(arg.to_string());
+            cookie_mode = true;
+            continue;
+        }
+        // Bare known-token shapes carry no credential key.
+        if ["ghp_", "gho_", "github_pat_", "akia", "xoxb-", "xoxp-"]
+            .iter()
+            .any(|p| folded.starts_with(p))
+            || (folded.starts_with("eyj") && folded.matches('.').count() >= 2)
+        {
+            push_out!("[redacted]".into());
+            continue;
+        }
+        // Format/combining char as separator: folded key+value
+        // concatenated (`--password\u{200b}value`) must not ride
+        // through as a mere key awaiting the next argument.
+        if arg.chars().any(|c| {
+            crate::bundle::is_format_char(c)
+                || matches!(c, '\u{0300}'..='\u{036f}' | '\u{0483}'..='\u{0489}')
+        }) && [
+            "password",
+            "token",
+            "secret",
+            "bearer",
+            "authorization",
+            "cookie",
+        ]
+        .iter()
+        .any(|k| folded.contains(k))
+            && !folded.contains(['=', ':'])
+        {
+            push_out!("[redacted]".into());
+            continue;
+        }
 
         if redact_next {
             if let Some(q) = redact_quote {
@@ -655,8 +709,21 @@ pub(crate) fn redact_exec(exec: &str) -> String {
             }
             if first == '"' || first == '\'' {
                 if let Some(rel) = folded[vstart + 1..].find(first) {
-                    let vend = vstart + 1 + rel + 1;
+                    let mut vend = vstart + 1 + rel + 1;
+                    // Apostrophe inside value (`'don't secret'`):
+                    // closing quote not at arg end is not closing.
+                    if vend < folded.len()
+                        && folded[vend..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphanumeric())
+                    {
+                        vend = folded.len();
+                    }
                     spans.push((vstart, vend));
+                    if vend == folded.len() {
+                        quote_tail = Some(first);
+                    }
                     i = vend;
                 } else {
                     // `--password="two words"`: tail args are
@@ -668,10 +735,19 @@ pub(crate) fn redact_exec(exec: &str) -> String {
                 }
                 continue;
             }
-            let vend = folded[vstart..]
-                .find(['&', ';', '#', ',', '}', ']'])
-                .map(|rel| vstart + rel)
-                .unwrap_or(folded.len());
+            // `;`/`,` only delimit in query/JSON-shaped args;
+            // in a plain argv token they are part of the value.
+            let vend = if folded.contains(['?', '{', '[']) {
+                folded[vstart..]
+                    .find(['&', ';', '#', ',', '}', ']'])
+                    .map(|rel| vstart + rel)
+                    .unwrap_or(folded.len())
+            } else {
+                folded[vstart..]
+                    .find(['&', '#', '}', ']'])
+                    .map(|rel| vstart + rel)
+                    .unwrap_or(folded.len())
+            };
             // `--token=Bearer abc`: value is the scheme, the
             // credential is the next argument.
             if vend == folded.len() && auth_scheme_folded(&folded[vstart..vend]) {
@@ -855,7 +931,13 @@ fn normalize_triggered_unit(value: &str) -> Option<String> {
 /// `ExecStart=` empty resets, otherwise the last wins for display.
 /// Continuation lines (`\` at EOL) and comments are handled.
 fn new_unit_file(id: &str, path: &str) -> UnitFile {
+    let id_ok = crate::validate_service_id(id).is_ok();
+    let path_ok = path.chars().count() <= 1024
+        && !path
+            .chars()
+            .any(|c| c.is_control() || crate::bundle::is_format_char(c));
     UnitFile {
+        incomplete: !(id_ok && path_ok),
         // Identity judged whole: an over-long or format-spoofed
         // id/path refuses (empty) instead of truncating or
         // sanitizing into a different unit/file.
@@ -975,15 +1057,11 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
                 slot.clear();
             } else {
                 let room = MAX_DEPS.saturating_sub(slot.len());
-                let existing: HashSet<String> = slot.iter().cloned().collect();
                 let (names, incomplete) = split_list(value);
                 if incomplete {
                     u.incomplete = true;
                 }
-                let fresh: Vec<String> = names
-                    .into_iter()
-                    .filter(|d| !existing.contains(d))
-                    .collect();
+                let fresh: Vec<String> = names.into_iter().filter(|d| !slot.contains(d)).collect();
                 if fresh.len() > room {
                     u.incomplete = true;
                 }
@@ -1020,8 +1098,16 @@ fn parse_unit_text_into(u: &mut UnitFile, text: &str, exec: &mut ExecParseState)
                             u.exec_start = redact_exec(rest);
                             let mut tokens = rest.split([' ', '\t']).filter(|t| !t.is_empty());
                             if let Some(bin) = tokens.next() {
-                                if !u.exec_binaries.iter().any(|b| b == bin) {
-                                    u.exec_binaries.push(bin.to_string());
+                                if bin.chars().count() > 512 {
+                                    u.incomplete = true;
+                                    u.exec_binaries.clear();
+                                } else if !u.exec_binaries.iter().any(|b| b == bin) {
+                                    if u.exec_binaries.len() >= 64 {
+                                        u.incomplete = true;
+                                        u.exec_binaries.clear();
+                                    } else {
+                                        u.exec_binaries.push(bin.to_string());
+                                    }
                                 }
                             }
                             // `@` prefix: argv[0] is the first
@@ -1854,11 +1940,31 @@ pub fn apply_proc_evidence(
     }
     let mut binary_owners: HashMap<String, usize> = HashMap::new();
     let mut unit_by_id: HashMap<&str, &UnitFile> = HashMap::new();
+    let mut duplicate_ids: HashSet<&str> = HashSet::new();
+    // Incomplete unit with unknown exec could own any binary:
+    // attribution uniqueness is unproven while one exists.
+    let unknown_exec_twin = units
+        .iter()
+        .any(|u| u.incomplete && !u.masked && unit_binaries(u).is_empty());
+    if unknown_exec_twin {
+        return 0;
+    }
     for u in units {
-        if unit_by_id.contains_key(u.id.as_str()) {
-            continue;
+        if let Some(prev) = unit_by_id.get(u.id.as_str()) {
+            // Identical duplicate is one definition; a differing
+            // twin poisons attribution for that id.
+            if prev.exec_binaries != u.exec_binaries
+                || prev.exec_argv0 != u.exec_argv0
+                || prev.masked != u.masked
+                || prev.incomplete != u.incomplete
+            {
+                duplicate_ids.insert(u.id.as_str());
+            } else {
+                continue;
+            }
+        } else {
+            unit_by_id.insert(u.id.as_str(), u);
         }
-        unit_by_id.insert(u.id.as_str(), u);
         // Ownership counts every unit claiming the binary,
         // including masked/incomplete ones: excluding them
         // let a process be uniquely attributed to a complete
@@ -1901,6 +2007,9 @@ pub fn apply_proc_evidence(
             continue;
         }
         if svc.startup == Startup::Masked {
+            continue;
+        }
+        if duplicate_ids.contains(svc.id.as_str()) {
             continue;
         }
         let Some(u) = unit_by_id.get(svc.id.as_str()) else {
@@ -1951,7 +2060,19 @@ pub fn apply_proc_evidence(
                     candidates.push(p.pid);
                 } else if argv0_exact
                     || argv0_custom
-                    || p.argv.get(1).is_some_and(|a| a == bin.as_str())
+                    || (p.argv.get(1).is_some_and(|a| a == bin.as_str())
+                        && matches!(
+                            basename(argv0),
+                            "sh" | "bash"
+                                | "dash"
+                                | "zsh"
+                                | "perl"
+                                | "ruby"
+                                | "node"
+                                | "php"
+                                | "python"
+                                | "python3"
+                        ))
                 {
                     // Exact-path argv0 with unreadable exe
                     // (another user's daemon) is a weak
@@ -2177,7 +2298,13 @@ pub fn discover_offline() -> (Vec<Service>, String) {
         return (Vec::new(), String::new());
     }
     let mut services: Vec<Service> = units.iter().map(UnitFile::to_service).collect();
-    let matched = apply_proc_evidence(&mut services, &units, &read_proc_cmdlines());
+    // Truncated enumeration: a cut unit could own the binary,
+    // so proc attribution uniqueness is unproven.
+    let matched = if report.truncated {
+        0
+    } else {
+        apply_proc_evidence(&mut services, &units, &read_proc_cmdlines())
+    };
     crate::sort_services(&mut services);
     let mut note = format!(
         "systemctl unavailable; {} unit files on disk, state unknown except {matched} unique /proc process matches",
@@ -2185,6 +2312,10 @@ pub fn discover_offline() -> (Vec<Service>, String) {
     );
     if report.truncated {
         note.push_str("; partial listing: unit enumeration was cut by a cap");
+    }
+    let incomplete = units.iter().filter(|u| u.incomplete).count();
+    if incomplete > 0 {
+        note.push_str(&format!("; {incomplete} unit file(s) incomplete"));
     }
     (services, note)
 }

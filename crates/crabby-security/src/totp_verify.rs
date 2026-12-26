@@ -440,15 +440,11 @@ pub fn enroll_entry(state_dir: &Path, entry: &VaultEntry) -> Result<(), String> 
     let account = account_for_entry(entry)?;
     // New enrollment, new rules: `account_for_entry` loads
     // stored entries at the legacy period bound so they keep
-    // verifying, but enrolling a period over the enrollment
-    // cap is refused before any state is created.
-    if account.period_secs > crate::totp::MAX_ENROLL_PERIOD_SECS {
-        return Err(format!(
-            "TOTP period {}s exceeds the {}s enrollment cap; refusing to enroll",
-            account.period_secs,
-            crate::totp::MAX_ENROLL_PERIOD_SECS
-        ));
-    }
+    // verifying, but enrolling a period outside 15..=120s or
+    // a degenerate secret is refused before any state is
+    // created — a crafted/imported entry must not enroll a
+    // publicly computable code through the production path.
+    account.validate_enrollment().map_err(|e| e.to_string())?;
     let replay_path = replay_state_path(state_dir, entry.id);
     let throttle_path = throttle_state_path(state_dir, entry.id);
     let _lock = VerifyLock::acquire(&replay_path)?;

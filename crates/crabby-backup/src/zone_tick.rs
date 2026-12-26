@@ -288,19 +288,57 @@ pub fn run_zone_tick(
     policy: CatchUpPolicy,
 ) -> ZoneTickReport {
     let plan = plan_zone_tick(jobs, zone, now_unix, policy);
+    run_zone_tick_with_plan(jobs, plan, now_unix)
+}
+
+/// Execute a previously approved plan exactly (backup6): job
+/// ids must match the plan in order; each Run job is re-gated
+/// against the transfer window at its actual start time, so a
+/// long earlier job cannot push later jobs past window close.
+pub fn run_zone_tick_with_plan(
+    jobs: &[BackupJob],
+    plan: ZoneTickPlan,
+    now_unix: u64,
+) -> ZoneTickReport {
+    let zone = plan.zone;
     let reports = jobs
         .iter()
         .zip(plan.entries.iter())
         .map(|(job, entry)| {
             let outcome = match &entry.decision {
                 ZoneDecision::Run => {
-                    // Re-read state at run time; a state file
-                    // that broke since planning fails closed.
-                    match load_daemon_state(job) {
-                        Ok(state) => run_candidate(job, now_unix, &state),
-                        Err(e) => JobOutcome::Failed {
-                            error: format!("daemon state: {e}"),
-                        },
+                    if entry.job_id != job.id {
+                        JobOutcome::Failed {
+                            error: format!(
+                                "approved plan entry {:?} does not match job {:?}; refusing",
+                                entry.job_id, job.id
+                            ),
+                        }
+                    } else {
+                        // Fresh window gate at actual start.
+                        let start_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(now_unix)
+                            .max(now_unix);
+                        let (_, _, _, h, mi, _) = zone.local_civil(start_unix);
+                        match window_gate(&job.job_dir(), &job.id, h * 60 + mi, EnvState::UNKNOWN) {
+                            Ok(Some(a)) if !a.allowed => JobOutcome::Deferred {
+                                reason: format!(
+                                    "transfer window closed before start: {}",
+                                    a.reasons.join("; ")
+                                ),
+                            },
+                            Err(e) => JobOutcome::Deferred {
+                                reason: format!("transfer window: {e}"),
+                            },
+                            _ => match load_daemon_state(job) {
+                                Ok(state) => run_candidate(job, now_unix, &state),
+                                Err(e) => JobOutcome::Failed {
+                                    error: format!("daemon state: {e}"),
+                                },
+                            },
+                        }
                     }
                 }
                 ZoneDecision::Skip { state } => JobOutcome::Skipped { state: *state },

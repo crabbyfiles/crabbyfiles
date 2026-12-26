@@ -129,18 +129,21 @@ pub fn is_valid_identifier(name: &str, lang: Language) -> bool {
 }
 
 /// The identifier at byte `offset` (caret on or directly
-/// after it), as `(range, name)`.
+/// after it), as `(range, name)`. `$foo` is one name
+/// (proof35: excluding `$` targeted the distinct `foo`);
+/// a bare `$` or `$1` positional is not an identifier.
 pub fn identifier_at(text: &str, offset: usize) -> Option<((usize, usize), String)> {
+    let ident_char = |c: char| is_identifier_char(c) || c == '$';
     let mut at = offset.min(text.len());
     while at > 0 && !text.is_char_boundary(at) {
         at -= 1;
     }
     // If the caret is just past an identifier, use that one.
-    let probe = if at < text.len() && text[at..].chars().next().is_some_and(is_identifier_char) {
+    let probe = if at < text.len() && text[at..].chars().next().is_some_and(ident_char) {
         at
     } else if at > 0 {
         let prev = text[..at].char_indices().next_back().map(|(i, _)| i)?;
-        if text[prev..].chars().next().is_some_and(is_identifier_char) {
+        if text[prev..].chars().next().is_some_and(ident_char) {
             prev
         } else {
             return None;
@@ -150,7 +153,7 @@ pub fn identifier_at(text: &str, offset: usize) -> Option<((usize, usize), Strin
     };
     let mut start = probe;
     for (i, c) in text[..probe].char_indices().rev() {
-        if is_identifier_char(c) {
+        if ident_char(c) {
             start = i;
         } else {
             break;
@@ -158,7 +161,7 @@ pub fn identifier_at(text: &str, offset: usize) -> Option<((usize, usize), Strin
     }
     let mut end = probe;
     for (i, c) in text[probe..].char_indices() {
-        if is_identifier_char(c) {
+        if ident_char(c) {
             end = probe + i + c.len_utf8();
         } else {
             break;
@@ -168,8 +171,12 @@ pub fn identifier_at(text: &str, offset: usize) -> Option<((usize, usize), Strin
         return None;
     }
     let name = &text[start..end];
-    if name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        return None; // a number, not an identifier
+    let mut name_chars = name.chars();
+    match (name_chars.next(), name_chars.next()) {
+        (Some(c), _) if c.is_ascii_digit() => return None, // a number
+        (Some('$'), Some(c)) if is_identifier_start(c) => {}
+        (Some('$'), _) => return None, // bare `$` / `$1`
+        _ => {}
     }
     Some(((start, end), name.to_string()))
 }
@@ -1062,9 +1069,10 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
         lang,
         Language::Python | Language::Shell | Language::Toml | Language::Yaml
     );
-    // CSS has block comments only (proof34): `//` there
-    // is code, so occurrences after it are references,
-    // not comment text rename must skip.
+    // Plain CSS has block comments only (proof34): `//`
+    // there is code, so occurrences after it are
+    // references, not comment text rename must skip.
+    // SCSS/LESS/Sass have line comments (proof35).
     let slash_line_comments = matches!(
         lang,
         Language::Rust
@@ -1073,6 +1081,9 @@ fn classify(text: &str, lang: Language) -> Vec<Region> {
             | Language::C
             | Language::Cpp
             | Language::Go
+            | Language::Scss
+            | Language::Less
+            | Language::Sass
     );
     let slash_block_comments = slash_line_comments || lang == Language::Css;
     let mut i = 0usize;
@@ -1548,14 +1559,15 @@ pub fn find_references(text: &str, name: &str, lang: Language) -> ReferenceRepor
         let start = search_from + found;
         let end = start + name.len();
         search_from = end;
-        let before_ok = text[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_identifier_char(c));
-        let after_ok = text[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !is_identifier_char(c));
+        // In JS/TS `$` is an identifier character, so
+        // `foo` inside `$foo` is a different name and must
+        // not match (proof35). In Shell `$count` *is* a
+        // reference to `count`, so the blocker is
+        // language-scoped.
+        let dollar_blocks = matches!(lang, Language::JavaScript | Language::TypeScript);
+        let boundary = |c: char| !is_identifier_char(c) && !(dollar_blocks && c == '$');
+        let before_ok = text[..start].chars().next_back().is_none_or(boundary);
+        let after_ok = text[end..].chars().next().is_none_or(boundary);
         if !before_ok || !after_ok {
             continue;
         }

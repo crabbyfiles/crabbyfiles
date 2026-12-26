@@ -401,12 +401,14 @@ impl AgentApi {
     /// the details grant: private feed tokens live in the
     /// path/query and must not leak through listings/audit.
     fn url_origin(url: &str) -> String {
-        match url.split_once("://") {
-            Some((scheme, rest)) => {
-                let authority = rest.split('/').next().unwrap_or("");
-                format!("{scheme}://{authority}/")
-            }
-            None => String::new(),
+        // Born-state subscriptions (pub fields) may carry a
+        // forged URL that never passed normalize_feed_url:
+        // userinfo, a query/fragment with no path slash, or
+        // controls must not leak. Only a URL the feed parser
+        // accepts yields an origin; anything else is empty.
+        match crate::webcal::parse_feed_url(url) {
+            Ok(parsed) => format!("{}/", parsed.origin()),
+            Err(_) => String::new(),
         }
     }
 
@@ -1322,6 +1324,10 @@ impl AgentApi {
                 if hold.status == crate::scheduling::HoldStatus::Active && hold.expires <= now_utc {
                     hold.status = crate::scheduling::HoldStatus::Expired;
                 }
+                if !self.permissions.can_read_details {
+                    hold.organizer.clear();
+                    hold.attendees.clear();
+                }
                 hold
             })
             .collect())
@@ -2173,10 +2179,20 @@ impl AgentApi {
             true,
             "read-only",
         );
-        let mut out = self.webcal_subscriptions.clone();
+        let mut out: Vec<_> = self
+            .webcal_subscriptions
+            .iter()
+            .take(crate::webcal::MAX_WEBCAL_SUBSCRIPTIONS)
+            .cloned()
+            .collect();
         if !self.permissions.can_read_details {
             for sub in &mut out {
                 sub.url = Self::url_origin(&sub.url);
+                // Validators/error text are server-controlled
+                // free text and can echo a tokenised URL.
+                sub.etag = None;
+                sub.last_modified = None;
+                sub.last_error.clear();
             }
         }
         Ok(out)
@@ -3009,7 +3025,12 @@ impl AgentApi {
             );
             return Err(e);
         }
-        let out = self.resources.resources.clone();
+        let mut out = self.resources.resources.clone();
+        if !self.permissions.can_read_details {
+            for resource in &mut out {
+                resource.booking_address.clear();
+            }
+        }
         self.log(
             now,
             "resource_list",
@@ -5747,6 +5768,48 @@ mod tests {
 
     fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime {
         DateTime::at(Date::new(y, mo, d).unwrap(), h, mi)
+    }
+
+    #[test]
+    fn calendar7_url_origin_never_leaks_forged_userinfo_or_query() {
+        for forged in [
+            "https://user:secret@example.com/cal.ics?token=secret",
+            "https://example.com?token=secret",
+            "https://example.com#token=secret",
+            "https://user:secret@example.com?token=secret",
+            "evil://example.com/cal.ics",
+            "https://example.com\u{202e}/cal.ics?token=secret",
+        ] {
+            let origin = AgentApi::url_origin(forged);
+            assert!(!origin.contains("secret"), "{forged} -> {origin}");
+            assert!(!origin.contains("token"), "{forged} -> {origin}");
+        }
+        assert_eq!(
+            AgentApi::url_origin("https://example.com:8443/cal.ics?token=secret"),
+            "https://example.com:8443/"
+        );
+        // Born-state listing without details grant scrubs all.
+        let perms = AgentPermissions {
+            can_read: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        api.webcal_subscriptions
+            .push(crate::webcal::WebCalSubscription {
+                calendar_id: "webcal-x".into(),
+                name: "x".into(),
+                url: "https://user:secret@example.com?token=secret".into(),
+                etag: Some("secret".into()),
+                last_modified: Some("secret".into()),
+                refresh_secs: 3600,
+                last_sync_unix: None,
+                last_error: "failed https://example.com/?token=secret".into(),
+                event_count: 0,
+            });
+        let out = api.webcal_subscriptions(0).unwrap();
+        assert_eq!(out[0].url, "");
+        assert!(out[0].etag.is_none() && out[0].last_modified.is_none());
+        assert!(out[0].last_error.is_empty());
     }
 
     #[test]

@@ -151,8 +151,8 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
             // a plausible service id. A malformed/indented
             // header binds nothing.
             if key_raw == "SERVICE_NAME" {
-                if let Some(name) =
-                    sc_value(value_raw).filter(|n| crate::validate_service_id(n).is_ok())
+                if let Some(name) = sc_value(value_raw)
+                    .filter(|n| crate::validate_for_backend(crate::Backend::WindowsScm, n).is_ok())
                 {
                     cfg.service_name = name.to_string();
                     bound = true;
@@ -254,9 +254,15 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
             // Identity fields judged whole: a format/control char
             // refuses the value instead of sanitizing it into a
             // clean account/path.
-            "BINARY_PATH_NAME" => cfg.binary_path = clean_exec(value),
+            "BINARY_PATH_NAME" => {
+                cfg.binary_path = clean_exec(value);
+                cfg.incomplete |= cfg.binary_path.is_empty() && !value.is_empty();
+            }
             "DISPLAY_NAME" => cfg.display_name = clean_display(value),
-            "SERVICE_START_NAME" => cfg.account = clean_account(value),
+            "SERVICE_START_NAME" => {
+                cfg.account = clean_account(value);
+                cfg.incomplete |= cfg.account.is_empty() && !value.is_empty();
+            }
             "DEPENDENCIES" => {
                 if push_sc_dependencies(&mut cfg.dependencies, value) {
                     cfg.incomplete = true;
@@ -265,7 +271,7 @@ pub fn parse_sc_qc(text: &str) -> ScConfig {
             _ => {}
         }
     }
-    if lines.next().is_some() {
+    if lines.next().is_some() || !bound || cfg.startup == Startup::Unknown {
         cfg.incomplete = true;
     }
     cfg
@@ -285,9 +291,10 @@ fn sc_value(raw: &str) -> Option<&str> {
 }
 
 fn sc_identity(value: &str) -> String {
-    if value
-        .chars()
-        .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+    if value.chars().count() > 1024
+        || value
+            .chars()
+            .any(|c| c.is_control() || crate::bundle::is_format_char(c))
     {
         String::new()
     } else {
@@ -308,6 +315,9 @@ fn clean_display(value: &str) -> String {
 }
 
 fn clean_account(value: &str) -> String {
+    if value.chars().count() > 256 {
+        return String::new();
+    }
     let identity = sc_identity(value);
     crate::bundle::sanitize_text(&crate::unitfiles::redact_free_text(&identity), 256)
 }
@@ -337,7 +347,7 @@ fn push_sc_dependencies(deps: &mut Vec<String>, value: &str) -> bool {
     }
     let mut dropped = false;
     for token in value.split(' ') {
-        if crate::validate_service_id(token).is_err() {
+        if crate::validate_for_backend(crate::Backend::WindowsScm, token).is_err() {
             dropped = true;
             continue;
         }
@@ -392,7 +402,9 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
     for raw in lines.by_ref().take(8192) {
         if depth == 0 {
             if let Some(target) = raw.strip_suffix(" = {") {
-                let plausible = target.contains('/')
+                let plausible = target.chars().count() <= 512
+                    && !target.split('/').any(|seg| seg == ".." || seg == ".")
+                    && target.contains('/')
                     && !target.starts_with('/')
                     && !target.ends_with('/')
                     && !target.contains("//")
@@ -506,8 +518,9 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
         // value instead of sanitizing `run\u{200b}ning` into a
         // running verdict.
         let identity = |v: &str, cap: usize| -> String {
-            if v.chars()
-                .any(|c| c.is_control() || crate::bundle::is_format_char(c))
+            if v.chars().count() > cap
+                || v.chars()
+                    .any(|c| c.is_control() || crate::bundle::is_format_char(c))
             {
                 String::new()
             } else {
@@ -545,6 +558,9 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
                     value.parse().ok()
                 } else {
                     None
+                };
+                if out.last_exit_code.is_none() {
+                    out.incomplete = true;
                 }
             }
             _ => {}
@@ -557,8 +573,9 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
     }
     // A bound block with no state, or running without a pid,
     // is not a complete detail.
-    if !out.target.is_empty()
-        && (out.state.is_empty() || (out.state == "running" && out.pid.is_none()))
+    if out.target.is_empty()
+        || out.state.is_empty()
+        || (out.state == "running" && out.pid.is_none())
     {
         out.incomplete = true;
     }

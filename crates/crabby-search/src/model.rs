@@ -1049,6 +1049,46 @@ fn status_rank(status: SourceStatus) -> u8 {
 /// only ever reads the first [`MAX_FUZZY_TEXT_CHARS`] chars,
 /// so retaining megabyte subtitles/keywords/previews from a
 /// hostile provider only buys allocation churn per token.
+fn item_looks_sensitive(item: &SearchItem) -> bool {
+    // Every field that can be matched, shown, or executed is
+    // judged: a credential in keywords/preview/action must
+    // not become a match oracle or disclosure.
+    if item.sensitive
+        || item.keywords.len() > 64
+        || item.preview.body.len() > 64
+        || item.preview.meta.len() > 64
+    {
+        return true;
+    }
+    let action = match &item.action {
+        ItemAction::CopyText(v)
+        | ItemAction::LaunchApp(v)
+        | ItemAction::OpenPath(v)
+        | ItemAction::OpenSetting(v)
+        | ItemAction::RunAction(v)
+        | ItemAction::ApplySavedSearch(v) => Some(v.as_str()),
+        ItemAction::Info => None,
+    };
+    crate::providers::looks_sensitive(&item.title)
+        || crate::providers::looks_sensitive(&item.subtitle)
+        || crate::providers::looks_sensitive(&item.id)
+        || crate::providers::looks_sensitive(&item.provider)
+        || crate::providers::looks_sensitive(&item.preview.heading)
+        || item
+            .keywords
+            .iter()
+            .any(|k| crate::providers::looks_sensitive(k))
+        || item
+            .preview
+            .body
+            .iter()
+            .any(|k| crate::providers::looks_sensitive(k))
+        || item.preview.meta.iter().any(|(k, v)| {
+            crate::providers::looks_sensitive(k) || crate::providers::looks_sensitive(v)
+        })
+        || action.is_some_and(crate::providers::looks_sensitive)
+}
+
 fn bound_item_fields(mut item: SearchItem) -> SearchItem {
     fn cap(s: &mut String, max_chars: usize) {
         if s.chars().take(max_chars + 1).count() > max_chars {
@@ -1200,12 +1240,7 @@ impl Engine {
                 {
                     continue;
                 }
-                if exclude_sensitive
-                    && (item.sensitive
-                        || crate::providers::looks_sensitive(&item.title)
-                        || crate::providers::looks_sensitive(&item.subtitle)
-                        || crate::providers::looks_sensitive(&item.id))
-                {
+                if exclude_sensitive && item_looks_sensitive(&item) {
                     continue;
                 }
                 if scope.is_some_and(|s| s != item.category)

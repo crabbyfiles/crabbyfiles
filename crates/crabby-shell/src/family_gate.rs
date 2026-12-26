@@ -86,9 +86,13 @@ fn validate_name(what: &str, name: &str) -> Result<(), String> {
     // model refuses it (proof23).
     if name.is_empty()
         || name.len() > 64
-        || name
-            .chars()
-            .any(|c| c.is_control() || crate::settings_bundle::is_bidi_or_zero_width(c))
+        || name.trim() != name
+        || name.chars().any(|c| {
+            c.is_control()
+                || crate::settings_bundle::is_bidi_or_zero_width(c)
+                || matches!(c, '\u{2028}' | '\u{2029}')
+                || (c.is_whitespace() && c != ' ')
+        })
     {
         return Err(format!(
             "invalid {what}: {name:?} (non-empty, at most 64 bytes, no control characters)"
@@ -101,15 +105,19 @@ fn validate_app(app: Option<&str>) -> Result<(), String> {
     if let Some(app) = app {
         if app.is_empty()
             || app.len() > 96
-            || app
-                .chars()
-                .any(|c| c.is_control() || crate::settings_bundle::is_bidi_or_zero_width(c))
+            || app.trim() != app
+            || app.chars().any(|c| {
+                c.is_control()
+                    || crate::settings_bundle::is_bidi_or_zero_width(c)
+                    || matches!(c, '\u{2028}' | '\u{2029}')
+                    || (c.is_whitespace() && c != ' ')
+            })
         {
             return Err(format!(
                 "invalid app: {app:?} (non-empty, at most 96 bytes, no control characters)"
             ));
         }
-        if app == "none" {
+        if app.trim().eq_ignore_ascii_case("none") {
             return Err("invalid app: \"none\" is reserved for no identity checked".into());
         }
     }
@@ -119,7 +127,7 @@ fn validate_app(app: Option<&str>) -> Result<(), String> {
 fn validate_category(category: Option<&str>) -> Result<(), String> {
     if let Some(category) = category {
         validate_name("category", category)?;
-        if category == "none" {
+        if category.trim().eq_ignore_ascii_case("none") {
             return Err("invalid category: \"none\" is reserved for an absent category".into());
         }
     }
@@ -238,6 +246,31 @@ fn render_body_launch(
 ) -> Result<String, String> {
     validate_inputs(child, date, hour, category)?;
     validate_app(app)?;
+    // Symmetrical with the app check below: a caller
+    // category that disagrees with the blocked category in
+    // the decision is refused, not silently overridden.
+    if let FamilyLaunchDecision::CategoryBlocked(blocked) = decision {
+        if let Some(supplied) = category {
+            if supplied != blocked {
+                return Err(format!(
+                    "category mismatch: decision blocked {blocked:?}, caller supplied {supplied:?}"
+                ));
+            }
+        }
+    }
+    // Allowed with no minutes left (or an implausible
+    // remainder) is a forged/false-ready verdict the real
+    // decision path never produces.
+    if let FamilyLaunchDecision::Allowed {
+        remaining_mins: Some(remaining),
+    } = decision
+    {
+        if *remaining == 0 || *remaining > 1440 {
+            return Err(format!(
+                "invalid remaining-mins {remaining} for an allowed decision"
+            ));
+        }
+    }
     let effective_category = match decision {
         FamilyLaunchDecision::CategoryBlocked(blocked) => Some(blocked.as_str()),
         _ => category,
@@ -931,5 +964,92 @@ mod proof23_tests {
             "zero-width sentinel bypass accepted"
         );
         assert!(validate_category(Some("games\u{202e}")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof35_tests {
+    use super::*;
+    #[test]
+    fn proof35_gate_category_mismatch_refused() {
+        let d = FamilyLaunchDecision::CategoryBlocked("games".into());
+        assert!(
+            render_family_gate_launch_stamped(
+                "Kid",
+                "2026-12-18",
+                12,
+                &d,
+                Some("school"),
+                Some("Paint"),
+                1,
+                1_000_000
+            )
+            .is_err(),
+            "category mismatch silently rendered the decision's category"
+        );
+    }
+    #[test]
+    fn proof35_gate_padded_sentinel_and_identity_refused() {
+        let d = FamilyLaunchDecision::Allowed {
+            remaining_mins: Some(30),
+        };
+        for (child, app) in [
+            ("Kid", Some(" none")),
+            ("Kid", Some("None")),
+            (" Kid ", Some("Paint")),
+        ] {
+            assert!(
+                render_family_gate_launch_stamped(
+                    child,
+                    "2026-12-18",
+                    12,
+                    &d,
+                    None,
+                    app,
+                    1,
+                    1_000_000
+                )
+                .is_err(),
+                "padded/sentinel identity rendered: {child:?} {app:?}"
+            );
+        }
+        assert!(
+            render_family_gate_launch_stamped(
+                "Kid\u{2028}Evil",
+                "2026-12-18",
+                12,
+                &d,
+                None,
+                Some("Paint"),
+                1,
+                1_000_000
+            )
+            .is_err(),
+            "line-separator identity rendered"
+        );
+    }
+    #[test]
+    fn proof35_gate_allowed_with_zero_remaining_refused() {
+        let d = FamilyDecision::Allowed {
+            remaining_mins: Some(0),
+        };
+        assert!(
+            render_family_gate_stamped("Kid", "2026-12-18", 12, &d, None, 1, 1_000_000).is_err(),
+            "allowed with zero minutes remaining rendered as ready"
+        );
+        let d = FamilyLaunchDecision::Allowed {
+            remaining_mins: Some(0),
+        };
+        assert!(render_family_gate_launch_stamped(
+            "Kid",
+            "2026-12-18",
+            12,
+            &d,
+            None,
+            Some("Paint"),
+            1,
+            1_000_000
+        )
+        .is_err());
     }
 }

@@ -49,7 +49,9 @@ impl Node {
         }
     }
     pub fn describe(&self) -> String {
-        let mut s = format!("{}: {}", self.role.label(), self.label);
+        // Public fields: clean at describe time too, so a
+        // hand-built node cannot forge lines or state markers.
+        let mut s = format!("{}: {}", self.role.label(), clean_field(&self.label, 1024));
         if self.selected {
             s.push_str(" [selected]");
         }
@@ -77,29 +79,30 @@ fn clean_field(s: &str, cap: usize) -> String {
             }
         })
         .collect();
+    // Single-pass ASCII-case-insensitive marker defusing
+    // (lowercasing the remainder per marker was quadratic).
+    let bytes = flat.as_bytes();
     let mut out = String::with_capacity(flat.len());
-    let mut rest = flat.as_str();
-    loop {
-        // Case-insensitive search for the next state marker.
-        let lower = rest.to_ascii_lowercase();
-        let hit = ["[selected]", "[checked]", "[unchecked]"]
-            .iter()
-            .filter_map(|m| lower.find(m).map(|i| (i, m.len())))
-            .min_by_key(|(i, _)| *i);
-        match hit {
-            Some((i, len)) => {
-                out.push_str(&rest[..i]);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let marker = ["[selected]", "[checked]", "[unchecked]"].iter().find(|m| {
+            bytes.len() - i >= m.len() && bytes[i..i + m.len()].eq_ignore_ascii_case(m.as_bytes())
+        });
+        match marker {
+            Some(m) => {
                 out.push('(');
-                out.push_str(&rest[i + 1..i + len - 1]);
+                out.push_str(&flat[i + 1..i + m.len() - 1]);
                 out.push(')');
-                rest = &rest[i + len..];
+                i += m.len();
             }
             None => {
-                out.push_str(rest);
-                return out;
+                let c = flat[i..].chars().next().unwrap_or('\u{fffd}');
+                out.push(c);
+                i += c.len_utf8();
             }
         }
     }
+    out
 }
 
 pub fn event_label(e: &Event) -> String {
@@ -110,18 +113,20 @@ pub fn event_label(e: &Event) -> String {
     let provider = clean_field(&e.provider, 128);
     let time = clean_field(&e.time, 64);
     let pid = e.pid.map(|p| format!(", pid {p}")).unwrap_or_default();
+    // Time/provider Debug-quoted: unquoted provider text
+    // could forge pid/level field structure in the label.
     format!(
         "{}, {}, {}{}: {}",
         e.level.label(),
-        if time.is_empty() {
-            "unknown time"
+        if time.trim().is_empty() {
+            "unknown time".to_string()
         } else {
-            &time
+            format!("{time:?}")
         },
-        if provider.is_empty() {
-            "unknown provider"
+        if provider.trim().is_empty() {
+            "unknown provider".to_string()
         } else {
-            &provider
+            format!("{provider:?}")
         },
         pid,
         message
@@ -144,7 +149,7 @@ pub fn describe_view(
         Role::List,
         format!(
             "Log sources, {} available",
-            sources.iter().filter(|s| s.available).count()
+            sources.iter().take(500).filter(|s| s.available).count()
         ),
     ));
     const MAX_SOURCE_NODES: usize = 500;
@@ -155,9 +160,9 @@ pub fn describe_view(
         let mut n = Node::new(
             Role::ListItem,
             if s.available {
-                format!("{}, {}", label, s.kind.label())
+                format!("{:?}, {}", label, s.kind.label())
             } else {
-                format!("{}, unavailable: {}", label, clean_field(&s.note, 256))
+                format!("{:?}, unavailable: {}", label, clean_field(&s.note, 256))
             },
         );
         n.selected = s.id == current_source;
@@ -202,9 +207,13 @@ pub fn describe_view(
     // Bounded node list; truncation past the cap is announced,
     // never silent, so a listener knows rows are missing.
     const MAX_EVENT_NODES: usize = 500;
+    let mut selected_seen = false;
     for e in visible.iter().take(MAX_EVENT_NODES) {
         let mut n = Node::new(Role::ListItem, event_label(e));
-        n.selected = Some(e.id) == selected_id;
+        // Duplicate ids mark only the first row selected,
+        // matching the detail pane's first-match event.
+        n.selected = Some(e.id) == selected_id && !selected_seen;
+        selected_seen |= n.selected;
         nodes.push(n);
     }
     if visible.len() > MAX_EVENT_NODES {
