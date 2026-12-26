@@ -478,15 +478,22 @@ pub fn plan(
 /// type) must be advertised; a state request's state
 /// atoms must be advertised too. `WM_CHANGE_STATE` is
 /// ICCCM, not EWMH, and is exempt. No list available
-/// (`None`/empty) means no evidence either way: allowed,
-/// as before.
+/// (`None`) means no evidence either way: allowed, as
+/// before. A present-but-empty/corrupt list (`Some([])`,
+/// wm8) is affirmative evidence the WM advertises
+/// nothing: EWMH messages refuse.
 pub fn check_supported_atoms(
     supported_names: Option<&[String]>,
     planned: &PlannedMessage,
 ) -> Result<(), String> {
-    let Some(names) = supported_names.filter(|n| !n.is_empty()) else {
+    let Some(names) = supported_names else {
         return Ok(());
     };
+    if names.is_empty() && planned.message_type != "WM_CHANGE_STATE" {
+        return Err(
+            "window manager advertised an empty or corrupt _NET_SUPPORTED list; refusing".into(),
+        );
+    }
     // Cap + set-ify before scanning: a forged list must
     // not make each atom check a linear scan, and an atom
     // past the cap is simply not advertised evidence.
@@ -789,9 +796,13 @@ mod linux {
         let root = conn.root();
         // _NET_SUPPORTED, when available as a format-32
         // atom list, gates the requested atoms.
+        // wm8: present-but-empty/wrong-format/unresolvable
+        // is Some([]) (affirmative corrupt evidence, refused
+        // by check_supported_atoms); only an absent/
+        // unreadable property is None (no evidence).
         let supported_names: Option<Vec<String>> =
             match conn.prop(root, conn.atom("_NET_SUPPORTED")) {
-                Some((32, _, values)) if !values.is_empty() => Some(
+                Some((32, _, values)) => Some(
                     values
                         .iter()
                         .take(256)
@@ -799,16 +810,9 @@ mod linux {
                         .filter_map(|a| conn.atom_name(*a as Xid))
                         .collect(),
                 ),
-                _ => None,
+                Some(_) => Some(Vec::new()),
+                None => None,
             };
-        if supported_names.as_ref().is_some_and(|n| n.is_empty()) {
-            // _NET_SUPPORTED was present but no advertised
-            // atom resolved to a name: corrupt evidence,
-            // not an absence of evidence.
-            return Err(
-                "window manager advertised an unresolvable _NET_SUPPORTED list; refusing".into(),
-            );
-        }
         check_supported_atoms(supported_names.as_deref(), planned)?;
         // Target revalidation on the sending connection.
         if let Some(window) = req.window() {
@@ -1440,10 +1444,11 @@ mod wm3_tests {
             Some(&s),
         )
         .unwrap();
-        // No list available: allowed. List without the
-        // atom: refused. List with it: allowed.
+        // No list available: allowed. Present-but-empty
+        // list (wm8): refused. List without the atom:
+        // refused. List with it: allowed.
         assert!(check_supported_atoms(None, &close).is_ok());
-        assert!(check_supported_atoms(Some(&[]), &close).is_ok());
+        assert!(check_supported_atoms(Some(&[]), &close).is_err());
         let names = vec!["_NET_ACTIVE_WINDOW".to_string()];
         assert!(check_supported_atoms(Some(&names), &close).is_err());
         let names = vec!["_NET_CLOSE_WINDOW".to_string()];
@@ -1467,7 +1472,8 @@ mod wm3_tests {
             "_NET_WM_STATE_FULLSCREEN".to_string(),
         ];
         assert!(check_supported_atoms(Some(&names), &state).is_ok());
-        // ICCCM minimize is exempt from _NET_SUPPORTED.
+        // ICCCM minimize is exempt from _NET_SUPPORTED,
+        // even an empty/corrupt one.
         let minimize = plan(
             &ControlRequest::Minimize { window: 0x200 },
             &gate,
@@ -1476,6 +1482,7 @@ mod wm3_tests {
         )
         .unwrap();
         assert!(check_supported_atoms(Some(&names), &minimize).is_ok());
+        assert!(check_supported_atoms(Some(&[]), &minimize).is_ok());
     }
 
     #[test]

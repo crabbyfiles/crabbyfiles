@@ -338,6 +338,13 @@ pub struct ForegroundTracker {
     /// binding promotes the next usable duplicate.
     zwlr: Vec<(u32, u32)>, // (global name, version)
     ext: Vec<(u32, u32)>, // (global name, version)
+    /// wm8: a duplicate advertisement was dropped at the
+    /// candidate cap. If no usable candidate was kept, the
+    /// dropped one might have been usable, so selection
+    /// must refuse rather than claim the protocol absent
+    /// (zwlr) or silently downgrade to the ext list.
+    zwlr_overflow: bool,
+    ext_overflow: bool,
     bound: Option<ToplevelProtocol>,
     bound_name: Option<u32>,
     handles: BTreeMap<u32, Toplevel>,
@@ -360,6 +367,8 @@ impl ForegroundTracker {
             dead: None,
             zwlr: Vec::new(),
             ext: Vec::new(),
+            zwlr_overflow: false,
+            ext_overflow: false,
             bound: None,
             bound_name: None,
             handles: BTreeMap::new(),
@@ -509,8 +518,23 @@ impl ForegroundTracker {
             let usable = |g: &[(u32, u32)]| g.iter().copied().find(|(_, v)| *v > 0);
             let (protocol, name, version) = if let Some((name, version)) = usable(&self.zwlr) {
                 (ToplevelProtocol::ZwlrManager, name, version)
+            } else if self.zwlr_overflow {
+                // wm8: kept zwlr candidates are all unusable
+                // but a dropped duplicate might not be;
+                // binding ext would silently downgrade to
+                // the weaker sole-toplevel identity rule.
+                return Err(format!(
+                    "compositor advertised over {MAX_GLOBAL_CANDIDATES} {MANAGER_INTERFACE} \
+                     globals with none usable in the kept set; refusing rather than \
+                     downgrading the foreground readout"
+                ));
             } else if let Some((name, version)) = usable(&self.ext) {
                 (ToplevelProtocol::ExtList, name, version)
+            } else if self.ext_overflow {
+                return Err(format!(
+                    "compositor advertised over {MAX_GLOBAL_CANDIDATES} {EXT_LIST_INTERFACE} \
+                     globals with none usable in the kept set; refusing"
+                ));
             } else if !self.zwlr.is_empty() {
                 return Err(format!(
                     "compositor advertised {MANAGER_INTERFACE} version 0; refusing"
@@ -592,15 +616,17 @@ impl ForegroundTracker {
                         .any(|(n, _)| *n == name);
                     if !known {
                         let slot = if interface == MANAGER_INTERFACE {
-                            Some(&mut self.zwlr)
+                            Some((&mut self.zwlr, &mut self.zwlr_overflow))
                         } else if interface == EXT_LIST_INTERFACE {
-                            Some(&mut self.ext)
+                            Some((&mut self.ext, &mut self.ext_overflow))
                         } else {
                             None
                         };
-                        if let Some(slot) = slot {
+                        if let Some((slot, overflow)) = slot {
                             if slot.len() < MAX_GLOBAL_CANDIDATES {
                                 slot.push((name, version));
+                            } else {
+                                *overflow = true;
                             }
                         }
                     }
@@ -1074,7 +1100,25 @@ impl WaylandForeground {
             messages += 1;
             self.tracker.feed(id, opcode, &body)?;
             if messages >= MAX_MESSAGES_PER_POLL {
-                return Ok(self.tracker.identity() != before);
+                // wm8: never publish an identity settled
+                // mid-burst: a queued commit past the cap
+                // could turn single-activated into
+                // two-activated (none). Poison/refuse like
+                // the malformed-header path below instead
+                // of returning the transient identity.
+                return match self.has_buffered_message() {
+                    Ok(false) => Ok(self.tracker.identity() != before),
+                    Ok(true) => {
+                        let err = "compositor flooded the connection with queued events; refusing"
+                            .to_string();
+                        self.tracker.kill(err.clone());
+                        Err(err)
+                    }
+                    Err(err) => {
+                        self.tracker.kill(err.clone());
+                        Err(err)
+                    }
+                };
             }
             // Return promptly on a change, but first fold in
             // anything already buffered so one burst (focus
@@ -2394,5 +2438,44 @@ mod wm4_tests {
         assert_eq!(conn.identity(), None);
         assert!(conn.poll(Duration::from_millis(10)).is_err());
         assert_eq!(conn.identity(), None);
+    }
+}
+
+#[cfg(test)]
+mod wm8_tests {
+    use super::*;
+    fn global(t: &mut ForegroundTracker, name: u32, interface: &str, version: u32) {
+        let mut body = Vec::new();
+        body.extend_from_slice(&name.to_ne_bytes());
+        push_string(&mut body, interface);
+        body.extend_from_slice(&version.to_ne_bytes());
+        t.feed(ID_REGISTRY, 0, &body).unwrap();
+    }
+    #[test]
+    fn wm8_zwlr_candidate_overflow_refuses_not_downgrades() {
+        // 16 version-0 zwlr advertisements fill the kept set,
+        // a usable 17th is dropped at the cap, ext is usable:
+        // selection must refuse, not silently bind ext.
+        let mut t = ForegroundTracker::new();
+        for i in 0..MAX_GLOBAL_CANDIDATES {
+            global(&mut t, 100 + i as u32, MANAGER_INTERFACE, 0);
+        }
+        global(&mut t, 200, MANAGER_INTERFACE, 3);
+        global(&mut t, 201, EXT_LIST_INTERFACE, 1);
+        assert!(
+            t.feed(ID_SYNC1, 0, &0u32.to_ne_bytes()).is_err(),
+            "dropped usable zwlr silently downgraded to ext"
+        );
+        assert_eq!(t.protocol(), None);
+        // A usable zwlr inside the kept set still binds even
+        // when later duplicates overflow.
+        let mut t = ForegroundTracker::new();
+        global(&mut t, 100, MANAGER_INTERFACE, 3);
+        for i in 0..MAX_GLOBAL_CANDIDATES {
+            global(&mut t, 101 + i as u32, MANAGER_INTERFACE, 0);
+        }
+        global(&mut t, 201, EXT_LIST_INTERFACE, 1);
+        assert!(t.feed(ID_SYNC1, 0, &0u32.to_ne_bytes()).is_ok());
+        assert_eq!(t.protocol(), Some(ToplevelProtocol::ZwlrManager));
     }
 }
