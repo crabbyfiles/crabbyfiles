@@ -30,7 +30,7 @@ use crabby_suite_ui::{
     wash_alpha, AccentChoice,
 };
 use crabby_suite_ui::{
-    content, elevation, hover_fill, icon_token, radius_token, stroke, HoverFades,
+    content, dialog, elevation, hover_fill, icon_token, radius_token, stroke, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1124,7 +1124,12 @@ fn layout_content(w: f32, h: f32, source_count: usize) -> Layout {
         table.width(),
         table.height() - header_h(),
     );
-    let dialog = Rect::new(w / 2.0 - 230.0, h / 2.0 - 115.0, 460.0, 230.0);
+    let dialog = Rect::new(
+        w / 2.0 - dialog::COMPACT.width / 2.0,
+        h / 2.0 - dialog::COMPACT.height / 2.0,
+        dialog::COMPACT.width,
+        dialog::COMPACT.height,
+    );
     let dialog_clear = Rect::new(
         dialog.right() - 24.0 - 132.0,
         dialog.bottom() - 62.0,
@@ -3614,5 +3619,19 @@ mod breakpoint_token_tests {
         // must use instead of a fresh literal.
         assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
         assert_eq!(breakpoint::COMPACT_W, 720.0);
+    }
+}
+
+#[cfg(test)]
+mod dialog_token_tests {
+    use super::dialog;
+
+    #[test]
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::COMPACT.width, 460.0);
+        assert_eq!(dialog::COMPACT.height, 230.0);
     }
 }
