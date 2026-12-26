@@ -27,10 +27,19 @@ cargo run --manifest-path crates/crabby-calculator/Cargo.toml -- --theme glass -
 
 ## Window
 
-Light, Dark and Glass themes (display/history content stays
-opaque in Glass). Tabs: Standard, Scientific, Units,
-Programmer, Graphing, Date & Stats. History tape on the
-right; click an entry to reuse its result.
+Light, Dark and Glass themes in the unified Crabby look
+(navy title/status bands, small crab mark, floating mode
+command pill, cream/deep-navy canvas; display/history
+content stays opaque in Glass). The accent family follows
+the shared `appearance.accent` setting
+(`CRABBY_CALCULATOR_ACCENT=coral|teal|navy` overrides for
+QA), and density follows the shared density settings.
+Tabs: Standard, Scientific, Units, Programmer, Graphing,
+Date & Stats. History tape on the right; click an entry to
+reuse its result. Screenshot QA:
+`CRABBY_CALCULATOR_RENDER_SIZE=2560x1440` +
+`CRABBY_CALCULATOR_RENDER_STATE=<state>` with `--render`;
+the committed set lives in `screenshots/`.
 
 - Type expressions on the keyboard (`2pi`, `sin(30)`,
   `3(1+2)`, `10 mod 3`, `50%`), Enter evaluates, Backspace
