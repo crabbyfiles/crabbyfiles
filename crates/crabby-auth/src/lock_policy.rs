@@ -401,9 +401,21 @@ impl EnforcedLockPolicy {
             // Every ancestor: a symlinked/writable grandparent
             // replaces the subtree the parent check inspected.
             // Sticky other-writable (/tmp) excepted.
+            // A relative path's cwd is an ancestor too:
+            // `subdir/gate` must not skip a writable/foreign cwd
+            // that can swap `subdir` whole.
             let mut prefix = std::path::PathBuf::new();
             let mut parent_uid = None;
-            for component in parent.components() {
+            let cwd;
+            let components: Vec<std::path::Component<'_>> = if parent.is_absolute() {
+                parent.components().collect()
+            } else {
+                cwd = std::path::PathBuf::from(".");
+                let mut v: Vec<_> = cwd.components().collect();
+                v.extend(parent.components());
+                v
+            };
+            for component in components {
                 prefix.push(component.as_os_str());
                 let Ok(md) = std::fs::symlink_metadata(&prefix) else {
                     return EnforcedLockPolicy::default();
