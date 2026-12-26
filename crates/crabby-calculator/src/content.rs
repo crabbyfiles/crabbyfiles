@@ -1424,6 +1424,7 @@ pub(crate) fn draw_graph_tab(
             if row == 2 { pal.ink } else { pal.muted },
         );
     }
+    end_surface_card(p, plot, ctx);
 }
 
 #[allow(clippy::too_many_arguments)]
