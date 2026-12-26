@@ -27,7 +27,7 @@ use crabby_suite_ui::{
     app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
     wash_alpha, AccentChoice,
 };
-use crabby_suite_ui::{elevation, hover_fill, icon_token, radius_token, HoverFades};
+use crabby_suite_ui::{control_token, elevation, hover_fill, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -1105,18 +1105,18 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar = Rect::new(0.0, 0.0, 264.0, h);
     let mut nav = [Rect::ZERO; 6];
     for i in 0..6 {
-        nav[i] = Rect::new(16.0, 124.0 + i as f32 * 54.0, 232.0, 48.0);
+        nav[i] = Rect::new(16.0, 124.0 + i as f32 * 54.0, 232.0, control_token(48.0));
     }
     let avail = (w - 264.0 - 48.0).max(320.0);
     let cw = avail.min(1720.0);
     let cx = 264.0 + 24.0 + (avail - cw) / 2.0;
     let content = Rect::new(cx, 88.0, cw, (h - 88.0 - 60.0).max(120.0));
-    let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
+    let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, control_token(36.0));
     let tx = refresh_btn.x() - 12.0 - 192.0;
     let theme_btns = [
-        Rect::new(tx, 20.0, 64.0, 36.0),
-        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
-        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+        Rect::new(tx, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 64.0, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 128.0, 20.0, 64.0, control_token(36.0)),
     ];
     let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
     let card_h = 86.0;
@@ -1127,7 +1127,12 @@ fn layout_content(w: f32, h: f32) -> Layout {
         Rect::new(cx + (card_w + 12.0) * 2.0, content.y(), card_w, card_h),
         Rect::new(cx + (card_w + 12.0) * 3.0, content.y(), card_w, card_h),
     ];
-    let search = Rect::new(cx, content.y() + card_h + 14.0, 360.0_f32.min(cw), 38.0);
+    let search = Rect::new(
+        cx,
+        content.y() + card_h + 14.0,
+        360.0_f32.min(cw),
+        control_token(38.0),
+    );
     let main_y = search.bottom() + 14.0;
     let status_bar = Rect::new(cx, h - 48.0, cw, 36.0);
     let main_h = (status_bar.y() - 12.0 - main_y).max(80.0);
@@ -1173,9 +1178,14 @@ fn dialog_layout(w: f32, h: f32) -> (Rect, Rect, Rect) {
         panel.right() - 24.0 - 150.0,
         panel.bottom() - 24.0 - 42.0,
         150.0,
-        42.0,
+        control_token(42.0),
     );
-    let cancel = Rect::new(confirm.x() - 12.0 - 110.0, confirm.y(), 110.0, 42.0);
+    let cancel = Rect::new(
+        confirm.x() - 12.0 - 110.0,
+        confirm.y(),
+        110.0,
+        control_token(42.0),
+    );
     (panel, cancel, confirm)
 }
 
@@ -1315,12 +1325,7 @@ fn draw_clipped(
     // Deep navy sidebar in every theme (shared chrome tokens):
     // small 18px crab mark, no tile, coral-active filters.
     p.rounded_rect_gradient(l.sidebar, 0.0, pal.chrome, pal.chrome_bottom);
-    suite::crab_mark(
-        &mut p,
-        Point::new(34.0, 36.0),
-        icon_token(9.0),
-        accent_fill(app),
-    );
+    suite::crab_mark(&mut p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
     text.draw(&mut p, "Services", 54.0, 42.0, 17.0, Color::WHITE);
     text.draw(
         &mut p,
@@ -1365,7 +1370,7 @@ fn draw_clipped(
             l.content.x() + text.width(&text.fit(&sub, 13.0, title_max), 13.0) + 14.0,
             50.0,
             bw,
-            22.0,
+            control_token(22.0),
         );
         if badge.right() < l.accent_btn.x() - 8.0 {
             p.rounded_rect(
@@ -1456,7 +1461,7 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         l.accent_btn.x() - 8.0,
         16.0,
         l.refresh_btn.right() - l.accent_btn.x() + 16.0,
-        44.0,
+        control_token(44.0),
     );
     p.rounded_rect(pill_r, radius_token(22.0), pal.card);
     p.border(pill_r, radius_token(22.0), 1.0, pal.line);
@@ -1602,7 +1607,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     suite::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
-        icon_token(13.0),
+        13.0,
         accent_fill(app),
     );
     let (title, body) = match app.ui_state {
@@ -1853,7 +1858,7 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Servi
         }
 
         // Status pill.
-        let pill = Rect::new(pill_x, r.center().y - 12.0, pill_w, 24.0);
+        let pill = Rect::new(pill_x, r.center().y - 12.0, pill_w, control_token(24.0));
         p.rounded_rect(
             pill,
             radius_token(12.0),
@@ -2247,7 +2252,7 @@ fn draw_confirm_dialog(
     }
     y += 8.0;
     // Exact command, in an opaque inset.
-    let cmd_r = Rect::new(x, y, inner_w, 38.0);
+    let cmd_r = Rect::new(x, y, inner_w, control_token(38.0));
     p.rounded_rect(
         cmd_r,
         radius_token(8.0),
@@ -3527,26 +3532,29 @@ mod elevation_token_tests {
 }
 
 #[cfg(test)]
-mod icon_token_tests {
+mod control_token_tests {
     #[test]
-    fn icon_token_preserves_nominal_sizes_and_scales() {
-        // Shared icon.* tokens pin the exact nominal sizes
-        // this app drew before adoption; pixel-identical at
-        // default density, icon slider scales token+offset.
-        let at = |icon_scale_pct: u16| {
+    fn control_heights_preserve_nominal_and_scale() {
+        // Shared control.height.* bands pin the exact
+        // heights this app drew before adoption:
+        // pixel-identical at default density, scaling
+        // with the UI slider instead of freezing literals.
+        let at = |ui_scale_pct: u16| {
             crabby_suite_ui::UiDensity {
-                icon_scale_pct,
+                ui_scale_pct,
                 ..Default::default()
             }
             .metrics()
         };
-        for nominal in [9.0, 13.0] {
-            assert_eq!(crabby_suite_ui::icon_token_with(at(100), nominal), nominal);
+        for nominal in [22.0, 24.0, 36.0, 38.0, 42.0, 44.0, 48.0] {
             assert_eq!(
-                crabby_suite_ui::icon_token_with(at(200), nominal),
+                crabby_suite_ui::control_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(200), nominal),
                 nominal * 2.0
             );
         }
-        assert_eq!(crabby_suite_ui::icon_token_with(at(100), f32::NAN), 0.0);
     }
 }
