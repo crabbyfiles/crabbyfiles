@@ -18322,6 +18322,110 @@ fn transfer_framing<'a>(values: impl Iterator<Item = &'a str>) -> TransferFramin
     }
 }
 
+/// Verdict on a chunked trailer section (the field lines
+/// after the terminal zero chunk, RFC 9112 section 7.1).
+enum TrailerVerdict {
+    /// The terminating empty line arrived; `consumed` bytes
+    /// of the section are the trailer, anything past them is
+    /// not this body's.
+    Complete { consumed: usize },
+    /// More bytes could still make this a valid section.
+    Truncated,
+    /// Bytes already contradict the field-line grammar.
+    Invalid(&'static str),
+}
+
+/// Validate a trailer section with the same strict
+/// field-line grammar as the head (`parse_field_line`):
+/// a trailer is a field section, not arbitrary bytes that
+/// happen to end CRLFCRLF. Garbage lines, bare line
+/// endings, obs-fold, whitespace before the colon, and
+/// control bytes are malformed here exactly as in the
+/// head -- an intermediary that merges or rejects such a
+/// section would frame the message differently from a
+/// client that skips it unread. Fields that determine
+/// framing, routing, or the selected representation
+/// (RFC 9110 section 6.5.1: Content-Length,
+/// Transfer-Encoding, Trailer, Host, Content-Encoding,
+/// Content-Type, Content-Range) must not be generated in
+/// a trailer at all; one arriving there is the smuggling
+/// shape where a downstream reader merges it into the
+/// head this client already framed by, so it is rejected
+/// rather than ignored. Shared by `decode_chunked` and
+/// `chunked_body_complete` so the read loop stops on
+/// exactly the sections the parser accepts or rejects,
+/// and waits only on a section that is merely truncated
+/// (a partial line that could still complete validly).
+fn validate_trailer_section(rest: &[u8]) -> TrailerVerdict {
+    const FORBIDDEN: [&str; 7] = [
+        "content-length",
+        "transfer-encoding",
+        "trailer",
+        "host",
+        "content-encoding",
+        "content-type",
+        "content-range",
+    ];
+    let mut pos = 0;
+    loop {
+        let Some(line_end) = rest[pos..].windows(2).position(|w| w == b"\r\n") else {
+            // Partial line: truncated unless the bytes
+            // already contradict the grammar -- a bare LF,
+            // a CR that is not half of a split CRLF, an
+            // obs-fold lead, a control byte, a non-token
+            // field name, or a forbidden field whose colon
+            // has already arrived.
+            let partial = &rest[pos..];
+            let bare_ending = partial.iter().enumerate().any(|(i, &b)| match b {
+                b'\n' => true,
+                b'\r' => i + 1 != partial.len(),
+                _ => false,
+            });
+            if bare_ending {
+                return TrailerVerdict::Invalid("bare line ending in chunk trailer");
+            }
+            let line = String::from_utf8_lossy(partial);
+            let line = line.strip_suffix('\r').unwrap_or(&line);
+            if line.starts_with([' ', '\t'])
+                || line.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+            {
+                return TrailerVerdict::Invalid("malformed chunk trailer line");
+            }
+            match line.split_once(':') {
+                Some((name, _)) => {
+                    if name.is_empty() || !name.bytes().all(is_tchar) {
+                        return TrailerVerdict::Invalid("malformed chunk trailer line");
+                    }
+                    if FORBIDDEN.iter().any(|f| name.eq_ignore_ascii_case(f)) {
+                        return TrailerVerdict::Invalid("framing field in chunk trailer");
+                    }
+                }
+                None => {
+                    if !line.bytes().all(is_tchar) {
+                        return TrailerVerdict::Invalid("malformed chunk trailer line");
+                    }
+                }
+            }
+            return TrailerVerdict::Truncated;
+        };
+        let line = &rest[pos..pos + line_end];
+        if line.is_empty() {
+            return TrailerVerdict::Complete { consumed: pos + 2 };
+        }
+        if head_has_bare_line_ending(line) {
+            return TrailerVerdict::Invalid("bare line ending in chunk trailer");
+        }
+        let line = String::from_utf8_lossy(line);
+        let Some((name, _)) = parse_field_line(&line) else {
+            return TrailerVerdict::Invalid("malformed chunk trailer line");
+        };
+        if FORBIDDEN.iter().any(|f| name.eq_ignore_ascii_case(f)) {
+            return TrailerVerdict::Invalid("framing field in chunk trailer");
+        }
+        pos += line_end + 2;
+    }
+}
+
 /// Has a chunked body (RFC 9112 section 7.1) fully arrived?
 /// Walks the same framing `decode_chunked` accepts -- chunk
 /// sizes with optional extensions, data plus CRLF, a terminal
@@ -18353,8 +18457,17 @@ fn chunked_body_complete(data: &[u8]) -> bool {
         };
         pos += line_end + 2;
         if size == 0 {
-            let rest = &data[pos..];
-            return rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n");
+            // Same trailer validation as the parser: a
+            // complete or already-invalid section is
+            // decided (stop reading; the parser accepts or
+            // rejects it), a merely truncated one waits.
+            // Substring-searching CRLFCRLF here would stop
+            // the read inside a trailer value and hand the
+            // parser a section it must reject as truncated.
+            return !matches!(
+                validate_trailer_section(&data[pos..]),
+                TrailerVerdict::Truncated
+            );
         }
         let Some(end) = pos.checked_add(size) else {
             return true;
@@ -18660,10 +18773,23 @@ pub fn decode_chunked(data: &[u8]) -> FetchResult<Vec<u8>> {
             // Terminal chunk: a trailer section (possibly
             // empty) terminated by a final CRLF must follow.
             // EOF right after `0\r\n` is a truncated body, not
-            // a complete one.
+            // a complete one, and the section is validated
+            // as field lines (see `validate_trailer_section`),
+            // not skipped as arbitrary bytes ending CRLFCRLF.
+            // Bytes past the terminating empty line are not
+            // this body (a smuggled second response included).
             let rest = &data[pos..];
-            if rest != b"\r\n" && !rest.ends_with(b"\r\n\r\n") {
-                return Err(FetchError::Io("truncated chunk trailer".into()));
+            match validate_trailer_section(rest) {
+                TrailerVerdict::Complete { consumed } if consumed == rest.len() => {}
+                TrailerVerdict::Complete { .. } => {
+                    return Err(FetchError::Io("trailing bytes after chunk trailer".into()));
+                }
+                TrailerVerdict::Truncated => {
+                    return Err(FetchError::Io("truncated chunk trailer".into()));
+                }
+                TrailerVerdict::Invalid(reason) => {
+                    return Err(FetchError::Io(reason.into()));
+                }
             }
             break;
         }
@@ -19756,6 +19882,38 @@ mod tests {
             decode_chunked(b"5; ext=1\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n").unwrap(),
             b"hello"
         );
+        // The trailer section is field lines, not arbitrary
+        // bytes ending CRLFCRLF: garbage lines, bare line
+        // endings, obs-fold, whitespace before the colon,
+        // and framing fields (RFC 9110 section 6.5.1) are
+        // rejected exactly as in the head, and bytes past
+        // the terminating empty line are not this body.
+        for body in [
+            &b"5\r\nhello\r\n0\r\ngarbage\r\n\r\n"[..],
+            b"5\r\nhello\r\n0\r\nX-Trailer: 1\n\r\n",
+            b"5\r\nhello\r\n0\r\n X-Trailer: 1\r\n\r\n",
+            b"5\r\nhello\r\n0\r\nX-Trailer : 1\r\n\r\n",
+            b"5\r\nhello\r\n0\r\nContent-Length: 44\r\n\r\n",
+            b"5\r\nhello\r\n0\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"5\r\nhello\r\n0\r\nHost: example.com\r\n\r\n",
+            b"5\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
+            b"5\r\nhello\r\n0\r\n\r\nEXTRA",
+        ] {
+            assert!(
+                decode_chunked(body).is_err(),
+                "{:?} must be rejected",
+                String::from_utf8_lossy(body)
+            );
+        }
+        // Ordinary trailer fields (checksums, gRPC status)
+        // still pass, in any case, with empty values.
+        assert_eq!(
+            decode_chunked(
+                b"5\r\nhello\r\n0\r\nx-checksum: abc\r\nGrpc-Status: 0\r\nX-Empty:\r\n\r\n"
+            )
+            .unwrap(),
+            b"hello"
+        );
     }
 
     #[test]
@@ -19912,6 +20070,41 @@ mod tests {
         raw.extend_from_slice(b"5\r\nhelloXX0\r\n\r\n");
         assert!(response_complete(&raw));
         assert!(parse_http_response(&raw).is_err());
+        // The trailer section is walked as field lines,
+        // not substring-searched for CRLFCRLF: an invalid
+        // trailer (garbage line, framing field) is decided
+        // as soon as its line lands -- even before the
+        // final empty line -- so the parser rejects it
+        // promptly, while a partial trailer line that
+        // could still complete validly keeps waiting.
+        for body in [
+            &b"5\r\nhello\r\n0\r\ngarbage\r\n"[..],
+            b"5\r\nhello\r\n0\r\nContent-Length: 44\r\n",
+            b"5\r\nhello\r\n0\r\nContent-Length:",
+            b"5\r\nhello\r\n0\r\n garbage",
+        ] {
+            let mut raw = head.to_vec();
+            raw.extend_from_slice(body);
+            assert!(
+                response_complete(&raw),
+                "{:?} trailer is already decided",
+                String::from_utf8_lossy(body)
+            );
+        }
+        for body in [
+            &b"5\r\nhello\r\n0\r\nX-Trailer: 1"[..],
+            b"5\r\nhello\r\n0\r\nX-Trailer: 1\r",
+            b"5\r\nhello\r\n0\r\nX-Trai",
+            b"5\r\nhello\r\n0\r\nContent-LengthX:",
+        ] {
+            let mut raw = head.to_vec();
+            raw.extend_from_slice(body);
+            assert!(
+                !response_complete(&raw),
+                "{:?} trailer could still complete",
+                String::from_utf8_lossy(body)
+            );
+        }
     }
 
     #[test]

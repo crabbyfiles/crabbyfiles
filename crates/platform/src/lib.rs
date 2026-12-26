@@ -504,9 +504,11 @@ pub trait Window {
     }
     fn set_title(&mut self, title: &str);
     /// Minimum logical client size the user may shrink the
-    /// window to. Backends that can enforce it (Windows
-    /// `WM_GETMINMAXINFO`) do; others ignore it and the app
-    /// layout must still degrade without overlap.
+    /// window to. Enforced per backend: Windows
+    /// `WM_GETMINMAXINFO`, X11 `WM_NORMAL_HINTS` PMinSize,
+    /// Wayland `xdg_toplevel.set_min_size`, macOS
+    /// `NSWindow.contentMinSize`. The app layout must still
+    /// degrade without overlap at that size.
     fn set_min_size(&mut self, _width: u32, _height: u32) {}
     /// Register a `WM_GETOBJECT` handler (Windows UIA provider).
     /// No-op on backends without that message.

@@ -1580,6 +1580,23 @@ impl Window for MacWindow {
         }
     }
 
+    fn set_min_size(&mut self, width: u32, height: u32) {
+        // NSWindow contentMinSize is in points (logical
+        // units), matching the trait's logical size; AppKit
+        // refuses live-resize below it.
+        unsafe {
+            msg!(
+                self.window,
+                sel("setContentMinSize:"),
+                unsafe extern "C" fn(Id, Sel, NSSize),
+                NSSize {
+                    width: f64::from(width.max(1)),
+                    height: f64::from(height.max(1)),
+                }
+            );
+        }
+    }
+
     fn focus(&mut self) {
         unsafe {
             // Un-minimize from the Dock, bring to front, and

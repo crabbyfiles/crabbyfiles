@@ -6,6 +6,43 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-25 21:11 EST: correctness fixes
+
+- Core: host paths spelled through a not-yet-created
+  directory (`<root>/new/../audit.log`) now resolve
+  lexically instead of failing NotFound — the agent
+  audit/trash/root checks judge where the path will
+  actually land, including a fold back into a granted
+  root, which is refused.
+- Browser: the chunked trailer section is validated
+  as field lines with the same grammar as the head.
+  Garbage lines, bare line endings, obs-fold, and
+  framing fields in trailers (Content-Length,
+  Transfer-Encoding, Host, and friends, RFC 9110
+  §6.5.1) are rejected, bytes past the terminating
+  empty line are not this body, and read completion
+  walks the same validation instead of
+  substring-searching for CRLFCRLF.
+- Office: merged ranges are capped per sheet
+  (16,384; past it they are skipped with the honest
+  warning on XLSX and ODS import, and merging/paste
+  refuse whole), covered merge values are cleared in
+  one sweep instead of a full cell scan per merge,
+  and the import warning de-duplication set is
+  bounded so distinct attacker-controlled warning
+  text cannot grow memory past the warning cap.
+- Shell: a dormant manual-DND profile id (manual DND
+  off, profile since deleted) no longer invalidates
+  the whole notifications config; arming manual DND
+  with an unknown profile is still refused.
+- Platform (#1333): `set_min_size` is now enforced on
+  X11 (`WM_NORMAL_HINTS` PMinSize, republished on
+  scale change), Wayland
+  (`xdg_toplevel.set_min_size`), and macOS
+  (`NSWindow.contentMinSize`), joining Windows.
+  Real-compositor/real-Mac proof is owed; see
+  `docs/TESTING_BACKLOG.md`.
+
 ### Chief cycle 2026-12-25 19:11 EST: correctness fixes
 
 - Core: link/shortcut creation refuses
