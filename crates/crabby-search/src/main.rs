@@ -51,7 +51,6 @@
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::radius_token;
 
-use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -97,36 +96,45 @@ const CHIPS: [Option<Category>; 8] = [
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
 
-/// `motion.*` adoption: sidebar/command hover now
-/// fades via the shared `ui::HoverMap`
-/// (`motion.hover-in` 120ms / `motion.hover-out`
-/// 180ms; reduced motion snaps). The event-loop sleep
-/// cap below remains a wakeup bound — how long the
-/// loop may sleep before rechecking tick/expiry state
-/// with no following event — not a transition
-/// duration, so it stays a named local constant rather
-/// than borrowing a motion token with the wrong
-/// meaning; while a fade animates the wait is
-/// additionally capped at the frame interval
-/// (`motion.frame-interval`).
+/// `motion.*` adoption: this app has no hover or
+/// transition animation (hover is instant), so the
+/// shared duration tokens (`ui::motion`) have no
+/// literal to replace here. The
+/// event-loop sleep cap below is a wakeup bound — how
+/// long the loop may sleep before rechecking tick/
+/// expiry state with no following event — not a
+/// transition duration, so it stays a named local
+/// constant rather than borrowing a motion token
+/// with the wrong meaning.
 const TICK_WAKEUP_CAP: Duration = Duration::from_millis(250);
 
-/// Per-element sidebar/command hover fade for `slot`
-/// (category 0 = sidebar, 1 = command bar): register
-/// this frame's hover state with the shared
-/// `ui::HoverMap` and return its current opacity.
-/// Called unconditionally every frame for each element
-/// so fade-out progresses after the pointer leaves.
-fn hover_fade(app: &App, slot: (u8, usize), hovered: bool) -> f32 {
-    app.hover_fades.borrow_mut().set(slot, hovered)
+/// `space.*` token-plus-offset helper: resolve a nominal
+/// spacing/padding/gap to a density-scaled token,
+/// preserving its offset from the band base (shared
+/// scale xs/sm/md/lg/xl = 4/8/12/16/24 at 100%).
+/// Pixel-identical at default density; honours the
+/// padding/UI-scale sliders instead of freezing
+/// literals. Sub-8 detail offsets, sizes, font metrics
+/// and text baselines stay literal at call sites.
+fn space_token(nominal: f32) -> f32 {
+    space_token_with(crabby_suite_ui::density_metrics(), nominal)
 }
-
-/// Hover fill colour at fade opacity `fade`: the
-/// existing hover colour with its alpha scaled, so a
-/// settled fade is pixel-identical to the old instant
-/// hover fill.
-fn hover_fill(color: Color, fade: f32) -> Color {
-    color.scale_alpha(fade)
+fn space_token_with(m: crabby_suite_ui::Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    let (token, base) = if nominal >= 24.0 {
+        (m.space_xl, 24.0)
+    } else if nominal >= 16.0 {
+        (m.space_lg, 16.0)
+    } else if nominal >= 12.0 {
+        (m.space_md, 12.0)
+    } else if nominal >= 8.0 {
+        (m.space_sm, 8.0)
+    } else {
+        (m.space_xs, 4.0)
+    };
+    (token + (nominal - base) * (token / base)).max(0.0)
 }
 
 /// Render-only forced UI state (search is synchronous, so
@@ -271,19 +279,24 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar = (sidebar_w > 0.0).then(|| Rect::new(0.0, 0.0, sidebar_w, h));
     let mut nav = [Rect::ZERO; 8];
     for (i, r) in nav.iter_mut().enumerate() {
-        *r = Rect::new(16.0, 124.0 + i as f32 * 48.0, 232.0, 42.0);
+        *r = Rect::new(
+            space_token(16.0),
+            124.0 + i as f32 * 48.0,
+            264.0 - space_token(32.0),
+            42.0,
+        );
     }
-    let avail = (w - sidebar_w - 48.0).max(320.0);
+    let avail = (w - sidebar_w - space_token(48.0)).max(320.0);
     let content_w = avail.min(1720.0);
-    let content_x = sidebar_w + 24.0 + (avail - content_w) / 2.0;
+    let content_x = sidebar_w + space_token(24.0) + (avail - content_w) / 2.0;
     let clear_btn = Rect::new(content_x + content_w - 76.0, 20.0, 76.0, 36.0);
-    let tx = clear_btn.x() - 12.0 - 192.0;
+    let tx = clear_btn.x() - space_token(12.0) - 192.0;
     let theme_btns = [
         Rect::new(tx, 20.0, 64.0, 36.0),
         Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
         Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
     ];
-    let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
+    let accent_btn = Rect::new(tx - 36.0 - space_token(12.0), 20.0, 36.0, 36.0);
     let status_bar = Rect::new(content_x, h - 48.0, content_w, 36.0);
     Layout {
         sidebar,
@@ -302,13 +315,6 @@ struct App {
     accent: AccentChoice,
     ui_state: UiState,
     hover: Point,
-    /// Per-element sidebar/command hover fades, keyed
-    /// by (category, index) — 0 = sidebar, 1 = command
-    /// bar — via the shared `ui::HoverMap`
-    /// (`motion.hover-in` 120ms / `motion.hover-out`
-    /// 180ms; reduced motion snaps). Interior
-    /// mutability: draw takes `&App`.
-    hover_fades: RefCell<ui::HoverMap<(u8, usize)>>,
     hits: Hits,
     status: String,
     demo: bool,
@@ -470,9 +476,6 @@ impl App {
             accent: AccentChoice::Coral,
             ui_state: UiState::Normal,
             hover: Point::new(-10.0, -10.0),
-            hover_fades: RefCell::new(ui::HoverMap::new(
-                crabby_suite_ui::SuiteA11y::load().reduced_motion(),
-            )),
             hits: Hits::default(),
             status,
             demo,
@@ -1127,7 +1130,7 @@ fn draw_clipped(
     let width = l.content_w;
     // Header: title/subtitle clamped so text never underlaps
     // the command pill.
-    let title_max = (l.accent_btn.x() - x - 24.0).max(80.0);
+    let title_max = (l.accent_btn.x() - x - space_token(24.0)).max(80.0);
     text.draw(
         &mut p,
         &text.fit("Crabby Search", 26.0, title_max),
@@ -1186,7 +1189,7 @@ fn draw_clipped(
     } else {
         "LIVE FILE SCAN"
     };
-    let badge_w = text.width(badge, 11.0) + 20.0;
+    let badge_w = text.width(badge, 11.0) + space_token(20.0);
     text.draw(
         &mut p,
         &text.fit(shown, 21.0, width - 110.0 - badge_w),
@@ -1199,7 +1202,12 @@ fn draw_clipped(
         let qw = text.width(shown, 21.0).min(width - 120.0 - badge_w);
         p.fill_rect(Rect::new(x + 66.0 + qw, y + 18.0, 2.0, 26.0), pal.accent);
     }
-    let badge_r = Rect::new(x + width - badge_w - 14.0, y + 19.0, badge_w, 24.0);
+    let badge_r = Rect::new(
+        x + width - badge_w - space_token(14.0),
+        y + 19.0,
+        badge_w,
+        24.0,
+    );
     p.rounded_rect(badge_r, radius_token(12.0), pal.accent_soft);
     p.border(badge_r, radius_token(12.0), 1.0, pal.accent.with_alpha(160));
     text.draw_center(
@@ -1233,7 +1241,7 @@ fn draw_clipped(
         let mut cx = x;
         for (i, chip) in CHIPS.iter().enumerate() {
             let (label, enabled) = facet_label(app, &facets, chip);
-            let cw = text.width(&label, 13.0) + 30.0;
+            let cw = text.width(&label, 13.0) + space_token(30.0);
             if cx + cw > x + width {
                 break;
             }
@@ -1261,7 +1269,7 @@ fn draw_clipped(
                 active,
             );
             app.hits.push(r, format!("chip:{i}"));
-            cx += cw + 8.0;
+            cx += cw + space_token(8.0);
         }
         y += 46.0;
     }
@@ -1304,7 +1312,7 @@ fn draw_clipped(
     }
 
     let list_w = (width * 0.545).min(760.0);
-    let main_h = (l.status_bar.y() - 12.0 - y).max(80.0);
+    let main_h = (l.status_bar.y() - space_token(12.0) - y).max(80.0);
     draw_list(
         app,
         text,
@@ -1325,9 +1333,9 @@ fn draw_clipped(
         &mut p,
         results.get(app.selected),
         &notes,
-        x + list_w + 16.0,
+        x + list_w + space_token(16.0),
         y,
-        width - list_w - 16.0,
+        width - list_w - space_token(16.0),
         main_h,
         &pal,
         glass,
@@ -1379,25 +1387,20 @@ fn draw_sidebar(
     text.draw(
         p,
         "Crabby unified search",
-        28.0,
+        space_token(28.0),
         72.0,
         12.5,
         Color::WHITE.with_alpha(200),
     );
     let white_a = Color::WHITE.with_alpha(200);
-    text.draw(p, "CATEGORIES", 28.0, 112.0, 12.0, white_a);
+    text.draw(p, "CATEGORIES", space_token(28.0), 112.0, 12.0, white_a);
     for (i, chip) in CHIPS.iter().enumerate() {
         let r = l.nav[i];
         let active = app.filter == *chip;
-        let fade = hover_fade(
-            app,
-            (0, i),
-            !active && r.contains(app.hover) && !app.dialog_open(),
-        );
         if active {
             p.rounded_rect(r, radius_token(12.0), accent_fill(app));
-        } else if fade > 0.001 {
-            p.rounded_rect(r, radius_token(12.0), hover_fill(app_pal.teal_soft, fade));
+        } else if r.contains(app.hover) && !app.dialog_open() {
+            p.rounded_rect(r, radius_token(12.0), app_pal.teal_soft);
         }
         let fg = if active {
             app_pal.on_accent
@@ -1427,7 +1430,7 @@ fn draw_sidebar(
         text.draw(
             p,
             &text.fit(&name, 14.0, 150.0),
-            r.x() + 48.0,
+            r.x() + space_token(48.0),
             r.center().y + 5.0,
             14.0,
             if enabled || active { fg } else { white_a },
@@ -1436,7 +1439,7 @@ fn draw_sidebar(
             text.draw_right(
                 p,
                 &count,
-                r.right() - 16.0,
+                r.right() - space_token(16.0),
                 r.center().y + 5.0,
                 13.0,
                 if active { fg } else { white_a },
@@ -1448,8 +1451,8 @@ fn draw_sidebar(
     // Provider mini-list pinned to the sidebar foot: honest
     // source status, always visible.
     let shown = notes.len().min(8);
-    let base = sidebar.bottom() - 24.0 - shown as f32 * 18.0 - 22.0;
-    text.draw(p, "SOURCES", 28.0, base, 11.5, white_a);
+    let base = sidebar.bottom() - space_token(24.0) - shown as f32 * 18.0 - 22.0;
+    text.draw(p, "SOURCES", space_token(28.0), base, 11.5, white_a);
     for (i, (label, status, _)) in notes.iter().take(8).enumerate() {
         let ry = base + 20.0 + i as f32 * 18.0;
         p.circle(Point::new(34.0, ry - 4.0), 4.0, status_color(*status, &pal));
@@ -1471,9 +1474,9 @@ fn draw_sidebar(
 fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
     let app_pal = app_palette(app.kind);
     let pill_r = Rect::new(
-        l.accent_btn.x() - 8.0,
+        l.accent_btn.x() - space_token(8.0),
         16.0,
-        l.clear_btn.right() - l.accent_btn.x() + 16.0,
+        l.clear_btn.right() - l.accent_btn.x() + space_token(16.0),
         44.0,
     );
     p.rounded_rect(pill_r, radius_token(22.0), app_pal.content.with_alpha(255));
@@ -1485,15 +1488,10 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         let r = l.theme_btns[i];
         let kind = [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass][i];
         let active = app.kind == kind;
-        let fade = hover_fade(
-            app,
-            (1, i),
-            !active && r.contains(app.hover) && !app.dialog_open(),
-        );
         if active {
             p.rounded_rect(r, r.height() / 2.0, accent_fill(app));
-        } else if fade > 0.001 {
-            p.rounded_rect(r, r.height() / 2.0, hover_fill(app_pal.teal_soft, fade));
+        } else if r.contains(app.hover) && !app.dialog_open() {
+            p.rounded_rect(r, r.height() / 2.0, app_pal.teal_soft);
         }
         text.draw_center(
             p,
@@ -1511,9 +1509,8 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         app.hits.push(r, format!("theme:{}", name.to_lowercase()));
     }
     let r = l.clear_btn;
-    let fade = hover_fade(app, (1, 16), r.contains(app.hover) && !app.dialog_open());
-    if fade > 0.001 {
-        p.rounded_rect(r, r.height() / 2.0, hover_fill(app_pal.teal_soft, fade));
+    if r.contains(app.hover) && !app.dialog_open() {
+        p.rounded_rect(r, r.height() / 2.0, app_pal.teal_soft);
     }
     text.draw_center(
         p,
@@ -1546,7 +1543,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
     let status_max = if show_hint {
         l.status_bar.width() - hint_w - 64.0
     } else {
-        l.status_bar.width() - 48.0
+        l.status_bar.width() - space_token(48.0)
     };
     text.draw(
         p,
@@ -1560,7 +1557,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         text.draw_right(
             p,
             hint,
-            l.status_bar.right() - 18.0,
+            l.status_bar.right() - space_token(18.0),
             l.status_bar.center().y + 4.5,
             12.0,
             pal.faint,
@@ -1608,7 +1605,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         true,
     );
     for (i, line) in text
-        .wrap(body, 13.5, card.width() - 80.0, 3)
+        .wrap(body, 13.5, card.width() - space_token(80.0), 3)
         .iter()
         .enumerate()
     {
@@ -1648,7 +1645,7 @@ fn draw_confirm_dialog(
 ) {
     let app_pal = app_palette(app.kind);
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(90));
-    let dw = 540.0_f32.min(w - 48.0);
+    let dw = 540.0_f32.min(w - space_token(48.0));
     let dh = 260.0;
     let panel = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     p.rounded_rect(panel, radius_token(18.0), app_pal.content.with_alpha(255));
@@ -1678,24 +1675,36 @@ fn draw_confirm_dialog(
     };
     text.draw_bold(
         p,
-        &text.fit(&title, 19.0, dw - 48.0),
-        panel.x() + 24.0,
+        &text.fit(&title, 19.0, dw - space_token(48.0)),
+        panel.x() + space_token(24.0),
         panel.y() + 44.0,
         19.0,
         app_pal.ink,
     );
     let mut cy = panel.y() + 76.0;
-    for line in text.wrap(&body, 14.0, dw - 48.0, 4) {
-        text.draw(p, &line, panel.x() + 24.0, cy, 14.0, app_pal.muted);
+    for line in text.wrap(&body, 14.0, dw - space_token(48.0), 4) {
+        text.draw(
+            p,
+            &line,
+            panel.x() + space_token(24.0),
+            cy,
+            14.0,
+            app_pal.muted,
+        );
         cy += 21.0;
     }
     let confirm = Rect::new(
-        panel.right() - 24.0 - 190.0,
-        panel.bottom() - 66.0,
+        panel.right() - space_token(24.0) - 190.0,
+        panel.bottom() - space_token(24.0) - 42.0,
         190.0,
         42.0,
     );
-    let cancel = Rect::new(confirm.x() - 12.0 - 110.0, confirm.y(), 110.0, 42.0);
+    let cancel = Rect::new(
+        confirm.x() - space_token(12.0) - 110.0,
+        confirm.y(),
+        110.0,
+        42.0,
+    );
     chrome::button(
         text,
         p,
@@ -1766,7 +1775,7 @@ fn draw_query_chips(
         return 0.0;
     }
     let chip_h = 26.0;
-    let row_gap = 8.0;
+    let row_gap = space_token(8.0);
     let mut cx = x;
     let mut cy = y;
     for chip in chips {
@@ -1776,8 +1785,8 @@ fn draw_query_chips(
         } else {
             chip.label.clone()
         };
-        let label = text.fit(&label, 12.5, width - 28.0);
-        let cw = text.width(&label, 12.5) + 24.0;
+        let label = text.fit(&label, 12.5, width - space_token(28.0));
+        let cw = text.width(&label, 12.5) + space_token(24.0);
         if cx > x && cx + cw > x + width {
             cx = x;
             cy += chip_h + row_gap;
@@ -1801,9 +1810,9 @@ fn draw_query_chips(
         if chip.action.is_some() {
             app.hits.push(r, format!("qchip:{}", *action_index - 1));
         }
-        cx += cw + 8.0;
+        cx += cw + space_token(8.0);
     }
-    cy - y + chip_h + 10.0
+    cy - y + chip_h + space_token(10.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1851,8 +1860,8 @@ fn draw_list(
         // chips; only a query with neither keeps the old text.
         let mut cy = y + 62.0;
         if let Some(headline) = &chips.headline {
-            for line in text.wrap(headline, 14.5, w - 44.0, 3) {
-                text.draw_bold(p, &line, x + 22.0, cy, 14.5, pal.ink);
+            for line in text.wrap(headline, 14.5, w - space_token(44.0), 3) {
+                text.draw_bold(p, &line, x + space_token(22.0), cy, 14.5, pal.ink);
                 cy += 22.0;
             }
             cy += 6.0;
@@ -1864,9 +1873,9 @@ fn draw_list(
                 text,
                 p,
                 &recovery,
-                x + 22.0,
+                x + space_token(22.0),
                 cy - 14.0,
-                w - 44.0,
+                w - space_token(44.0),
                 pal,
                 &mut action_index,
             ) + 8.0;
@@ -1876,11 +1885,11 @@ fn draw_list(
         } else {
             "Nothing matches. Try fewer letters, a category prefix like file: or saved:, > for actions, or a calculation like 128*46. Clipboard and saved searches use their canonical stores unless opted out; sensitive entries are always hidden. Ctrl+S saves the current query."
         };
-        for line in text.wrap(hint, 14.0, w - 44.0, 6) {
+        for line in text.wrap(hint, 14.0, w - space_token(44.0), 6) {
             if cy > y + h - 24.0 {
                 break;
             }
-            text.draw(p, &line, x + 22.0, cy, 14.0, pal.muted);
+            text.draw(p, &line, x + space_token(22.0), cy, 14.0, pal.muted);
             cy += 21.0;
         }
         return;
@@ -1962,7 +1971,7 @@ fn draw_list(
             pal.muted,
         );
         // Right: category + honest status; verb on selection.
-        let right_x = x + w - 16.0;
+        let right_x = x + w - space_token(16.0);
         text.draw_right(
             p,
             item.category.singular(),
@@ -2068,7 +2077,7 @@ fn draw_preview(
         text.draw(
             p,
             "Select a result to preview it.",
-            x + 22.0,
+            x + space_token(22.0),
             y + 42.0,
             14.0,
             pal.muted,
@@ -2089,10 +2098,11 @@ fn draw_preview(
         12.5,
         pal.muted,
     );
-    let mut chip_x = x + 22.0;
-    chip_x += chrome::chip(text, p, item.category.label(), chip_x, y + 84.0, pal) + 8.0;
+    let mut chip_x = x + space_token(22.0);
+    chip_x +=
+        chrome::chip(text, p, item.category.label(), chip_x, y + 84.0, pal) + space_token(8.0);
     let status = item.status.label();
-    let sw = text.width(status, 11.5) + 18.0;
+    let sw = text.width(status, 11.5) + space_token(18.0);
     p.rounded_rect(
         Rect::new(chip_x, y + 84.0, sw, 22.0),
         radius_token(11.0),
@@ -2106,7 +2116,7 @@ fn draw_preview(
         11.5,
         status_color(item.status, pal),
     );
-    chip_x += sw + 8.0;
+    chip_x += sw + space_token(8.0);
     if scored.uses > 0 {
         chrome::chip(
             text,
@@ -2121,11 +2131,11 @@ fn draw_preview(
     // Body.
     let mut cy = y + 140.0;
     for para in &item.preview.body {
-        for line in text.wrap(para, 14.0, w - 44.0, 4) {
+        for line in text.wrap(para, 14.0, w - space_token(44.0), 4) {
             if cy > y + h - 210.0 {
                 break;
             }
-            text.draw(p, &line, x + 22.0, cy, 14.0, pal.ink);
+            text.draw(p, &line, x + space_token(22.0), cy, 14.0, pal.ink);
             cy += 20.0;
         }
         cy += 8.0;
@@ -2139,10 +2149,10 @@ fn draw_preview(
         .unwrap_or_default();
     if !note.is_empty() && cy < y + h - 300.0 {
         cy += 10.0;
-        chrome::heading(text, p, "Source", x + 22.0, cy, pal);
+        chrome::heading(text, p, "Source", x + space_token(22.0), cy, pal);
         cy += 22.0;
-        for line in text.wrap(&note, 12.5, w - 44.0, 3) {
-            text.draw(p, &line, x + 22.0, cy, 12.5, pal.muted);
+        for line in text.wrap(&note, 12.5, w - space_token(44.0), 3) {
+            text.draw(p, &line, x + space_token(22.0), cy, 12.5, pal.muted);
             cy += 18.0;
         }
         cy += 6.0;
@@ -2158,7 +2168,7 @@ fn draw_preview(
         text.draw(
             p,
             &format!("Provider: {}  ·  {rank_note}", item.provider),
-            x + 22.0,
+            x + space_token(22.0),
             cy,
             12.5,
             pal.faint,
@@ -2168,16 +2178,21 @@ fn draw_preview(
     // Metadata.
     let meta_y = y + h - 188.0;
     p.fill_rect(
-        Rect::new(x + 22.0, meta_y - 16.0, w - 44.0, 1.0),
+        Rect::new(
+            x + space_token(22.0),
+            meta_y - 16.0,
+            w - space_token(44.0),
+            1.0,
+        ),
         pal.border,
     );
     for (i, (label, value)) in item.preview.meta.iter().take(5).enumerate() {
         let ry = meta_y + i as f32 * 23.0;
-        text.draw(p, label, x + 22.0, ry, 12.5, pal.faint);
+        text.draw(p, label, x + space_token(22.0), ry, 12.5, pal.faint);
         text.draw_right(
             p,
             &text.fit(value, 12.5, w - 170.0),
-            x + w - 22.0,
+            x + w - space_token(22.0),
             ry,
             12.5,
             pal.muted,
@@ -2206,11 +2221,11 @@ fn draw_preview(
         format!("{} - details  (Enter)", item.action.verb())
     };
     let bw = if app.can_undo {
-        w - 44.0 - 118.0
+        w - space_token(44.0) - space_token(10.0) - 108.0
     } else {
-        w - 44.0
+        w - space_token(44.0)
     };
-    let button_r = Rect::new(x + 22.0, by, bw, 42.0);
+    let button_r = Rect::new(x + space_token(22.0), by, bw, 42.0);
     chrome::button(
         text,
         p,
@@ -2223,7 +2238,12 @@ fn draw_preview(
     );
     app.hits.push(button_r, "execute");
     if app.can_undo {
-        let undo_r = Rect::new(x + 22.0 + bw + 10.0, by, 108.0, 42.0);
+        let undo_r = Rect::new(
+            x + space_token(22.0) + bw + space_token(10.0),
+            by,
+            108.0,
+            42.0,
+        );
         chrome::button(
             text,
             p,
@@ -3444,36 +3464,11 @@ fn main() {
     // Index conditions (battery probe reads /sys) cached 5s
     // instead of per-event/per-tick.
     let mut conditions_cache: Option<(Instant, MaintenanceConditions)> = None;
-    let mut hover_last_tick = Instant::now();
-    let mut hover_prev = app.hover;
     loop {
-        // Advance hover fades; while one animates,
-        // repaint around the previous/current hover
-        // points (same damage rect as MouseMove) and
-        // cap the wait at the frame interval below.
-        // invalidate_region never downgrades a pending
-        // full redraw.
-        let hover_now = Instant::now();
-        let hover_dt = hover_now.duration_since(hover_last_tick).as_secs_f32();
-        hover_last_tick = hover_now;
-        if app.hover_fades.borrow_mut().tick(hover_dt) {
-            for pt in [hover_prev, app.hover] {
-                damage.add_rect(DamageRect::new(
-                    (pt.x - 280.0) as i32,
-                    (pt.y - 48.0) as i32,
-                    560,
-                    96,
-                ));
-            }
-            pending.invalidate_region();
-        }
-        let mut wait = pacer
+        let wait = pacer
             .wait_duration(Instant::now())
             .unwrap_or(TICK_WAKEUP_CAP)
             .min(TICK_WAKEUP_CAP);
-        if app.hover_fades.borrow().animating() {
-            wait = wait.min(chrome::motion::FRAME_INTERVAL);
-        }
         match window.next_event(wait) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -3484,7 +3479,6 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 let old = app.hover;
-                hover_prev = old;
                 app.hover = Point::new(x as f32, y as f32);
                 if !app.dialog_open() {
                     for pt in [old, app.hover] {
@@ -4114,42 +4108,13 @@ mod search6_tests {
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
         let _ = std::fs::remove_dir_all(&base);
     }
-
-    #[test]
-    fn hover_fade_fill_alpha_and_slot_behaviour() {
-        // hover_fill scales alpha only.
-        let c = Color::rgba(10, 20, 30, 200);
-        assert_eq!(hover_fill(c, 0.0).a, 0);
-        assert_eq!(hover_fill(c, 0.5).a, 100);
-        assert_eq!(hover_fill(c, 1.0), c);
-        // Slot fade via the app helper: partial tick
-        // lands strictly between 0 and 1.
-        let mut app = App::new(
-            ThemeKind::Dark,
-            true,
-            None,
-            None,
-            None,
-            None,
-            SavedSearches::demo(DEMO_NOW_UNIX),
-            String::new(),
-            0,
-        );
-        app.hover_fades = RefCell::new(ui::HoverMap::new(false));
-        assert_eq!(hover_fade(&app, (0, 1), true), 0.0);
-        assert!(app.hover_fades.borrow_mut().tick(0.06));
-        let mid = hover_fade(&app, (0, 1), true);
-        assert!(mid > 0.0 && mid < 1.0, "{mid}");
-        // A different slot is independent.
-        assert_eq!(hover_fade(&app, (1, 16), false), 0.0);
-        // Reduced motion snaps straight to settled.
-        app.hover_fades = RefCell::new(ui::HoverMap::new(true));
-        assert_eq!(hover_fade(&app, (0, 1), true), 1.0);
-        assert!(!app.hover_fades.borrow().animating());
-    }
-
     #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
+        // Search call sites resolve to the shared suite-ui helper.
+        assert_eq!(
+            super::radius_token(16.0),
+            crabby_suite_ui::radius_token(16.0)
+        );
         let at = |radius_pct: u16| {
             crabby_suite_ui::UiDensity {
                 radius_pct,
@@ -4169,5 +4134,33 @@ mod search6_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+    #[test]
+    fn space_token_offset_preserves_nominal_and_scales() {
+        // Padding slider clamps at 60..=160, so build the
+        // 200%/50% equivalents by scaling the space tokens
+        // of the default metrics directly.
+        let at = |factor: f32| {
+            let mut m = crabby_suite_ui::UiDensity::default().metrics();
+            m.space_xs *= factor;
+            m.space_sm *= factor;
+            m.space_md *= factor;
+            m.space_lg *= factor;
+            m.space_xl *= factor;
+            m
+        };
+        // Default density: pixel-identical to the literals.
+        for nominal in [8.0, 12.0, 16.0, 18.0, 24.0, 28.0, 48.0] {
+            assert_eq!(super::space_token_with(at(1.0), nominal), nominal);
+        }
+        // Padding-200 equivalent doubles, 50 halves, token
+        // and offset together.
+        assert_eq!(super::space_token_with(at(2.0), 18.0), 36.0);
+        assert_eq!(super::space_token_with(at(2.0), 48.0), 96.0);
+        assert_eq!(super::space_token_with(at(0.5), 18.0), 9.0);
+        assert_eq!(super::space_token_with(at(0.5), 48.0), 24.0);
+        assert_eq!(super::space_token_with(at(1.0), 0.0), 0.0);
+        assert_eq!(super::space_token_with(at(1.0), -8.0), 0.0);
+        assert_eq!(super::space_token_with(at(1.0), f32::NAN), 0.0);
     }
 }
