@@ -6,6 +6,18 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Calendar: old sub-daily limiting COUNT series reach current windows
+
+- Sub-daily recurrence with weekday/time-of-day limiting
+  (`BYDAY`/`BYHOUR`, plus `BYMINUTE`/`BYSECOND` where they
+  limit) and `COUNT` now credits skipped periods by weekly
+  cycle instead of walking them, so a very old series (e.g.
+  `FREQ=SECONDLY;BYHOUR=9` from 2020) no longer truncates
+  before a current window. Residual documented bound:
+  sub-daily with `BYMONTH`/`BYMONTHDAY` limiting, and
+  variable-shape date frequencies, may still truncate like
+  the existing caps.
+
 ### Shell desktop UI overhaul 2026-12-26: unified Crabby design
 
 - Floating navy taskbar pill, navy Start/panels/widgets/toast
@@ -17,7 +29,6 @@ version (currently 0.2.0, pre-release).
   (theme, accent). Bounded `CRABBY_SHELL_RENDER_SIZE` QA.
   Headless screenshot proof only; real Windows/macOS retest
   owed.
-
 ### Settings UI overhaul 2026-12-26: unified Crabby design
 
 - Floating navy command pill (small crab mark, coral theme
