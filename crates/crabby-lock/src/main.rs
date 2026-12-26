@@ -29,8 +29,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    content, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
-    wash_alpha, HoverFades,
+    breakpoint, content, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
+    shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -354,7 +354,7 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
-    let sidebar_w = if w >= 1100.0 {
+    let sidebar_w = if w >= breakpoint::SIDEBAR_W {
         crabby_suite_ui::density_metrics()
             .sidebar_w
             .clamp(232.0, 300.0)
@@ -1779,7 +1779,7 @@ fn draw_clipped(
         app_pal.muted,
     );
     draw_command_bar(app, text, &mut p, &l);
-    let left_w = if l.content_w >= 1200.0 {
+    let left_w = if l.content_w >= breakpoint::CONTENT_WIDE_W {
         560.0
     } else {
         (l.content_w * 0.46).clamp(420.0, 540.0)
@@ -2478,7 +2478,7 @@ fn draw_lock_panel(
     let mut ux = x + 120.0;
     for (i, u) in app.controller.users.iter().take(4).enumerate() {
         let first = u.display_name.split_whitespace().next().unwrap_or("");
-        let label_owned = if u.sample && w >= 520.0 {
+        let label_owned = if u.sample && w >= breakpoint::LABEL_W {
             format!("{first} (sample)")
         } else {
             first.to_string()
@@ -3153,7 +3153,7 @@ fn draw_side_cards(
         false,
     );
     let mut ax = x + 20.0;
-    let a11y_pad = if w < 640.0 { 28.0 } else { 64.0 };
+    let a11y_pad = if w < breakpoint::NARROW_W { 28.0 } else { 64.0 };
     for (label, on, id) in [
         ("Large text", app.a11y.large_text, "a11y-large"),
         ("High contrast", app.a11y.high_contrast, "a11y-contrast"),
@@ -4933,5 +4933,21 @@ mod content_token_tests {
         // exact nominal cap this app used before adoption;
         // density does not scale a readability measure.
         assert_eq!(content::STANDARD, 1720.0);
+    }
+}
+
+#[cfg(test)]
+mod breakpoint_token_tests {
+    use super::breakpoint;
+
+    #[test]
+    fn breakpoint_levels_pinned() {
+        // Shared layout.breakpoint.* levels pin the exact
+        // thresholds this app compared against before
+        // adoption; nominal logical pixels.
+        assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
+        assert_eq!(breakpoint::CONTENT_WIDE_W, 1200.0);
+        assert_eq!(breakpoint::LABEL_W, 520.0);
+        assert_eq!(breakpoint::NARROW_W, 640.0);
     }
 }
