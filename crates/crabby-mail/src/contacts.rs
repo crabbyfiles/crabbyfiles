@@ -174,7 +174,9 @@ impl ContactDate {
         let v = value.trim().split('T').next().unwrap_or("").trim();
         if let Some(rest) = v.strip_prefix("--") {
             let rest = rest.replace('-', "");
-            if rest.len() != 4 {
+            // ASCII digits before fixed-offset slicing: a
+            // 4-byte multi-byte value would panic otherwise.
+            if rest.len() != 4 || !rest.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             return ContactDate::new(None, rest[..2].parse().ok()?, rest[2..].parse().ok()?);
@@ -1335,6 +1337,15 @@ pub fn parse_contacts_csv(input: &str) -> (Vec<Contact>, ContactImportReport) {
 mod tests {
     use super::*;
     use crate::Flags;
+
+    #[test]
+    fn hostile_multibyte_vcard_date_does_not_panic() {
+        assert_eq!(ContactDate::parse_vcard("--a\u{e9}x"), None);
+        assert_eq!(
+            ContactDate::parse_vcard("--06-15"),
+            ContactDate::new(None, 6, 15)
+        );
+    }
 
     fn contact(name: &str, email: &str) -> Contact {
         let mut c = Contact::new("", name);

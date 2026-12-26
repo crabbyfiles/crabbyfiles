@@ -86,6 +86,7 @@ pub mod proof32;
 pub mod proof33;
 pub mod proof34;
 pub mod proof35;
+pub mod proof36;
 pub mod proof4;
 pub mod proof5;
 pub mod proof6;

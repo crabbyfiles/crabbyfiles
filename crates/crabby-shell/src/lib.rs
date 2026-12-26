@@ -141,6 +141,11 @@ pub struct DesktopApp {
 /// Parse one `.desktop` file's `[Desktop Entry]` group. Returns None
 /// for non-Application / NoDisplay / Hidden / missing Name+Exec.
 pub fn parse_desktop(text: &str) -> Option<DesktopApp> {
+    // Hostile-input caps (mirrors crabby-search installed-apps):
+    // a planted .desktop must not retain unbounded fields.
+    if text.len() > 256 * 1024 {
+        return None;
+    }
     let mut in_entry = false;
     let (mut name, mut exec, mut icon, mut comment, mut cats, mut mimes) = (
         String::new(),
@@ -179,6 +184,12 @@ pub fn parse_desktop(text: &str) -> Option<DesktopApp> {
         }
     }
     if name.is_empty() || exec.is_empty() || nodisplay || hidden {
+        return None;
+    }
+    if [&name, &exec, &icon, &comment, &cats, &mimes]
+        .iter()
+        .any(|f| f.len() > 8192)
+    {
         return None;
     }
     if !typ.is_empty() && typ != "Application" {
@@ -234,7 +245,7 @@ pub fn app_dirs() -> Vec<PathBuf> {
     }
     let xdg =
         std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-    for d in xdg.split(':').filter(|s| !s.is_empty()) {
+    for d in xdg.split(':').filter(|s| !s.is_empty()).take(64) {
         dirs.push(Path::new(d).join("applications"));
     }
     dirs
@@ -242,29 +253,44 @@ pub fn app_dirs() -> Vec<PathBuf> {
 
 /// Discover installed apps, de-duplicated by name, sorted.
 pub fn discover_apps() -> Vec<DesktopApp> {
+    discover_apps_in(&app_dirs())
+}
+
+/// Bounded discovery: at most 64 dirs scanned, 2,000 apps kept,
+/// each entry file read with a 256 KiB cap enforced while
+/// reading (a planted multi-GB .desktop cannot OOM startup),
+/// hash-set dedup instead of a quadratic scan.
+pub fn discover_apps_in(dirs: &[PathBuf]) -> Vec<DesktopApp> {
+    const MAX_APPS: usize = 2000;
     let mut apps: Vec<DesktopApp> = Vec::new();
-    for dir in app_dirs() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
+    let mut seen: std::collections::HashSet<String> = Default::default();
+    'outer: for dir in dirs.iter().take(64) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
         };
         for e in rd.flatten() {
+            if apps.len() >= MAX_APPS {
+                break 'outer;
+            }
             let p = e.path();
             if p.extension().is_some_and(|x| x == "desktop") {
-                if let Ok(text) = std::fs::read_to_string(&p) {
-                    if let Some(mut app) = parse_desktop(&text) {
-                        app.id = p
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        if !apps.iter().any(|a| a.name == app.name) {
-                            apps.push(app);
-                        }
+                let text = crate::core::read_text_bounded(&p, 256 * 1024);
+                if text.is_empty() {
+                    continue;
+                }
+                if let Some(mut app) = parse_desktop(&text) {
+                    app.id = p
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if seen.insert(app.name.clone()) {
+                        apps.push(app);
                     }
                 }
             }
         }
     }
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps.sort_by_cached_key(|a| a.name.to_lowercase());
     apps
 }
 
@@ -481,6 +507,33 @@ mod tests {
         let apps = vec![a];
         assert_eq!(filter_apps(&apps, "file").len(), 1);
         assert_eq!(filter_apps(&apps, "zzz").len(), 0);
+    }
+
+    #[test]
+    fn discover_apps_bounded_and_deduped() {
+        let dir = std::env::temp_dir().join(format!("crabby-discover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("good.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Good\nExec=good\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("dupe.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Good\nExec=dupe\n",
+        )
+        .unwrap();
+        // Oversized entry file: skipped, never slurped whole.
+        let big = format!(
+            "[Desktop Entry]\nType=Application\nName=Big\nExec=big\nComment={}\n",
+            "x".repeat(300 * 1024)
+        );
+        std::fs::write(dir.join("big.desktop"), big).unwrap();
+        let apps = discover_apps_in(std::slice::from_ref(&dir));
+        assert_eq!(apps.len(), 1, "{apps:?}");
+        assert_eq!(apps[0].name, "Good");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

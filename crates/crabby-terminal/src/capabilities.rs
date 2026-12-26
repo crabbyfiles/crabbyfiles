@@ -288,6 +288,19 @@ impl Capabilities {
     }
 
     fn refresh_color_depth(&mut self) {
+        // Identity fields canonicalise on refresh too
+        // (proof36): forged name/version/term past the
+        // producer sanitising survived observe/set, and
+        // direct field readers saw them whole.
+        for field in [&mut self.terminal_name, &mut self.terminal_version] {
+            if let Some(value) = field.take() {
+                let clean = sanitize_terminal_text(&value);
+                *field = (!clean.is_empty()).then_some(clean);
+            }
+        }
+        if self.term.as_deref().is_some_and(|t| !is_sane_term(t)) {
+            self.term = None;
+        }
         self.color_depth_bits = if self.usable(Feature::TrueColor) {
             24
         } else if self.usable(Feature::Palette256) {
@@ -321,11 +334,26 @@ impl Capabilities {
     /// Values are bounded and control-free by construction.
     pub fn child_env(&self) -> Vec<(String, String)> {
         let mut env = Vec::new();
-        let term = match &self.term {
-            Some(name) if is_sane_term(name) => name.clone(),
-            _ if self.usable(Feature::Palette256) || self.usable(Feature::TrueColor) => {
-                "xterm-256color".to_string()
+        // A sane-shaped TERM that contradicts the feature
+        // evidence is not exported as written (proof36):
+        // mono evidence with TERM=xterm-256color, or
+        // colour evidence under dumb/linux, tells children
+        // the opposite of this capability set. Derive from
+        // evidence instead.
+        let colour = self.usable(Feature::Palette256) || self.usable(Feature::TrueColor);
+        let term_agrees = |name: &str| {
+            let components: Vec<&str> = name.split('-').collect();
+            if components.contains(&"256color") && !colour {
+                return false;
             }
+            if (components.contains(&"dumb") || components.contains(&"linux")) && colour {
+                return false;
+            }
+            true
+        };
+        let term = match &self.term {
+            Some(name) if is_sane_term(name) && term_agrees(name) => name.clone(),
+            _ if colour => "xterm-256color".to_string(),
             _ => "xterm".to_string(),
         };
         env.push(("TERM".to_string(), term));
@@ -333,8 +361,21 @@ impl Capabilities {
             env.push(("COLORTERM".to_string(), "truecolor".to_string()));
         }
         if let Some(name) = &self.terminal_name {
-            if is_sane_term(name) {
-                env.push(("TERM_PROGRAM".to_string(), name.clone()));
+            // TERM_PROGRAM is a program name, not a TERM:
+            // honest values carry spaces ("Visual Studio
+            // Code") and were dropped for failing the TERM
+            // shape (proof36). Sanitised/bounded export,
+            // exactly as from_env stores it.
+            let clean = sanitize_terminal_text(name);
+            // Still a name shape, not arbitrary text: a
+            // sanitised escape tail (`]52;c;…`) carries
+            // metacharacters no program name does.
+            if !clean.is_empty()
+                && clean.chars().all(|c| {
+                    c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-' | '+' | '(' | ')')
+                })
+            {
+                env.push(("TERM_PROGRAM".to_string(), clean));
             }
         }
         env

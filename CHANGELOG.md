@@ -6,6 +6,26 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Chief cycle 2026-12-26 01:11 EST: focus, panic, and bounds fixes
+
+- Files: top-button keyboard/AT focus now enumerates at the
+  real window width (five drawn buttons were unreachable at
+  every width); stale focus never activates a control the
+  narrow layout hid. Details columns: Name shrinks toward its
+  minimum before trailing columns clip to zero width, and
+  clipped columns are skipped by header draw, focus, and the
+  a11y tree so they no longer paint over the Hidden pill.
+- Mail: fixed-offset slicing on hostile IMAP FETCH/SAVEDATE
+  and vCard date values no longer panics on multi-byte input
+  (panic=abort); ICS unescape is a single pass, so escaped
+  backslashes in invite text (e.g. Windows paths) round-trip.
+- Shell: taskbar-progress seam file is read with a 1 MiB cap
+  enforced while reading and captions are bounded/sanitized
+  before retention; .desktop discovery caps dirs/apps/file
+  size/field length with hash dedup; theme JSON string decode
+  is linear instead of re-validating the remaining input per
+  character.
+
 ### Files UI overhaul 2026-12-26: distinct Crabby design
 
 - Files: new design system (`crates/app/src/design.rs`) derived

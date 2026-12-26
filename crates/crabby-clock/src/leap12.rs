@@ -89,6 +89,33 @@ fn finite(v: f64) -> bool {
     v.is_finite()
 }
 
+/// One Neumaier (improved Kahan) compensated-addition
+/// step: `(sum, compensation)` plus `x`, where the
+/// compensation accumulates the exact rounding error of
+/// each addition, so thousands of terms below half the
+/// running total's spacing are kept instead of vanishing
+/// (proof 36). A non-finite total keeps the plain sum's
+/// overflow behaviour instead of poisoning the
+/// compensation with NaN.
+fn compensated_add12((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
+    let total = sum + x;
+    if !total.is_finite() {
+        return (total, 0.0);
+    }
+    let error = if sum.abs() >= x.abs() {
+        (sum - total) + x
+    } else {
+        (x - total) + sum
+    };
+    (total, compensation + error)
+}
+
+/// Compensated sum of an iterator of terms (proof 36).
+fn compensated_sum12(terms: impl Iterator<Item = f64>) -> f64 {
+    let (sum, compensation) = terms.fold((0.0, 0.0), compensated_add12);
+    sum + compensation
+}
+
 // ---------- full RRULE depth ----------
 
 /// Recurrence frequency, including the sub-daily frequencies
@@ -3132,7 +3159,21 @@ fn clean_series(series: &[f64]) -> Option<Vec<f64>> {
 }
 
 fn mean_of(values: &[f64]) -> f64 {
-    values.iter().sum::<f64>() / values.len() as f64
+    compensated_sum12(values.iter().copied()) / values.len() as f64
+}
+
+/// Upper median of a non-empty slice, by selection on a
+/// copy. Used as a centring origin that sits inside the
+/// bulk of the series: centring on an outlier first value
+/// formed the remaining deviations on that outlier's grid
+/// and rounded their variation away (proof 36).
+fn median_of12(values: &[f64]) -> f64 {
+    let mut copy = values.to_vec();
+    let mid = copy.len() / 2;
+    let (_, median, _) = copy.select_nth_unstable_by(mid, |a, b| {
+        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    *median
 }
 
 /// Holt linear-trend forecast.
@@ -3165,16 +3206,19 @@ pub fn holt_forecast(series: &[f64], horizon: usize) -> Option<HoltForecast> {
         // Returns (sse, level, trend).
         let mut level = y[0];
         let mut trend = y[1] - y[0];
-        let mut sse = 0.0f64;
+        // Compensated SSE: thousands of tiny squared
+        // errors below half the running total's spacing
+        // vanished from the naive sum (proof 36).
+        let mut sse = (0.0f64, 0.0f64);
         for &value in &y[1..] {
             let forecast = level + trend;
             let error = value - forecast;
-            sse += error * error;
+            sse = compensated_add12(sse, error * error);
             let new_level = alpha * value + (1.0 - alpha) * forecast;
             trend = beta * (new_level - level) + (1.0 - beta) * trend;
             level = new_level;
         }
-        (sse, level, trend)
+        (sse.0 + sse.1, level, trend)
     };
     let mut best: Option<(f64, f64, f64, f64, f64)> = None;
     for ai in 1..=19 {
@@ -3222,7 +3266,7 @@ pub struct ChangePoint {
 /// index ascending. This is how a habit log shows "the
 /// routine actually changed in March".
 ///
-/// The series is centred on its first value and scaled by
+/// The series is centred on its median and scaled by
 /// its largest centred magnitude before any squares are
 /// taken, so detection is translation- and scale-invariant:
 /// a constant series at 1e12 has no change points, and a
@@ -3241,29 +3285,41 @@ pub fn change_points(series: &[f64], penalty: f64, max_points: usize) -> Option<
     {
         return None;
     }
-    let origin = series[0];
-    let centred: Vec<f64> = series.iter().map(|v| v - origin).collect();
+    // Centre on the median, not the first value: an
+    // outlier first value put every other deviation on
+    // the outlier's grid (proof 36). If median centring
+    // itself overflows (opposite-signed extremes), fall
+    // back to the first value before refusing.
+    let mut origin = median_of12(series);
+    let mut centred: Vec<f64> = series.iter().map(|v| v - origin).collect();
     if centred.iter().any(|v| !finite(*v)) {
-        return None;
+        origin = series[0];
+        centred = series.iter().map(|v| v - origin).collect();
+        if centred.iter().any(|v| !finite(*v)) {
+            return None;
+        }
     }
     let scale = centred.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     if scale == 0.0 {
         return Some(Vec::new());
     }
     let y: Vec<f64> = centred.iter().map(|v| v / scale).collect();
-    // Prefix sums for O(1) segment SSE.
+    // Compensated prefix sums for O(1) segment SSE: the
+    // pair difference keeps segment sums accurate when
+    // the prefixes themselves are large (proof 36).
     let n = y.len();
-    let mut prefix = vec![0.0f64; n + 1];
-    let mut prefix_sq = vec![0.0f64; n + 1];
+    let mut prefix = vec![(0.0f64, 0.0f64); n + 1];
+    let mut prefix_sq = vec![(0.0f64, 0.0f64); n + 1];
     for i in 0..n {
-        prefix[i + 1] = prefix[i] + y[i];
-        prefix_sq[i + 1] = prefix_sq[i] + y[i] * y[i];
+        prefix[i + 1] = compensated_add12(prefix[i], y[i]);
+        prefix_sq[i + 1] = compensated_add12(prefix_sq[i], y[i] * y[i]);
     }
     let segment_sse = |lo: usize, hi: usize| -> f64 {
         // [lo, hi)
         let count = (hi - lo) as f64;
-        let sum = prefix[hi] - prefix[lo];
-        (prefix_sq[hi] - prefix_sq[lo] - sum * sum / count).max(0.0)
+        let sum = (prefix[hi].0 - prefix[lo].0) + (prefix[hi].1 - prefix[lo].1);
+        let sum_sq = (prefix_sq[hi].0 - prefix_sq[lo].0) + (prefix_sq[hi].1 - prefix_sq[lo].1);
+        (sum_sq - sum * sum / count).max(0.0)
     };
     let overall_var = segment_sse(0, n) / n as f64;
     if overall_var <= 0.0 {
@@ -3329,14 +3385,17 @@ pub fn autocorrelation(series: &[f64], max_lag: usize) -> Option<Vec<f64>> {
     if y.len() < 8 || max_lag == 0 || max_lag > 366 || max_lag >= y.len() {
         return None;
     }
-    // Centre on the first value, then scale deviations by
+    // Centre on the median, then scale deviations by
     // their largest magnitude before squaring: the ratio
     // is translation- and scale-invariant, but the raw
     // squares are not — a subnormal-scale series squared
     // underflows to a zero denominator (and read as "no
     // correlation"), and a large common offset would round
-    // the variation away in the mean.
-    let origin = y[0];
+    // the variation away in the mean. The median (not the
+    // first value) keeps the origin inside the bulk: an
+    // outlier first value formed every other deviation on
+    // the outlier's grid (proof 36).
+    let origin = median_of12(&y);
     let centred: Vec<f64> = y.iter().map(|v| v - origin).collect();
     let mean = mean_of(&centred);
     let deviations: Vec<f64> = centred.iter().map(|v| v - mean).collect();
@@ -3345,15 +3404,16 @@ pub fn autocorrelation(series: &[f64], max_lag: usize) -> Option<Vec<f64>> {
         return Some(vec![0.0; max_lag]);
     }
     let scaled: Vec<f64> = deviations.iter().map(|v| v / scale).collect();
-    let denom: f64 = scaled.iter().map(|v| v * v).sum();
+    // Compensated sums: thousands of tiny squares/products
+    // below half the running total's spacing vanished
+    // from the naive sums (proof 36).
+    let denom = compensated_sum12(scaled.iter().map(|v| v * v));
     if denom <= 0.0 {
         return Some(vec![0.0; max_lag]);
     }
     let mut out = Vec::with_capacity(max_lag);
     for lag in 1..=max_lag {
-        let numer: f64 = (lag..scaled.len())
-            .map(|i| scaled[i] * scaled[i - lag])
-            .sum();
+        let numer = compensated_sum12((lag..scaled.len()).map(|i| scaled[i] * scaled[i - lag]));
         out.push(numer / denom);
     }
     Some(out)
@@ -3400,15 +3460,18 @@ pub fn seasonal_indices(series: &[f64], period: usize) -> Option<Vec<f64>> {
     if overall <= 0.0 {
         return None;
     }
-    let mut sums = vec![0.0f64; period];
+    // Compensated per-phase sums: a phase holding one
+    // large value and thousands of tiny ones dropped
+    // every tiny value from the naive sum (proof 36).
+    let mut sums = vec![(0.0f64, 0.0f64); period];
     let mut counts = vec![0usize; period];
     for (i, &value) in y.iter().enumerate() {
-        sums[i % period] += value;
+        sums[i % period] = compensated_add12(sums[i % period], value);
         counts[i % period] += 1;
     }
     Some(
         (0..period)
-            .map(|p| (sums[p] / counts[p] as f64) / overall)
+            .map(|p| ((sums[p].0 + sums[p].1) / counts[p] as f64) / overall)
             .collect(),
     )
 }
@@ -3578,26 +3641,31 @@ pub fn consistency_report(values: &[f64]) -> Option<ConsistencyReport> {
     }
     let n = y.len() as f64;
     let mean = mean_of(&y);
-    let variance = y.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n;
+    // Compensated sums throughout: thousands of tiny
+    // squared deviations (or tiny days against one large
+    // day in the mean) vanished from the naive sums
+    // (proof 36).
+    let variance = compensated_sum12(y.iter().map(|v| (v - mean) * (v - mean))) / n;
     let std_dev = variance.sqrt();
     let mut sorted = y.clone();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let total: f64 = sorted.iter().sum();
+    let total = compensated_sum12(sorted.iter().copied());
     let gini = if total <= 0.0 {
         0.0
     } else {
-        let weighted: f64 = sorted
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (i as f64 + 1.0) * v)
-            .sum();
+        let weighted = compensated_sum12(
+            sorted
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i as f64 + 1.0) * v),
+        );
         (2.0 * weighted / (n * total) - (n + 1.0) / n).clamp(0.0, 1.0)
     };
     let top_count = ((y.len() as f64 * 0.2).ceil() as usize).max(1);
     let top_share = if total <= 0.0 {
         0.0
     } else {
-        sorted[y.len() - top_count..].iter().sum::<f64>() / total
+        compensated_sum12(sorted[y.len() - top_count..].iter().copied()) / total
     };
     Some(ConsistencyReport {
         mean,

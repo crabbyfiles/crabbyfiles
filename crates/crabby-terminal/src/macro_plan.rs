@@ -143,10 +143,22 @@ impl MacroStep {
             Self::Text(text) => {
                 format!("type {} char(s)", text.chars().take(MAX_TEXT_BYTES).count())
             }
-            Self::Key(chord) => format!("key {}", chord.label()),
+            Self::Key(chord) => format!("key {}", chord_label(*chord)),
             Self::DelayMs(ms) => format!("delay {} ms", (*ms).min(MAX_DELAY_MS)),
             Self::Action(action) => format!("action {}", action.name()),
         }
+    }
+}
+
+/// Chord label for display surfaces (proof36): a forged
+/// chord outside the parser domain (F0, a control char)
+/// must not label itself as a bindable chord in summary/
+/// describe; it reads as invalid instead.
+fn chord_label(chord: Chord) -> String {
+    if canonical_chord(chord) {
+        chord.label()
+    } else {
+        "<invalid chord>".to_string()
     }
 }
 
@@ -171,7 +183,7 @@ impl MacroPlan {
     /// Content-free one-liner for lists/audit.
     pub fn summary(&self) -> String {
         let trigger = match self.trigger {
-            Some(chord) => format!(" on {}", chord.label()),
+            Some(chord) => format!(" on {}", chord_label(chord)),
             None => String::new(),
         };
         // Forged plans: name sanitised/bounded, totals
@@ -268,8 +280,18 @@ fn split_steps(body: &str) -> Result<Vec<String>, MacroError> {
                 current.push(c);
             }
             ';' if !in_quotes => {
-                steps.push(current.trim().to_string());
-                current = String::new();
+                // A ';' that is the chord key itself
+                // (proof36): `key Ctrl+;` / `key ;` — the
+                // label spelling must round-trip, so this
+                // semicolon is step content, not the
+                // separator. The next one separates.
+                let trimmed = current.trim();
+                if trimmed.ends_with('+') || trimmed.eq_ignore_ascii_case("key") {
+                    current.push(c);
+                } else {
+                    steps.push(current.trim().to_string());
+                    current = String::new();
+                }
             }
             _ => current.push(c),
         }
@@ -623,24 +645,53 @@ pub fn parse_definition(line: &str) -> Result<MacroPlan, MacroError> {
             "macro definition longer than {MAX_DEFINITION_CHARS} characters"
         )));
     }
-    let (header, body) = line
-        .split_once(':')
-        .ok_or_else(|| err("macro definition needs 'name [on Chord]: steps'"))?;
-    let header = header.trim();
-    let (name, trigger) = match header.split_once(" on ") {
-        Some((name, chord_text)) => {
-            let chord = Chord::parse(chord_text.trim()).map_err(err)?;
-            if chord.is_shell_reserved() {
-                return Err(err(format!(
-                    "trigger {} is shell-reserved; a macro must not steal it from programs",
-                    chord.label()
-                )));
+    // The header/body colon is not always the first
+    // colon (proof36): a `:` trigger key spells the
+    // header `name on Ctrl+:` and the delimiter is the
+    // second colon. Try each colon as the delimiter;
+    // the first header that parses as name/trigger wins,
+    // and step errors after it are the definition's.
+    let mut chosen: Option<(&str, Option<Chord>, &str)> = None;
+    let mut first_error: Option<MacroError> = None;
+    for (at, _) in line.match_indices(':') {
+        let (header, body) = (&line[..at], &line[at + 1..]);
+        let header = header.trim();
+        let parsed = (|| -> Result<(&str, Option<Chord>), MacroError> {
+            let (name, trigger) = match header.split_once(" on ") {
+                Some((name, chord_text)) => {
+                    let chord = Chord::parse(chord_text.trim()).map_err(err)?;
+                    if chord.is_shell_reserved() {
+                        return Err(err(format!(
+                            "trigger {} is shell-reserved; a macro must not steal it from programs",
+                            chord.label()
+                        )));
+                    }
+                    (name.trim(), Some(chord))
+                }
+                None => (header, None),
+            };
+            validate_name(name)?;
+            Ok((name, trigger))
+        })();
+        match parsed {
+            Ok((name, trigger)) => {
+                chosen = Some((name, trigger, body));
+                break;
             }
-            (name.trim(), Some(chord))
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
         }
-        None => (header, None),
+    }
+    let (name, trigger, body) = match chosen {
+        Some(chosen) => chosen,
+        None => {
+            return Err(first_error
+                .unwrap_or_else(|| err("macro definition needs 'name [on Chord]: steps'")))
+        }
     };
-    validate_name(name)?;
 
     let raw_steps = split_steps(body)?;
     if raw_steps.is_empty() {
@@ -761,7 +812,7 @@ impl MacroConflict {
                 "macros '{}' and '{}' share trigger {}",
                 clean(first),
                 clean(second),
-                chord.label()
+                chord_label(*chord)
             ),
             Self::ShadowsBinding {
                 chord,
@@ -770,7 +821,7 @@ impl MacroConflict {
             } => format!(
                 "macro '{}' trigger {} shadows the {} binding",
                 clean(macro_name),
-                chord.label(),
+                chord_label(*chord),
                 action.name()
             ),
         }

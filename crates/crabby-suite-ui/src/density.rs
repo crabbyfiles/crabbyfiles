@@ -340,6 +340,10 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    /// Fully-rounded chip/pill radius (half the chip height).
+    pub fn pill_radius(&self) -> f32 {
+        self.chip_h / 2.0
+    }
     pub fn from_density(d: UiDensity) -> Self {
         // Clamp here too, not only in UiDensity::metrics: this
         // is public and raw fields produced 655x geometry.

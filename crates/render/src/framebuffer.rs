@@ -13,6 +13,16 @@ pub struct Framebuffer {
     /// per-frame Painter) so its capacity survives across frames and
     /// panels: glass chrome never allocates after the first frame.
     glass_scratch: Vec<Color>,
+    /// Reusable glass tap-index table (one entry per panel
+    /// column), retained for the same reason as
+    /// `glass_scratch`: steady-state glass allocates nothing.
+    tap_scratch: Vec<[usize; 3]>,
+    /// Reusable glass column-sum table (separable blur).
+    col_scratch: Vec<[u32; 3]>,
+    /// Reusable image column map `(sx0, sx1, fx_frac)` per
+    /// destination column, retained so steady-state image
+    /// draws allocate nothing.
+    img_col_scratch: Vec<(usize, usize, f32)>,
 }
 
 /// Hard pixel cap for a framebuffer (aligned with the image
@@ -23,6 +33,34 @@ pub struct Framebuffer {
 /// against the actual pixel storage, so painting into it is a
 /// safe no-op and the presenter can detect `is_empty()`.
 pub const MAX_FRAMEBUFFER_PIXELS: u64 = 100_000_000;
+
+/// `(n + 127) / 255` for `n <= 255 * 255` (a source-over
+/// numerator), without a division: the multiply-shift form is
+/// exact over the whole domain (pinned exhaustively in tests).
+/// This is the inner loop of every translucent span, glyph and
+/// AA edge pixel, where three hardware divisions per pixel
+/// dominated suite frame time.
+#[inline]
+pub(crate) fn div255_round(n: u32) -> u32 {
+    let t = n + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// Source-over blend of `color` (alpha < 255) over an opaque
+/// ARGB pixel, integer-exact: identical to the float
+/// `Color::blend_over` result when the destination alpha is
+/// 255 (the rational value is never within float error of a
+/// .5 boundary). Callers keep the float path for non-opaque
+/// destinations.
+#[inline]
+pub(crate) fn blend_over_opaque(color: Color, dst: u32) -> u32 {
+    let sa = u32::from(color.a);
+    let inv = 255 - sa;
+    let r = div255_round(u32::from(color.r) * sa + ((dst >> 16) & 0xff) * inv);
+    let g = div255_round(u32::from(color.g) * sa + ((dst >> 8) & 0xff) * inv);
+    let b = div255_round(u32::from(color.b) * sa + (dst & 0xff) * inv);
+    0xff00_0000 | (r << 16) | (g << 8) | b
+}
 
 fn alloc_pixels(width: u32, height: u32) -> Vec<u32> {
     let count = u64::from(width) * u64::from(height);
@@ -45,6 +83,9 @@ impl Framebuffer {
             height,
             pixels: alloc_pixels(width, height),
             glass_scratch: Vec::new(),
+            tap_scratch: Vec::new(),
+            col_scratch: Vec::new(),
+            img_col_scratch: Vec::new(),
         }
     }
 
@@ -92,6 +133,42 @@ impl Framebuffer {
         }
     }
 
+    /// Take the reusable glass tap-index table.
+    pub(crate) fn take_tap_scratch(&mut self) -> Vec<[usize; 3]> {
+        std::mem::take(&mut self.tap_scratch)
+    }
+
+    /// Return the tap-index table for reuse (bounded by width).
+    pub(crate) fn put_tap_scratch(&mut self, scratch: Vec<[usize; 3]>) {
+        if scratch.capacity() <= self.width as usize + 2
+            && scratch.capacity() > self.tap_scratch.capacity()
+        {
+            self.tap_scratch = scratch;
+        }
+    }
+
+    pub(crate) fn take_col_scratch(&mut self) -> Vec<[u32; 3]> {
+        std::mem::take(&mut self.col_scratch)
+    }
+    pub(crate) fn put_col_scratch(&mut self, scratch: Vec<[u32; 3]>) {
+        if scratch.capacity() <= self.width as usize + 2
+            && scratch.capacity() > self.col_scratch.capacity()
+        {
+            self.col_scratch = scratch;
+        }
+    }
+
+    pub(crate) fn take_img_col_scratch(&mut self) -> Vec<(usize, usize, f32)> {
+        std::mem::take(&mut self.img_col_scratch)
+    }
+    pub(crate) fn put_img_col_scratch(&mut self, scratch: Vec<(usize, usize, f32)>) {
+        if scratch.capacity() <= self.width as usize + 2
+            && scratch.capacity() > self.img_col_scratch.capacity()
+        {
+            self.img_col_scratch = scratch;
+        }
+    }
+
     /// Capacity of the retained glass snapshot buffer (tests/metrics).
     pub fn glass_scratch_capacity(&self) -> usize {
         self.glass_scratch.capacity()
@@ -133,6 +210,15 @@ impl Framebuffer {
         if self.glass_scratch.capacity() > cap {
             self.glass_scratch = Vec::new();
         }
+        if self.tap_scratch.capacity() > width as usize + 2 {
+            self.tap_scratch = Vec::new();
+        }
+        if self.col_scratch.capacity() > width as usize + 2 {
+            self.col_scratch = Vec::new();
+        }
+        if self.img_col_scratch.capacity() > width as usize + 2 {
+            self.img_col_scratch = Vec::new();
+        }
     }
 
     /// Fill every pixel with a color (no blending).
@@ -166,6 +252,10 @@ impl Framebuffer {
         if let Some(i) = self.index(x, y) {
             if color.a == 255 {
                 self.pixels[i] = color.to_argb_u32();
+            } else if self.pixels[i] >> 24 == 0xff {
+                // AA edge pixels over an opaque backdrop: exact
+                // integer blend, no float path per pixel.
+                self.pixels[i] = blend_over_opaque(color, self.pixels[i]);
             } else {
                 let dst = Color::from_argb_u32(self.pixels[i]);
                 self.pixels[i] = color.blend_over(dst).to_argb_u32();
@@ -219,11 +309,12 @@ impl Framebuffer {
         if b > self.pixels.len() {
             return;
         }
-        // Integer source-over for the common opaque backdrop:
-        // (s*a + d*(255-a)) / 255 rounded, which is exactly the
-        // float `blend_over` result when dst alpha is 255 (the
-        // rational value is never within float error of a .5
-        // boundary). Non-opaque pixels keep the exact float path.
+        // Integer source-over for the common opaque backdrop
+        // (see `blend_over_opaque`); non-opaque pixels keep the
+        // exact float path. Source terms are hoisted: the
+        // per-pixel form recomputed `channel * alpha` three
+        // times per pixel of every translucent span (shadow
+        // interiors, washes). Same arithmetic, bit-identical.
         let sa = u32::from(color.a);
         let inv = 255 - sa;
         let (sr, sg, sb) = (
@@ -234,9 +325,9 @@ impl Framebuffer {
         for px in &mut self.pixels[a..b] {
             let dst = *px;
             if dst >> 24 == 0xff {
-                let r = (sr + ((dst >> 16) & 0xff) * inv + 127) / 255;
-                let g = (sg + ((dst >> 8) & 0xff) * inv + 127) / 255;
-                let bl = (sb + (dst & 0xff) * inv + 127) / 255;
+                let r = div255_round(sr + ((dst >> 16) & 0xff) * inv);
+                let g = div255_round(sg + ((dst >> 8) & 0xff) * inv);
+                let bl = div255_round(sb + (dst & 0xff) * inv);
                 *px = 0xff00_0000 | (r << 16) | (g << 8) | bl;
             } else {
                 *px = color.blend_over(Color::from_argb_u32(dst)).to_argb_u32();
@@ -289,6 +380,365 @@ impl Framebuffer {
                 self.pixels[d_row..d_row + n].copy_from_slice(&src.pixels[s_row..s_row + n]);
             }
         }
+    }
+    /// Damage between this (new) frame and the previously
+    /// presented frame `prev`: the coalesced set of device-pixel
+    /// rects whose pixels differ. Empty when the frames are
+    /// identical (skip the present entirely); the full frame
+    /// when sizes differ or either buffer has no storage.
+    ///
+    /// Types live in `render::framebuffer` (no crate-root
+    /// re-export in this bundle; that file is outside the
+    /// shared claim).
+    ///
+    /// Adoption (suite apps): retain two framebuffers and swap
+    /// them after each present instead of allocating a fresh
+    /// buffer per frame, repaint into the back buffer, then
+    /// present only `fb.compute_damage(&prev).bounding_rect()` via
+    /// the platform `present_region`, or each rect in
+    /// `damage.rects()` where the backend supports several
+    /// regions. Row-slice comparison keeps the diff at memcmp
+    /// speed for unchanged rows, so a hover/selection repaint
+    /// presents a strip instead of the whole window.
+    pub fn compute_damage(&self, prev: &Framebuffer) -> DamageSet {
+        let mut damage = DamageSet::new();
+        if self.width != prev.width
+            || self.height != prev.height
+            || self.is_empty()
+            || prev.is_empty()
+        {
+            damage.add_rect(DamageRect::new(0, 0, self.width as i32, self.height as i32));
+            return damage;
+        }
+        let w = self.width as usize;
+        // Merge consecutive rows with the identical changed
+        // span into one rect before the set coalesces further.
+        let mut run: Option<DamageRect> = None;
+        for y in 0..self.height as usize {
+            let row = y * w;
+            let new = &self.pixels[row..row + w];
+            let old = &prev.pixels[row..row + w];
+            let span = if new == old {
+                None
+            } else {
+                let first = new.iter().zip(old).position(|(a, b)| a != b).unwrap_or(0);
+                let last = new
+                    .iter()
+                    .zip(old)
+                    .rposition(|(a, b)| a != b)
+                    .unwrap_or(first);
+                Some((first as i32, (last - first + 1) as i32))
+            };
+            match (run, span) {
+                (Some(mut r), Some((x, rw))) if r.x == x && r.w == rw && r.y + r.h == y as i32 => {
+                    r.h += 1;
+                    run = Some(r);
+                }
+                (_, span) => {
+                    if let Some(r) = run.take() {
+                        damage.add_rect(r);
+                    }
+                    run = span.map(|(x, rw)| DamageRect::new(x, y as i32, rw, 1));
+                }
+            }
+        }
+        if let Some(r) = run {
+            damage.add_rect(r);
+        }
+        damage
+    }
+}
+
+/// One damaged device-pixel rectangle (`w`/`h` <= 0 is empty).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DamageRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl DamageRect {
+    pub fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+    pub fn right(&self) -> i32 {
+        self.x.saturating_add(self.w)
+    }
+    pub fn bottom(&self) -> i32 {
+        self.y.saturating_add(self.h)
+    }
+    pub fn area(&self) -> i64 {
+        if self.is_empty() {
+            0
+        } else {
+            i64::from(self.w) * i64::from(self.h)
+        }
+    }
+    /// Smallest rect containing both (empty rects are identity).
+    pub fn union(&self, other: DamageRect) -> DamageRect {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return *self;
+        }
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        DamageRect::new(
+            x,
+            y,
+            self.right().max(other.right()).saturating_sub(x),
+            self.bottom().max(other.bottom()).saturating_sub(y),
+        )
+    }
+    /// Overlap of the two rects (empty when disjoint).
+    pub fn intersect(&self, other: DamageRect) -> DamageRect {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        DamageRect::new(
+            x,
+            y,
+            self.right().min(other.right()).saturating_sub(x),
+            self.bottom().min(other.bottom()).saturating_sub(y),
+        )
+    }
+    /// True when the rects overlap or touch (touching rects
+    /// present as one region with no wasted pixels between).
+    pub fn touches(&self, other: DamageRect) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self.x <= other.right()
+            && other.x <= self.right()
+            && self.y <= other.bottom()
+            && other.y <= self.bottom()
+    }
+    /// Clamp inside a `width`x`height` frame.
+    pub fn clipped(&self, width: u32, height: u32) -> DamageRect {
+        self.intersect(DamageRect::new(0, 0, width as i32, height as i32))
+    }
+    /// `(x, y, w, h)` in the platform `present_region` form,
+    /// or `None` when empty / outside the frame.
+    pub fn to_present_region(&self, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+        let r = self.clipped(width, height);
+        if r.is_empty() {
+            None
+        } else {
+            Some((r.x as u32, r.y as u32, r.w as u32, r.h as u32))
+        }
+    }
+}
+
+/// A bounded, coalescing set of damaged rects for one frame.
+///
+/// `add_rect` merges a rect into any existing rect it touches, so
+/// a list of per-widget invalidations (hover row, caret, status
+/// text) collapses to the few regions actually worth
+/// presenting. Storage is capped: past [`Self::MAX_RECTS`] the
+/// set collapses to its bounding box, so hostile/buggy
+/// invalidation floods stay O(1) memory and present as one
+/// region. Apps that know what changed add rects directly;
+/// apps that repaint everything use
+/// [`Framebuffer::compute_damage`] against the retained previous
+/// frame instead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DamageSet {
+    rects: Vec<DamageRect>,
+}
+
+impl DamageSet {
+    pub const MAX_RECTS: usize = 16;
+
+    pub fn new() -> Self {
+        Self { rects: Vec::new() }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.rects.is_empty()
+    }
+    pub fn rects(&self) -> &[DamageRect] {
+        &self.rects
+    }
+    pub fn clear(&mut self) {
+        self.rects.clear();
+    }
+    /// Take the rects out, leaving the set empty (capacity
+    /// retained for the next frame).
+    pub fn take_rects(&mut self) -> Vec<DamageRect> {
+        std::mem::take(&mut self.rects)
+    }
+    pub fn add_rect(&mut self, rect: DamageRect) {
+        if rect.is_empty() {
+            return;
+        }
+        let mut merged = rect;
+        let mut i = 0;
+        while i < self.rects.len() {
+            if merged.touches(self.rects[i]) {
+                merged = merged.union(self.rects.swap_remove(i));
+                i = 0; // the grown rect may now touch earlier ones
+            } else {
+                i += 1;
+            }
+        }
+        if self.rects.len() >= Self::MAX_RECTS {
+            // Collapse: one bounding region beats unbounded
+            // bookkeeping (and most backends present one rect).
+            let bounds = self.rects.iter().fold(merged, |acc, r| acc.union(*r));
+            self.rects.clear();
+            self.rects.push(bounds);
+        } else {
+            self.rects.push(merged);
+        }
+    }
+    pub fn add_rects(&mut self, rects: impl IntoIterator<Item = DamageRect>) {
+        for r in rects {
+            self.add_rect(r);
+        }
+    }
+    /// Single region covering all damage (the form the current
+    /// platform `present_region` takes), `None` when clean.
+    pub fn bounding_rect(&self) -> Option<DamageRect> {
+        self.rects.iter().copied().reduce(|a, b| a.union(b))
+    }
+    /// Total damaged pixels (rects are disjoint after merging
+    /// only in the touching sense; overlapping-but-separated
+    /// rects cannot exist, so this never double-counts).
+    pub fn area(&self) -> i64 {
+        self.rects.iter().map(|r| r.area()).sum()
+    }
+    /// True when the damage covers the whole frame (present
+    /// fully; region bookkeeping buys nothing).
+    pub fn covers_frame(&self, width: u32, height: u32) -> bool {
+        match self.bounding_rect() {
+            Some(b) => {
+                b.x <= 0
+                    && b.y <= 0
+                    && b.right() >= width as i32
+                    && b.bottom() >= height as i32
+                    && self.area() >= i64::from(width) * i64::from(height)
+            }
+            None => false,
+        }
+    }
+    /// Clip every rect to the frame, dropping empties.
+    pub fn clip_to_frame(&mut self, width: u32, height: u32) {
+        let mut clipped = DamageSet::new();
+        for r in self.rects.drain(..) {
+            clipped.add_rect(r.clipped(width, height));
+        }
+        *self = clipped;
+    }
+}
+
+/// Frame pacing + redraw coalescing for app main loops.
+///
+/// Suite apps historically repainted, reallocated and fully
+/// presented on every loop iteration (event or 250ms timeout),
+/// so a wheel/key-repeat flood or a hover animation repainted
+/// as fast as events arrived. A pacer caps that at the display
+/// rate and folds bursts into one frame:
+///
+/// ```ignore
+/// let mut pacer = FramePacer::with_fps(60.0);
+/// // on any state change / event that needs a repaint:
+/// pacer.request_redraw();
+/// // in the loop, before drawing:
+/// if pacer.take_due(Instant::now()) { draw_and_present(); }
+/// // event wait timeout: pacer.wait_duration(Instant::now()) so the
+/// // loop wakes exactly when the next frame is due.
+/// ```
+///
+/// Time is passed in (never read internally), so pacing is
+/// deterministic under test and the caller owns the clock.
+/// A late frame does not schedule catch-up frames: the next
+/// deadline is measured from the frame actually presented.
+#[derive(Clone, Debug)]
+pub struct FramePacer {
+    interval: std::time::Duration,
+    last_present: Option<std::time::Instant>,
+    pending: bool,
+    coalesced: u64,
+}
+
+impl FramePacer {
+    /// Pacer at `fps` frames/second (clamped to 1..=1000;
+    /// non-finite falls back to 60).
+    pub fn with_fps(fps: f64) -> Self {
+        let fps = if fps.is_finite() {
+            fps.clamp(1.0, 1000.0)
+        } else {
+            60.0
+        };
+        Self::with_interval(std::time::Duration::from_secs_f64(1.0 / fps))
+    }
+    pub fn with_interval(interval: std::time::Duration) -> Self {
+        Self {
+            interval: interval.max(std::time::Duration::from_micros(1)),
+            last_present: None,
+            pending: false,
+            coalesced: 0,
+        }
+    }
+    pub fn interval(&self) -> std::time::Duration {
+        self.interval
+    }
+    pub fn set_interval(&mut self, interval: std::time::Duration) {
+        self.interval = interval.max(std::time::Duration::from_micros(1));
+    }
+    /// Ask for a repaint. Repeated requests before the frame
+    /// is due coalesce into that one frame.
+    pub fn request_redraw(&mut self) {
+        if self.pending {
+            self.coalesced = self.coalesced.saturating_add(1);
+        }
+        self.pending = true;
+    }
+    pub fn has_pending(&self) -> bool {
+        self.pending
+    }
+    /// Requests folded into an already-pending frame (metrics).
+    pub fn coalesced_requests(&self) -> u64 {
+        self.coalesced
+    }
+    pub fn is_due(&self, now: std::time::Instant) -> bool {
+        self.pending
+            && match self.last_present {
+                Some(t) => now >= t + self.interval,
+                None => true,
+            }
+    }
+    /// How long the event loop may sleep before the pending
+    /// frame is due (`None` when clean: sleep until an event;
+    /// zero when already due).
+    pub fn wait_duration(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        if !self.pending {
+            None
+        } else {
+            Some(match self.last_present {
+                Some(t) => (t + self.interval).saturating_duration_since(now),
+                None => std::time::Duration::ZERO,
+            })
+        }
+    }
+    /// Consume the pending frame if it is due at `now`,
+    /// recording the present time. Returns whether to draw.
+    pub fn take_due(&mut self, now: std::time::Instant) -> bool {
+        if self.is_due(now) {
+            self.pending = false;
+            self.last_present = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+    /// Record a present that happened outside `take_due`
+    /// (forced/expose repaint), restarting the interval.
+    pub fn record_present(&mut self, now: std::time::Instant) {
+        self.pending = false;
+        self.last_present = Some(now);
     }
 }
 
@@ -399,5 +849,120 @@ mod tests {
         fits.resize(12, Color::BLACK);
         fb.put_glass_scratch(fits);
         assert_eq!(fb.glass_scratch_capacity(), 12);
+    }
+
+    #[test]
+    fn div255_round_exhaustive_and_blend_matches_float() {
+        for n in 0..=255 * 255u32 {
+            assert_eq!(div255_round(n), (n + 127) / 255, "n={n}");
+        }
+        // Integer opaque blend == float blend_over for every
+        // alpha and a spread of channel values incl. edges.
+        for a in 1..255u8 {
+            for s in [0u8, 1, 63, 127, 128, 191, 254, 255] {
+                for d in [0u8, 1, 63, 127, 128, 191, 254, 255] {
+                    let src = Color::rgba(s, 255 - s, s / 2, a);
+                    let dst = Color::rgb(d, d / 3, 255 - d);
+                    assert_eq!(
+                        blend_over_opaque(src, dst.to_argb_u32()),
+                        src.blend_over(dst).to_argb_u32(),
+                        "a={a} s={s} d={d}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn damage_set_coalesces_caps_and_clips() {
+        let mut d = DamageSet::new();
+        assert!(d.is_empty() && d.bounding_rect().is_none());
+        d.add_rect(DamageRect::new(0, 0, 10, 10));
+        d.add_rect(DamageRect::new(10, 0, 10, 10)); // touching: merges
+        d.add_rect(DamageRect::new(100, 100, 5, 5)); // separate
+        d.add_rect(DamageRect::new(0, 0, 0, 9)); // empty: ignored
+        assert_eq!(d.rects().len(), 2);
+        assert_eq!(d.bounding_rect(), Some(DamageRect::new(0, 0, 105, 105)));
+        assert_eq!(d.area(), 20 * 10 + 25);
+        assert!(!d.covers_frame(105, 105));
+        // Flood collapses to one bounding rect, bounded storage.
+        let mut flood = DamageSet::new();
+        for i in 0..500 {
+            flood.add_rect(DamageRect::new(i * 10, i * 10, 2, 2));
+        }
+        assert!(flood.rects().len() <= DamageSet::MAX_RECTS);
+        flood.clip_to_frame(100, 50);
+        assert!(flood
+            .rects()
+            .iter()
+            .all(|r| r.x >= 0 && r.y >= 0 && r.right() <= 100 && r.bottom() <= 50));
+        assert_eq!(
+            DamageRect::new(-5, 5, 20, 20).to_present_region(100, 100),
+            Some((0, 5, 15, 20))
+        );
+        assert_eq!(
+            DamageRect::new(200, 0, 5, 5).to_present_region(100, 100),
+            None
+        );
+        let mut full = DamageSet::new();
+        full.add_rect(DamageRect::new(0, 0, 64, 48));
+        assert!(full.covers_frame(64, 48));
+        assert_eq!(full.take_rects().len(), 1);
+        assert!(full.is_empty());
+    }
+
+    #[test]
+    fn compute_damage_diff_rows() {
+        let mut prev = Framebuffer::new(20, 10);
+        prev.fill(Color::WHITE);
+        let mut fb = prev.clone();
+        assert!(fb.compute_damage(&prev).is_empty(), "identical frames");
+        fb.fill_rect(3, 2, 4, 3, Color::BLACK);
+        fb.fill_rect(15, 8, 2, 1, Color::BLACK);
+        let d = fb.compute_damage(&prev);
+        assert_eq!(d.rects().len(), 2);
+        assert!(d.rects().contains(&DamageRect::new(3, 2, 4, 3)));
+        assert!(d.rects().contains(&DamageRect::new(15, 8, 2, 1)));
+        assert_eq!(d.bounding_rect(), Some(DamageRect::new(3, 2, 14, 7)));
+        // Size change / empty prev: full damage.
+        let other = Framebuffer::new(10, 10);
+        assert!(fb.compute_damage(&other).covers_frame(20, 10));
+        assert!(fb
+            .compute_damage(&Framebuffer::new(0, 0))
+            .covers_frame(20, 10));
+    }
+
+    #[test]
+    fn frame_pacer_coalesces_and_paces() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::with_interval(Duration::from_millis(16));
+        assert!(!pacer.is_due(t0) && pacer.wait_duration(t0).is_none());
+        pacer.request_redraw();
+        pacer.request_redraw();
+        pacer.request_redraw();
+        assert_eq!(pacer.coalesced_requests(), 2);
+        assert!(pacer.is_due(t0), "first frame immediate");
+        assert!(pacer.take_due(t0));
+        assert!(!pacer.has_pending());
+        pacer.request_redraw();
+        assert!(!pacer.is_due(t0 + Duration::from_millis(8)));
+        assert_eq!(
+            pacer.wait_duration(t0 + Duration::from_millis(8)),
+            Some(Duration::from_millis(8))
+        );
+        assert!(!pacer.take_due(t0 + Duration::from_millis(8)));
+        assert!(pacer.take_due(t0 + Duration::from_millis(16)));
+        // Late frame: no catch-up spiral.
+        pacer.request_redraw();
+        assert!(pacer.take_due(t0 + Duration::from_millis(500)));
+        pacer.request_redraw();
+        assert!(!pacer.is_due(t0 + Duration::from_millis(508)));
+        // Hostile fps values clamp instead of panicking.
+        assert_eq!(
+            FramePacer::with_fps(f64::NAN).interval(),
+            FramePacer::with_fps(60.0).interval()
+        );
+        assert!(FramePacer::with_fps(1e9).interval() >= Duration::from_millis(1));
     }
 }

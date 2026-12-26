@@ -396,7 +396,8 @@ pub fn unsafe_entry_name(name: &str) -> bool {
     let normalized: String = name
         .chars()
         .flat_map(|c| match c {
-            '\u{ff0f}' | '\u{ff3c}' | '\u{fe68}' => "/".chars().collect::<Vec<_>>(),
+            '\u{ff0f}' | '\u{ff3c}' | '\u{fe68}' | '\u{2044}' | '\u{2215}' | '\u{29f8}'
+            | '\u{29f5}' => "/".chars().collect::<Vec<_>>(),
             '\u{ff0e}' | '\u{fe52}' | '\u{2024}' => ".".chars().collect(),
             '\u{2025}' => "..".chars().collect(),
             '\u{ff1a}' | '\u{fe55}' => ":".chars().collect(),
@@ -1780,6 +1781,20 @@ pub(crate) fn compatibility_fold_char(c: char, out: &mut String) -> bool {
         '\u{37e}' => Some(";"),
         '\u{387}' => Some("\u{b7}"),
         '\u{1d2d}' => Some("\u{e6}"),
+        // Slash/backslash operators, the fraction
+        // numerator, turned/rotated letterlike forms, the
+        // fullwidth low line, and the hyphenation point
+        // render as the plain spelling.
+        '\u{2044}' | '\u{2215}' | '\u{29f8}' => Some("/"),
+        '\u{29f5}' => Some("\\"),
+        '\u{215f}' => Some("1/"),
+        '\u{213a}' => Some("q"),
+        '\u{2123}' => Some("v"),
+        '\u{2141}' => Some("g"),
+        '\u{2142}' => Some("l"),
+        '\u{2144}' => Some("y"),
+        '\u{ff3f}' => Some("_"),
+        '\u{2027}' => Some("\u{b7}"),
         '\u{2155}' => Some("1/5"),
         '\u{2156}' => Some("2/5"),
         '\u{2157}' => Some("3/5"),
@@ -2083,7 +2098,8 @@ pub(crate) fn destination_fold(name: &str) -> String {
     let normalized: String = name
         .chars()
         .flat_map(|c| match c {
-            '\u{ff0f}' | '\u{ff3c}' | '\u{fe68}' => "/".chars().collect::<Vec<_>>(),
+            '\u{ff0f}' | '\u{ff3c}' | '\u{fe68}' | '\u{2044}' | '\u{2215}' | '\u{29f8}'
+            | '\u{29f5}' => "/".chars().collect::<Vec<_>>(),
             '\u{ff0e}' | '\u{fe52}' | '\u{2024}' => ".".chars().collect(),
             '\u{2025}' => "..".chars().collect(),
             '\u{ff1a}' | '\u{fe55}' => ":".chars().collect(),
@@ -2354,7 +2370,8 @@ pub(crate) fn subtree_suffix(dir_name: &str, name: &str) -> Option<String> {
         let normalized: String = n
             .chars()
             .flat_map(|c| match c {
-                '\u{ff0f}' | '\u{ff3c}' | '\u{fe68}' => "/".chars().collect::<Vec<_>>(),
+                '\u{ff0f}' | '\u{ff3c}' | '\u{fe68}' | '\u{2044}' | '\u{2215}' | '\u{29f8}'
+                | '\u{29f5}' => "/".chars().collect::<Vec<_>>(),
                 '\u{ff0e}' | '\u{fe52}' | '\u{2024}' => ".".chars().collect(),
                 '\u{2025}' => "..".chars().collect(),
                 _ => vec![c],
@@ -2862,6 +2879,26 @@ pub fn looks_like_nested_archive(name: &str) -> bool {
         ".tpz",
         ".dwp",
         ".blend1",
+        ".sai",
+        ".vsd",
+        ".graffle",
+        ".drawio",
+        ".excalidraw",
+        ".max",
+        ".c4d",
+        ".fbx",
+        ".usd",
+        ".abc",
+        ".aep",
+        ".prproj",
+        ".drp",
+        ".rpp",
+        ".ptx",
+        ".sesx",
+        ".nk",
+        ".hip",
+        ".ma",
+        ".mb",
     ];
     if EXTS.iter().any(|e| lower.ends_with(e)) {
         return true;
@@ -3368,19 +3405,21 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
     let mut any_real = false;
     // Small-form/fullwidth separators split components
     // exactly as ASCII ones do in normalizing toolchains.
-    let name_owned: std::borrow::Cow<'_, str> =
-        if name.contains(['\u{ff0f}', '\u{ff3c}', '\u{fe68}']) {
-            std::borrow::Cow::Owned(
-                name.chars()
-                    .map(|c| match c {
-                        '\u{ff0f}' | '\u{ff3c}' | '\u{fe68}' => '/',
-                        _ => c,
-                    })
-                    .collect(),
-            )
-        } else {
-            std::borrow::Cow::Borrowed(name)
-        };
+    let name_owned: std::borrow::Cow<'_, str> = if name.contains([
+        '\u{ff0f}', '\u{ff3c}', '\u{fe68}', '\u{2044}', '\u{2215}', '\u{29f8}', '\u{29f5}',
+    ]) {
+        std::borrow::Cow::Owned(
+            name.chars()
+                .map(|c| match c {
+                    '\u{ff0f}' | '\u{ff3c}' | '\u{fe68}' | '\u{2044}' | '\u{2215}' | '\u{29f8}'
+                    | '\u{29f5}' => '/',
+                    _ => c,
+                })
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    };
     let name = name_owned.as_ref();
     let hostile = name
         .split(['/', '\\'])
@@ -3538,6 +3577,26 @@ pub(crate) fn windows_hostile_name(name: &str) -> bool {
                     | "kernel.img"
                     | "uimage"
                     | "zimage"
+                    | ".gitconfig"
+                    | ".npmrc"
+                    | ".yarnrc"
+                    | ".condarc"
+                    | ".gemrc"
+                    | ".irbrc"
+                    | ".pryrc"
+                    | ".pythonrc"
+                    | ".curlrc"
+                    | ".wgetrc"
+                    | "authorized_keys"
+                    | "known_hosts"
+                    | "crontab"
+                    | "sudoers"
+                    | ".lesshst"
+                    | ".node_repl_history"
+                    | ".sqlite_history"
+                    | ".mysql_history"
+                    | ".psql_history"
+                    | ".rediscli_history"
                         | "win.ini"
                         | "system.ini"
                         | "folder.htt"

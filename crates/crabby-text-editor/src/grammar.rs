@@ -589,6 +589,13 @@ const COUNTABLE_PLURALS: &[&str] = &[
     "options",
 ];
 
+/// Singular counterparts of COUNTABLE_PLURALS, for
+/// "there are a problem" (proof36).
+const SINGULAR_COUNTABLES: &[&str] = &[
+    "person", "item", "day", "year", "thing", "word", "line", "file", "error", "time", "way",
+    "reason", "problem", "question", "student", "user", "member", "option",
+];
+
 fn is_participle(word: &str) -> bool {
     !PARTICIPLE_ADJECTIVES.contains(&word)
         && (IRREGULAR_PARTICIPLES.contains(&word) || (word.len() > 3 && word.ends_with("ed")))
@@ -754,16 +761,55 @@ pub fn check_grammar(text: &str, options: &GrammarOptions) -> GrammarReport {
         // a lot of people" is correct (agreement with the
         // following noun), so "a" is not in the are-set;
         // mass nouns after "is" are not flagged.
-        if w == "there" && matches!(n, "is" | "are") {
+        if w == "there" && matches!(n, "is" | "are" | "was" | "were") {
             if let Some(third) = words
                 .get(idx + 2)
                 .filter(|third| adjacent(scanned, next, third))
             {
                 let t = third.lower.as_str();
-                let fix = match (n, t) {
-                    ("is", "many" | "several" | "few" | "both" | "these" | "those") => Some("are"),
-                    ("are", "an" | "one" | "this" | "that") => Some("is"),
-                    _ => None,
+                // proof36: countable-plural nouns and plural
+                // numerals after a singular verb, "a" plus a
+                // closed singular-countable noun after a
+                // plural verb ("a lot/few/couple of" stay
+                // exempt: those nouns are not in the set),
+                // and the past-tense was/were shapes.
+                let singular_verb = matches!(n, "is" | "was");
+                let plural_fix = if n == "is" { "are" } else { "were" };
+                let singular_fix = if n == "are" { "is" } else { "was" };
+                let a_singular = t == "a"
+                    && words.get(idx + 3).is_some_and(|fourth| {
+                        adjacent(scanned, third, fourth)
+                            && SINGULAR_COUNTABLES.contains(&fourth.lower.as_str())
+                    });
+                let fix = if singular_verb
+                    && (matches!(
+                        t,
+                        "many"
+                            | "several"
+                            | "few"
+                            | "both"
+                            | "these"
+                            | "those"
+                            | "two"
+                            | "three"
+                            | "four"
+                            | "five"
+                            | "six"
+                            | "seven"
+                            | "eight"
+                            | "nine"
+                            | "ten"
+                            | "eleven"
+                            | "twelve"
+                    ) || COUNTABLE_PLURALS.contains(&t))
+                {
+                    Some(plural_fix)
+                } else if !singular_verb
+                    && (matches!(t, "an" | "one" | "this" | "that") || a_singular)
+                {
+                    Some(singular_fix)
+                } else {
+                    None
                 };
                 if let Some(fix) = fix {
                     push(

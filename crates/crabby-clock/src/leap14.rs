@@ -3113,7 +3113,16 @@ pub fn resample_series(
             // call instead of surfacing as `Some(inf)`.
             let aggregated = match agg {
                 BucketAgg::Mean => mean_scaled14(values),
-                BucketAgg::Sum => values.iter().sum(),
+                // Compensated sum: thousands of tiny
+                // samples below half the running total's
+                // spacing vanished naively (proof 36). A
+                // genuinely overflowing sum still refuses
+                // through `finite_some` below.
+                BucketAgg::Sum => {
+                    let (sum, compensation) =
+                        values.iter().copied().fold((0.0, 0.0), compensated_add14);
+                    sum + compensation
+                }
                 BucketAgg::Min => values.iter().copied().fold(f64::INFINITY, f64::min),
                 BucketAgg::Max => values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
                 BucketAgg::First => values[0],

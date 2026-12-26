@@ -81,7 +81,10 @@ impl App {
             .map(|t| FocusTarget::Tab(t.id))
             .collect();
         out.push(FocusTarget::NewTab);
-        for (id, _) in Self::top_buttons(0.0) {
+        // Enumerate at the real width: width 0 takes the
+        // narrow essentials-only branch, which made five drawn
+        // buttons unreachable by keyboard/AT at every width.
+        for (id, _) in Self::top_buttons(self.win_w) {
             out.push(FocusTarget::TopButton(id));
         }
         for i in 0..4 {
@@ -102,8 +105,19 @@ impl App {
         if self.view == ViewMode::List && !self.dual {
             // One Tab stop per visible sortable details column,
             // in display order (rating/tags are display-only).
-            for (column, _) in self.detail_columns.columns() {
-                if let Some(key) = column.sort_key() {
+            let spans = self.column_spans(
+                self.content_left(self.win_w),
+                self.content_right(self.win_w),
+                i18n::is_rtl(),
+            );
+            for span in spans {
+                // Clipped-away columns (width < 16) are not
+                // drawn or clickable; they must not be Tab
+                // stops either.
+                if span.width < 16.0 {
+                    continue;
+                }
+                if let Some(key) = span.column.sort_key() {
                     out.push(FocusTarget::Sort(key));
                 }
             }
@@ -649,18 +663,27 @@ impl App {
         match target {
             FocusTarget::Tab(id) => self.activate_tab(id),
             FocusTarget::NewTab => self.new_tab(),
-            FocusTarget::TopButton(id) => match id {
-                "theme" => self.toggle_theme(),
-                "preview" => self.toggle_preview(),
-                "dual" => self.toggle_dual(),
-                "terminal" => self.toggle_terminal(),
-                "settings" => self.open_settings(0),
-                "view-list" => self.set_view(ViewMode::List),
-                "view-grid" => self.set_view(ViewMode::Grid),
-                "view-columns" => self.set_view(ViewMode::Columns),
-                "view-gallery" => self.set_view(ViewMode::Gallery),
-                _ => {}
-            },
+            FocusTarget::TopButton(id)
+                if Self::top_buttons(self.win_w)
+                    .iter()
+                    .any(|(bid, _)| *bid == id) =>
+            {
+                match id {
+                    "theme" => self.toggle_theme(),
+                    "preview" => self.toggle_preview(),
+                    "dual" => self.toggle_dual(),
+                    "terminal" => self.toggle_terminal(),
+                    "settings" => self.open_settings(0),
+                    "view-list" => self.set_view(ViewMode::List),
+                    "view-grid" => self.set_view(ViewMode::Grid),
+                    "view-columns" => self.set_view(ViewMode::Columns),
+                    "view-gallery" => self.set_view(ViewMode::Gallery),
+                    _ => {}
+                }
+            }
+            // Stale focus on a control the narrow layout hid:
+            // never activate an invisible button/place.
+            FocusTarget::TopButton(_) => return false,
             FocusTarget::Nav(i) => match i {
                 0 => self.go_history(-1),
                 1 => self.go_history(1),
@@ -681,6 +704,9 @@ impl App {
                 self.search.select_all();
             }
             FocusTarget::Place(i) => {
+                if !sidebar_visible(self.win_w) {
+                    return false;
+                }
                 if let Some(place) = self.places.get(i) {
                     let path = place.path.clone();
                     self.navigate(path);
@@ -731,6 +757,9 @@ impl App {
                     .column_spans(list_x, right, i18n::is_rtl())
                     .into_iter()
                     .find(|s| s.column.sort_key() == Some(key))?;
+                if span.width < 16.0 {
+                    return None;
+                }
                 Rect::new(
                     span.x + 4.0,
                     header_y + 4.0,
@@ -865,7 +894,7 @@ impl App {
                 if let Some(id) = action_id.strip_prefix("tab:") {
                     id.parse::<u64>().ok().map(FocusTarget::Tab)
                 } else if let Some(id) = action_id.strip_prefix("top:") {
-                    Self::top_buttons(0.0)
+                    Self::top_buttons(self.win_w)
                         .into_iter()
                         .find(|(bid, _)| *bid == id)
                         .map(|(bid, _)| FocusTarget::TopButton(bid))
@@ -1646,9 +1675,9 @@ impl App {
                 } else {
                     i18n::tf("a11y.sort_by", &[("label", &label)])
                 };
-                let r = self
-                    .focus_rect(FocusTarget::Sort(key), w, h)
-                    .unwrap_or(Rect::ZERO);
+                let Some(r) = self.focus_rect(FocusTarget::Sort(key), w, h) else {
+                    continue;
+                };
                 header_children.push(
                     b.node(Role::Button, name, r)
                         .action_id(format!(
@@ -3008,6 +3037,34 @@ mod tests {
         // Stale focus/anchor after the list shrank fall through.
         assert_eq!(roving_row_index(Some(9), Some(2), None, 5), Some(2));
         assert_eq!(roving_row_index(Some(9), Some(9), None, 5), Some(0));
+    }
+
+    #[test]
+    fn top_button_focus_targets_follow_window_width() {
+        let mut app = App::new();
+        app.win_w = 1180.0;
+        let wide = app
+            .focus_targets()
+            .iter()
+            .filter(|t| matches!(t, FocusTarget::TopButton(_)))
+            .count();
+        assert_eq!(wide, 9, "all drawn top buttons are Tab stops");
+        assert_eq!(
+            app.focus_target_for("top:terminal"),
+            Some(FocusTarget::TopButton("terminal"))
+        );
+        app.win_w = 400.0;
+        let narrow = app
+            .focus_targets()
+            .iter()
+            .filter(|t| matches!(t, FocusTarget::TopButton(_)))
+            .count();
+        assert_eq!(narrow, 4, "only essentials below 520px");
+        assert_eq!(app.focus_target_for("top:terminal"), None);
+        assert_eq!(
+            app.focus_target_for("top:settings"),
+            Some(FocusTarget::TopButton("settings"))
+        );
     }
 
     #[test]

@@ -665,6 +665,12 @@ pub fn parse_output(text: &str) -> ParseReport {
                 }
             }
         }
+        // pytest short summary: FAILED path::test - msg
+        if let Some(item) = parse_pytest_summary(trimmed) {
+            eslint_path = None;
+            push(&mut report, item);
+            continue;
+        }
         // MSVC / tsc: path(line,col): severity CODE: message
         if let Some(item) = parse_msvc(trimmed) {
             eslint_path = None;
@@ -679,6 +685,12 @@ pub fn parse_output(text: &str) -> ParseReport {
         }
         // tsc pretty form: path:line:col - severity CODE: msg
         if let Some(item) = parse_tsc_dash_form(trimmed) {
+            eslint_path = None;
+            push(&mut report, item);
+            continue;
+        }
+        // Java stack frame: at pkg.Class.method(File.java:line)
+        if let Some(item) = parse_java_frame(trimmed) {
             eslint_path = None;
             push(&mut report, item);
             continue;
@@ -1087,6 +1099,79 @@ fn parse_node_frame(line: &str) -> Option<QuickfixItem> {
     };
     let mut item = QuickfixItem::new(path, l, c, Severity::Error, message);
     item.source = Some("node".into());
+    Some(item)
+}
+
+/// Java stack frame: `at com.example.App.main(App.java:42)`
+/// (proof36: file:line with no column, so the Node parser
+/// refused every frame). Native Method / Unknown Source
+/// frames have no location and stay unparsed. The class
+/// must be dotted and the file a JVM source name, so
+/// prose starting with "at" is not a frame.
+fn parse_java_frame(line: &str) -> Option<QuickfixItem> {
+    let rest = line.strip_prefix("at ")?;
+    // No space before the paren, unlike Node frames.
+    let (func, loc) = rest.rsplit_once('(')?;
+    let loc = loc.strip_suffix(')')?;
+    let func = func.trim();
+    if !func.contains('.')
+        || func.chars().any(char::is_whitespace)
+        || !func
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '$' | '_' | '/'))
+    {
+        return None;
+    }
+    let (file, line_no) = loc.rsplit_once(':')?;
+    let line_no = parse_pos(line_no)?;
+    if file.contains(char::is_whitespace)
+        || !matches!(
+            file.rsplit('.').next(),
+            Some("java" | "kt" | "scala" | "groovy")
+        )
+        || file
+            .rsplit_once('.')
+            .is_none_or(|(stem, _)| stem.is_empty())
+    {
+        return None;
+    }
+    let mut item = QuickfixItem::new(file, line_no - 1, 0, Severity::Error, format!("at {func}"));
+    item.source = Some("java".into());
+    Some(item)
+}
+
+/// pytest short summary: `FAILED path::test - message`
+/// / `ERROR path::Class::test - message` (proof36:
+/// matched no form). The summary carries no line number,
+/// so the item lands on line 1 of the file with the test
+/// name in the message rather than inventing a line.
+fn parse_pytest_summary(line: &str) -> Option<QuickfixItem> {
+    let rest = line
+        .strip_prefix("FAILED ")
+        .or_else(|| line.strip_prefix("ERROR "))?;
+    let (nodeid, message) = match rest.split_once(" - ") {
+        Some((nodeid, message)) => (nodeid.trim(), Some(message.trim())),
+        None => (rest.trim(), None),
+    };
+    let (path, test) = nodeid.split_once("::")?;
+    if path.contains(char::is_whitespace)
+        || !path.ends_with(".py")
+        || path.len() <= 3
+        || test.is_empty()
+        || !test
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        || test.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    let message = match message {
+        Some(message) if !message.is_empty() => format!("{test}: {message}"),
+        _ => test.to_string(),
+    };
+    let mut item = QuickfixItem::new(path, 0, 0, Severity::Error, message);
+    item.source = Some("pytest".into());
     Some(item)
 }
 

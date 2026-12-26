@@ -1631,8 +1631,30 @@ impl ProgressSurface {
         let Some(dir) = &self.data_dir else {
             return 0;
         };
-        let Ok(text) = std::fs::read_to_string(progress_path(dir)) else {
-            return 0;
+        // Bounded read enforced while reading: the seam is
+        // cross-process, so a crafted multi-GB file must not
+        // be slurped whole on every shell tick. Oversize or
+        // unreadable keeps the previous model, like a missing
+        // file. Legit seam: <=1024 short lines, well under cap.
+        const MAX_SEAM_BYTES: u64 = 1024 * 1024;
+        let text = {
+            use std::io::Read;
+            let Ok(mut f) = std::fs::File::open(progress_path(dir)) else {
+                return 0;
+            };
+            let mut buf = Vec::new();
+            if f.by_ref()
+                .take(MAX_SEAM_BYTES + 1)
+                .read_to_end(&mut buf)
+                .is_err()
+                || buf.len() as u64 > MAX_SEAM_BYTES
+            {
+                return 0;
+            }
+            let Ok(text) = String::from_utf8(buf) else {
+                return 0;
+            };
+            text
         };
         let mut model = TaskbarProgress::new();
         let mut reports: std::collections::BTreeMap<u64, SeamReport> = Default::default();
@@ -1655,11 +1677,18 @@ impl ProgressSurface {
                     "error" => ProgressState::Error,
                     _ => continue,
                 };
+                // Reject oversized captions before the replace
+                // chain, and store only the sanitized form so a
+                // crafted caption is never retained/re-persisted
+                // unsanitized.
+                if caption.len() > 512 {
+                    continue;
+                }
                 let caption = if *caption == "-" {
                     None
                 } else {
-                    Some(
-                        caption
+                    crate::taskbar_progress_model::sanitize_caption(
+                        &caption
                             .replace("%09", "\t")
                             .replace("%0A", "\n")
                             .replace("%0D", "\r")
@@ -18568,6 +18597,24 @@ mod tests {
         // Stale reports expire instead of pinning a phantom bar.
         let stale = ProgressSurface::load(&dir, 1000 + 10_000);
         assert!(stale.app_progress("crabbyfiles").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_seam_oversized_file_is_refused() {
+        let dir = std::env::temp_dir().join(format!("crabby-progress-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // One valid line buried after >1 MiB of caption junk:
+        // the bounded read refuses the whole seam promptly.
+        let junk = "x".repeat(1024 * 1024 + 64);
+        std::fs::write(
+            progress_path(&dir),
+            format!("report\t7\tapp\tnormal\t0.5\t{junk}\t1000\n"),
+        )
+        .unwrap();
+        let p = ProgressSurface::load(&dir, 1005);
+        assert!(p.app_progress("app").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

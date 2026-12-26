@@ -75,6 +75,52 @@ pub const WARNING_THRESHOLDS_MINS: [u32; 2] = [15, 5];
 /// longer than this are sleep/clock jumps, not usage.
 pub const MAX_ACCRUE_PER_TICK_SECS: u64 = 15 * 60;
 
+/// Most events queued during a recording outage (proof36):
+/// a long outage with a toggling decision must not grow the
+/// queue without bound. Oldest non-Blocked events drop
+/// first, so the latest Blocked transition survives.
+pub const MAX_PENDING_EVENTS: usize = 64;
+
+/// Identity rules mirroring the gate seam / family model
+/// (proof36): a junk child/category/app identity must be
+/// refused before accruing, not ticked as a ready watcher
+/// whose gate publish then fails against a stale seam.
+fn validate_identity(child: &str, category: Option<&str>, app: Option<&str>) -> io::Result<()> {
+    fn clean(what: &str, value: &str, max: usize) -> io::Result<()> {
+        if value.is_empty()
+            || value.len() > max
+            || value.trim() != value
+            || value.eq_ignore_ascii_case("none")
+            || value.chars().any(|c| {
+                c.is_control()
+                    || crate::settings_bundle::is_bidi_or_zero_width(c)
+                    || matches!(c, '\u{2028}' | '\u{2029}')
+                    || (c.is_whitespace() && c != ' ')
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid {what} identity: {value:?}"),
+            ));
+        }
+        Ok(())
+    }
+    clean("child", child, 64)?;
+    if child.contains(['=', ':']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid child identity: {child:?}"),
+        ));
+    }
+    if let Some(category) = category {
+        clean("category", category, 64)?;
+    }
+    if let Some(app) = app {
+        clean("app", app, 96)?;
+    }
+    Ok(())
+}
+
 /// Something a shell would surface to the child or parent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionEvent {
@@ -392,6 +438,7 @@ impl FamilySessionWatcher {
                 format!("invalid hour {hour}: must be 0..=23"),
             ));
         }
+        validate_identity(&self.child, self.category(), self.app())?;
         self.accrue_to(now_secs);
         let recorded = match self.record_accrued(roots, date) {
             Ok(recorded) => recorded,
@@ -399,6 +446,14 @@ impl FamilySessionWatcher {
                 let (decision, _launch) = self.decide(roots, date, hour);
                 let events = self.observe(&decision);
                 self.pending_events.extend(events);
+                while self.pending_events.len() > MAX_PENDING_EVENTS {
+                    let drop = self
+                        .pending_events
+                        .iter()
+                        .position(|e| !matches!(e, SessionEvent::Blocked(_)))
+                        .unwrap_or(0);
+                    self.pending_events.remove(drop);
+                }
                 return Err(e);
             }
         };
@@ -457,6 +512,9 @@ impl FamilySessionWatcher {
         category: Option<&str>,
         app: Option<&str>,
     ) -> io::Result<u32> {
+        // A junk target identity refuses before accruing or
+        // flushing, leaving the watcher untouched (proof36).
+        validate_identity(child, category, app)?;
         self.accrue_to(now_secs);
         let flushed = self.record_accrued(roots, date)?;
         // Switching to the identical child/category/app is a
@@ -476,7 +534,10 @@ impl FamilySessionWatcher {
         self.accrued_unrecorded_secs = 0;
         self.last_decision = None;
         self.warned = [false; WARNING_THRESHOLDS_MINS.len()];
-        self.pending_events.clear();
+        // Queued events are NOT cleared (proof36): flush()
+        // cannot deliver them, so clearing here would drop a
+        // Blocked transition silently. They deliver ahead of
+        // the new child's first tick events.
         Ok(flushed)
     }
 }
@@ -1123,6 +1184,135 @@ mod proof35_tests {
                 .iter()
                 .any(|e| matches!(e, SessionEvent::Blocked(_))),
             "profile removal raised no Blocked event: {:?}",
+            t.events
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof36_tests {
+    use super::*;
+    fn roots(tag: &str) -> BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-proof36-famsess-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+    fn seed_kid(r: &BackendRoots) {
+        let mut s = crate::settings_family::FamilySettings::default();
+        let mut kid = crate::settings_family::ChildProfile::new(
+            "Kid",
+            crate::settings_family::AgeBand::Under13,
+        )
+        .unwrap();
+        kid.screen_time_daily_limit_mins = Some(60);
+        kid.bedtime = Some(crate::settings_family::BedtimeWindow::new(20, 7).unwrap());
+        s.add_child(kid).unwrap();
+        let mut jo = crate::settings_family::ChildProfile::new(
+            "Jo",
+            crate::settings_family::AgeBand::Under13,
+        )
+        .unwrap();
+        jo.screen_time_daily_limit_mins = Some(60);
+        s.add_child(jo).unwrap();
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(r, "family"),
+            s.to_text(),
+        )
+        .unwrap();
+    }
+    const DATE: &str = "2026-12-18";
+    #[test]
+    fn proof36_watcher_junk_identity_refused_before_accrual() {
+        let r = roots("junk");
+        seed_kid(&r);
+        for child in [
+            "",
+            " Kid",
+            "Kid ",
+            "Kid\u{202e}",
+            "a=b",
+            "a:b",
+            "Kid\u{2028}x",
+        ] {
+            let mut w = FamilySessionWatcher::new(child, None);
+            assert!(
+                w.tick(&r, 1_000, DATE, 12).is_err(),
+                "junk child identity ticked ready: {child:?}"
+            );
+            assert_eq!(w.accrued_unrecorded_secs(), 0);
+        }
+        // Junk category/app identities are refused too, and a
+        // switch to a junk child leaves the watcher untouched.
+        let mut w = FamilySessionWatcher::new_with_app("Kid", Some(" games"), None);
+        assert!(w.tick(&r, 1_000, DATE, 12).is_err());
+        let mut w = FamilySessionWatcher::new_with_app("Kid", None, Some("none"));
+        assert!(w.tick(&r, 1_000, DATE, 12).is_err());
+        let mut w = FamilySessionWatcher::new("Kid", None);
+        w.tick(&r, 0, DATE, 12).unwrap();
+        assert!(w.switch(&r, 30, DATE, " Jo", None).is_err());
+        assert_eq!(w.child(), "Kid");
+    }
+    #[test]
+    fn proof36_pending_events_bounded_during_outage() {
+        let r = roots("pending-bound");
+        seed_kid(&r);
+        let mut w = FamilySessionWatcher::new("Kid", None);
+        w.tick(&r, 0, DATE, 12).unwrap();
+        std::fs::write(crate::family_usage::usage_file(&r), "garbage\n").unwrap();
+        // Flip allowed<->bedtime every minute while recording
+        // fails: queued events must stay bounded, not grow
+        // with the outage length.
+        for i in 1..=200i64 {
+            let hour = if i % 2 == 0 { 12 } else { 21 };
+            assert!(w.tick(&r, i * 60, DATE, hour).is_err());
+        }
+        std::fs::remove_file(crate::family_usage::usage_file(&r)).unwrap();
+        let t = w.tick(&r, 200 * 60, DATE, 21).unwrap();
+        // Queued events are capped; the recovery tick's own
+        // transition adds at most DecisionChanged+Blocked.
+        assert!(
+            t.events.len() <= MAX_PENDING_EVENTS + 2,
+            "pending events unbounded: {} delivered",
+            t.events.len()
+        );
+        assert!(
+            t.events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::Blocked(_))),
+            "latest blocked transition lost in the bound: {:?}",
+            t.events
+        );
+    }
+    #[test]
+    fn proof36_pending_blocked_not_lost_on_flush_and_switch() {
+        let r = roots("pending-switch");
+        seed_kid(&r);
+        let mut w = FamilySessionWatcher::new("Kid", None);
+        w.tick(&r, 0, DATE, 12).unwrap();
+        std::fs::write(crate::family_usage::usage_file(&r), "garbage\n").unwrap();
+        assert!(w.tick(&r, 120, DATE, 21).is_err());
+        std::fs::remove_file(crate::family_usage::usage_file(&r)).unwrap();
+        // Flush records the minutes but cannot deliver events;
+        // switching child must not silently drop the queued
+        // Blocked transition.
+        assert_eq!(w.flush(&r, DATE).unwrap(), 2);
+        w.switch(&r, 120, DATE, "Jo", None).unwrap();
+        let t = w.tick(&r, 120, DATE, 12).unwrap();
+        assert!(
+            t.events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::Blocked(_))),
+            "queued Blocked lost across flush+switch: {:?}",
             t.events
         );
     }

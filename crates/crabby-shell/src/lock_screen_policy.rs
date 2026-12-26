@@ -568,6 +568,14 @@ impl LockSession {
         if matches!(self.state, LockState::Lockout { .. }) {
             return; // never shorten an active lockout by re-locking
         }
+        if self.state == LockState::Locked {
+            // Already locked: re-locking is not a new event.
+            // Logging alternating reasons would flood the
+            // bounded audit and evict the unlock record
+            // (proof36).
+            self.weak_since_unix = None;
+            return;
+        }
         self.state = LockState::Locked;
         self.weak_since_unix = None;
         self.log(now_unix, &format!("locked:{}", reason.as_str()));
@@ -584,6 +592,10 @@ impl LockSession {
         now_unix: i64,
     ) -> AttemptVerdict {
         if self.state == LockState::Unlocked {
+            // Probing credentials against an unlocked session
+            // leaves a (coalesced) audit trace instead of
+            // silently reporting Unlocked (proof36).
+            self.log(now_unix, "attempt-while-unlocked");
             return AttemptVerdict::Unlocked;
         }
         if let LockState::Lockout { until_unix } = self.state {
@@ -1202,5 +1214,73 @@ mod proof35_tests {
             "negative/unknown away duration treated as a short sleep"
         );
         assert!(s.is_locked());
+    }
+}
+
+#[cfg(test)]
+mod proof36_tests {
+    use super::*;
+    fn unlocked() -> LockSession {
+        let mut s = LockSession::new(LockPolicy::default(), 0);
+        let avail: BTreeSet<AuthMethod> = [AuthMethod::Password].into_iter().collect();
+        assert_eq!(
+            s.attempt(AuthMethod::Password, AuthOutcome::Success, &avail, 1),
+            AttemptVerdict::Unlocked
+        );
+        s
+    }
+    #[test]
+    fn proof36_attempt_while_unlocked_is_audited() {
+        let mut s = unlocked();
+        let avail: BTreeSet<AuthMethod> = [AuthMethod::Password].into_iter().collect();
+        // Probing credentials against an unlocked session must
+        // leave an audit trace, not silently report Unlocked.
+        assert_eq!(
+            s.attempt(
+                AuthMethod::Password,
+                AuthOutcome::WrongCredential,
+                &avail,
+                2
+            ),
+            AttemptVerdict::Unlocked
+        );
+        assert!(
+            s.audit()
+                .iter()
+                .any(|e| e.event.starts_with("attempt-while-unlocked")),
+            "attempt while unlocked left no audit: {:?}",
+            s.audit()
+        );
+        // Repeated probing coalesces instead of flooding.
+        for t in 3..50 {
+            s.attempt(
+                AuthMethod::Password,
+                AuthOutcome::WrongCredential,
+                &avail,
+                t,
+            );
+        }
+        assert!(s.audit().len() < 10, "audit flooded: {}", s.audit().len());
+    }
+    #[test]
+    fn proof36_relock_alternating_reasons_do_not_flood_audit() {
+        let mut s = unlocked();
+        // Alternating re-lock reasons while already locked
+        // must not evict the unlock record from the audit.
+        for i in 0..300 {
+            let reason = if i % 2 == 0 {
+                LockReason::Manual
+            } else {
+                LockReason::IdleTimeout
+            };
+            s.lock(reason, 10 + i);
+        }
+        assert!(s.is_locked());
+        assert!(
+            s.audit().iter().any(|e| e.event.starts_with("unlocked")),
+            "unlock record evicted by re-lock spam: {} entries",
+            s.audit().len()
+        );
+        assert!(s.audit().len() < 20, "audit grew to {}", s.audit().len());
     }
 }

@@ -271,8 +271,13 @@ impl NotificationAssembler {
     /// A partial with no displayable text (proof35):
     /// control/format-only payloads sanitise to empty
     /// and count as empty, not as text worth a slot.
+    /// A critical-urgency empty partial is not empty
+    /// for eviction (proof36): the urgency announcement
+    /// is the content, and dropping it before normal
+    /// text partials loses the critical alert.
     fn partial_is_empty(partial: &PartialNotification) -> bool {
-        sanitize_host_text(&partial.title, 1).is_empty()
+        partial.urgency != Urgency::Critical
+            && sanitize_host_text(&partial.title, 1).is_empty()
             && sanitize_host_text(&partial.body, 1).is_empty()
     }
 
@@ -291,7 +296,19 @@ impl NotificationAssembler {
             }
             None if incoming_empty => false,
             None => {
-                self.pending.pop_front();
+                // LRU text before a critical empty partial
+                // (proof36): pop_front alone evicted the
+                // critical announcement when it was oldest.
+                let victim = self
+                    .pending
+                    .iter()
+                    .position(|partial| {
+                        !(partial.urgency == Urgency::Critical
+                            && sanitize_host_text(&partial.title, 1).is_empty()
+                            && sanitize_host_text(&partial.body, 1).is_empty())
+                    })
+                    .unwrap_or(0);
+                self.pending.remove(victim);
                 true
             }
         }
@@ -454,7 +471,7 @@ impl NotificationAssembler {
                         // every slot holds text, drop the
                         // icon chunk instead of a real
                         // notification.
-                        if self.evict_for_new(true) {
+                        if self.evict_for_new(urgency != Some(Urgency::Critical)) {
                             self.pending.push_back(PartialNotification {
                                 id: id.clone(),
                                 title: String::new(),
@@ -535,7 +552,8 @@ impl NotificationAssembler {
                 // Empty incoming partials follow the
                 // icon-first rule (proof35): evict empty
                 // only, else drop the chunk.
-                let incoming_empty = sanitize_host_text(&text, 1).is_empty();
+                let incoming_empty =
+                    urgency != Some(Urgency::Critical) && sanitize_host_text(&text, 1).is_empty();
                 if !self.evict_for_new(incoming_empty) {
                     return None;
                 }

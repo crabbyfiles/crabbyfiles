@@ -696,12 +696,29 @@ pub fn parse_ics_datetime(value: &str) -> Option<i64> {
 }
 
 fn ics_unescape(value: &str) -> String {
-    value
-        .replace("\\n", "\n")
-        .replace("\\N", "\n")
-        .replace("\\,", ",")
-        .replace("\\;", ";")
-        .replace("\\\\", "\\")
+    // Single pass: a replace chain expanding \\n/\\,/\\;
+    // before collapsing \\\\ misreads an escaped backslash
+    // followed by n/,/; (e.g. a Windows path C:\\new).
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n' | 'N') => out.push('\n'),
+            Some(',') => out.push(','),
+            Some(';') => out.push(';'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn ics_escape(value: &str) -> String {
@@ -994,6 +1011,14 @@ mod tests {
         assert!(reply.contains("METHOD:REPLY"));
         assert!(reply.contains("PARTSTAT=ACCEPTED"));
         assert!(reply.contains("UID:evt-1@example.com"));
+    }
+
+    #[test]
+    fn ics_unescape_escaped_backslash_round_trips() {
+        assert_eq!(ics_unescape(r"C:\\new\, plan"), r"C:\new, plan");
+        for s in [r"C:\new", "a,b;c", "line1\nline2", r"\\n"] {
+            assert_eq!(ics_unescape(&ics_escape(s)), s, "{s:?}");
+        }
     }
 
     #[test]

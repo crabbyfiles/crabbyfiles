@@ -126,6 +126,33 @@ fn finite_in19(value: f64, lo: f64, hi: f64) -> bool {
     value.is_finite() && value >= lo && value <= hi
 }
 
+/// One Neumaier (improved Kahan) compensated-addition
+/// step: `(sum, compensation)` plus `x`, where the
+/// compensation accumulates the exact rounding error of
+/// each addition, so thousands of terms below half the
+/// running total's spacing are kept instead of vanishing
+/// (proof 36). A non-finite total keeps the plain sum's
+/// overflow behaviour instead of poisoning the
+/// compensation with NaN.
+fn compensated_add19((sum, compensation): (f64, f64), x: f64) -> (f64, f64) {
+    let total = sum + x;
+    if !total.is_finite() {
+        return (total, 0.0);
+    }
+    let error = if sum.abs() >= x.abs() {
+        (sum - total) + x
+    } else {
+        (x - total) + sum
+    };
+    (total, compensation + error)
+}
+
+/// Compensated sum of an iterator of terms (proof 36).
+fn compensated_sum19(terms: impl Iterator<Item = f64>) -> f64 {
+    let (sum, compensation) = terms.fold((0.0, 0.0), compensated_add19);
+    sum + compensation
+}
+
 // ---------- OpenStreetMap opening_hours ----------
 
 /// One rule of an `opening_hours` value: a month selector
@@ -2446,7 +2473,20 @@ fn ring_series_ok19(series: &[f64]) -> bool {
 }
 
 fn mean19(values: &[f64]) -> f64 {
-    values.iter().sum::<f64>() / values.len() as f64
+    compensated_sum19(values.iter().copied()) / values.len() as f64
+}
+
+/// Upper median of a non-empty slice, by selection on a
+/// copy (linear, so cross-dating's work cap still bounds
+/// the scan). Used as a shift origin inside the bulk of
+/// the series (proof 36).
+fn median19(values: &[f64]) -> f64 {
+    let mut copy = values.to_vec();
+    let mid = copy.len() / 2;
+    let (_, median, _) = copy.select_nth_unstable_by(mid, |a, b| {
+        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    *median
 }
 
 /// Mean sensitivity of a ring-width series: the average
@@ -2457,10 +2497,15 @@ pub fn mean_sensitivity19(series: &[f64]) -> Option<f64> {
     if !ring_series_ok19(series) {
         return None;
     }
-    let mut total = 0.0;
-    for pair in series.windows(2) {
-        total += 2.0 * (pair[1] - pair[0]).abs() / (pair[1] + pair[0]);
-    }
+    // Compensated total: after a run of full-range
+    // jumps, tens of thousands of minimum-size terms
+    // fell below half the running total's spacing and
+    // vanished (proof 36).
+    let total = compensated_sum19(
+        series
+            .windows(2)
+            .map(|pair| 2.0 * (pair[1] - pair[0]).abs() / (pair[1] + pair[0])),
+    );
     Some(total / (series.len() - 1) as f64)
 }
 
@@ -2476,16 +2521,30 @@ fn pearson19(a: &[f64], b: &[f64]) -> Option<f64> {
     if a.len() != b.len() || a.len() < 3 {
         return None;
     }
-    let mean_a = mean19(a);
-    let mean_b = mean19(b);
-    let mut cov = 0.0;
-    let mut var_a = 0.0;
-    let mut var_b = 0.0;
-    for (x, y) in a.iter().zip(b) {
-        cov += (x - mean_a) * (y - mean_b);
-        var_a += (x - mean_a) * (x - mean_a);
-        var_b += (y - mean_b) * (y - mean_b);
+    // Shift each series by its median before forming
+    // deviations: at a 1e9 mean, the mean's own ulp is
+    // coarser than a one-ulp variation, so deviations
+    // against the rounded mean misread the correlation
+    // in the fifth decimal (proof 36). Pearson is
+    // invariant to separate shifts. Sums are compensated
+    // for the same dropped-term reason.
+    let shift_a = median19(a);
+    let shift_b = median19(b);
+    let shifted_a: Vec<f64> = a.iter().map(|x| x - shift_a).collect();
+    let shifted_b: Vec<f64> = b.iter().map(|y| y - shift_b).collect();
+    let mean_a = mean19(&shifted_a);
+    let mean_b = mean19(&shifted_b);
+    let mut cov_pair = (0.0, 0.0);
+    let mut var_a_pair = (0.0, 0.0);
+    let mut var_b_pair = (0.0, 0.0);
+    for (x, y) in shifted_a.iter().zip(&shifted_b) {
+        cov_pair = compensated_add19(cov_pair, (x - mean_a) * (y - mean_b));
+        var_a_pair = compensated_add19(var_a_pair, (x - mean_a) * (x - mean_a));
+        var_b_pair = compensated_add19(var_b_pair, (y - mean_b) * (y - mean_b));
     }
+    let cov = cov_pair.0 + cov_pair.1;
+    let var_a = var_a_pair.0 + var_a_pair.1;
+    let var_b = var_b_pair.0 + var_b_pair.1;
     if var_a <= 0.0 || var_b <= 0.0 {
         return None;
     }

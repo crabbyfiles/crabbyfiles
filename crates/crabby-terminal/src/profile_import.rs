@@ -1342,7 +1342,20 @@ pub fn import_alacritty(toml: &str) -> ImportReport {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                // Unknown keys are shape-validated too
+                // (proof36): a value alacritty cannot load
+                // (bare word, empty array slot, duplicate
+                // inline key, multi-line inline table)
+                // refuses the whole import instead of
+                // minting a profile from an invalid file.
+                if !valid_toml_value(&blank_toml_comments(value), 0) {
+                    invalid = true;
+                    report
+                        .skipped
+                        .push("alacritty: malformed value; refusing to import".to_string());
+                }
+            }
         }
     }
     match program {
@@ -1703,7 +1716,7 @@ fn inline_value(table: &str, key: &str) -> Result<Option<String>, &'static str> 
     // still refuses, and `#`/`}` inside a string value
     // is neither comment nor brace.
     let table = table.trim();
-    if !table.starts_with('{') {
+    if !table.starts_with('{') || inline_table_bare_newline(table) {
         return Err("malformed");
     }
     let (spans, comments, unterminated) = toml_string_spans(table);
@@ -1772,7 +1785,7 @@ fn inline_value(table: &str, key: &str) -> Result<Option<String>, &'static str> 
         // unknown keys accepted garbage scalars, nested
         // duplicate keys and empty array slots, minting
         // a profile from a file alacritty cannot load.
-        if !valid_toml_value(value.trim(), 0) {
+        if !valid_toml_value(&blank_toml_comments(value), 0) {
             return Err("malformed");
         }
         if entry_key.len() != 1 || entry_key[0] != key {
@@ -1821,6 +1834,194 @@ fn split_toml_top_level(inner: &str) -> Option<Vec<String>> {
     Some(entries)
 }
 
+/// Blank comments outside strings without moving offsets
+/// (proof36): a multi-line array value may carry comments
+/// between elements, and a trailing comment is not part
+/// of the value being shape-checked.
+fn blank_toml_comments(value: &str) -> String {
+    let (_, comments, _) = toml_string_spans(value);
+    if comments.is_empty() {
+        return value.trim().to_string();
+    }
+    let mut bytes = value.as_bytes().to_vec();
+    for (start, end) in comments {
+        for byte in &mut bytes[start..end] {
+            *byte = b' ';
+        }
+    }
+    String::from_utf8(bytes)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// Whether a newline sits directly inside an inline table
+/// (proof36): TOML 1.0 allows newlines in an inline table
+/// only inside a value that may span lines (an array or a
+/// triple-quoted string), so a newline whose innermost
+/// open bracket is `{` is malformed, however the logical
+/// line was joined.
+fn inline_table_bare_newline(value: &str) -> bool {
+    let (spans, comments, _) = toml_string_spans(value);
+    let mut stack: Vec<u8> = Vec::new();
+    for (at, &b) in value.as_bytes().iter().enumerate() {
+        if in_toml_spans(&spans, at) || in_toml_spans(&comments, at) {
+            continue;
+        }
+        match b {
+            b'[' | b'{' => stack.push(b),
+            b']' | b'}' => {
+                stack.pop();
+            }
+            b'\n' if stack.last() == Some(&b'{') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// TOML digit run with single underscores between digits.
+fn toml_digits(s: &str, digit: impl Fn(char) -> bool) -> bool {
+    !s.is_empty()
+        && !s.starts_with('_')
+        && !s.ends_with('_')
+        && !s.contains("__")
+        && s.chars().all(|c| c == '_' || digit(c))
+}
+
+/// TOML scalar shape (proof36): booleans, inf/nan, hex/
+/// octal/binary and decimal integers, floats, and
+/// date/time spellings with range-checked fields. The
+/// previous charset check passed `1.2.3`, `01`, `1__2`,
+/// `0x` and `2026-13-01`.
+fn valid_toml_scalar(value: &str) -> bool {
+    if matches!(value, "true" | "false") {
+        return true;
+    }
+    let unsigned = value
+        .strip_prefix('+')
+        .or_else(|| value.strip_prefix('-'))
+        .unwrap_or(value);
+    if matches!(unsigned, "inf" | "nan") {
+        return true;
+    }
+    // Date / time / datetime (no sign).
+    if value.len() >= 8 && value.as_bytes().get(2) == Some(&b':') {
+        return valid_toml_time(value);
+    }
+    if value.len() >= 10
+        && value.as_bytes().get(4) == Some(&b'-')
+        && value.as_bytes().get(7) == Some(&b'-')
+    {
+        if !valid_toml_date(&value[..10]) {
+            return false;
+        }
+        if value.len() == 10 {
+            return true;
+        }
+        let rest = &value[10..];
+        let Some(time) = rest
+            .strip_prefix('T')
+            .or_else(|| rest.strip_prefix('t'))
+            .or_else(|| rest.strip_prefix(' '))
+        else {
+            return false;
+        };
+        // Optional UTC offset suffix.
+        let (time, offset_ok) = if let Some(t) = time.strip_suffix(['Z', 'z']) {
+            (t, true)
+        } else if time.len() > 6
+            && matches!(time.as_bytes()[time.len() - 6], b'+' | b'-')
+            && time.as_bytes()[time.len() - 3] == b':'
+        {
+            let off = &time[time.len() - 5..];
+            let ok = off[..2].parse::<u32>().is_ok_and(|h| h < 24)
+                && off[3..].parse::<u32>().is_ok_and(|m| m < 60);
+            (&time[..time.len() - 6], ok)
+        } else {
+            (time, true)
+        };
+        return offset_ok && valid_toml_time(time);
+    }
+    // Radix integers carry no sign in TOML.
+    for (prefix, digit) in [
+        ("0x", (|c: char| c.is_ascii_hexdigit()) as fn(char) -> bool),
+        ("0o", |c: char| ('0'..='7').contains(&c)),
+        ("0b", |c: char| matches!(c, '0' | '1')),
+    ] {
+        if let Some(rest) = value.strip_prefix(prefix) {
+            return toml_digits(rest, digit);
+        }
+    }
+    // Decimal integer / float.
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(at) => (&unsigned[..at], Some(&unsigned[at + 1..])),
+        None => (unsigned, None),
+    };
+    if let Some(exp) = exponent {
+        let exp = exp
+            .strip_prefix('+')
+            .or_else(|| exp.strip_prefix('-'))
+            .unwrap_or(exp);
+        if !toml_digits(exp, |c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (mantissa, None),
+    };
+    if let Some(frac) = frac_part {
+        if !toml_digits(frac, |c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    // No leading zeros in the integer part.
+    let int_digits: String = int_part.chars().filter(|c| *c != '_').collect();
+    toml_digits(int_part, |c| c.is_ascii_digit())
+        && (int_digits.len() == 1 || !int_digits.starts_with('0'))
+}
+
+fn valid_toml_date(s: &str) -> bool {
+    let mut parts = s.split('-');
+    let (Some(y), Some(m), Some(d), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    y.len() == 4
+        && y.bytes().all(|b| b.is_ascii_digit())
+        && m.len() == 2
+        && m.parse::<u32>().is_ok_and(|m| (1..=12).contains(&m))
+        && d.len() == 2
+        && d.parse::<u32>().is_ok_and(|d| (1..=31).contains(&d))
+}
+
+fn valid_toml_time(s: &str) -> bool {
+    let (hms, frac_ok) = match s.split_once('.') {
+        Some((hms, frac)) => (
+            hms,
+            !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()),
+        ),
+        None => (s, true),
+    };
+    if !frac_ok {
+        return false;
+    }
+    let mut parts = hms.split(':');
+    let (Some(h), Some(m), Some(sec), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    h.len() == 2
+        && h.parse::<u32>().is_ok_and(|h| h < 24)
+        && m.len() == 2
+        && m.parse::<u32>().is_ok_and(|m| m < 60)
+        && sec.len() == 2
+        && sec.parse::<u32>().is_ok_and(|sec| sec <= 60)
+}
+
 /// Whether `value` is a TOML value, recursively for
 /// arrays/inline tables (proof33). Scalars are checked
 /// by shape, not evaluated: strings via `toml_string`
@@ -1828,7 +2029,7 @@ fn split_toml_top_level(inner: &str) -> Option<Vec<String>> {
 /// and number/date/time spellings by charset. Bare
 /// words and punctuation garbage are not values.
 fn valid_toml_value(value: &str, depth: usize) -> bool {
-    if depth > 16 || value.is_empty() {
+    if depth > 16 || value.is_empty() || inline_table_bare_newline(value) {
         return false;
     }
     if value.starts_with("\"\"\"") || value.starts_with("'''") {
@@ -1889,27 +2090,7 @@ fn valid_toml_value(value: &str, depth: usize) -> bool {
                 valid_toml_value(entry_value.trim(), depth + 1)
             })
         }
-        _ => {
-            if matches!(value, "true" | "false") {
-                return true;
-            }
-            let unsigned = value
-                .strip_prefix('+')
-                .or_else(|| value.strip_prefix('-'))
-                .unwrap_or(value);
-            if matches!(unsigned, "inf" | "nan") {
-                return true;
-            }
-            // Number / date / time shape: starts with a
-            // digit, then only the spelling charset, and
-            // does not end on a separator.
-            unsigned.starts_with(|c: char| c.is_ascii_digit())
-                && unsigned
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.' | '+'))
-                && !unsigned.ends_with(['_', '-', ':', '.', '+'])
-                && !unsigned.contains("..")
-        }
+        _ => valid_toml_scalar(value),
     }
 }
 

@@ -135,6 +135,11 @@ pub fn parse_table(text: &str, delimiter: char) -> Table {
     let mut cell_truncated = false;
     // State: at the very start of a field (quote may open).
     let mut field_start = true;
+    // Whether the current cell was quoted: padding
+    // around an unquoted cell is not content (proof36,
+    // mirroring proof35's quoted padding), but spaces
+    // inside quotes are.
+    let mut cell_quoted = false;
     let mut in_quotes = false;
     let mut after_quote = false;
     // Spaces/tabs seen after a closing quote (proof35):
@@ -147,7 +152,15 @@ pub fn parse_table(text: &str, delimiter: char) -> Table {
                      row: &mut Vec<String>,
                      cell: &mut String,
                      cell_chars: &mut usize,
-                     cell_truncated: &mut bool| {
+                     cell_truncated: &mut bool,
+                     cell_quoted: &mut bool| {
+        if !*cell_quoted {
+            // Space/tab padding around an unquoted cell
+            // (`a , b`) is not content (proof36).
+            let trimmed = cell.trim_matches([' ', '\t']).to_string();
+            *cell = trimmed;
+        }
+        *cell_quoted = false;
         if *cell_truncated {
             table.truncated = true;
             push_diag(
@@ -202,6 +215,7 @@ pub fn parse_table(text: &str, delimiter: char) -> Table {
             // field (proof35).
             cell.clear();
             cell_chars = 0;
+            cell_quoted = true;
             in_quotes = true;
             field_start = false;
             i += 1;
@@ -231,6 +245,7 @@ pub fn parse_table(text: &str, delimiter: char) -> Table {
                 &mut cell,
                 &mut cell_chars,
                 &mut cell_truncated,
+                &mut cell_quoted,
             );
             field_start = true;
             after_quote = false;
@@ -250,6 +265,7 @@ pub fn parse_table(text: &str, delimiter: char) -> Table {
                 &mut cell,
                 &mut cell_chars,
                 &mut cell_truncated,
+                &mut cell_quoted,
             );
             finish_row(&mut table, &mut row);
             field_start = true;
@@ -312,6 +328,7 @@ pub fn parse_table(text: &str, delimiter: char) -> Table {
             &mut cell,
             &mut cell_chars,
             &mut cell_truncated,
+            &mut cell_quoted,
         );
         finish_row(&mut table, &mut row);
     }
