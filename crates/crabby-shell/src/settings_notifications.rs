@@ -800,7 +800,11 @@ pub struct FocusSettings {
     /// Plain Do Not Disturb until this Unix time, if set.
     pub manual_dnd_until_unix: Option<i64>,
     /// Profile manual DND activates; `None` uses the implicit
-    /// Do Not Disturb profile.
+    /// Do Not Disturb profile. May stay set while manual DND
+    /// is off (the profile the next manual DND activates);
+    /// a dormant id naming a since-deleted profile does not
+    /// invalidate the whole config -- it is only an error
+    /// once manual DND is armed with it.
     pub manual_profile_id: Option<String>,
     pub active_session: Option<FocusSession>,
 }
@@ -1243,12 +1247,20 @@ impl NotificationsSettings {
                 ));
             }
         }
-        if let Some(id) = &self.focus.manual_profile_id {
-            if self.focus.profile(id).is_none() {
-                errors.push(ConfigError::new(
-                    "focus.manual_profile",
-                    format!("manual do not disturb references unknown profile {id:?}"),
-                ));
+        // Only an armed manual DND references its profile: a
+        // dormant id (manual DND off, profile since deleted)
+        // activates nothing, and rejecting the whole config
+        // for it would brick every settings write until the
+        // file is hand-edited. Arming manual DND with the
+        // unknown id is still refused here.
+        if self.focus.manual_dnd_until_unix.is_some() {
+            if let Some(id) = &self.focus.manual_profile_id {
+                if self.focus.profile(id).is_none() {
+                    errors.push(ConfigError::new(
+                        "focus.manual_profile",
+                        format!("manual do not disturb references unknown profile {id:?}"),
+                    ));
+                }
             }
         }
         if let Some(session) = &self.focus.active_session {
@@ -1358,6 +1370,11 @@ impl NotificationsSettings {
         self.focus.schedules.sort_by(|a, b| a.id.cmp(&b.id));
         if let Some(id) = &mut self.focus.manual_profile_id {
             *id = id.trim().to_ascii_lowercase();
+            if id.is_empty() {
+                // An empty id names no profile; it is the
+                // implicit-profile default, not a reference.
+                self.focus.manual_profile_id = None;
+            }
         }
         if let Some(session) = &mut self.focus.active_session {
             session.profile_id = session.profile_id.trim().to_ascii_lowercase();
@@ -5120,6 +5137,64 @@ mod proof26_tests {
             Some("work"),
             "disabled profile activated via session"
         );
+    }
+}
+
+#[cfg(test)]
+mod manual_profile_dangling_tests {
+    use super::*;
+
+    #[test]
+    fn dormant_manual_profile_id_does_not_brick_config() {
+        const NOW: i64 = 1_700_000_000;
+        // Manual DND off, its profile since deleted: the
+        // dormant id activates nothing and must not reject
+        // the whole config on load or on every later write.
+        let text = "version=1\nfocus.manual_dnd_until=none\nfocus.manual_profile=ghost\n";
+        let s = NotificationsSettings::from_config_text(text)
+            .unwrap_or_else(|e| panic!("dormant manual profile rejected: {e:?}"));
+        assert_eq!(s.focus.manual_profile_id.as_deref(), Some("ghost"));
+        assert!(s.is_valid(), "{:?}", s.validate());
+        assert!(s
+            .active_focus(NOW, Weekday::Wednesday, TimeOfDay::new(10, 0).unwrap())
+            .is_none());
+
+        // Arming manual DND with the unknown id is refused.
+        let mut armed = s.clone();
+        armed.focus.manual_dnd_until_unix = Some(NOW + 600);
+        assert!(
+            armed
+                .validate()
+                .iter()
+                .any(|e| e.field == "focus.manual_profile"),
+            "{:?}",
+            armed.validate()
+        );
+        let armed_text =
+            "version=1\nfocus.manual_dnd_until=1700000600\nfocus.manual_profile=ghost\n";
+        assert!(NotificationsSettings::from_config_text(armed_text).is_err());
+
+        // A dormant id naming a real profile is the next
+        // manual DND's profile and activates when armed.
+        let mut s = NotificationsSettings::default();
+        s.focus
+            .profiles
+            .push(FocusProfile::new("work", "Work", FocusKind::Work));
+        s.focus.manual_profile_id = Some("work".into());
+        assert!(s.is_valid(), "{:?}", s.validate());
+        s.focus.manual_dnd_until_unix = Some(NOW + 600);
+        assert!(s.is_valid(), "{:?}", s.validate());
+        assert_eq!(
+            s.active_focus(NOW, Weekday::Wednesday, TimeOfDay::new(10, 0).unwrap())
+                .map(|f| f.profile.id)
+                .as_deref(),
+            Some("work")
+        );
+
+        // An empty id normalizes to the implicit profile.
+        let mut s = NotificationsSettings::default();
+        s.focus.manual_profile_id = Some("  ".into());
+        assert_eq!(s.normalized().focus.manual_profile_id, None);
     }
 }
 
