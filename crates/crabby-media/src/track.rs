@@ -1505,8 +1505,11 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// sensor's pattern, so never beside a stated
 /// SensingMethod naming another sensor; IFD0's
 /// TIFF/EP CFA tags state that same pattern, so
-/// likewise never beside one (a thumbnail or
-/// SubIFD image's CFA tags state its own).
+/// likewise never beside one, and beside a
+/// stated Exif CFAPattern their stated repeat
+/// dimensions and colour codes agree with its
+/// (a thumbnail or SubIFD image's CFA tags state
+/// its own).
 /// SensitivityType states which sensitivity
 /// parameter(s) are recorded (SOS, REI, ISO
 /// speed, or their combinations), so a stated
@@ -1713,7 +1716,14 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // Exif IFD, so their agreement is checked
     // after every IFD; a thumbnail or SubIFD
     // image's CFA tags state its own pattern.
+    // The Exif CFAPattern states that same array
+    // in one tag, so IFD0's stated dimensions
+    // and codes are likewise checked against it
+    // after every IFD.
     let (mut main_tiff_cfa, mut exif_sensing) = (false, None::<u16>);
+    let mut main_cfa_dim: Option<(u16, u16)> = None;
+    let mut main_cfa_codes: Option<Vec<u8>> = None;
+    let mut exif_cfa: Option<((u16, u16), Vec<u8>)> = None;
     // ImageWidth/ImageLength state in IFD0 and
     // PixelXDimension/PixelYDimension in the Exif
     // IFD, so their agreement is checked after
@@ -2335,12 +2345,18 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     let v = shorts(value);
                     if ty == 3 && n == 2 {
                         cfa_grid = Some(u64::from(v[0]) * u64::from(v[1]));
+                        if kind == Ifd::Main0 {
+                            main_cfa_dim = Some((v[0], v[1]));
+                        }
                     }
                     ty == 3 && n == 2 && v[0] > 0 && v[1] > 0
                 }
                 0x828E => {
                     if kind == Ifd::Main0 {
                         main_tiff_cfa = true;
+                        if ty == 1 {
+                            main_cfa_codes = Some(value.to_vec());
+                        }
                     }
                     cfa_pattern_count = Some(n);
                     ty == 1 && value.iter().all(|b| *b <= 6)
@@ -3504,16 +3520,22 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     // magenta, yellow, white). It states
                     // the pattern when a one-chip colour
                     // area sensor is used, checked below
-                    // against a stated SensingMethod.
+                    // against a stated SensingMethod and
+                    // IFD0's TIFF/EP CFA tags.
                     cfa_stated = true;
-                    ty == 7 && n >= 5 && {
+                    let stated = ty == 7 && n >= 5 && {
                         let grid = shorts(&value[..4]);
                         let (rows, cols) = (grid[0] as u64, grid[1] as u64);
                         rows > 0
                             && cols > 0
                             && n == 4 + rows * cols
                             && value[4..].iter().all(|b| *b <= 6)
+                    };
+                    if stated {
+                        let grid = shorts(&value[..4]);
+                        exif_cfa = Some(((grid[0], grid[1]), value[4..].to_vec()));
                     }
+                    stated
                 }
                 0xA401 | 0xA403 => ty == 3 && n == 1 && short1(value) <= 1,
                 0xA402 => {
@@ -7272,6 +7294,23 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // image's CFA tags state as before.
     if main_tiff_cfa && exif_sensing.is_some_and(|v| matches!(v, 3 | 4 | 5 | 7 | 8)) {
         return false;
+    }
+    // IFD0's CFARepeatPatternDim/CFAPattern and
+    // the Exif CFAPattern state the main image
+    // sensor's one colour filter array, so beside
+    // a stated Exif CFAPattern the stated repeat
+    // dimensions and colour codes agree with its,
+    // each TIFF tag answering for the half it
+    // states. Either form alone, and a thumbnail
+    // or SubIFD image's CFA tags, state as before.
+    if let Some((dim, codes)) = &exif_cfa {
+        if main_cfa_dim.is_some_and(|stated| stated != *dim)
+            || main_cfa_codes
+                .as_ref()
+                .is_some_and(|stated| stated != codes)
+        {
+            return false;
+        }
     }
     // IFDs overlap neither each other nor external
     // values; values overlap only as exact aliases.
