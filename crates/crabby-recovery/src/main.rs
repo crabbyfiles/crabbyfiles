@@ -417,7 +417,8 @@ impl App {
         self.selected.as_deref().and_then(|id| self.state.point(id))
     }
 
-    fn move_selection(&mut self, delta: i32) {
+    fn move_selection_page(&mut self, delta: i32, page: usize) {
+        let page = page.max(1);
         if self.state.points.is_empty() {
             return;
         }
@@ -432,8 +433,8 @@ impl App {
         self.selected = Some(self.state.points[next].id.clone());
         if next < self.scroll {
             self.scroll = next;
-        } else if next >= self.scroll + 6 {
-            self.scroll = next - 5;
+        } else if next >= self.scroll + page {
+            self.scroll = next + 1 - page;
         }
     }
 
@@ -2685,6 +2686,12 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             let top = banner_bottom + 14.0;
             for (i, opt) in app.state.reset_options.iter().enumerate() {
                 let r = list_row(l.content, i, top, 104.0);
+                // Same bound as drawing: rows past the
+                // content bottom are invisible and must not
+                // be clickable through the footer.
+                if r.bottom() > l.content.bottom() || !l.content.contains(pt) {
+                    break;
+                }
                 let btn = Rect::new(r.right() - 156.0, r.bottom() - 48.0, 140.0, 34.0);
                 if btn.contains(pt) || r.contains(pt) {
                     let id = opt.id.clone();
@@ -2698,6 +2705,38 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             // content click is a no-op to avoid surprises.
         }
         _ => {}
+    }
+}
+
+/// Merge a close-save against the prefs currently on
+/// disk: only fields the user actually changed in the GUI
+/// overwrite, so a concurrent instance's known-key change
+/// (and the system-derived locale, which has no GUI
+/// changer and must never be manufactured into a pref)
+/// survives this instance closing.
+fn merge_close_prefs(
+    startup: &Prefs,
+    current: &Prefs,
+    app_theme: ThemeChoice,
+    app_section: Section,
+    theme_changed: bool,
+    section_changed: bool,
+    theme_ephemeral: bool,
+    section_ephemeral: bool,
+) -> Prefs {
+    Prefs {
+        theme: if theme_changed || !theme_ephemeral && app_theme != startup.theme {
+            app_theme
+        } else {
+            current.theme
+        },
+        section: if section_changed || !section_ephemeral && app_section != startup.section {
+            app_section
+        } else {
+            current.section
+        },
+        locale: current.locale,
+        extra: current.extra.clone(),
     }
 }
 
@@ -2822,27 +2861,15 @@ fn render_once(state: &RecoveryState) -> String {
 /// be plain (macOS canonical /tmp, /var, /etc links exempt).
 #[cfg(unix)]
 fn current_uid() -> u32 {
-    // No libc dep: /proc/self/status Uid line on Linux;
-    // elsewhere fall back to u32::MAX so owner checks fail
-    // closed only where we cannot prove ownership... except
-    // that would refuse every render on macOS. Use the
-    // owner of $HOME as the practical identity there.
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:") {
-                if let Some(uid) = rest.split_whitespace().next() {
-                    if let Ok(uid) = uid.parse() {
-                        return uid;
-                    }
-                }
-            }
-        }
+    // Effective UID, never real UID or $HOME's owner:
+    // both are spoofable/mismatched under setuid or a
+    // redirected HOME and would pass foreign-owned
+    // render destinations.
+    extern "C" {
+        fn geteuid() -> u32;
     }
-    use std::os::unix::fs::MetadataExt;
-    std::env::var_os("HOME")
-        .and_then(|h| std::fs::metadata(h).ok())
-        .map(|m| m.uid())
-        .unwrap_or(u32::MAX)
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { geteuid() }
 }
 
 fn check_render_destination(path: &std::path::Path) -> Result<bool, String> {
@@ -2997,15 +3024,19 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
     // reported for a directory entry that may vanish.
     use std::io::Write;
     let parent = dest.parent().unwrap_or_else(|| std::path::Path::new("/"));
-    let stem = dest
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "render".into());
+    // Short fixed temp name with a nonce: embedding the
+    // destination stem broke valid long filenames
+    // (ENAMETOOLONG) and pid+attempt alone was
+    // pre-plantable to exhaust every attempt.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let mut temp_path = None;
     let mut file = None;
     for attempt in 0..64u32 {
         let candidate = parent.join(format!(
-            ".{stem}.crabby-render-{}-{attempt}.tmp",
+            ".crabby-render-{}-{nonce}-{attempt}.tmp",
             std::process::id()
         ));
         let mut opts = std::fs::OpenOptions::new();
@@ -3307,7 +3338,7 @@ fn main() {
     // the user actually changed that setting in the GUI.
     let theme_ephemeral = args.theme.is_some() || env.theme.is_some();
     let section_ephemeral = args.section.is_some();
-    let locale_ephemeral = args.locale.is_some() || env.locale.is_some();
+    let _locale_ephemeral = args.locale.is_some() || env.locale.is_some();
     let choice = args.theme.or(env.theme).unwrap_or(prefs.theme);
     // HELP precedence: CLI, persisted pref, Crabby env,
     // system locale. Persisted En is indistinguishable from
@@ -3392,35 +3423,22 @@ fn main() {
                 app.clear_create_confirmation();
                 // Demo is a QA session: it never writes prefs.
                 if !args.demo {
-                    let to_save = Prefs {
-                        theme: if theme_ephemeral && !app.theme_changed_by_user {
-                            prefs.theme
-                        } else {
-                            match app.theme.kind {
-                                ThemeKind::Light => ThemeChoice::Light,
-                                ThemeKind::Dark => ThemeChoice::Dark,
-                                ThemeKind::Glass => ThemeChoice::Glass,
-                            }
+                    let current = Prefs::load();
+                    let to_save = merge_close_prefs(
+                        &prefs,
+                        &current,
+                        match app.theme.kind {
+                            ThemeKind::Light => ThemeChoice::Light,
+                            ThemeKind::Dark => ThemeChoice::Dark,
+                            ThemeKind::Glass => ThemeChoice::Glass,
                         },
-                        section: if section_ephemeral && !app.section_changed_by_user {
-                            prefs.section
-                        } else {
-                            app.section
-                        },
-                        // No GUI locale changer: an ephemeral
-                        // locale override is never persisted.
-                        locale: if locale_ephemeral {
-                            prefs.locale
-                        } else {
-                            app.locale
-                        },
-                        extra: prefs.extra.clone(),
-                    };
-                    // Save only on actual change: an
-                    // open-and-close must not clobber a
-                    // corrupt/future/concurrent prefs file
-                    // with the startup snapshot.
-                    if to_save != prefs {
+                        app.section,
+                        app.theme_changed_by_user,
+                        app.section_changed_by_user,
+                        theme_ephemeral,
+                        section_ephemeral,
+                    );
+                    if to_save != current {
                         if let Err(e) = to_save.save() {
                             write_stderr(&format!(
                                 "crabby-recovery: could not save preferences: {}
@@ -3531,23 +3549,13 @@ fn main() {
                 Key::Char(' ')
                     if matches!(app.dialog, Some(Dialog::Create)) && app.focus == Field::Admin =>
                 {
-                    app.create_admin = !app.create_admin;
-                    if app.create_admin {
-                        app.touch_create_confirmation();
-                    }
-                    app.dialog_result = None;
+                    app.toggle_create_admin();
                 }
                 Key::Enter => {
                     if matches!(app.dialog, Some(Dialog::Create)) {
                         match app.focus {
                             Field::Label => app.focus = Field::Phrase,
-                            Field::Admin => {
-                                app.create_admin = !app.create_admin;
-                                if app.create_admin {
-                                    app.touch_create_confirmation();
-                                }
-                                app.dialog_result = None;
-                            }
+                            Field::Admin => app.toggle_create_admin(),
                             Field::Phrase => app.review_create_plan(),
                         }
                     } else if app.dialog.is_none() {
@@ -3564,14 +3572,16 @@ fn main() {
                     if app.dialog.is_none() {
                         app.section = Section::Points;
                         app.section_changed_by_user = true;
-                        app.move_selection(1);
+                        let page = visible_rows(points_table(layout(w as f32, h as f32).content));
+                        app.move_selection_page(1, page);
                     }
                 }
                 Key::Up => {
                     if app.dialog.is_none() {
                         app.section = Section::Points;
                         app.section_changed_by_user = true;
-                        app.move_selection(-1);
+                        let page = visible_rows(points_table(layout(w as f32, h as f32).content));
+                        app.move_selection_page(-1, page);
                     }
                 }
                 Key::F(5) => app.refresh(),
@@ -3852,5 +3862,76 @@ mod recovery5_tests {
         assert!(validate_modes_and_env(&args, None, None, None, None, true).is_ok());
         args.demo = false;
         assert!(validate_modes_and_env(&args, None, None, None, None, true).is_err());
+    }
+}
+
+#[cfg(test)]
+mod recovery6_tests {
+    use super::*;
+
+    #[test]
+    fn close_merge_locale_and_concurrent_known_keys() {
+        let startup = Prefs::default();
+        let mut current = Prefs::default();
+        current.section = Section::Reset;
+        current.locale = Locale::Fr;
+        // This instance changed only theme; concurrent
+        // section/locale changes survive, and the
+        // system-derived locale is never manufactured.
+        let merged = merge_close_prefs(
+            &startup,
+            &current,
+            ThemeChoice::Dark,
+            Section::Points,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(merged.theme, ThemeChoice::Dark);
+        assert_eq!(merged.section, Section::Reset);
+        assert_eq!(merged.locale, Locale::Fr);
+        let merged = merge_close_prefs(
+            &startup,
+            &startup,
+            ThemeChoice::Glass,
+            Section::Points,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(merged, startup);
+    }
+
+    #[test]
+    fn selection_page_and_admin_ttl() {
+        let mut app = App::new(
+            theme_from(ThemeChoice::Light),
+            true,
+            Section::Points,
+            Locale::En,
+        );
+        app.selected = Some(app.state.points[0].id.clone());
+        for _ in 0..4 {
+            app.move_selection_page(1, 4);
+        }
+        assert_eq!(app.scroll, 1);
+        app.create_admin = true;
+        app.create_confirm_since = Some(Instant::now() - CONFIRM_TTL - Duration::from_secs(1));
+        app.toggle_create_admin();
+        assert!(!app.create_admin);
+        assert!(app.create_confirm_since.is_none());
+    }
+
+    #[test]
+    fn render_long_filename() {
+        let base = std::env::temp_dir().join(format!("crabby-render6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dest = base.join(format!("{}.png", "a".repeat(240)));
+        write_render_png(dest.to_str().unwrap(), b"png").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"png");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

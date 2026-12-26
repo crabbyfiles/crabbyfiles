@@ -135,7 +135,7 @@ impl Manifest {
     /// Canonical content digest over considered entries:
     /// same snapshot id with a different digest is a
     /// different snapshot, however times/counts line up.
-    fn content_digest(&self) -> String {
+    pub fn content_digest(&self) -> String {
         let mut rows: Vec<String> = self
             .considered()
             .iter()
@@ -197,7 +197,10 @@ fn ancestor_collision_aliases<'a>(
     // evict the ancestor from the stack before its children.
     sorted.sort_by(|x, y| x.split('/').cmp(y.split('/')));
     sorted.dedup();
-    let mut involved: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Involved ancestors tracked by reference: cloning and
+    // hashing every stack ancestor for every leaf was
+    // quadratic in clones (chain aliases + many leaves).
+    let mut involved_refs: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut stack: Vec<&str> = Vec::new();
     for alias in sorted {
         while let Some(top) = stack.last() {
@@ -211,13 +214,13 @@ fn ancestor_collision_aliases<'a>(
         }
         if !stack.is_empty() {
             for ancestor in &stack {
-                involved.insert((*ancestor).to_string());
+                involved_refs.insert(ancestor);
             }
-            involved.insert(alias.to_string());
+            involved_refs.insert(alias);
         }
         stack.push(alias);
     }
-    involved
+    involved_refs.into_iter().map(str::to_string).collect()
 }
 
 struct ManifestAudit {
@@ -418,6 +421,55 @@ pub(crate) fn path_alias_key(path: &str) -> String {
                 '\u{174}' | '\u{175}' => out.push('w'),
                 '\u{fd}' | '\u{ff}' | '\u{176}'..='\u{178}' => out.push('y'),
                 '\u{179}'..='\u{17e}' => out.push('z'),
+                // Greek precomposed tonos folds to the base
+                // letter (decomposed spelling strips the mark).
+                '\u{3ac}' => out.push('\u{3b1}'),
+                '\u{3ad}' => out.push('\u{3b5}'),
+                '\u{3ae}' => out.push('\u{3b7}'),
+                '\u{3af}' | '\u{390}' => out.push('\u{3b9}'),
+                '\u{3cc}' => out.push('\u{3bf}'),
+                '\u{3cd}' | '\u{3b0}' => out.push('\u{3c5}'),
+                '\u{3ce}' => out.push('\u{3c9}'),
+                '\u{1f00}'..='\u{1f07}'
+                | '\u{1f70}'..='\u{1f71}'
+                | '\u{1f80}'..='\u{1f87}'
+                | '\u{1fb0}'..='\u{1fb7}' => out.push('\u{3b1}'),
+                '\u{1f10}'..='\u{1f17}' | '\u{1f72}'..='\u{1f73}' => out.push('\u{3b5}'),
+                '\u{1f20}'..='\u{1f27}'
+                | '\u{1f74}'..='\u{1f75}'
+                | '\u{1f90}'..='\u{1f97}'
+                | '\u{1fc2}'..='\u{1fc7}' => out.push('\u{3b7}'),
+                '\u{1f30}'..='\u{1f37}' | '\u{1f76}'..='\u{1f77}' | '\u{1fd0}'..='\u{1fd7}' => {
+                    out.push('\u{3b9}')
+                }
+                '\u{1f40}'..='\u{1f47}' | '\u{1f78}'..='\u{1f79}' => out.push('\u{3bf}'),
+                '\u{1f50}'..='\u{1f57}' | '\u{1f7a}'..='\u{1f7b}' | '\u{1fe0}'..='\u{1fe7}' => {
+                    out.push('\u{3c5}')
+                }
+                '\u{1f60}'..='\u{1f67}'
+                | '\u{1f7c}'..='\u{1f7d}'
+                | '\u{1fa0}'..='\u{1fa7}'
+                | '\u{1ff2}'..='\u{1ff7}' => out.push('\u{3c9}'),
+                // Hangul syllable decomposes algorithmically
+                // to its jamo sequence, aliasing the jamo
+                // spelling on normalization-insensitive APFS.
+                '\u{ac00}'..='\u{d7a3}' => {
+                    let idx = c as u32 - 0xac00;
+                    let l = 0x1100 + idx / 588;
+                    let v = 0x1161 + (idx % 588) / 28;
+                    let t = idx % 28;
+                    if let Some(ch) = char::from_u32(l) {
+                        out.push(ch);
+                    }
+                    if let Some(ch) = char::from_u32(v) {
+                        out.push(ch);
+                    }
+                    if t > 0 {
+                        if let Some(ch) = char::from_u32(0x11a7 + t) {
+                            out.push(ch);
+                        }
+                    }
+                }
                 c => out.push(c),
             }
         }
@@ -868,6 +920,20 @@ pub fn diff_manifests(older: &Manifest, newer: &Manifest) -> ManifestDiff {
                 if m.entries.is_empty() {
                     blockers.push(format!("{label} manifest is empty: no coverage proven"));
                 }
+                if m.considered()
+                    .iter()
+                    .any(|e| e.modified_unix > m.created_unix.saturating_add(86_400))
+                {
+                    blockers.push(format!(
+                        "{label} manifest has an entry modified after the snapshot was created"
+                    ));
+                }
+            }
+            if older.created_unix > newer.created_unix {
+                blockers.push(
+                    "older manifest is newer than the newer manifest; diff direction cannot be trusted"
+                        .to_string(),
+                );
             }
             if !older.snapshot_id.trim().is_empty()
                 && older.snapshot_id == newer.snapshot_id
@@ -1096,6 +1162,12 @@ impl Default for RetentionPolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetentionDecision {
     pub point_id: String,
+    /// Incarnation binding: a point deleted and recreated
+    /// under the same id/provider is a different object;
+    /// the decision names the creation time and verified
+    /// state it was made against.
+    pub created_unix: Option<i64>,
+    pub verified: bool,
     /// Provider the decision is bound to: a prune proposal must
     /// never be applied to another provider's point that happens
     /// to share an id spelling.
@@ -1191,6 +1263,8 @@ pub fn plan_retention(
             .iter()
             .map(|p| RetentionDecision {
                 point_id: p.id.clone(),
+                created_unix: p.created_unix,
+                verified: p.verified,
                 provider_id: p.provider_id.clone(),
                 keep: true,
                 reason: "Invalid retention policy (negative window); nothing pruned".into(),
@@ -1209,6 +1283,8 @@ pub fn plan_retention(
             .iter()
             .map(|p| RetentionDecision {
                 point_id: p.id.clone(),
+                created_unix: p.created_unix,
+                verified: p.verified,
                 provider_id: p.provider_id.clone(),
                 keep: true,
                 reason: "Retention input over examination cap; nothing pruned".into(),
@@ -1399,6 +1475,8 @@ pub fn plan_retention(
         };
         decisions[idx] = Some(RetentionDecision {
             point_id: point.id.clone(),
+            created_unix: point.created_unix,
+            verified: point.verified,
             provider_id: point.provider_id.clone(),
             keep,
             reason,
@@ -1408,6 +1486,8 @@ pub fn plan_retention(
         if point.created_unix.is_none() {
             decisions[idx] = Some(RetentionDecision {
                 point_id: point.id.clone(),
+                created_unix: point.created_unix,
+                verified: point.verified,
                 provider_id: point.provider_id.clone(),
                 keep: true,
                 reason: if duplicate_idx.contains(&idx) {
@@ -1436,6 +1516,10 @@ pub struct RestorePlan {
     /// `files_to_remove == 0` must not read as proven none.
     pub removals_unknown: bool,
     pub target_created_unix: i64,
+    /// Content binding: same id/time/counts with different
+    /// paths or contents is a different plan target.
+    pub target_digest: String,
+    pub current_digest: Option<String>,
     pub current_snapshot_id: Option<String>,
     pub current_created_unix: Option<i64>,
     pub bytes_to_write: u64,
@@ -1695,6 +1779,16 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
                 current_audit.ancestor_count
             ));
         }
+        if current
+            .considered()
+            .iter()
+            .any(|e| e.modified_unix > current.created_unix.saturating_add(86_400))
+        {
+            blockers.push(
+                "A current-state entry was modified after the current manifest was created; it does not describe one point in time"
+                    .to_string(),
+            );
+        }
         if current_audit.malformed_count > 0 {
             blockers.push(format!(
                 "Current-state manifest has {} malformed checksum(s); which files actually changed cannot be proven",
@@ -1731,6 +1825,8 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
         files_to_remove,
         removals_unknown: current.is_none_or(|c| c.entries.is_empty()),
         target_created_unix: target.created_unix,
+        target_digest: target.content_digest(),
+        current_digest: current.map(|c| c.content_digest()),
         current_snapshot_id: current
             .map(|c| sanitize_text(&c.snapshot_id.chars().take(256).collect::<String>())),
         current_created_unix: current.map(|c| c.created_unix),
@@ -2796,5 +2892,64 @@ mod recovery5_tests {
         // Newest always kept; the other must not be a daily keeper.
         assert!(dec.iter().filter(|d| !d.keep).count() >= 1, "{dec:?}");
         assert!(!dec.iter().any(|d| d.reason.contains("Daily keeper")));
+    }
+}
+
+#[cfg(test)]
+mod recovery6_tests {
+    use super::*;
+
+    fn manifest(id: &str, created: i64, modified: i64) -> Manifest {
+        Manifest {
+            snapshot_id: id.into(),
+            created_unix: created,
+            entries: vec![ManifestEntry::from_contents("a.txt", b"a", modified)],
+        }
+    }
+
+    #[test]
+    fn diff_and_plan_identity_binding() {
+        let now = now_unix();
+        let bad = manifest("s1", now - 10 * 86_400, now - 86_400);
+        let diff = diff_manifests(&bad, &bad);
+        assert!(!diff.identity_blockers.is_empty());
+        assert!(!diff.is_empty());
+        let older = manifest("s1", now - 86_400, now - 86_400);
+        let newer = manifest("s2", now - 2 * 86_400, now - 2 * 86_400);
+        assert!(!diff_manifests(&older, &newer).identity_blockers.is_empty());
+        let target = manifest("s1", now - 2 * 86_400, now - 2 * 86_400);
+        let plan = plan_restore(&target, Some(&bad));
+        assert!(plan
+            .blockers
+            .iter()
+            .any(|b| b.contains("current-state entry was modified")));
+        assert_eq!(plan.target_digest, target.content_digest());
+        assert_eq!(plan.current_digest, Some(bad.content_digest()));
+        assert_ne!(target.content_digest(), bad.content_digest());
+    }
+
+    #[test]
+    fn retention_decision_incarnation_and_alias_folding() {
+        let now = now_unix();
+        let point = RestorePoint {
+            id: "/Volumes/\u{ac00}/2026-12-15-101500.backup".into(),
+            provider_id: "time-machine".into(),
+            label: "x".into(),
+            created_unix: Some(now - 400 * 86_400),
+            created_label: String::new(),
+            kind: SnapshotKind::Scheduled,
+            size_bytes: None,
+            description: String::new(),
+            verified: true,
+            tags: Vec::new(),
+        };
+        let mut twin = point.clone();
+        twin.id = "/Volumes/\u{1100}\u{1161}/2026-12-15-101500.backup".into();
+        let decisions = plan_retention(&[point, twin], &RetentionPolicy::default(), now);
+        assert!(decisions.iter().all(|d| d.keep));
+        assert!(decisions
+            .iter()
+            .all(|d| d.created_unix == Some(now - 400 * 86_400) && d.verified));
+        assert_eq!(path_alias_key("\u{3ac}"), path_alias_key("\u{3b1}\u{301}"));
     }
 }

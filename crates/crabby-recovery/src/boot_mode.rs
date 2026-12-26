@@ -300,6 +300,9 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
             | "netroot"
             | "rootfs"
             | "live-media"
+            | "only-ubiquity"
+            | "automatic-ubiquity"
+            | "ubiquity"
             | "bootfrom"
             | "from"
             | "changes"
@@ -397,9 +400,17 @@ fn dangerous_synonym(key: &str, value: Option<&str>) -> Option<bool> {
         }
         return Some(false);
     }
-    // Bare runlevel / maintenance tokens systemd and SysV
-    // init honour: single, emergency, rescue, S, 1.
-    if matches!(key.as_str(), "single" | "emergency" | "rescue" | "s" | "1") {
+    if key.starts_with("live-media-") {
+        // live-media-path/-offset redirect where the live
+        // rootfs is sought: not the planned recovery medium.
+        return Some(false);
+    }
+    // Bare runlevel tokens systemd and SysV init honour:
+    // single/emergency/rescue/S/1, and 0/6 poweroff/reboot.
+    if matches!(
+        key.as_str(),
+        "single" | "emergency" | "rescue" | "s" | "1" | "0" | "6"
+    ) {
         return Some(false);
     }
     // Persistent-overlay vocabulary across live-boot, casper
@@ -592,7 +603,13 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
                 }
             }
             "crabby.smoke" => smoke_values.push(value.clone().unwrap_or_default()),
-            "crabby.recovery" => recovery_values.push(value.clone().unwrap_or_default()),
+            "crabby.recovery" => recovery_values.push(match value.as_deref() {
+                Some(v @ ("0" | "1")) => v.to_string(),
+                // Only 0/1 are defined; anything else is
+                // retained as a redacted placeholder, never
+                // the raw (possibly secret) value.
+                _ => "[redacted]".to_string(),
+            }),
             "root" => roots.push(value.clone().unwrap_or_default()),
             _ => {}
         }
@@ -795,10 +812,17 @@ impl BootStatus {
 /// Root values can carry URL userinfo (root=nfs://user:pass@h)
 /// and unbounded length: render scheme/host/path only, capped.
 fn redact_root(root: &str) -> String {
-    let mut out = root.to_string();
-    if let Some((scheme, rest)) = out.clone().split_once("://") {
-        if let Some((_, host)) = rest.rsplit_once('@') {
-            out = format!("{scheme}://{host}");
+    // Drop query/fragment whole (token=... hides there),
+    // strip userinfo with or without a scheme
+    // (nfs:user:pass@host), cap length.
+    let no_query = root.split(['?', '#']).next().unwrap_or("");
+    let mut out = no_query.to_string();
+    if let Some((scheme, rest)) = no_query.split_once("://") {
+        let host = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest);
+        out = format!("{scheme}://{host}");
+    } else if let Some((userinfo, host)) = no_query.rsplit_once('@') {
+        if let Some((user, _)) = userinfo.rsplit_once(':') {
+            out = format!("{user}:[redacted]@{host}");
         }
     }
     out.chars().take(128).collect()
@@ -1261,5 +1285,35 @@ mod recovery5_tests {
         let st = boot_status_from_cmdline("root=https://user:secret@example.invalid/x");
         assert!(!st.render_text().contains("secret"));
         assert!(!st.render_json().contains("secret"));
+    }
+}
+
+#[cfg(test)]
+mod recovery6_tests {
+    use super::*;
+
+    #[test]
+    fn poweroff_installer_live_media_and_secret_rendering() {
+        for cmdline in [
+            "boot=live crabby.recovery=1 0",
+            "boot=live crabby.recovery=1 6",
+            "boot=live crabby.recovery=1 only-ubiquity",
+            "boot=live crabby.recovery=1 automatic-ubiquity",
+            "boot=live crabby.recovery=1 live-media-path=/evil",
+        ] {
+            assert_eq!(
+                boot_status_from_cmdline(cmdline).mode,
+                BootMode::Inconsistent,
+                "{cmdline}"
+            );
+        }
+        let s = boot_status_from_cmdline(
+            "boot=live crabby.recovery=SECRET root=https://example.invalid/x?token=SECRET",
+        );
+        assert!(!s.render_text().contains("SECRET"));
+        assert!(!s.render_json().contains("SECRET"));
+        let s = boot_status_from_cmdline("root=nfs:user:SECRET@host");
+        assert!(!s.render_text().contains("SECRET"));
+        assert!(!s.render_json().contains("SECRET"));
     }
 }
