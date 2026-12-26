@@ -1503,7 +1503,10 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// Description) state their whole table/grid.
 /// CFAPattern states the one-chip colour area
 /// sensor's pattern, so never beside a stated
-/// SensingMethod naming another sensor.
+/// SensingMethod naming another sensor; IFD0's
+/// TIFF/EP CFA tags state that same pattern, so
+/// likewise never beside one (a thumbnail or
+/// SubIFD image's CFA tags state its own).
 /// SensitivityType states which sensitivity
 /// parameter(s) are recorded (SOS, REI, ISO
 /// speed, or their combinations), so a stated
@@ -1704,6 +1707,13 @@ fn png_exif_exact(data: &[u8]) -> bool {
     // their agreement is checked after every IFD.
     let (mut main_photometric, mut components_ycbcr) = (None::<u16>, None::<bool>);
     let (mut main_samples, mut components_count) = (None::<u16>, None::<u16>);
+    // IFD0's TIFF/EP CFA tags state the main
+    // image sensor's colour filter array and
+    // SensingMethod states that sensor in the
+    // Exif IFD, so their agreement is checked
+    // after every IFD; a thumbnail or SubIFD
+    // image's CFA tags state its own pattern.
+    let (mut main_tiff_cfa, mut exif_sensing) = (false, None::<u16>);
     // ImageWidth/ImageLength state in IFD0 and
     // PixelXDimension/PixelYDimension in the Exif
     // IFD, so their agreement is checked after
@@ -2319,6 +2329,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // as before. Placement above states
                 // them in a main IFD only.
                 0x828D => {
+                    if kind == Ifd::Main0 {
+                        main_tiff_cfa = true;
+                    }
                     let v = shorts(value);
                     if ty == 3 && n == 2 {
                         cfa_grid = Some(u64::from(v[0]) * u64::from(v[1]));
@@ -2326,6 +2339,9 @@ fn png_exif_exact(data: &[u8]) -> bool {
                     ty == 3 && n == 2 && v[0] > 0 && v[1] > 0
                 }
                 0x828E => {
+                    if kind == Ifd::Main0 {
+                        main_tiff_cfa = true;
+                    }
                     cfa_pattern_count = Some(n);
                     ty == 1 && value.iter().all(|b| *b <= 6)
                 }
@@ -3476,6 +3492,7 @@ fn png_exif_exact(data: &[u8]) -> bool {
                 // sequential, 7 trilinear).
                 0xA217 => {
                     sensing_value = (ty == 3 && n == 1).then(|| short1(value));
+                    exif_sensing = sensing_value;
                     ty == 3 && n == 1 && matches!(short1(value), 1 | 2 | 3 | 4 | 5 | 7 | 8)
                 }
                 0xA300 => ty == 7 && n == 1 && value[0] == 3,
@@ -7240,6 +7257,21 @@ fn png_exif_exact(data: &[u8]) -> bool {
         if samples < components {
             return false;
         }
+    }
+    // IFD0's CFARepeatPatternDim/CFAPattern state
+    // the main image sensor's colour filter
+    // array, the one-chip colour area sensor's
+    // pattern, and SensingMethod states that
+    // sensor in the Exif IFD, so beside a stated
+    // method naming another sensor (two-chip,
+    // three-chip, colour-sequential, or
+    // trilinear) either tag states a pattern for
+    // a sensor the other tag denies. Beside the
+    // one-chip value, beside not defined, either
+    // side alone, and a thumbnail or SubIFD
+    // image's CFA tags state as before.
+    if main_tiff_cfa && exif_sensing.is_some_and(|v| matches!(v, 3 | 4 | 5 | 7 | 8)) {
+        return false;
     }
     // IFDs overlap neither each other nor external
     // values; values overlap only as exact aliases.
