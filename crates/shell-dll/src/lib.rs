@@ -157,7 +157,20 @@ const HEAVY_DECODE_BYTES: u64 = MAX_PEAK_BYTES / 2;
 /// stuck head let `finished` (and its linear scans under
 /// the gate mutex) grow without limit.
 const MAX_GATE_BYPASS: usize = 8;
-const MAX_DECODE_WAITERS: usize = 8;
+/// Waiters per gate. Every waiter already holds its stream
+/// buffer (<=32 MiB, read by the platform before calling
+/// us), and there are two gates, so the queue cap is also
+/// the resident-buffer bound: (2 active + 4 waiting) per
+/// gate pins at most ~12 stream buffers in-system. Callers
+/// past the cap fail immediately and Explorer falls back.
+const MAX_DECODE_WAITERS: usize = 4;
+/// Light decodes allowed to bypass a queued heavy head
+/// that cannot run in the free slot(s): without this, a
+/// weight-2 head behind one active light decode idled the
+/// second slot while every queued light timed out beside
+/// it. Bounded per head so the heavy decode is delayed by
+/// at most a few light decodes, never starved outright.
+const MAX_HEAVY_HEAD_BYPASS: usize = 4;
 const DECODE_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -176,10 +189,17 @@ struct DecodeSlots {
     /// timed out) before the head reached them; skipped when
     /// the head advances past them.
     finished: Vec<u64>,
+    /// Weights of queued tickets (at most MAX_DECODE_WAITERS
+    /// entries), so admission can tell whether the head
+    /// ticket can run in the free slots at all.
+    queued_weights: Vec<(u64, usize)>,
+    /// Light bypasses already granted past the current head.
+    head_bypasses: usize,
 }
 
 impl DecodeSlots {
     fn advance_head(&mut self) {
+        self.head_bypasses = 0;
         self.head_ticket = self.head_ticket.wrapping_add(1);
         while let Some(i) = self.finished.iter().position(|t| *t == self.head_ticket) {
             self.finished.swap_remove(i);
@@ -216,6 +236,8 @@ static DECODE_GATE: DecodeGate = DecodeGate {
         next_ticket: 0,
         head_ticket: 0,
         finished: Vec::new(),
+        queued_weights: Vec::new(),
+        head_bypasses: 0,
     }),
     cvar: Condvar::new(),
 };
@@ -227,6 +249,8 @@ static SNIFF_GATE: DecodeGate = DecodeGate {
         next_ticket: 0,
         head_ticket: 0,
         finished: Vec::new(),
+        queued_weights: Vec::new(),
+        head_bypasses: 0,
     }),
     cvar: Condvar::new(),
 };
@@ -274,6 +298,7 @@ impl DecodePermit {
         let ticket = slots.next_ticket;
         slots.next_ticket = slots.next_ticket.wrapping_add(1);
         slots.waiting += 1;
+        slots.queued_weights.push((ticket, weight));
         loop {
             // Slot check before the deadline check: a slot freed
             // at the deadline instant is taken, not refused.
@@ -295,12 +320,30 @@ impl DecodePermit {
             // and non-head bypass stops once enough tickets
             // have finished out of order.
             let rank = distance - finished_ahead;
-            if rank < free_slots as u64
+            // A heavy head that cannot fit the free slots
+            // must not idle them: queued lights that do fit
+            // may bypass, bounded per head (see
+            // MAX_HEAVY_HEAD_BYPASS).
+            let head_weight = slots
+                .queued_weights
+                .iter()
+                .find(|(t, _)| *t == slots.head_ticket)
+                .map_or(1, |(_, w)| *w);
+            let heavy_head_bypass = rank > 0
+                && head_weight > free_slots
+                && weight <= free_slots
+                && slots.head_bypasses < MAX_HEAVY_HEAD_BYPASS;
+            if (rank < free_slots as u64
                 && weight as u64 <= free_slots as u64 - rank
-                && (rank == 0 || slots.finished.len() < MAX_GATE_BYPASS)
+                && (rank == 0 || slots.finished.len() < MAX_GATE_BYPASS))
+                || heavy_head_bypass
             {
+                if heavy_head_bypass && rank >= free_slots as u64 {
+                    slots.head_bypasses += 1;
+                }
                 slots.active_weight += weight;
                 slots.waiting -= 1;
+                slots.queued_weights.retain(|(t, _)| *t != ticket);
                 slots.finish(ticket);
                 // Wake the new head if a slot remains; notify_all
                 // because notify_one could wake a non-head waiter
@@ -310,6 +353,7 @@ impl DecodePermit {
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 slots.waiting -= 1;
+                slots.queued_weights.retain(|(t, _)| *t != ticket);
                 slots.finish(ticket);
                 // A non-head timeout can make a later ticket
                 // eligible (its rank drops); wake everyone,
@@ -688,20 +732,26 @@ fn jpeg_peak(data: &[u8]) -> Option<u64> {
     }
 }
 
-/// Skip a GIF sub-block chain starting at `pos`; `None` when
-/// truncated (the decoder refuses those too).
-fn gif_skip_sub_blocks(data: &[u8], mut pos: usize) -> Option<(usize, u64)> {
+/// Skip a GIF sub-block chain starting at `pos`. Returns
+/// the next position (`None` when truncated -- the decoder
+/// refuses those too, but only after copying the partial
+/// payload, so the payload count is returned either way
+/// and must be charged) and the payload bytes seen.
+fn gif_skip_sub_blocks(data: &[u8], mut pos: usize) -> (Option<usize>, u64) {
     let mut payload: u64 = 0;
     loop {
-        let len = usize::from(*data.get(pos)?);
+        let Some(&len_byte) = data.get(pos) else {
+            return (None, payload);
+        };
+        let len = usize::from(len_byte);
         pos += 1;
         if len == 0 {
-            return Some((pos, payload));
+            return (Some(pos), payload);
         }
         payload += len as u64;
-        pos = pos.checked_add(len)?;
-        if pos > data.len() {
-            return None;
+        match pos.checked_add(len) {
+            Some(next) if next <= data.len() => pos = next,
+            _ => return (None, payload),
         }
     }
 }
@@ -839,18 +889,35 @@ fn gif_peak(data: &[u8], canvas_pixels: u64) -> Option<u64> {
     let mut prev_saved = false;
     let mut max_rect_pixels: u64 = 0;
     let mut max_payload_bytes: u64 = 0;
-    let mut peak: u64 = 0;
+    // The decoder allocates (and zeroes) the full canvas
+    // before the block loop, so even a trailer/EOF/unknown
+    // introducer with no frames peaks at one canvas raster;
+    // charging 0 there classified a 244 MiB zeroing as a
+    // light decode.
+    let mut peak: u64 = canvas_pixels.saturating_mul(4);
     let mut blocks: u64 = 0;
+    // Aggregate LZW dictionary-reset work across frames:
+    // every reset (initial per frame plus each clear code)
+    // heap-allocates one Vec per literal in the decoder, so
+    // per-frame clear budgets alone let 10,000 small frames
+    // at min_code_size 8 mint ~20M allocations inside the
+    // composited-pixel cap.
+    let mut reset_work: u64 = 0;
     // Peak bytes for a moment holding `rasters` canvas-sized
     // buffers plus the LZW index plane and a payload copy.
     // The decoder's compressed-payload copy stays live
     // through decode/composite/clone, so the largest frame
     // payload is charged too.
     let peak_bytes = |rasters: u64, rect: u64, payload: u64| -> Option<u64> {
+        // LZW dictionary entries (sum of entry lengths plus
+        // Vec capacity slack) live beside the index plane;
+        // a fixed allowance covers the bounded table.
+        let dict = if rect > 0 { 8 * 1024 * 1024 } else { 0 };
         canvas_pixels
             .checked_mul(rasters)
             .and_then(|px| px.checked_mul(4))
             .and_then(|bytes| bytes.checked_add(rect))
+            .and_then(|bytes| bytes.checked_add(dict))
             .and_then(|bytes| bytes.checked_add(payload))
     };
     loop {
@@ -886,15 +953,21 @@ fn gif_peak(data: &[u8], canvas_pixels: u64) -> Option<u64> {
                 // overhead) charges to peak like a frame
                 // payload; a 26 MiB comment/application block
                 // beside an at-cap canvas otherwise passed.
-                let Some((next, payload)) = gif_skip_sub_blocks(data, pos + 2) else {
-                    return Some(peak);
-                };
-                let ext_charge = payload + payload / 16;
+                let (next, payload) = gif_skip_sub_blocks(data, pos + 2);
+                // Per-sub-block Vec overhead is ~24 bytes per
+                // <=255 payload bytes; charge payload/8. A
+                // truncated chain still copied its partial
+                // payload in the decoder, so charge it before
+                // deferring.
+                let ext_charge = payload + payload / 8;
                 let rasters = frames + 1 + u64::from(prev_saved);
                 match peak_bytes(rasters, 0, ext_charge) {
                     Some(n) if n <= MAX_PEAK_BYTES => peak = peak.max(n),
                     _ => return None,
                 }
+                let Some(next) = next else {
+                    return Some(peak);
+                };
                 pos = next;
             }
             Some(0x2C) => {
@@ -937,18 +1010,21 @@ fn gif_peak(data: &[u8], canvas_pixels: u64) -> Option<u64> {
                 let mut budget = GifLzwBudget::new(min_code_size, rect_pixels);
                 let mut payload_bytes: u64 = 0;
                 let mut p = next + 1;
+                let mut truncated = false;
                 loop {
                     let Some(&len) = data.get(p) else {
-                        return Some(peak);
+                        truncated = true;
+                        break;
                     };
                     p += 1;
                     if len == 0 {
                         break;
                     }
-                    let Some(chunk) = data.get(p..p + usize::from(len)) else {
-                        return Some(peak);
-                    };
                     payload_bytes += u64::from(len);
+                    let Some(chunk) = data.get(p..p + usize::from(len)) else {
+                        truncated = true;
+                        break;
+                    };
                     if let Some(b) = budget.as_mut() {
                         for &byte in chunk {
                             if b.feed(byte) {
@@ -958,7 +1034,24 @@ fn gif_peak(data: &[u8], canvas_pixels: u64) -> Option<u64> {
                     }
                     p += usize::from(len);
                 }
-                max_payload_bytes = max_payload_bytes.max(payload_bytes);
+                if let Some(b) = &budget {
+                    reset_work = reset_work
+                        .saturating_add((b.clears + 1).saturating_mul(1u64 << min_code_size));
+                    if reset_work > 8_000_000 {
+                        return None;
+                    }
+                }
+                // The decoder copies the sub-block chain into
+                // a growing Vec before discovering truncation,
+                // so partial payloads charge too, with the
+                // growth transient (old + new capacity).
+                max_payload_bytes = max_payload_bytes.max(payload_bytes + payload_bytes / 2);
+                if truncated {
+                    return match peak_bytes(rasters, max_rect_pixels, max_payload_bytes) {
+                        Some(n) if n <= MAX_PEAK_BYTES => Some(peak.max(n)),
+                        _ => None,
+                    };
+                }
                 match peak_bytes(rasters, max_rect_pixels, max_payload_bytes) {
                     Some(n) if n <= MAX_PEAK_BYTES => peak = peak.max(n),
                     _ => return None,
@@ -1305,9 +1398,16 @@ fn webp_peak(data: &[u8], canvas: Option<(u64, u64)>) -> Option<u64> {
     let mut still_alph: Option<AlphInfo> = None;
     let mut still_peak: u64 = 0;
     let mut composite_peak: u64 = 0;
+    let mut animated = false;
     let chunk_count = std::cell::Cell::new(0u64);
     let over = webp_walk_chunks(data, 12, data.len(), &chunk_count, &mut |kind, payload| {
         match kind {
+            b"VP8X" => {
+                if payload.first().is_some_and(|f| f & 0x02 != 0) {
+                    animated = true;
+                }
+                false
+            }
             b"ALPH" => {
                 // Still-image alpha; only its header byte is
                 // charged, but the chunk may precede or follow
@@ -1345,39 +1445,39 @@ fn webp_peak(data: &[u8], canvas: Option<(u64, u64)>) -> Option<u64> {
                 }
                 // Frame header is 16 bytes (x/2, y/2, w-1, h-1
                 // as 24-bit fields), then sub-chunks (optional
-                // ALPH, then VP8/VP8L).
-                if payload.len() < 16 {
-                    return false;
-                }
+                // ALPH, then VP8/VP8L). A short ANMF still
+                // allocated the canvas in the decoder before
+                // refusing, so it falls through to the
+                // composite charge with no frame peak.
                 let mut frame_alph: Option<AlphInfo> = None;
                 let mut frame_peak: u64 = 0;
                 let mut frame_raster: u64 = 0;
-                let inner_over = webp_walk_chunks(
-                    payload,
-                    16,
-                    payload.len(),
-                    &chunk_count,
-                    &mut |k, p| match k {
-                        b"ALPH" => {
-                            if frame_alph.is_none() {
-                                frame_alph = alph_info(p);
+                let inner_over = payload.len() >= 16
+                    && webp_walk_chunks(payload, 16, payload.len(), &chunk_count, &mut |k, p| {
+                        match k {
+                            b"ALPH" => {
+                                if frame_alph.is_none() {
+                                    frame_alph = alph_info(p);
+                                }
+                                false
                             }
-                            false
+                            b"VP8 " | b"VP8L" => {
+                                if webp_inner_dimensions(k, p)
+                                    .is_some_and(|(w, h)| dims_over_cap(w, h))
+                                {
+                                    return true;
+                                }
+                                if let Some((peak, raster)) =
+                                    webp_image_peak_bytes(k, p, frame_alph)
+                                {
+                                    frame_peak = frame_peak.max(peak);
+                                    frame_raster = frame_raster.max(raster);
+                                }
+                                false
+                            }
+                            _ => false,
                         }
-                        b"VP8 " | b"VP8L" => {
-                            if webp_inner_dimensions(k, p).is_some_and(|(w, h)| dims_over_cap(w, h))
-                            {
-                                return true;
-                            }
-                            if let Some((peak, raster)) = webp_image_peak_bytes(k, p, frame_alph) {
-                                frame_peak = frame_peak.max(peak);
-                                frame_raster = frame_raster.max(raster);
-                            }
-                            false
-                        }
-                        _ => false,
-                    },
-                );
+                    });
                 if inner_over {
                     return true;
                 }
@@ -1426,6 +1526,16 @@ fn webp_peak(data: &[u8], canvas: Option<(u64, u64)>) -> Option<u64> {
     if over {
         return None;
     }
+    // The decoder allocates the animated canvas before
+    // checking that any frame exists, so an animated VP8X
+    // with no (or only short) ANMF still peaks at one
+    // canvas raster.
+    if animated {
+        if let Some((w, h)) = canvas {
+            let canvas_bytes = w.checked_mul(h).and_then(|n| n.checked_mul(4))?;
+            composite_peak = composite_peak.max(canvas_bytes);
+        }
+    }
     // The decoder's chunk Vec is live beside the raster.
     Some(
         still_peak
@@ -1451,6 +1561,13 @@ fn webp_peak(data: &[u8], canvas: Option<(u64, u64)>) -> Option<u64> {
 /// decoder must decode that prefix first regardless).
 const MAX_STORED_COPY_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_DEFLATE_WALK_SYMBOLS: u64 = 32_000_000;
+/// Symbol-equivalent charge per compressed block: both the
+/// walker and the decoder rebuild 288+30-entry Huffman
+/// tables (with allocations) per block, so millions of
+/// empty 10-bit fixed blocks are table-rebuild churn the
+/// symbol count alone never sees. Legitimate encoders emit
+/// at most a few hundred blocks in a 32 MiB stream.
+const DEFLATE_BLOCK_CHARGE: u64 = 4096;
 
 struct DeflateWalk<'a> {
     segments: &'a [&'a [u8]],
@@ -1647,6 +1764,10 @@ fn deflate_stored_copy_over_budget(segments: &[&[u8]], expected_out: u64) -> boo
                 }
             }
             1 | 2 => {
+                symbols += DEFLATE_BLOCK_CHARGE;
+                if symbols > MAX_DEFLATE_WALK_SYMBOLS {
+                    return true;
+                }
                 let (lit, dist) = if block_type == 1 {
                     let mut lit_lengths = [0u8; 288];
                     lit_lengths[..144].fill(8);
@@ -1732,7 +1853,15 @@ fn deflate_stored_copy_over_budget(segments: &[&[u8]], expected_out: u64) -> boo
                 loop {
                     symbols += 1;
                     if symbols > MAX_DEFLATE_WALK_SYMBOLS {
-                        return false;
+                        // Past the walk budget the remaining
+                        // stream is unexamined: a stored-block
+                        // flood hidden there copies quadratically
+                        // in the decoder. Refuse when enough
+                        // stream remains to hide one (legitimate
+                        // literal-heavy streams have consumed
+                        // nearly all input by this symbol count,
+                        // since their codes are ~8 bits each).
+                        return walk.remaining() > 2 * 1024 * 1024;
                     }
                     let Some(symbol) = lit.decode(&mut walk) else {
                         return false;
@@ -1788,17 +1917,32 @@ fn png_peak(data: &[u8], w: u64, h: u64) -> Option<u64> {
     let (Some(&bit_depth), Some(&color_type), Some(&interlace)) =
         (data.get(24), data.get(25), data.get(28))
     else {
+        // Truncated IHDR: the decoder refuses the truncated
+        // chunk before any CRC/retention work.
         return Some(0);
     };
+    // Spec-invalid IHDR fields are refused by the decoder
+    // only after its full chunk walk (per-chunk CRC copy,
+    // IDAT retention), so deferring here at peak 0 bypassed
+    // the chunk cap and charged nothing for that work.
+    // Refuse them in the sniff; no legitimate image is lost.
+    if data.get(26) != Some(&0) || data.get(27) != Some(&0) {
+        return None;
+    }
     let channels: u64 = match color_type {
         0 | 3 => 1,
         2 => 3,
         4 => 2,
         6 => 4,
-        _ => return Some(0),
+        _ => return None,
     };
-    if !matches!(bit_depth, 1 | 2 | 4 | 8 | 16) || interlace > 1 {
-        return Some(0);
+    let depth_ok = match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => matches!(bit_depth, 8 | 16),
+    };
+    if !depth_ok || interlace > 1 {
+        return None;
     }
     // Exact inflated size, Adam7 passes included: per-pass
     // row/filter rounding dominates narrow interlaced
@@ -1880,14 +2024,20 @@ fn png_peak(data: &[u8], w: u64, h: u64) -> Option<u64> {
     if deflate_stored_copy_over_budget(&idat_segments, inflated) {
         return None;
     }
-    let peak = inflated
+    // The decoder's inflate output and retained IDAT are
+    // Vecs grown by push/append, so their capacities are
+    // the next power of two past the length, not the length:
+    // charging exact sizes classified a just-over-128 MiB
+    // inflated stream (256 MiB capacity) as light.
+    let capacity = |n: u64| n.checked_next_power_of_two().unwrap_or(u64::MAX);
+    let peak = capacity(inflated)
         .checked_add(
             w.checked_mul(h)
                 .and_then(|px| px.checked_mul(4))
                 .unwrap_or(u64::MAX),
         )
         .and_then(|n| n.checked_add(max_row_bytes.saturating_mul(2)))
-        .and_then(|n| n.checked_add(idat_total))
+        .and_then(|n| n.checked_add(capacity(idat_total)))
         .and_then(|n| n.checked_add(max_chunk));
     match peak {
         Some(n) if n <= MAX_PEAK_BYTES => Some(n),
@@ -1918,8 +2068,30 @@ fn sniff_peak(data: &[u8]) -> Option<u64> {
         || data.starts_with(b"GIF89a")
         || (data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP");
     if !raster_wins_over_pdf && render::pdf::is_pdf(data) {
-        // First page renders bounded at 1200x1600.
-        return Some(1200 * 1600 * 4);
+        // The first-page raster is bounded at 1200x1600, but
+        // the document copy, decoded streams (256 MiB stream
+        // cap in render), and full-size image XObjects live
+        // beside it: charging the raster alone classified
+        // PDFs light and ran two concurrently. Charge a
+        // heavy peak so PDFs decode exclusively. Honest
+        // limit: render's FlateDecode inflates without an
+        // output cap before its stream check, so a crafted
+        // stream can still exceed this in a single decode;
+        // that bound belongs in render.
+        return Some(448 * 1024 * 1024 + data.len() as u64);
+    }
+    if !raster_wins_over_pdf && render::svg::is_svg(data) {
+        // 1 MiB input cap, 1024px dimension cap with 2x
+        // supersampling, plus the char Vec and element tree.
+        return Some(48 * 1024 * 1024 + data.len() as u64);
+    }
+    // A PNG whose first chunk is not a 13-byte IHDR is
+    // refused by the decoder after copying/CRC-ing that
+    // chunk; refuse it here instead of deferring at peak 0.
+    if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])
+        && sniff_source_dimensions(data).is_none()
+    {
+        return None;
     }
     let mut peak: u64 = 0;
     if data.starts_with(&[0xFF, 0xD8]) {
@@ -1958,6 +2130,15 @@ fn sniff_peak(data: &[u8]) -> Option<u64> {
         // above; VP8X canvas is `dims`).
         peak = peak.max(webp_peak(data, dims)?);
     }
+    // The resident stream buffer lives beside every decoder
+    // buffer, so it is part of the peak, and the ceiling is
+    // enforced here once for every format (per-format
+    // helpers mostly check, but e.g. PPM and the WebP chunk
+    // charge could return past it unrefused).
+    let peak = peak.saturating_add(data.len() as u64);
+    if peak > MAX_PEAK_BYTES {
+        return None;
+    }
     Some(peak)
 }
 
@@ -1990,7 +2171,12 @@ fn decode_thumbnail(data: &[u8], cx: u32) -> Option<ThumbnailPixels> {
             let _sniff_permit = DecodePermit::acquire_sniff()?;
             sniff_peak(data)?
         };
-        let weight = if peak.saturating_add(data.len() as u64) > HEAVY_DECODE_BYTES {
+        // The scaled output (up to cx^2 ARGB) is allocated
+        // beside the source raster inside the gate; charge
+        // it to the weight so a large-cx preview of an
+        // at-ceiling source runs exclusively.
+        let output_bytes = u64::from(cx) * u64::from(cx) * 4;
+        let weight = if peak.saturating_add(output_bytes) > HEAVY_DECODE_BYTES {
             MAX_CONCURRENT_DECODES
         } else {
             1
@@ -2072,14 +2258,22 @@ pub unsafe extern "system" fn DllGetClassObject(
     {
         return windows_com::E_POINTER;
     }
-    // Snapshot the CLSID once for the pin decision below.
-    // SAFETY: `clsid` is non-null and aligned per the checks
-    // above; reading it is under this fn's COM contract.
+    // Snapshot both GUIDs once and hand the platform the
+    // snapshots, not the caller's pointers: the pin
+    // decision below must describe the factory actually
+    // produced, and a caller mutating its GUIDs concurrently
+    // must not be able to get a preview factory while the
+    // snapshot said thumbnail (pin never set).
+    // SAFETY: `clsid`/`iid` are non-null and aligned per the
+    // checks above; reading them is under this fn's COM
+    // contract.
     let requested = unsafe { *clsid };
+    let requested_iid = unsafe { *iid };
     let hr = guarded(windows_com::E_FAIL, || {
         ensure_decoder_registered();
-        // SAFETY: forwarded under this fn's COM contract.
-        unsafe { windows_com::dll_get_class_object(clsid, iid, out) }
+        // SAFETY: snapshots are valid aligned GUIDs; `out`
+        // is forwarded under this fn's COM contract.
+        unsafe { windows_com::dll_get_class_object(&requested, &requested_iid, out) }
     });
     // Enforce the out-parameter postcondition here rather
     // than trusting every platform path: failure must leave
@@ -2093,10 +2287,13 @@ pub unsafe extern "system" fn DllGetClassObject(
     // a non-null `*out` is a COM object per the platform
     // contract, released through its IUnknown vtable.
     let produced = unsafe { *out };
-    if hr >= 0 && produced.is_null() {
+    if hr == windows_com::S_OK && produced.is_null() {
         return windows_com::E_FAIL;
     }
-    if hr < 0 && !produced.is_null() {
+    // Only S_OK is success here: a positive non-S_OK code
+    // (S_FALSE) with a produced object is a false-ready
+    // factory, released and reported as failure below.
+    if hr != windows_com::S_OK && !produced.is_null() {
         // Release under the panic guard with the vtable
         // pointer validated: this cleanup runs precisely
         // when the platform may have panicked mid-construction,
@@ -2110,9 +2307,9 @@ pub unsafe extern "system" fn DllGetClassObject(
             }
         });
         unsafe { *out = std::ptr::null_mut() };
-        return hr;
+        return if hr < 0 { hr } else { windows_com::E_FAIL };
     }
-    if cfg!(windows) && requested == windows_com::CLSID_PREVIEW {
+    if cfg!(windows) && hr == windows_com::S_OK && requested == windows_com::CLSID_PREVIEW {
         // The preview window class points into this DLL for
         // the life of the process (see PREVIEW_PINNED). Pin
         // only once a preview factory has actually been
@@ -3442,5 +3639,289 @@ mod shelldll6_tests {
             unload_decision(|| false, || windows_com::E_FAIL),
             windows_com::S_FALSE
         );
+    }
+}
+
+#[cfg(test)]
+mod shelldll7_tests {
+    use super::*;
+
+    fn riff_chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = kind.to_vec();
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() & 1 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn webp(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let body: Vec<u8> = chunks.concat();
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn vp8x(canvas: u32, flags: u8) -> Vec<u8> {
+        let mut payload = vec![flags, 0, 0, 0];
+        payload.extend_from_slice(&(canvas - 1).to_le_bytes()[..3]);
+        payload.extend_from_slice(&(canvas - 1).to_le_bytes()[..3]);
+        riff_chunk(b"VP8X", &payload)
+    }
+
+    #[test]
+    fn pdf_and_svg_charged_not_raster_only() {
+        // PDF: heavy charge (exclusive decode), not the
+        // 1200x1600 raster alone.
+        let pdf = b"%PDF-1.7\n1 0 obj<</Type/Catalog>>endobj\n%%EOF";
+        let peak = sniff_peak(pdf).expect("pdf admitted");
+        assert!(peak > HEAVY_DECODE_BYTES, "pdf peak {peak} must be heavy");
+        // SVG: explicit bounded charge, not zero.
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"></svg>"#;
+        let peak = sniff_peak(svg).expect("svg admitted");
+        assert!(peak >= 48 * 1024 * 1024);
+        assert!(peak <= HEAVY_DECODE_BYTES);
+    }
+
+    #[test]
+    fn gif_canvas_charged_without_frames_and_truncated_payload() {
+        // Trailer immediately after an at-cap header: the
+        // decoder still zeroes a 256 MB canvas.
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&8_000u16.to_le_bytes());
+        gif.extend_from_slice(&8_000u16.to_le_bytes());
+        gif.extend_from_slice(&[0, 0, 0, 0x3B]);
+        let peak = sniff_peak(&gif).expect("gif admitted");
+        assert!(peak >= 64_000_000 * 4, "canvas charge missing: {peak}");
+        // Truncated frame payload after retained frames is
+        // copied by the decoder before refusal: charged
+        // with growth, pushing this past the ceiling.
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&2_000u16.to_le_bytes());
+        gif.extend_from_slice(&2_000u16.to_le_bytes());
+        gif.extend_from_slice(&[0, 0, 0]);
+        for i in 0..11 {
+            if i == 10 {
+                gif.extend_from_slice(&[0x21, 0xF9, 4, 3 << 2, 0, 0, 0, 0]);
+            }
+            gif.push(0x2C);
+            gif.extend_from_slice(&0u16.to_le_bytes());
+            gif.extend_from_slice(&0u16.to_le_bytes());
+            gif.extend_from_slice(&1u16.to_le_bytes());
+            gif.extend_from_slice(&1u16.to_le_bytes());
+            gif.push(0);
+            gif.push(2);
+            gif.extend_from_slice(&[1, 0, 0]);
+        }
+        gif.push(0x2C);
+        gif.extend_from_slice(&0u16.to_le_bytes());
+        gif.extend_from_slice(&0u16.to_le_bytes());
+        gif.extend_from_slice(&1u16.to_le_bytes());
+        gif.extend_from_slice(&1u16.to_le_bytes());
+        gif.push(0);
+        gif.push(2);
+        // ~31 MiB of sub-blocks, no terminator.
+        let mut left = 31 * 1024 * 1024usize;
+        while left > 0 {
+            let n = left.min(255);
+            gif.push(n as u8);
+            gif.resize(gif.len() + n, 0);
+            left -= n;
+        }
+        let peak = sniff_peak(&gif).expect("truncated gif charged, not deferred");
+        assert!(
+            peak > HEAVY_DECODE_BYTES,
+            "truncated payload must make it heavy: {peak}"
+        );
+    }
+
+    #[test]
+    fn webp_animated_canvas_charged_without_frames() {
+        // Animated VP8X + ANIM, no ANMF: decoder zeroes the
+        // canvas before refusing "without frames".
+        let data = webp(&[vp8x(8_000, 0x02), riff_chunk(b"ANIM", &[0; 6])]);
+        let peak = sniff_peak(&data).expect("admitted");
+        assert!(peak >= 64_000_000 * 4, "canvas charge missing: {peak}");
+        // Short ANMF likewise.
+        let data = webp(&[
+            vp8x(8_000, 0x02),
+            riff_chunk(b"ANIM", &[0; 6]),
+            riff_chunk(b"ANMF", &[0; 4]),
+        ]);
+        let peak = sniff_peak(&data).expect("admitted");
+        assert!(peak >= 64_000_000 * 4);
+    }
+
+    #[test]
+    fn png_invalid_ihdr_and_missing_ihdr_refused() {
+        let png = |bit_depth: u8, color_type: u8| {
+            let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+            png.extend_from_slice(&13u32.to_be_bytes());
+            png.extend_from_slice(b"IHDR");
+            png.extend_from_slice(&16u32.to_be_bytes());
+            png.extend_from_slice(&16u32.to_be_bytes());
+            png.extend_from_slice(&[bit_depth, color_type, 0, 0, 0]);
+            png.extend_from_slice(&[0; 4]);
+            png
+        };
+        assert!(sniffed_source_over_cap(&png(8, 1))); // bad color type
+        assert!(sniffed_source_over_cap(&png(16, 3))); // palette depth 16
+        assert!(sniffed_source_over_cap(&png(3, 6))); // bad bit depth
+        assert!(!sniffed_source_over_cap(&png(8, 6)));
+        // First chunk not IHDR.
+        let mut data = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        data.extend_from_slice(&4u32.to_be_bytes());
+        data.extend_from_slice(b"tEXt");
+        data.extend_from_slice(&[0; 8]);
+        assert!(sniffed_source_over_cap(&data));
+    }
+
+    #[test]
+    fn png_inflate_capacity_charged() {
+        // 4096x4097 RGBA16: inflated just over 128 MiB, so
+        // the decoder's Vec capacity is 256 MiB; the peak
+        // must classify heavy, not light.
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&4_096u32.to_be_bytes());
+        png.extend_from_slice(&4_097u32.to_be_bytes());
+        png.extend_from_slice(&[16, 6, 0, 0, 0]);
+        png.extend_from_slice(&[0; 4]);
+        let peak = sniff_peak(&png).expect("admitted");
+        assert!(peak > HEAVY_DECODE_BYTES, "capacity charge missing: {peak}");
+    }
+
+    #[test]
+    fn deflate_empty_block_flood_and_symbol_cap_flood_refused() {
+        // Empty fixed-Huffman blocks: 10 bits each, table
+        // rebuild per block in walker and decoder.
+        let mut payload = vec![0x78, 0x01];
+        // 200k empty fixed blocks: final=0, type=01, EOB.
+        let mut cur = 0u32;
+        let mut len = 0u32;
+        for _ in 0..200_000 {
+            for (value, n) in [(0u32, 1u32), (1, 2), (0, 7)] {
+                cur |= value << len;
+                len += n;
+                while len >= 8 {
+                    payload.push(cur as u8);
+                    cur >>= 8;
+                    len -= 8;
+                }
+            }
+        }
+        assert!(deflate_stored_copy_over_budget(&[&payload], 64_000_000));
+        // Stored flood behind >32M 1-bit literals: dynamic
+        // block whose lit table is {0:1, 256:1} (1-bit codes)
+        // and dist table {0:1}, then empty stored blocks in
+        // the remaining stream. Code-length alphabet is
+        // {1:1, 18:1}: symbol 1 = code 0, symbol 18 = code 1.
+        let mut bits: Vec<(u32, u32)> = Vec::new();
+        bits.push((0, 1)); // final=0
+        bits.push((2, 2)); // type=dynamic
+        bits.push((0, 5)); // HLIT=257
+        bits.push((0, 5)); // HDIST=1
+        bits.push((14, 4)); // HCLEN=18 (covers slot 1)
+                            // Code lengths in ORDER 16,17,18,0,8,7,9,6,10,5,11,
+                            // 4,12,3,13,2,14,1: only 18 and 1 have length 1.
+        for slot in [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1] {
+            bits.push((u32::from(matches!(slot, 1 | 18)), 3));
+        }
+        bits.push((0, 1)); // lit[0] length 1 (symbol 1)
+        bits.push((1, 1)); // 18: repeat zero
+        bits.push((138 - 11, 7));
+        bits.push((1, 1)); // 18: repeat zero (255 total)
+        bits.push((117 - 11, 7));
+        bits.push((0, 1)); // lit[256] length 1
+        bits.push((0, 1)); // dist[0] length 1
+                           // Header is 90 bits. Literal 0 is code 0, EOB code 1.
+        let mut stream = vec![0x78, 0x01];
+        let mut cur = 0u32;
+        let mut len = 0u32;
+        let mut total_bits = 0u64;
+        let mut push_bits = |value: u32, n: u32, out: &mut Vec<u8>, total: &mut u64| {
+            cur |= value << len;
+            len += n;
+            *total += u64::from(n);
+            while len >= 8 {
+                out.push(cur as u8);
+                cur >>= 8;
+                len -= 8;
+            }
+        };
+        for &(value, n) in &bits {
+            push_bits(value, n, &mut stream, &mut total_bits);
+        }
+        assert_eq!(total_bits, 90);
+        for _ in 0..33_000_000 / 8 {
+            push_bits(0, 8, &mut stream, &mut total_bits);
+        }
+        push_bits(1, 1, &mut stream, &mut total_bits); // EOB
+        for _ in 0..600_000 {
+            push_bits(0, 3, &mut stream, &mut total_bits);
+            let pad = ((8 - total_bits % 8) % 8) as u32;
+            if pad > 0 {
+                push_bits(0, pad, &mut stream, &mut total_bits);
+            }
+            push_bits(0, 16, &mut stream, &mut total_bits);
+            push_bits(0xFFFF, 16, &mut stream, &mut total_bits);
+        }
+        if len > 0 {
+            stream.push(cur as u8);
+        }
+        assert!(deflate_stored_copy_over_budget(&[&stream], 64_000_000));
+    }
+
+    #[test]
+    fn gate_light_bypasses_nonrunnable_heavy_head() {
+        let gate: &'static DecodeGate = Box::leak(Box::new(DecodeGate {
+            slots: Mutex::new(DecodeSlots::default()),
+            cvar: Condvar::new(),
+        }));
+        let active = DecodePermit::acquire_from(gate, Duration::from_secs(5), 1).unwrap();
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel::<u32>();
+        let spawn = |id: u32, weight: usize| {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                if let Some(_permit) =
+                    DecodePermit::acquire_from(gate, Duration::from_secs(5), weight)
+                {
+                    let _ = tx.send(id);
+                    std::thread::sleep(Duration::from_millis(50));
+                } else {
+                    let _ = tx.send(100 + id);
+                }
+            })
+        };
+        let wait_queued = |n: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while gate.slots.lock().unwrap().waiting != n {
+                assert!(Instant::now() < deadline, "waiters never queued");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        // Heavy head queues behind the active light decode;
+        // a later light must bypass into the idle slot
+        // instead of timing out beside it.
+        let heavy = spawn(1, 2);
+        wait_queued(1);
+        let light = spawn(2, 1);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        drop(active);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        heavy.join().unwrap();
+        light.join().unwrap();
+    }
+
+    #[test]
+    fn sniff_peak_never_exceeds_ceiling() {
+        // P6 at the source cap nominally charges 1 GiB.
+        assert!(sniffed_source_over_cap(b"P6\n8000 8000\n255\n"));
+        assert!(!sniffed_source_over_cap(b"P6\n2000 2000\n255\n"));
     }
 }
