@@ -192,7 +192,11 @@ impl SoundSettings {
             Some(d) if valid_output_device(d.trim()) => Some(d.trim().to_string()),
             Some(_) => {
                 volume_percent = 0;
-                None
+                // Keep an invalid marker so a later CLI
+                // volume override cannot resurrect playback
+                // on the default output; only overriding the
+                // device itself clears it.
+                Some("invalid-device!".to_string())
             }
         };
         SoundSettings {
@@ -202,14 +206,18 @@ impl SoundSettings {
     }
 
     pub fn from_env() -> Self {
-        Self::from_env_values(
-            std::env::var("CRABBY_NOTIFICATIONS_SOUND_VOLUME")
-                .ok()
-                .as_deref(),
-            std::env::var("CRABBY_NOTIFICATIONS_SOUND_DEVICE")
-                .ok()
-                .as_deref(),
-        )
+        // Non-UTF-8 is set-but-invalid, not unset.
+        let volume = match std::env::var("CRABBY_NOTIFICATIONS_SOUND_VOLUME") {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotUnicode(_)) => Some("invalid".to_string()),
+            Err(std::env::VarError::NotPresent) => None,
+        };
+        let device = match std::env::var("CRABBY_NOTIFICATIONS_SOUND_DEVICE") {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotUnicode(_)) => Some("invalid-device!".to_string()),
+            Err(std::env::VarError::NotPresent) => None,
+        };
+        Self::from_env_values(volume.as_deref(), device.as_deref())
     }
 
     fn volume_fraction(&self) -> String {
@@ -867,6 +875,35 @@ fn spawn_env_for(
     plan: &PlayPlan,
     parent: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> Result<Vec<(std::ffi::OsString, std::ffi::OsString)>, String> {
+    // Hand-built plans are data: bound argv/stdin/temp and
+    // pin PowerShell to the fixed script exactly.
+    if plan.args.len() > 16
+        || plan
+            .args
+            .iter()
+            .any(|a| a.len() > 4096 || a.chars().any(|c| c.is_control()))
+        || plan.stdin_pcm.as_ref().is_some_and(|p| p.len() > 1_048_576)
+        || plan.temp_file.as_ref().is_some_and(|(path, bytes)| {
+            bytes.len() > 1_048_576
+                || path.parent() != Some(std::env::temp_dir().as_path())
+                || !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.starts_with("crabby-notification-sound-") && n.ends_with(".wav")
+                })
+        })
+    {
+        return Err("playback plan exceeds bounds".into());
+    }
+    if plan.program == "powershell.exe"
+        && plan.args
+            != [
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                WINDOWS_PLAY_SCRIPT.to_string(),
+            ]
+    {
+        return Err("powershell plan must use the fixed script".into());
+    }
     if !ALLOWED_PLAYERS.contains(&plan.program.as_str()) {
         return Err(format!(
             "player {:?} is not on the allowlist",
@@ -944,12 +981,14 @@ fn spawn_plan(plan: &PlayPlan) -> Result<std::process::Child, String> {
 /// Returns the exit description.
 fn finish_plan(mut child: std::process::Child, plan: PlayPlan) -> Result<(), String> {
     use std::io::Write;
-    if let (Some(pcm), Some(mut stdin)) = (&plan.stdin_pcm, child.stdin.take()) {
-        // A player that exits early (no audio device) turns
-        // this into a broken pipe; that is its failure to
-        // report via exit status, not a panic here.
-        let _ = stdin.write_all(pcm);
-        drop(stdin);
+    if let (Some(pcm), Some(mut stdin)) = (plan.stdin_pcm.clone(), child.stdin.take()) {
+        // Writer thread: a player not consuming stdin must
+        // not hang past the deadline in a blocking write.
+        let _ = std::thread::Builder::new()
+            .name("crabby-sound-stdin".into())
+            .spawn(move || {
+                let _ = stdin.write_all(&pcm);
+            });
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(PLAYER_TIMEOUT_MS);
     let result = loop {
@@ -1145,7 +1184,7 @@ impl SoundEngine {
     pub fn capability_honest(&self) -> bool {
         let now = now_ms();
         if let Some((checked, honest)) = self.capability_cache.get() {
-            if now.saturating_sub(checked) < 30_000 {
+            if checked <= now && now - checked < 30_000 {
                 return honest;
             }
         }
@@ -1203,9 +1242,9 @@ impl SoundEngine {
                 }
             }
         }
-        let theme = name.and_then(|n| {
+        let theme = name.filter(|n| valid_sound_name(n)).and_then(|n| {
             if let Some((checked, cached)) = self.theme_cache.get(n) {
-                if now_ms.saturating_sub(*checked) < 60_000 {
+                if *checked <= now_ms && now_ms - *checked < 60_000 {
                     return cached.clone();
                 }
             }
@@ -1720,7 +1759,7 @@ mod tests {
         );
         assert_eq!(
             SoundSettings::from_env_values(None, Some("-evil")).output_device,
-            None
+            Some("invalid-device!".to_string())
         );
         assert_eq!(
             SoundSettings::from_env_values(None, Some("")).output_device,
@@ -2002,7 +2041,16 @@ mod spawn_and_device_hardening_tests {
     fn plan(program: &str, env: Vec<(String, String)>) -> PlayPlan {
         PlayPlan {
             program: program.into(),
-            args: Vec::new(),
+            args: if program == "powershell.exe" {
+                vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    WINDOWS_PLAY_SCRIPT.into(),
+                ]
+            } else {
+                Vec::new()
+            },
             stdin_pcm: None,
             env,
             temp_file: None,

@@ -1022,7 +1022,12 @@ impl Center {
     pub fn set_snoozed_until(&mut self, id: u64, until: Option<i64>) -> bool {
         match self.items.iter_mut().find(|n| n.id == id) {
             Some(item) => {
-                item.snoozed_until_unix = until.map(clamp_timestamp);
+                // Past deadline is a wake, not a snooze: clear
+                // it and keep the digest entry.
+                let until = until
+                    .map(clamp_timestamp)
+                    .filter(|t| *t > item.created_unix);
+                item.snoozed_until_unix = until;
                 if until.is_some() {
                     // Handled by snoozing: no longer "missed".
                     self.digest.remove(id);
@@ -1050,10 +1055,16 @@ impl Center {
     }
 
     pub fn permission(&self, app_id: &str) -> Option<&AppPermission> {
-        let key = app_id.trim().to_lowercase();
+        // Bounded lookup: a hostile megabyte id must not be
+        // lowercased whole (nor every stored row per call).
+        let trimmed = app_id.trim();
+        if trimmed.chars().take(129).count() > 128 {
+            return None;
+        }
+        let key = trimmed.to_lowercase();
         self.permissions
             .iter()
-            .find(|p| p.app_id.to_lowercase() == key)
+            .find(|p| p.app_id.eq_ignore_ascii_case(&key))
     }
 
     /// Whether an explicit permission row for `app_id` can be
@@ -1279,11 +1290,38 @@ impl Center {
     /// `canonical_app_id`); permission and focus outcomes
     /// are reported in [`PostOutcome::delivery`], never errors.
     pub fn post(&mut self, new: NewNotification, now_unix: i64) -> Result<PostOutcome, String> {
+        self.post_inner(new, now_unix, None)
+    }
+
+    pub(crate) fn post_reserved(
+        &mut self,
+        new: NewNotification,
+        now_unix: i64,
+        reserved_id: &str,
+    ) -> Result<PostOutcome, String> {
+        self.post_inner(new, now_unix, Some(reserved_id))
+    }
+
+    fn post_inner(
+        &mut self,
+        new: NewNotification,
+        now_unix: i64,
+        reserved_id: Option<&str>,
+    ) -> Result<PostOutcome, String> {
         let now_unix = clamp_timestamp(now_unix);
         // Reject non-canonical ids rather than sanitizing them
         // onto another app's permission row (see
         // `canonical_app_id`); no row/item is created.
         let app_id = canonical_app_id(&new.app_id)?;
+        // Reserved system identities (digest summary, agent
+        // facade) are not impersonable through the public
+        // post path; only the owning internal path may use
+        // its own id.
+        if (app_id == DIGEST_APP_ID || app_id == "crabby-agent")
+            && reserved_id != Some(app_id.as_str())
+        {
+            return Err("app id is reserved".into());
+        }
         let app_name = sanitize_text(&new.app_name, 60, false);
         let title = sanitize_text(&new.title, MAX_TITLE_CHARS, false);
         if app_name.is_empty() {
@@ -1839,7 +1877,7 @@ impl Center {
         )
         .urgency(Urgency::Normal)
         .category("digest");
-        match self.post(new, now_unix) {
+        match self.post_reserved(new, now_unix, DIGEST_APP_ID) {
             Ok(outcome) if outcome.id.is_some() => DigestOutcome::Delivered { summary, outcome },
             Ok(outcome) => DigestOutcome::Suppressed {
                 summary,
@@ -2139,6 +2177,10 @@ impl Center {
     }
 
     pub fn clear_group(&mut self, app_id: &str, now_unix: i64) -> usize {
+        let Ok(app_id) = canonical_app_id(app_id) else {
+            return 0;
+        };
+        let app_id = app_id.as_str();
         let mut closed: Vec<Notification> = Vec::new();
         let mut i = 0;
         while i < self.items.len() {
@@ -2208,11 +2250,12 @@ impl Center {
     /// reach it by app_id alone. Whole-summary removal when
     /// the group marker (or legacy app name) is present.
     pub fn purge_digest_summaries_for_app(&mut self, app_id: &str, app_name: &str) -> usize {
+        // Exact group marker only: a caller-supplied app name
+        // must not purge summaries mentioning another app,
+        // and a title mentioning the name is not provenance.
+        let _ = app_name;
         let marker = format!("({})", app_id.to_lowercase());
-        let name = sanitize_text(app_name, 60, false);
-        let hit = |body: &str| {
-            body.to_lowercase().contains(&marker) || (!name.is_empty() && body.contains(&name))
-        };
+        let hit = |body: &str| body.to_lowercase().contains(&marker);
         let before = self.items.len() + self.history.len();
         self.items
             .retain(|n| n.app_id != DIGEST_APP_ID || !hit(&n.body));
@@ -2232,6 +2275,14 @@ impl Center {
             .iter_mut()
             .find(|n| n.id == id)
             .ok_or_else(|| format!("no live notification with id {id}"))?;
+        // Backdated clock: a deadline at/before creation is
+        // not a snooze; refuse instead of marking read and
+        // purging the digest entry as if handled.
+        if (until <= n.created_unix || until <= clamp_timestamp(now_unix))
+            && until < MAX_TIMESTAMP_UNIX
+        {
+            return Err("snooze deadline is not in the future".into());
+        }
         n.snoozed_until_unix = Some(until);
         n.read = true;
         // Explicitly handled: not "missed" for the digest.
@@ -2501,6 +2552,8 @@ impl Center {
             history = kept;
         }
         let mut deduped: Vec<AppPermission> = Vec::new();
+        let mut perm_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
         // Dedupe before capping (bounded scan): duplicate or
         // empty rows must not consume slots and push a real
         // (possibly blocked) row past the cap. Duplicates merge
@@ -2512,7 +2565,8 @@ impl Center {
             if p.app_id.is_empty() || p.app_name.is_empty() {
                 continue;
             }
-            if let Some(existing) = deduped.iter_mut().find(|e| e.app_id == p.app_id) {
+            if let Some(&idx) = perm_index.get(&p.app_id) {
+                let existing = &mut deduped[idx];
                 existing.allowed &= p.allowed;
                 existing.banners &= p.banners;
                 existing.allow_in_focus &= p.allow_in_focus;
@@ -2520,6 +2574,7 @@ impl Center {
                 existing.digest &= p.digest;
                 existing.sound &= p.sound;
             } else {
+                perm_index.insert(p.app_id.clone(), deduped.len());
                 deduped.push(p);
             }
         }
@@ -2527,14 +2582,27 @@ impl Center {
             // Keep the most restrictive rows, as in the store
             // merge: dropping a blocked row would silently
             // unblock that app; pristine rows go first.
+            // Rank by restrictive-choice count (privacy
+            // restrictions first): lexicographic order dropped
+            // an allowed-but-history-off row behind blocked
+            // rows, recreating default retention on next post.
             deduped.sort_by_key(|p| {
+                let restrictive = [
+                    !p.allowed,
+                    !p.banners,
+                    !p.allow_in_focus,
+                    !p.keep_history,
+                    !p.digest,
+                    !p.sound,
+                ]
+                .iter()
+                .filter(|b| **b)
+                .count();
                 (
-                    p.allowed,
-                    p.banners,
-                    p.allow_in_focus,
+                    std::cmp::Reverse(restrictive),
                     p.keep_history,
                     p.digest,
-                    p.sound,
+                    p.allowed,
                 )
             });
             deduped.truncate(MAX_PERMISSIONS);
@@ -2567,6 +2635,10 @@ impl Center {
             .map(|p| p.app_id.clone())
             .collect();
         self.history.retain(|h| !off.contains(&h.app_id));
+        // Embedded digest summaries carry the same titles.
+        for app_id in &off {
+            self.purge_digest_summaries_for_app(app_id, "");
+        }
         self.schedules = ScheduleSet::new();
         let policy = self.digest.policy;
         self.digest = DigestQueue::new(policy);
