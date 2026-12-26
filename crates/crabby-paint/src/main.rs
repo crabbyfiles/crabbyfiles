@@ -324,6 +324,10 @@ struct App {
     /// Flattened composite of `doc`, refreshed after every edit;
     /// this is what the canvas area blits and export writes.
     canvas: Canvas,
+    /// Whether every composite pixel is opaque (recomputed
+    /// in `refresh`, once per edit): lets the blit assign
+    /// instead of alpha-blending per pixel per frame.
+    canvas_opaque: bool,
     history: DocHistory,
     tool: Tool,
     color: u32,
@@ -561,6 +565,7 @@ impl App {
             demo,
             doc: Document::new(960, 640, BACKGROUND),
             canvas: Canvas::new(960, 640, BACKGROUND),
+            canvas_opaque: true,
             history: DocHistory::default(),
             tool: Tool::Brush,
             color: 0xfff0_6423,
@@ -704,6 +709,7 @@ impl App {
         // are hidden; the entry preview replaces them. Export
         // uses plain flatten (see save_path).
         self.canvas = self.doc.flatten_excluding(self.editing_text);
+        self.canvas_opaque = self.canvas.pixels.iter().all(|px| px >> 24 == 0xff);
     }
 
     fn set_color(&mut self, color: u32) {
@@ -4942,6 +4948,10 @@ impl App {
 
 struct Args {
     theme: Option<ThemeKind>,
+    /// Headless render size (`--size WxH`); default 1280x820.
+    size: Option<(u32, u32)>,
+    /// Accent override (`--accent #rrggbb`).
+    accent: Option<Color>,
     render: Option<String>,
     demo: bool,
     help: bool,
@@ -4963,6 +4973,8 @@ fn parse_args() -> Result<Args, String> {
 fn parse_args_from<I: IntoIterator<Item = String>>(args: I, view: String) -> Result<Args, String> {
     let mut a = Args {
         theme: None,
+        size: None,
+        accent: None,
         render: None,
         demo: false,
         help: false,
@@ -5045,6 +5057,8 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I, view: String) -> Res
         // --open which already refuses.
         let scalar = match key.as_str() {
             "--theme" => Some(("--theme", a.theme.is_some())),
+            "--size" => Some(("--size", a.size.is_some())),
+            "--accent" => Some(("--accent", a.accent.is_some())),
             "--render" => Some(("--render", a.render.is_some())),
             "--view" => Some(("--view", seen_view)),
             "--locale" => Some(("--locale", a.locale.is_some())),
@@ -5064,6 +5078,20 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I, view: String) -> Res
                 );
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--size" => {
+                let v = value(&mut it, "--size")?;
+                a.size =
+                    Some(parse_render_size(&v).ok_or_else(|| {
+                        format!("bad --size {v:?} (want WxH, 640x480..5120x3200)")
+                    })?);
+            }
+            "--accent" => {
+                let v = value(&mut it, "--accent")?;
+                a.accent = Some(
+                    theme::parse_accent(&v)
+                        .ok_or_else(|| format!("bad --accent {v:?} (want #rrggbb)"))?,
+                );
+            }
             "--open" => {
                 let path = value(&mut it, "--open")?;
                 // Same one-file guard as the positional arm,
@@ -5085,7 +5113,7 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I, view: String) -> Res
                 // reported success. The env-supplied view
                 // stays lenient. The list is every view
                 // apply_screenshot_view / main implements.
-                const VIEWS: [&str; 23] = [
+                const VIEWS: [&str; 25] = [
                     "dynamics",
                     "text",
                     "text-edit",
@@ -5109,6 +5137,8 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I, view: String) -> Res
                     "picker",
                     "blank",
                     "rotate-doc",
+                    "mask-paint",
+                    "confirm",
                 ];
                 if !VIEWS.contains(&v.as_str()) {
                     return Err(format!("unknown view {v:?} (try --help)"));
@@ -5137,6 +5167,25 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I, view: String) -> Res
         }
     }
     Ok(a)
+}
+
+/// Canonical `WxH` render size: decimal, no leading zeros
+/// or padding, bounded so a typo cannot allocate a gigapixel
+/// framebuffer. Screenshot QA sizes (2560x1440 desktop,
+/// 1440x900 laptop) sit well inside the range.
+fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (w, h) = v.split_once('x')?;
+    let dim = |d: &str| -> Option<u32> {
+        if d.is_empty()
+            || !d.bytes().all(|b| b.is_ascii_digit())
+            || (d.len() > 1 && d.starts_with('0'))
+        {
+            return None;
+        }
+        d.parse().ok()
+    };
+    let (w, h) = (dim(w)?, dim(h)?);
+    ((640..=5120).contains(&w) && (480..=3200).contains(&h)).then_some((w, h))
 }
 
 #[cfg(test)]
@@ -5278,6 +5327,27 @@ mod parse_args_tests {
     }
 
     #[test]
+    fn size_and_accent_args_are_canonical() {
+        let a = parse(&["--size", "2560x1440", "--accent=#7c3aed"]).unwrap();
+        assert_eq!(a.size, Some((2560, 1440)));
+        assert_eq!(a.accent, Some(Color::rgb(0x7c, 0x3a, 0xed)));
+        for bad in [
+            vec!["--size", "10x10"],
+            vec!["--size", "02560x1440"],
+            vec!["--size", "2560X1440"],
+            vec!["--size", "2560x"],
+            vec!["--size", "99999x1440"],
+            vec!["--accent", "7c3aed"],
+            vec!["--accent", "#7c3ae"],
+            vec!["--size", "1440x900", "--size", "800x600"],
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?} accepted");
+        }
+        assert!(parse(&["--view", "confirm"]).is_ok());
+        assert!(parse(&["--view", "mask-paint"]).is_ok());
+    }
+
+    #[test]
     fn flag_equals_values_still_parse() {
         let a = parse(&["--theme=dark", "--render=out=1.png", "--locale=fr"]).unwrap();
         assert_eq!(a.theme, Some(ThemeKind::Dark));
@@ -5292,6 +5362,7 @@ Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
                      [--open PATH | PATH] [--locale en|es|fr|de]
+                     [--accent #rrggbb] [--size WxH]
                      [--view dynamics|text|text-edit|text-selected|text-ime|font|font-no-match|gradient|shapes|selection|rotate|a11y-focus|zoom|pan|i18n-es|locale-fr]
                     [--render out.png]
 
@@ -5304,6 +5375,11 @@ Usage: crabby-paint [--theme light|dark|glass] [--demo]
                    same (desktop-entry %F)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo artwork; env CRABBY_PAINT_RENDER too)
+  --size <WxH>     Render size for --render (default 1280x820;
+                   env CRABBY_PAINT_SIZE too)
+  --accent <#hex>  Accent colour override (default: shared
+                   appearance.accent setting, else crab coral;
+                   env CRABBY_PAINT_ACCENT too)
   --locale <tag>   Chrome language en|es|fr|de; regional
                    tags accepted (fr_FR.UTF-8 = fr).
                    Unsupported/malformed values exit 2.
@@ -5510,6 +5586,14 @@ fn apply_screenshot_view(app: &mut App, view: &str) -> bool {
             app.activate("rotate");
             true
         }
+        "confirm" => {
+            // Unsaved-changes two-step confirmation: New over
+            // a dirty document asks first (status line), the
+            // document is untouched until the second click.
+            app.dirty = true;
+            app.activate("new");
+            true
+        }
         "mask-paint" => {
             // Mask painting in Hide mode via the real M-cycle
             // control; the demo Highlights layer already
@@ -5549,6 +5633,9 @@ fn main() {
         .or_else(|| std::env::var("CRABBY_PAINT_RENDER").ok());
     let demo = (args.demo || render.is_some()) && args.open.is_none();
     let mut app = App::new(kind, demo);
+    if let Some(accent) = args.accent {
+        app.accent = accent;
+    }
     if !demo && render.is_none() {
         let settings = match std::env::var("CRABBY_PAINT_SETTINGS").as_deref() {
             Ok("off") => None,
@@ -5752,7 +5839,14 @@ fn main() {
     let text = Text::load();
 
     if let Some(path) = render {
-        let (w, h) = (1280u32, 820u32);
+        let (w, h) = args
+            .size
+            .or_else(|| {
+                std::env::var("CRABBY_PAINT_SIZE")
+                    .ok()
+                    .and_then(|v| parse_render_size(&v))
+            })
+            .unwrap_or((1280, 820));
         let mut fb = Framebuffer::new(w, h);
         if args.view == "a11y-focus" {
             draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
@@ -5798,6 +5892,16 @@ fn main() {
         None
     };
     let mut dirty = true;
+    // Retained framebuffer + damage tracking: redraws paint
+    // into the same buffer (draw() repaints every region),
+    // and presents use present_region when the change is
+    // provably bounded (stroke/pan moves touch only the
+    // canvas viewport + status bar). Anything structural is
+    // full damage. Backends without partial present fall
+    // back to full present inside the platform trait.
+    let mut retained: Option<Framebuffer> = None;
+    let mut damage = theme::Damage::full();
+    let mut last_present = Instant::now();
     loop {
         match window.next_event(Duration::from_millis(120)) {
             Some(Event::Close) => {
@@ -5815,10 +5919,23 @@ fn main() {
                 w = width;
                 h = height;
                 dirty = true;
+                damage = theme::Damage::full();
             }
             Some(Event::MouseMove { x, y, modifiers }) => {
+                let bounded = app.drawing || app.pan_drag.is_some();
                 app.pointer_move(Point::new(x as f32, y as f32), modifiers);
                 dirty = true;
+                if bounded && damage.is_empty() {
+                    damage.add(app.canvas_viewport);
+                    damage.add(Rect::new(
+                        0.0,
+                        h as f32 - suite::status_h(),
+                        w as f32,
+                        suite::status_h(),
+                    ));
+                } else if !bounded {
+                    damage = theme::Damage::full();
+                }
             }
             Some(Event::MouseDown {
                 x,
@@ -5835,6 +5952,7 @@ fn main() {
             }) => {
                 app.pointer_up();
                 dirty = true;
+                damage = theme::Damage::full();
             }
             Some(Event::MouseDown {
                 x,
@@ -5863,6 +5981,15 @@ fn main() {
             }) => {
                 if app.wheel_pan(Point::new(x as f32, y as f32), delta_x, delta_y) {
                     dirty = true;
+                    if damage.is_empty() {
+                        damage.add(app.canvas_viewport);
+                        damage.add(Rect::new(
+                            0.0,
+                            h as f32 - suite::status_h(),
+                            w as f32,
+                            suite::status_h(),
+                        ));
+                    }
                 }
             }
             Some(Event::Key {
@@ -6166,12 +6293,24 @@ fn main() {
         }
         if app.poll_a11y_commands() {
             dirty = true;
+            damage = theme::Damage::full();
         }
         if dirty {
+            // Frame pacing: cap stroke presents at display
+            // rate instead of pointer-event rate.
+            let wait = theme::pace_wait_ms(last_present.elapsed().as_millis() as u64, app.drawing);
+            if wait > 0 {
+                std::thread::sleep(Duration::from_millis(wait));
+            }
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+            let (pw, ph) = (pw.max(1), ph.max(1));
+            let fb = retained.get_or_insert_with(|| Framebuffer::new(pw, ph));
+            if fb.width() != pw || fb.height() != ph {
+                *fb = Framebuffer::new(pw, ph);
+                damage = theme::Damage::full();
+            }
+            draw(&mut app, &text, fb, w as f32, h as f32, scale);
             // Tell the IME where the text entry is (enables
             // text-input-v3 / XIM focus and places the
             // candidate window); `None` outside an entry so
@@ -6180,7 +6319,17 @@ fn main() {
                 app.ime_anchor
                     .map(|r| (r.x(), r.y(), r.width(), r.height())),
             );
-            window.present(fb.pixels(), pw, ph);
+            if damage.is_partial(scale, pw, ph) {
+                if let Some(region) = damage.device_region(scale, pw, ph) {
+                    window.present_region(fb.pixels(), pw, ph, region);
+                } else {
+                    window.present(fb.pixels(), pw, ph);
+                }
+            } else {
+                window.present(fb.pixels(), pw, ph);
+            }
+            last_present = Instant::now();
+            damage = theme::Damage::default();
             dirty = false;
         }
     }

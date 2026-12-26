@@ -579,20 +579,46 @@ pub(crate) fn blit_canvas(app: &PaintState, fb: &mut Framebuffer, scale: f32) {
     let y0 = (visible.y() * scale).ceil() as i32;
     let x1 = ((visible.x() + visible.width()) * scale).floor() as i32;
     let y1 = ((visible.y() + visible.height()) * scale).floor() as i32;
+    let (dx0, dx1) = (x0.max(0), x1.min(fb_w));
+    if dx1 <= dx0 {
+        return;
+    }
+    // Source-column mapping is identical for every row:
+    // compute it once per frame instead of a float divide
+    // per pixel. -1 marks columns outside the canvas.
+    let cols: Vec<i32> = (dx0..dx1)
+        .map(|dx| {
+            let cx = (((dx as f32 / scale) - dest.x()) / app.canvas_scale) as i32;
+            if (0..app.canvas.width as i32).contains(&cx) {
+                cx
+            } else {
+                -1
+            }
+        })
+        .collect();
     let pixels = fb.pixels_mut();
+    let opaque = app.canvas_opaque;
     for dy in y0.max(0)..y1.min(fb_h) {
         let cy = (((dy as f32 / scale) - dest.y()) / app.canvas_scale) as i32;
         if cy < 0 || cy >= app.canvas.height as i32 {
             continue;
         }
-        for dx in x0.max(0)..x1.min(fb_w) {
-            let cx = (((dx as f32 / scale) - dest.x()) / app.canvas_scale) as i32;
-            if cx < 0 || cx >= app.canvas.width as i32 {
-                continue;
+        let src_row = &app.canvas.pixels[(cy as u32 * app.canvas.width) as usize..]
+            [..app.canvas.width as usize];
+        let dst_row = &mut pixels[(dy * fb_w + dx0) as usize..(dy * fb_w + dx1) as usize];
+        if opaque {
+            // Fast path: assign, no per-pixel alpha blend.
+            for (dst, &cx) in dst_row.iter_mut().zip(&cols) {
+                if cx >= 0 {
+                    *dst = src_row[cx as usize];
+                }
             }
-            let src = app.canvas.pixels[(cy as u32 * app.canvas.width + cx as u32) as usize];
-            let i = (dy * fb_w + dx) as usize;
-            pixels[i] = crabby_paint::blend_over(pixels[i], src);
+        } else {
+            for (dst, &cx) in dst_row.iter_mut().zip(&cols) {
+                if cx >= 0 {
+                    *dst = crabby_paint::blend_over(*dst, src_row[cx as usize]);
+                }
+            }
         }
     }
 }
