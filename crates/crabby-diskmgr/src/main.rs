@@ -513,7 +513,7 @@ impl App {
         self.mgr.snapshot.find_partition(name).map(|(_, p)| p)
     }
 
-    /// Target for footer actions: selected partition, else the
+    /// Target for status_bar actions: selected partition, else the
     /// whole disk (partition-less devices act as one volume).
     fn action_target(&self) -> Option<String> {
         if let Some(p) = &self.selected_part {
@@ -785,7 +785,7 @@ fn sort_label_loc(locale: &str, sort: VolumeSort) -> &'static str {
     )
 }
 
-// ---------- layout (shared by draw + click) ----------
+// ---------- layout_content (shared by draw + click) ----------
 
 struct Layout {
     theme_btns: [Rect; 3],
@@ -804,7 +804,7 @@ struct Layout {
     label_btn: Rect,
     format_btn: Rect,
     delete_btn: Rect,
-    footer: Rect,
+    status_bar: Rect,
 }
 
 /// Density-scaled (was const 58.0 at 100%).
@@ -816,7 +816,7 @@ fn part_row_h() -> f32 {
     36.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
 }
 
-fn layout(w: f32, h: f32) -> Layout {
+fn layout_content(w: f32, h: f32) -> Layout {
     // Content column caps at 1680 and centers on desktop widths;
     // laptop widths use the full frame. Density metrics drive gaps.
     let m = crabby_suite_ui::density_metrics();
@@ -851,8 +851,8 @@ fn layout(w: f32, h: f32) -> Layout {
         Rect::new(ox + pad + (card_w + gap) * 3.0, card_y, card_w, card_h),
     ];
     let main_y = card_y + card_h + gap;
-    let footer_h = 88.0;
-    let main_h = (h - main_y - footer_h - gap).max(220.0);
+    let status_bar_h = 88.0;
+    let main_h = (h - main_y - status_bar_h - gap).max(220.0);
     let sidebar_w = (content_w * 0.24).clamp(272.0, 384.0);
     let disk_list = Rect::new(ox + pad, main_y, sidebar_w, main_h);
     let detail = Rect::new(
@@ -880,34 +880,39 @@ fn layout(w: f32, h: f32) -> Layout {
         detail.width() - 40.0,
         (volumes.y() - 12.0) - (map_bar.bottom() + 30.0),
     );
-    let footer = Rect::new(
+    let status_bar = Rect::new(
         ox + pad,
-        h - footer_h - 8.0,
+        h - status_bar_h - 8.0,
         content_w - pad * 2.0,
-        footer_h,
+        status_bar_h,
     );
-    let delete_btn = Rect::new(footer.right() - 164.0, footer.bottom() - 46.0, 164.0, 40.0);
+    let delete_btn = Rect::new(
+        status_bar.right() - 164.0,
+        status_bar.bottom() - 46.0,
+        164.0,
+        40.0,
+    );
     let format_btn = Rect::new(
         delete_btn.x() - 10.0 - 128.0,
-        footer.bottom() - 46.0,
+        status_bar.bottom() - 46.0,
         128.0,
         40.0,
     );
     let mount_btn = Rect::new(
         format_btn.x() - 10.0 - 132.0,
-        footer.bottom() - 46.0,
+        status_bar.bottom() - 46.0,
         132.0,
         40.0,
     );
     let label_btn = Rect::new(
         mount_btn.x() - 10.0 - 112.0,
-        footer.bottom() - 46.0,
+        status_bar.bottom() - 46.0,
         112.0,
         40.0,
     );
     let check_btn = Rect::new(
         label_btn.x() - 10.0 - 112.0,
-        footer.bottom() - 46.0,
+        status_bar.bottom() - 46.0,
         112.0,
         40.0,
     );
@@ -928,7 +933,7 @@ fn layout(w: f32, h: f32) -> Layout {
         label_btn,
         format_btn,
         delete_btn,
-        footer,
+        status_bar,
     }
 }
 
@@ -1010,7 +1015,7 @@ fn badge(text: &Text, p: &mut Painter, x: f32, cy: f32, label: &str, fg: Color, 
 fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let t = &app.theme;
     let tk = app.tk();
-    let l = layout(w, h);
+    let l = layout_content(w, h);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     let snap = &app.mgr.snapshot;
@@ -1105,7 +1110,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     draw_cards(app, text, &mut p, &l);
     draw_disk_list(app, text, &mut p, &l);
     draw_detail(app, text, &mut p, &l);
-    draw_footer(app, text, &mut p, &l);
+    draw_status_bar(app, text, &mut p, &l);
     if app.state != UiState::Ready {
         draw_state(app, text, &mut p, &l);
     }
@@ -2219,9 +2224,9 @@ fn draw_volumes(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 }
 
-fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let tk = app.tk();
-    let f = l.footer;
+    let f = l.status_bar;
     let pill = Rect::new(
         l.check_btn.x() - 10.0,
         f.bottom() - 52.0,
@@ -2623,7 +2628,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
         return;
     }
-    let l = layout(w, h);
+    let l = layout_content(w, h);
     for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
         .iter()
         .enumerate()
@@ -2639,7 +2644,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
     }
     if app.state != UiState::Ready {
-        let l2 = layout(w, h);
+        let l2 = layout_content(w, h);
         let btn = Rect::new(
             l2.detail.center().x - 64.0,
             l2.detail.center().y + 44.0,
@@ -2763,7 +2768,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 }
 
 fn hover_zone(app: &App, w: f32, h: f32) -> u32 {
-    let l = layout(w, h);
+    let l = layout_content(w, h);
     let pt = app.hover;
     let rects = [
         l.locale_btn,
@@ -3380,14 +3385,14 @@ mod audit_disk3_gui_tests {
     #[test]
     fn layout_fits_laptop_and_desktop() {
         for (w, h) in [(1366.0, 768.0), (2560.0, 1440.0), (1180.0, 760.0)] {
-            let l = layout(w, h);
+            let l = layout_content(w, h);
             for r in [
                 l.header_pill,
                 l.cards[0],
                 l.cards[3],
                 l.disk_list,
                 l.detail,
-                l.footer,
+                l.status_bar,
                 l.delete_btn,
             ] {
                 assert!(r.x() >= 0.0 && r.right() <= w + 0.5, "{w}x{h} {r:?}");

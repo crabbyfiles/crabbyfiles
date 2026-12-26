@@ -1394,12 +1394,12 @@ struct Layout {
     theme_btns: [Rect; 3],
     refresh_btn: Rect,
     about_btn: Rect,
-    footer: Rect,
+    status_bar: Rect,
 }
 
 /// Content caps at 1720 and centres on desktop widths; the
-/// navy rail is fixed. Laptop widths use the full frame.
-fn layout(w: f32, h: f32) -> Layout {
+/// navy sidebar is fixed. Laptop widths use the full frame.
+fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar = Rect::new(0.0, 0.0, 248.0, h);
     let nav = [
         Rect::new(16.0, 132.0, 216.0, 46.0),
@@ -1427,7 +1427,7 @@ fn layout(w: f32, h: f32) -> Layout {
         theme_btns,
         refresh_btn,
         about_btn: Rect::new(16.0, h - 116.0, 216.0, 40.0),
-        footer: Rect::new(content.x(), h - 40.0, content.width(), 28.0),
+        status_bar: Rect::new(content.x(), h - 40.0, content.width(), 28.0),
     }
 }
 
@@ -1923,7 +1923,7 @@ fn register_a11y(app: &mut App, w: f32, h: f32) {
         app.a11y.sync_hits(&app.hits);
         return;
     }
-    let l = layout(w, h);
+    let l = layout_content(w, h);
     for (i, page) in Page::ALL.into_iter().enumerate() {
         app.hits.push_semantic(
             l.nav[i],
@@ -2106,7 +2106,7 @@ fn draw_clipped(
     }
     register_a11y(app, w, h);
     let t = &app.theme;
-    let l = layout(w, h);
+    let l = layout_content(w, h);
     let (accent_fill, accent_ink) = app.accent.tokens(&pal);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
@@ -2115,7 +2115,7 @@ fn draw_clipped(
     }
     p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bottom);
 
-    // Deep navy rail in every theme (shared sidebar token):
+    // Deep navy sidebar in every theme (shared sidebar token):
     // small 18px crab mark, no tile, coral-active nav.
     p.rounded_rect_gradient(l.sidebar, 0.0, pal.chrome, pal.chrome_bottom);
     suite::crab_mark(&mut p, Point::new(34.0, 36.0), 9.0, accent_fill);
@@ -2242,7 +2242,7 @@ fn draw_clipped(
         13.0,
         pal.muted,
     );
-    draw_command_pill(app, text, &mut p, &l);
+    draw_command_bar(app, text, &mut p, &l);
 
     if app.ui_state == UiState::Loading {
         draw_state(app, text, &mut p, &l);
@@ -2260,7 +2260,12 @@ fn draw_clipped(
     }
     let _ = accent_ink;
     // Footer status pill.
-    let fr = Rect::new(l.footer.x(), l.footer.y() - 2.0, l.footer.width(), 32.0);
+    let fr = Rect::new(
+        l.status_bar.x(),
+        l.status_bar.y() - 2.0,
+        l.status_bar.width(),
+        32.0,
+    );
     p.rounded_rect(fr, 16.0, pal.card);
     p.border(fr, 16.0, 1.0, pal.line);
     p.circle(Point::new(fr.x() + 18.0, fr.center().y), 4.0, accent_fill);
@@ -2288,7 +2293,7 @@ fn draw_clipped(
     }
 }
 
-fn draw_command_pill(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette_with_accent(app.theme.kind, app.accent);
     let accent_fill = pal.accent;
     let pill_r = Rect::new(
@@ -2517,9 +2522,9 @@ fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 
     // Check rows. Row height compacts as checks are added so the
-    // full list always fits above the footer (14 checks on Linux).
+    // full list always fits above the status_bar (14 checks on Linux).
     let list_y = top.bottom() + 16.0;
-    let available = (l.footer.y() - 12.0 - list_y - 8.0).max(120.0);
+    let available = (l.status_bar.y() - 12.0 - list_y - 8.0).max(120.0);
     let row_h = (available / app.report.checks.len().max(1) as f32).clamp(30.0, 88.0);
     let compact = row_h < 52.0;
     let list = Rect::new(
@@ -4338,7 +4343,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
         return;
     }
-    let l = layout(w, h);
+    let l = layout_content(w, h);
     if l.accent_btn.contains(pt) {
         app.accent = app.accent.next();
         app.theme = security_theme(app.theme.kind, app.accent);
@@ -4881,7 +4886,7 @@ struct PendingRedraw {
 
 impl PendingRedraw {
     /// Hover damage only: clipped present is enough.
-    fn request_damage(&mut self) {
+    fn invalidate_region(&mut self) {
         self.dirty = true;
     }
     /// State changed: next present must be a full frame.
@@ -5422,7 +5427,7 @@ fn main() {
             if full {
                 pending.request_full();
             } else {
-                pending.request_damage();
+                pending.invalidate_region();
             }
             pacer.request_redraw();
         }
@@ -5478,19 +5483,19 @@ mod pending_redraw_tests {
     fn full_redraw_survives_coalesced_hover_damage() {
         let mut pending = PendingRedraw::default();
         // Hover first: clipped present would be enough.
-        pending.request_damage();
+        pending.invalidate_region();
         assert!(pending.dirty && !pending.full);
         // Click coalesces before the pacer is due: full must
         // stick across iterations until a present happens.
         pending.request_full();
         assert!(pending.dirty && pending.full);
         // A later hover must not downgrade the pending full.
-        pending.request_damage();
+        pending.invalidate_region();
         assert!(pending.full);
         pending.clear_after_present();
         assert!(!pending.dirty && !pending.full);
         // Hover alone is clipped again after the present.
-        pending.request_damage();
+        pending.invalidate_region();
         assert!(pending.dirty && !pending.full);
     }
 }
@@ -5722,10 +5727,10 @@ mod security_ui_tests {
     }
     #[test]
     fn layout_fits_laptop_and_caps_desktop() {
-        let lap = layout(1366.0, 768.0);
+        let lap = layout_content(1366.0, 768.0);
         assert!(lap.content.right() <= 1366.0 - 24.0 + 0.5);
         assert!(lap.accent_btn.x() > lap.content.x());
-        let desk = layout(2560.0, 1440.0);
+        let desk = layout_content(2560.0, 1440.0);
         assert_eq!(desk.content.width(), 1720.0);
         assert!(desk.content.x() > 272.0);
         assert!(desk.refresh_btn.right() <= desk.content.right() + 0.5);
