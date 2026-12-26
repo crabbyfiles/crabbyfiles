@@ -32,7 +32,20 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   colours), viewport box and caret marker; click or drag to scroll.
   Model: `src/outline.rs` (`Document::outline`, `minimap_rows`).
 - Themes cycle Light → Dark → Glass (`Theme` button,
-  `CRABBY_EDIT_THEME=light|dark|glass`).
+  `CRABBY_EDIT_THEME=light|dark|glass`). Unified Crabby
+  look: navy tab/status chrome and outline rail, coral
+  accent, teal secondary marks, floating command pill,
+  small crab mark. Tokens resolve from the shared
+  `crabby-suite-ui` AppPalette/density scale (`src/theme.rs`);
+  accent is customizable via the shared `appearance.accent`
+  setting, `--accent #rrggbb`, or
+  `CRABBY_TEXT_EDITOR_ACCENT`. Glass keeps only chrome
+  translucent — text surface and dialogs stay opaque.
+  Screenshots: `screenshots/` (Light/Dark/Glass, desktop
+  2560×1440 + laptop 1366×768); regenerate headlessly with
+  `CRABBY_EDIT_DEMO=1 CRABBY_EDIT_THEME=<theme>
+  CRABBY_EDIT_RENDER_SIZE=<WxH> CRABBY_EDIT_RENDER=out.png`
+  plus `CRABBY_EDIT_RENDER_STATE=` for named states.
 - **Multi-cursor** (`src/multicursor.rs`): Ctrl+Shift+D adds the
   next occurrence of the selection/word (wrapping; occurrences
   overlapping an existing selection are skipped), Ctrl+Shift+L
