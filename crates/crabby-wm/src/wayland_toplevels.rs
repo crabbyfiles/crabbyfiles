@@ -2202,9 +2202,23 @@ pub fn sync_into(wm: &mut Wm, snap: &ToplevelSnapshot) {
         .map(|m| m.workspace)
         .or_else(|| wm.workspaces.first().map(|w| w.id))
         .unwrap_or(0);
-    // Bound the snapshot like plan_control does: a forged
-    // oversized list must not make sync quadratic/unbounded.
-    let toplevels = &snap.toplevels[..snap.toplevels.len().min(MAX_TOPLEVELS)];
+    // wm6: over-cap or duplicate/zero handles refuse whole;
+    // truncating then deleting absent windows presented a
+    // partial prefix as truth.
+    if snap.toplevels.len() > MAX_TOPLEVELS {
+        return;
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        if snap
+            .toplevels
+            .iter()
+            .any(|t| t.handle == 0 || !seen.insert(t.handle))
+        {
+            return;
+        }
+    }
+    let toplevels = &snap.toplevels[..];
     // Cap + sanitise app_id/title clones once, up front:
     // a forged snapshot's megabyte strings are never
     // cloned or hashed whole, and matching against model

@@ -136,15 +136,10 @@ fn clean_key_for_format(key: &str) -> String {
     if valid_key_name(key) && !is_modifier_name(key) {
         return canonical_key(key);
     }
-    let clean: String = crate::shell::sanitize_display_text(key, 16)
-        .chars()
-        .filter(|c| *c != '+' && !c.is_whitespace())
-        .collect();
-    if clean.is_empty() || is_modifier_name(&clean) {
-        "<invalid>".into()
-    } else {
-        clean
-    }
+    // wm6: never echo a forged/invalid key verbatim; it may
+    // be secret-shaped text pasted into a chord.
+    let _ = key;
+    "<invalid>".into()
 }
 
 fn is_modifier_name(key: &str) -> bool {
