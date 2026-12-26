@@ -25,7 +25,7 @@
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
     breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
+    row_pitch, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -1174,7 +1174,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, sidebar: Rect, pal:
             false,
         );
         app.hits.push(r, section.id());
-        cy += 44.0;
+        cy += row_pitch::SECTION;
     }
     text.draw(p, "SOURCES", 28.0, foot_base, 11.5, white_a);
     for (i, (label, source)) in sources.iter().enumerate() {
@@ -2065,7 +2065,7 @@ fn draw_windows_home(
     for (i, entry) in recent.iter().enumerate() {
         let r = Rect::new(
             x + 12.0,
-            rec_y + 12.0 + i as f32 * 48.0,
+            rec_y + 12.0 + i as f32 * row_pitch::APP,
             left_w - 24.0,
             46.0,
         );
@@ -2073,7 +2073,7 @@ fn draw_windows_home(
             break;
         }
         draw_row(app, text, p, entry, r, pal, true);
-        rows_bottom = r.y() + 48.0;
+        rows_bottom = r.y() + row_pitch::APP;
     }
     // Fill the rest of the panel with discovered (non-suite)
     // apps instead of leaving it blank when few apps qualify
@@ -2094,7 +2094,7 @@ fn draw_windows_home(
         for (i, entry) in discovered.iter().enumerate() {
             let r = Rect::new(
                 x + 12.0,
-                disc_y + 12.0 + i as f32 * 48.0,
+                disc_y + 12.0 + i as f32 * row_pitch::APP,
                 left_w - 24.0,
                 46.0,
             );
@@ -2112,7 +2112,7 @@ fn draw_windows_home(
     chrome::card(p, rpanel, pal, glass);
     chrome::heading(text, p, "All apps", rx + 18.0, y + 28.0, pal);
     let all: Vec<AppEntry> = app.derived().all.clone();
-    let row_h = 35.0;
+    let row_h = row_pitch::ALL_APPS;
     let max_rows = ((h - 96.0) / row_h).floor().max(1.0) as usize;
     for (i, entry) in all.iter().take(max_rows).enumerate() {
         let r = Rect::new(
@@ -2217,7 +2217,7 @@ fn draw_linux_sidebar(
             false,
         );
         app.hits.push(r, section.id());
-        cy += 38.0;
+        cy += row_pitch::SECTION_COMPACT;
     }
 }
 
@@ -3618,5 +3618,22 @@ mod panel_token_tests {
         assert_eq!(panel_size::TILE_H_MIN, 72.0);
         assert_eq!(panel_size::TILE_H_MAX, 112.0);
         assert_eq!(panel_size::STATE_W, 600.0);
+    }
+}
+
+#[cfg(test)]
+mod row_pitch_token_tests {
+    use crabby_suite_ui::row_pitch;
+
+    #[test]
+    fn row_pitch_levels_pinned() {
+        // layout.row.pitch.* levels pin the exact nominal
+        // repeated-row strides this app drew before
+        // adoption (density-scaled rows resolve through
+        // row_pitch_token, fixed rows use the level).
+        assert_eq!(row_pitch::APP, 48.0);
+        assert_eq!(row_pitch::ALL_APPS, 35.0);
+        assert_eq!(row_pitch::SECTION, 44.0);
+        assert_eq!(row_pitch::SECTION_COMPACT, 38.0);
     }
 }
