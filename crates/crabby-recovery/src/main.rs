@@ -31,8 +31,8 @@ use crabby_suite_ui::{
     sidebar_token, wash_alpha, A11yKey, A11yKeyOutcome, AccentChoice, HitMeta, Hits, SuiteA11y,
 };
 use crabby_suite_ui::{
-    content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, row_pitch,
-    row_pitch_token, stroke, HoverFades,
+    content, control_token, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
+    row_pitch, row_pitch_token, stroke, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -692,24 +692,34 @@ fn layout_content(w: f32, h: f32) -> Layout {
             16.0,
             124.0 + i as f32 * row_pitch::NAV_WIDE,
             sidebar_w - 32.0,
-            48.0,
+            control_token(48.0),
         );
     }
     let avail = (w - sidebar_w - 48.0).max(320.0);
     let cw = avail.min(content::STANDARD);
     let cx = sidebar_w + 24.0 + (avail - cw) / 2.0;
     let content = Rect::new(cx, 88.0, cw, (h - 88.0 - 60.0).max(120.0));
-    let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
+    let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, control_token(36.0));
     let tx = refresh_btn.x() - 12.0 - 192.0;
     let theme_btns = [
-        Rect::new(tx, 20.0, 64.0, 36.0),
-        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
-        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+        Rect::new(tx, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 64.0, 20.0, 64.0, control_token(36.0)),
+        Rect::new(tx + 128.0, 20.0, 64.0, control_token(36.0)),
     ];
     let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
     let status_bar = Rect::new(cx, h - 48.0, cw, 36.0);
-    let primary_btn = Rect::new(status_bar.right() - 204.0, status_bar.y(), 196.0, 36.0);
-    let secondary_btn = Rect::new(primary_btn.x() - 12.0 - 168.0, status_bar.y(), 168.0, 36.0);
+    let primary_btn = Rect::new(
+        status_bar.right() - 204.0,
+        status_bar.y(),
+        196.0,
+        control_token(36.0),
+    );
+    let secondary_btn = Rect::new(
+        primary_btn.x() - 12.0 - 168.0,
+        status_bar.y(),
+        168.0,
+        control_token(36.0),
+    );
     Layout {
         accent_btn,
         theme_btns,
@@ -808,7 +818,7 @@ fn chip(
     color: Color,
 ) -> f32 {
     let w = text.width(label, 11.5) + 18.0;
-    let r = Rect::new(right - w, cy - 11.0, w, 22.0);
+    let r = Rect::new(right - w, cy - 11.0, w, control_token(22.0));
     p.rounded_rect(
         r,
         radius_token(11.0),
@@ -1145,7 +1155,7 @@ fn draw_clipped(
             l.content.x() + text.width(&text.fit(&sub, 13.0, title_max), 13.0) + 14.0,
             50.0,
             bw,
-            22.0,
+            control_token(22.0),
         );
         if badge.right() < l.accent_btn.x() - 8.0 {
             p.rounded_rect(
@@ -1195,7 +1205,7 @@ fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         l.accent_btn.x() - 8.0,
         16.0,
         l.refresh_btn.right() - l.accent_btn.x() + 16.0,
-        44.0,
+        control_token(44.0),
     );
     p.rounded_rect(pill_r, radius_token(22.0), pal.card);
     p.border(pill_r, radius_token(22.0), stroke::HAIRLINE, pal.line);
@@ -2219,7 +2229,12 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             2,
             t.text_muted,
         );
-        let btn = Rect::new(r.right() - 156.0, r.bottom() - 48.0, 140.0, 34.0);
+        let btn = Rect::new(
+            r.right() - 156.0,
+            r.bottom() - 48.0,
+            140.0,
+            control_token(34.0),
+        );
         button(
             app,
             text,
@@ -2571,20 +2586,30 @@ fn dialog_layout(app: &App, w: f32, h: f32) -> DialogLayout {
         rect.right() - 24.0 - 170.0,
         rect.bottom() - 60.0,
         170.0,
-        38.0,
+        control_token(38.0),
     );
     let close_btn = Rect::new(
         primary_btn.x() - 12.0 - 110.0,
         rect.bottom() - 60.0,
         110.0,
-        38.0,
+        control_token(38.0),
     );
     DialogLayout {
         rect,
         close_btn,
         primary_btn,
-        label_field: Rect::new(rect.x() + 24.0, rect.y() + 118.0, rect.width() - 48.0, 40.0),
-        phrase_field: Rect::new(rect.x() + 24.0, rect.y() + 196.0, rect.width() - 48.0, 40.0),
+        label_field: Rect::new(
+            rect.x() + 24.0,
+            rect.y() + 118.0,
+            rect.width() - 48.0,
+            control_token(40.0),
+        ),
+        phrase_field: Rect::new(
+            rect.x() + 24.0,
+            rect.y() + 196.0,
+            rect.width() - 48.0,
+            control_token(40.0),
+        ),
         admin_box: Rect::new(rect.x() + 24.0, rect.y() + 252.0, 22.0, 22.0),
     }
 }
@@ -2790,7 +2815,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 y += 24.0;
             }
             y += 4.0;
-            let cmd = Rect::new(r.x() + 24.0, y, r.width() - 48.0, 36.0);
+            let cmd = Rect::new(r.x() + 24.0, y, r.width() - 48.0, control_token(36.0));
             p.rounded_rect(
                 cmd,
                 radius_token(8.0),
@@ -3003,7 +3028,13 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 } else if dl.phrase_field.contains(pt) {
                     app.focus = Field::Phrase;
                 } else if dl.admin_box.contains(pt)
-                    || Rect::new(dl.admin_box.x(), dl.admin_box.y() - 4.0, 420.0, 30.0).contains(pt)
+                    || Rect::new(
+                        dl.admin_box.x(),
+                        dl.admin_box.y() - 4.0,
+                        420.0,
+                        control_token(30.0),
+                    )
+                    .contains(pt)
                 {
                     app.toggle_create_admin();
                 } else if dl.primary_btn.contains(pt) {
@@ -3129,7 +3160,12 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 if r.bottom() > l.content.bottom() || !l.content.contains(pt) {
                     break;
                 }
-                let btn = Rect::new(r.right() - 156.0, r.bottom() - 48.0, 140.0, 34.0);
+                let btn = Rect::new(
+                    r.right() - 156.0,
+                    r.bottom() - 48.0,
+                    140.0,
+                    control_token(34.0),
+                );
                 if btn.contains(pt) || r.contains(pt) {
                     let id = opt.id.clone();
                     app.open_reset_dialog(&id);
@@ -4993,5 +5029,33 @@ mod sidebar_token_tests {
             );
         }
         assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod control_token_tests {
+    #[test]
+    fn control_heights_preserve_nominal_and_scale() {
+        // Shared control.height.* bands pin the exact
+        // heights this app drew before adoption:
+        // pixel-identical at default density, scaling
+        // with the UI slider instead of freezing literals.
+        let at = |ui_scale_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                ui_scale_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [22.0, 30.0, 34.0, 36.0, 38.0, 40.0, 44.0, 48.0] {
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(200), nominal),
+                nominal * 2.0
+            );
+        }
     }
 }
