@@ -64,3 +64,18 @@ database, labelled as such); journal tail is a validated
 `journalctl` argv plan plus a redacting JSON parser, never executed
 here. GUI/agent wiring for the new kinds and real systemd-host proof
 are still owed. See `docs/TESTING_BACKLOG.md`.
+
+## UI
+
+Unified Crabby look from the shared `AppPalette` tokens (no
+per-app palette fork): deep navy filter rail with counts, small
+crab mark, command pill (accent dot cycles coral/teal/navy,
+Light/Dark/Glass, Refresh), stat cards, search pill, service
+table + detail pane, footer status pill. Shared density,
+FramePacer and DamageSet: hover repaints only the damaged
+region into a retained framebuffer; counts/visible rows are
+cached between frames. Screenshots in `screenshots/`
+(Light/Dark/Glass desktop + laptop, empty/error/loading/dialog;
+demo data, labelled in-frame). Render QA env:
+`CRABBY_SERVICES_RENDER_SIZE`, `CRABBY_SERVICES_STATE`
+(render-only), `CRABBY_SERVICES_ACCENT`.
