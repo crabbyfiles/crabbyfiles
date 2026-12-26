@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use crabby_diskmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    control_token, elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
     HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
@@ -850,16 +850,21 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let pad = (content_w * 0.02).clamp(16.0, 32.0);
     let gap = m.card_gap.max(12.0);
     // Command pill (right of header): locale | accent dot | theme | refresh.
-    let pill_h = 40.0;
-    let refresh_btn = Rect::new(ox + content_w - pad - 104.0, 14.0, 96.0, 32.0);
+    let pill_h = control_token(40.0);
+    let refresh_btn = Rect::new(
+        ox + content_w - pad - 104.0,
+        14.0,
+        96.0,
+        control_token(32.0),
+    );
     let tx = refresh_btn.x() - 8.0 - 62.0 * 3.0;
     let theme_btns = [
-        Rect::new(tx, 14.0, 62.0, 32.0),
-        Rect::new(tx + 62.0, 14.0, 62.0, 32.0),
-        Rect::new(tx + 124.0, 14.0, 62.0, 32.0),
+        Rect::new(tx, 14.0, 62.0, control_token(32.0)),
+        Rect::new(tx + 62.0, 14.0, 62.0, control_token(32.0)),
+        Rect::new(tx + 124.0, 14.0, 62.0, control_token(32.0)),
     ];
     let accent_btn = Rect::new(tx - 8.0 - 32.0, 14.0, 32.0, 32.0);
-    let locale_btn = Rect::new(accent_btn.x() - 8.0 - 52.0, 14.0, 52.0, 32.0);
+    let locale_btn = Rect::new(accent_btn.x() - 8.0 - 52.0, 14.0, 52.0, control_token(32.0));
     let header_pill = Rect::new(
         locale_btn.x() - 8.0,
         10.0,
@@ -890,7 +895,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
         detail.x() + 20.0,
         detail.y() + 104.0,
         detail.width() - 40.0,
-        48.0,
+        control_token(48.0),
     );
     let volumes_h = (main_h * 0.30).clamp(104.0, 380.0);
     let volumes = Rect::new(
@@ -915,31 +920,31 @@ fn layout_content(w: f32, h: f32) -> Layout {
         status_bar.right() - 164.0,
         status_bar.bottom() - 46.0,
         164.0,
-        40.0,
+        control_token(40.0),
     );
     let format_btn = Rect::new(
         delete_btn.x() - 10.0 - 128.0,
         status_bar.bottom() - 46.0,
         128.0,
-        40.0,
+        control_token(40.0),
     );
     let mount_btn = Rect::new(
         format_btn.x() - 10.0 - 132.0,
         status_bar.bottom() - 46.0,
         132.0,
-        40.0,
+        control_token(40.0),
     );
     let label_btn = Rect::new(
         mount_btn.x() - 10.0 - 112.0,
         status_bar.bottom() - 46.0,
         112.0,
-        40.0,
+        control_token(40.0),
     );
     let check_btn = Rect::new(
         label_btn.x() - 10.0 - 112.0,
         status_bar.bottom() - 46.0,
         112.0,
-        40.0,
+        control_token(40.0),
     );
     Layout {
         theme_btns,
@@ -973,9 +978,14 @@ fn dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
         d.right() - 24.0 - 190.0,
         d.bottom() - 24.0 - 40.0,
         190.0,
-        40.0,
+        control_token(40.0),
     );
-    let cancel = Rect::new(confirm.x() - 12.0 - 110.0, confirm.y(), 110.0, 40.0);
+    let cancel = Rect::new(
+        confirm.x() - 12.0 - 110.0,
+        confirm.y(),
+        110.0,
+        control_token(40.0),
+    );
     (cancel, confirm)
 }
 
@@ -1031,7 +1041,7 @@ fn usage_bar(p: &mut Painter, r: Rect, usage: &Usage, tk: &Tokens) {
 
 fn badge(text: &Text, p: &mut Painter, x: f32, cy: f32, label: &str, fg: Color, bg: Color) -> f32 {
     let w = text.width(label, 11.0) + 14.0;
-    let r = Rect::new(x, cy - 10.0, w, 20.0);
+    let r = Rect::new(x, cy - 10.0, w, control_token(20.0));
     p.rounded_rect(r, radius_token(10.0), bg);
     text.draw_center(p, label, r.center().x, cy + 4.0, 11.0, fg);
     x + w + 6.0
@@ -1058,12 +1068,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         ],
     );
     let hx = l.cards[0].x();
-    suite::crab_mark(
-        &mut p,
-        Point::new(hx + 9.0, 31.0),
-        icon_token(9.0),
-        tk.accent_ink,
-    );
+    suite::crab_mark(&mut p, Point::new(hx + 9.0, 31.0), 9.0, tk.accent_ink);
     text.draw(&mut p, app.l("window_title"), hx + 28.0, 30.0, 19.0, tk.ink);
     text.draw(
         &mut p,
@@ -1175,7 +1180,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             r.center().x,
             r.center().y - 44.0,
-            icon_token(20.0),
+            20.0,
             tk.faint,
             tk.panel,
         );
@@ -1189,7 +1194,12 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         13.0,
         tk.muted,
     );
-    let btn = Rect::new(r.center().x - 64.0, r.center().y + 44.0, 128.0, 38.0);
+    let btn = Rect::new(
+        r.center().x - 64.0,
+        r.center().y + 44.0,
+        128.0,
+        control_token(38.0),
+    );
     p.rounded_rect(btn, radius_token(19.0), tk.accent);
     text.draw_center(
         p,
@@ -1396,7 +1406,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             r.right() - 30.0,
             r.y() + 42.0,
-            icon_token(15.0),
+            15.0,
             tk.warn,
             Color::WHITE,
         );
@@ -1504,14 +1514,7 @@ fn draw_disk_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             );
         }
         let icon_color = if selected { app.tk().accent } else { tk.muted };
-        draw_disk_icon(
-            p,
-            r.x() + 26.0,
-            r.center().y,
-            icon_token(15.0),
-            icon_color,
-            tk.panel,
-        );
+        draw_disk_icon(p, r.x() + 26.0, r.center().y, 15.0, icon_color, tk.panel);
         let tx = r.x() + 52.0;
         let title = text.fit(&disk.display_name(), 14.0, r.right() - tx - 70.0);
         text.draw(p, &title, tx, r.y() + 22.0, 14.0, tk.ink);
@@ -2459,20 +2462,13 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 
     let x = r.x() + 28.0;
     if destructive {
-        draw_warning_icon(
-            p,
-            x + 16.0,
-            r.y() + 44.0,
-            icon_token(17.0),
-            tk.danger,
-            Color::WHITE,
-        );
+        draw_warning_icon(p, x + 16.0, r.y() + 44.0, 17.0, tk.danger, Color::WHITE);
     } else {
         draw_disk_icon(
             p,
             x + 16.0,
             r.y() + 44.0,
-            icon_token(16.0),
+            16.0,
             app.tk().accent,
             Color::WHITE,
         );
@@ -2552,7 +2548,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             14.0,
             ink,
         );
-        let input = Rect::new(x, y + 12.0, r.width() - 56.0, 42.0);
+        let input = Rect::new(x, y + 12.0, r.width() - 56.0, control_token(42.0));
         p.rounded_rect(input, radius_token(10.0), surface);
         p.border(
             input,
@@ -2693,7 +2689,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             l2.detail.center().x - 64.0,
             l2.detail.center().y + 44.0,
             128.0,
-            38.0,
+            control_token(38.0),
         );
         if btn.contains(pt) {
             app.state = UiState::Ready;
@@ -3605,26 +3601,29 @@ mod elevation_token_tests {
 }
 
 #[cfg(test)]
-mod icon_token_tests {
+mod control_token_tests {
     #[test]
-    fn icon_token_preserves_nominal_sizes_and_scales() {
-        // Shared icon.* tokens pin the exact nominal sizes
-        // this app drew before adoption; pixel-identical at
-        // default density, icon slider scales token+offset.
-        let at = |icon_scale_pct: u16| {
+    fn control_heights_preserve_nominal_and_scale() {
+        // Shared control.height.* bands pin the exact
+        // heights this app drew before adoption:
+        // pixel-identical at default density, scaling
+        // with the UI slider instead of freezing literals.
+        let at = |ui_scale_pct: u16| {
             crabby_suite_ui::UiDensity {
-                icon_scale_pct,
+                ui_scale_pct,
                 ..Default::default()
             }
             .metrics()
         };
-        for nominal in [9.0, 15.0, 16.0, 17.0, 20.0] {
-            assert_eq!(crabby_suite_ui::icon_token_with(at(100), nominal), nominal);
+        for nominal in [20.0, 32.0, 38.0, 40.0, 42.0, 48.0] {
             assert_eq!(
-                crabby_suite_ui::icon_token_with(at(200), nominal),
+                crabby_suite_ui::control_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::control_token_with(at(200), nominal),
                 nominal * 2.0
             );
         }
-        assert_eq!(crabby_suite_ui::icon_token_with(at(100), f32::NAN), 0.0);
     }
 }
