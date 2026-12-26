@@ -79,6 +79,18 @@ macro_rules! out {
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
 
+/// `motion.*` adoption: this app has no hover or
+/// transition animation (hover is instant), so the
+/// shared duration tokens (`ui::motion`) have no
+/// literal to replace here. The
+/// event-loop sleep cap below is a wakeup bound — how
+/// long the loop may sleep before rechecking tick/
+/// expiry state with no following event — not a
+/// transition duration, so it stays a named local
+/// constant rather than borrowing a motion token
+/// with the wrong meaning.
+const TICK_WAKEUP_CAP: Duration = Duration::from_millis(250);
+
 /// `radius.*` token-plus-offset helper: this app's corner
 /// radii sit above the shared WinUI scale (sm/md/lg/xl =
 /// 4/6/8/12 at 100% density), so a nominal radius resolves
@@ -5130,8 +5142,8 @@ fn main() {
     loop {
         let wait = pacer
             .wait_duration(Instant::now())
-            .unwrap_or(Duration::from_millis(250))
-            .min(Duration::from_millis(250));
+            .unwrap_or(TICK_WAKEUP_CAP)
+            .min(TICK_WAKEUP_CAP);
         let mut dirty = false;
         let mut full = false;
         let event = window.next_event(wait);

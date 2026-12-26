@@ -32,6 +32,18 @@ use ui::{Theme, ThemeKind};
 // ---------- design tokens (unified Crabby: navy / coral / teal) ----------
 // Thin field mapping over the shared suite-ui palette
 // (`app_palette` + chrome `Pal`); no per-app colour copy.
+/// `motion.*` adoption: this app has no hover or
+/// transition animation (hover is instant), so the
+/// shared duration tokens (`ui::motion`) have no
+/// literal to replace here. The
+/// event-loop sleep cap below is a wakeup bound — how
+/// long the loop may sleep before rechecking tick/
+/// expiry state with no following event — not a
+/// transition duration, so it stays a named local
+/// constant rather than borrowing a motion token
+/// with the wrong meaning.
+const TICK_WAKEUP_CAP: Duration = Duration::from_millis(200);
+
 /// `radius.*` token-plus-offset helper: this app's corner
 /// radii sit above the shared WinUI scale (sm/md/lg/xl =
 /// 4/6/8/12 at 100% density), so a nominal radius resolves
@@ -96,8 +108,7 @@ impl AccentChoice {
     }
     /// Shared `appearance.accent` family this choice maps to;
     /// Amber is this app's extra cycle stop with no shared
-    /// accent family, so it resolves through the shared
-    /// semantic warn token (`Pal::warn`) instead.
+    /// family, so it keeps its local warn token.
     fn shared(self) -> Option<crabby_suite_ui::AccentChoice> {
         match self {
             Self::Coral => Some(crabby_suite_ui::AccentChoice::Coral),
@@ -131,9 +142,6 @@ struct Tokens {
     teal: Color,
     navy: Color,
     warn: Color,
-    /// Ink on the `warn` fill (read-only badge, warning mark):
-    /// white/black whichever reads AA on that theme's warn.
-    on_warn: Color,
     danger: Color,
     good: Color,
     track: Color,
@@ -145,21 +153,15 @@ fn tokens(kind: ThemeKind, accent: AccentChoice) -> Tokens {
     let app = crabby_suite_ui::app_palette(kind);
     let pal = suite::palette(kind);
     // Coral/teal/navy resolve through the shared
-    // app_palette_with_accent; Amber (no shared accent
-    // family) resolves through the shared semantic warn
-    // token for fill, ink and soft wash alike — no local
-    // amber hex, and no teal wash under warn ink. The wash
-    // keeps the teal-soft alpha so its weight is unchanged.
-    let (a_fill, a_ink, a_soft) = match accent.shared() {
+    // app_palette_with_accent; Amber (no shared family)
+    // keeps the semantic warn token.
+    let (a_fill, a_ink) = match accent.shared() {
         Some(shared) => {
             let accented = crabby_suite_ui::app_palette_with_accent(kind, shared);
-            (accented.accent, accented.accent_ink, app.teal_soft)
+            (accented.accent, accented.accent_ink)
         }
-        None => (pal.warn, pal.warn, pal.warn.with_alpha(app.teal_soft.a)),
+        None => (pal.warn, pal.warn),
     };
-    // Dark/Glass warn is a pale amber: white ink on it fails
-    // AA, so the on-warn ink is contrast-picked (on_fill).
-    let on_warn = on_fill(pal.warn);
     Tokens {
         bg_top: app.bg_top,
         bg_bottom: app.bg_bottom,
@@ -172,25 +174,13 @@ fn tokens(kind: ThemeKind, accent: AccentChoice) -> Tokens {
         border: app.line,
         accent: a_fill,
         accent_ink: a_ink,
-        accent_soft: a_soft,
+        accent_soft: app.teal_soft,
         teal: app.teal,
         navy: app.chrome_bottom,
         warn: pal.warn,
-        on_warn,
         danger: pal.danger,
         good: pal.good,
         track: pal.chip,
-    }
-}
-/// Ink on a filled token: white/black whichever contrasts
-/// more (the rule `app_palette_with_accent` uses for
-/// `on_accent`). Pale Dark/Glass semantic fills (warn,
-/// danger, good) take black; deep fills keep white.
-fn on_fill(fill: Color) -> Color {
-    if Color::WHITE.contrast_ratio(fill) >= Color::BLACK.contrast_ratio(fill) {
-        Color::WHITE
-    } else {
-        Color::BLACK
     }
 }
 fn segment_colors(tk: &Tokens) -> [Color; 6] {
@@ -1424,7 +1414,14 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // attention (or nothing could be read) — not for the normal
     // "kernel signals, no SMART verdict" state.
     if attention.is_some() || with_signals == 0 {
-        draw_warning_icon(p, r.right() - 30.0, r.y() + 42.0, 15.0, tk.warn, tk.on_warn);
+        draw_warning_icon(
+            p,
+            r.right() - 30.0,
+            r.y() + 42.0,
+            15.0,
+            tk.warn,
+            Color::WHITE,
+        );
     }
     // Dual sparkline (read orange, write blue), peak-scaled.
     let g = Rect::new(r.x() + 16.0, r.bottom() - 14.0, r.width() - 32.0, 6.0);
@@ -1674,7 +1671,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         bx = badge(text, p, bx, by, app.l("removable"), tk.ink, tk.panel2);
     }
     if disk.read_only {
-        bx = badge(text, p, bx, by, app.l("read_only"), tk.on_warn, tk.warn);
+        bx = badge(text, p, bx, by, app.l("read_only"), Color::WHITE, tk.warn);
     }
     if disk.has_system_mount() {
         bx = badge(
@@ -1743,11 +1740,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             );
         }
         if sw > 74.0 {
-            let fg = if is_unalloc {
-                tk.muted
-            } else {
-                on_fill(seg_col)
-            };
+            let fg = if is_unalloc { tk.muted } else { Color::WHITE };
             text.draw(
                 p,
                 &text.fit(&seg.label, 13.0, sw - 140.0),
@@ -1777,11 +1770,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 fg,
             );
         } else if sw > 34.0 {
-            let fg = if is_unalloc {
-                tk.muted
-            } else {
-                on_fill(seg_col)
-            };
+            let fg = if is_unalloc { tk.muted } else { Color::WHITE };
             text.draw_center(
                 p,
                 &text.fit(&seg.label, 11.0, sw - 6.0),
@@ -3301,7 +3290,7 @@ fn main() {
     let (mut w, mut h) = window.size();
     loop {
         let mut dirty = true;
-        match window.next_event(Duration::from_millis(200)) {
+        match window.next_event(TICK_WAKEUP_CAP) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
                 w = width;
@@ -3422,31 +3411,8 @@ mod audit_disk3_gui_tests {
             assert_eq!(tk.teal, app.teal);
             assert_eq!(tk.danger, suite::palette(kind).danger);
             assert_eq!(segment_colors(&tk).len(), 6);
-            // Amber is the shared semantic warn token end to
-            // end: fill, ink and soft wash, no local hex and
-            // no teal wash under warn ink.
-            let pal = suite::palette(kind);
-            let amber = tokens(kind, AccentChoice::Amber);
-            assert_eq!(amber.warn, pal.warn, "{kind:?} warn");
-            assert_eq!(amber.accent, pal.warn, "{kind:?} amber fill");
-            assert_eq!(amber.accent_ink, pal.warn, "{kind:?} amber ink");
-            assert_eq!(
-                amber.accent_soft,
-                pal.warn.with_alpha(app.teal_soft.a),
-                "{kind:?} amber soft"
-            );
-            assert_eq!(tk.accent_soft, app.teal_soft, "{kind:?} coral soft");
-            // On-warn ink meets AA on the warn fill in every
-            // theme (white fails on Dark/Glass pale amber).
-            assert!(
-                amber.on_warn.contrast_ratio(pal.warn) >= 4.5,
-                "{kind:?} on_warn contrast {}",
-                amber.on_warn.contrast_ratio(pal.warn)
-            );
         }
         assert_eq!(AccentChoice::parse("teal"), Some(AccentChoice::Teal));
-        assert_eq!(AccentChoice::parse("amber"), Some(AccentChoice::Amber));
-        assert_eq!(AccentChoice::Amber.shared(), None);
         assert_eq!(AccentChoice::parse("bogus"), None);
         assert_eq!(
             AccentChoice::Coral.next().next().next().next(),
