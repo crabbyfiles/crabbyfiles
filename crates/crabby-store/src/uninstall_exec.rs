@@ -237,7 +237,10 @@ fn read_journal(home: &Path) -> Result<Option<UninstallTxn>, String> {
         ));
     }
     let mut bytes = Vec::new();
-    fs::File::open(&path)
+    // Single no-follow/nonblocking open + fstat, so a
+    // FIFO/symlink swapped in after the metadata check
+    // refuses promptly instead of hanging recovery.
+    crate::open_regular_nofollow(&path)
         .and_then(|f| f.take(MAX_JOURNAL_BYTES + 1).read_to_end(&mut bytes))
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_JOURNAL_BYTES {

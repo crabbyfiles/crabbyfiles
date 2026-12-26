@@ -862,7 +862,11 @@ fn verify_file(path: &Path, sha256_hex: &str, size: u64) -> Result<()> {
             path.display()
         ));
     }
-    let mut file = fs::File::open(path)?;
+    // Single no-follow/nonblocking open + fstat (not the
+    // metadata check above alone): a FIFO/symlink swapped in
+    // after the check must refuse promptly, never hang the
+    // verify or hash bytes outside the store tree.
+    let mut file = crate::open_regular_nofollow(path)?;
     let mut hasher = foundation::crypto::Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut len = 0u64;
@@ -1115,7 +1119,7 @@ pub fn pending_staged(
     let text = {
         use std::io::Read as _;
         let mut buf = Vec::new();
-        fs::File::open(&marker_path)?
+        crate::open_regular_nofollow(&marker_path)?
             .take(64 * 1024 + 1)
             .read_to_end(&mut buf)?;
         if buf.len() > 64 * 1024 {
@@ -1170,7 +1174,11 @@ pub fn discard_staged(stage_root: &Path, app_id: &str, version: &Version) -> Res
 /// slurped whole.
 fn read_file_bounded(path: &Path, max_len: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    fs::File::open(path)?
+    // No-follow/nonblocking single open: the staged file was
+    // verified a moment ago, but a FIFO/symlink swapped in
+    // since must refuse promptly instead of hanging install
+    // or reading outside the stage root.
+    crate::open_regular_nofollow(path)?
         .take(max_len.saturating_add(1))
         .read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -1345,8 +1353,12 @@ fn read_file_with_progress(
     total: u64,
     progress: &mut dyn FnMut(DownloadProgress) -> bool,
 ) -> Result<Vec<u8>> {
-    let mut file =
-        fs::File::open(path).map_err(|e| RemoteError::Io(format!("{}: {e}", path.display())))?;
+    // The canonical path can still name a FIFO/device inside
+    // the base (containment is not regularity): a plain open
+    // of a FIFO blocks forever. Single no-follow/nonblocking
+    // open + fstat refuses non-regular files promptly.
+    let mut file = crate::open_regular_nofollow(path)
+        .map_err(|e| RemoteError::Io(format!("{}: {e}", path.display())))?;
     let mut out = Vec::new();
     let mut buf = [0u8; 64 * 1024];
     let mut prog = DownloadProgress::new(total);
@@ -1622,14 +1634,10 @@ pub fn save_cached_validators(cache_dir: &Path, url: &str, validators: &Validato
 /// optimisation, and the signature/gates decide trust.
 pub fn load_cached_validators(cache_dir: &Path, url: &str) -> Validators {
     let path = cache_dir.join(VALIDATORS_FILE);
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            return Validators::default()
-        }
-        Ok(_) => {}
-        Err(_) => return Validators::default(),
-    }
-    let Ok(file) = fs::File::open(&path) else {
+    // Single no-follow/nonblocking open + fstat: a planted
+    // symlink/FIFO sidecar yields empty validators promptly,
+    // never a followed link or a hung update check.
+    let Ok(file) = crate::open_regular_nofollow(&path) else {
         return Validators::default();
     };
     let mut buf = Vec::new();
@@ -2360,6 +2368,66 @@ mod tests {
         let err = install_staged(&stage, &install, &entry).unwrap_err();
         assert!(err.to_string().contains("revoked"), "{err}");
         assert!(!install.join(&entry.app_id).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_artifact_fifo_refuses_promptly_instead_of_hanging() {
+        // A FIFO planted in the local distribution directory
+        // at the signed relative path: canonicalize succeeds
+        // and containment passes, so a plain File::open blocks
+        // forever waiting for a writer. The read must refuse
+        // non-regular files promptly, staging nothing.
+        let dir = temp_dir("fifo-artifact");
+        let artifacts = dir.join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+        let fifo = artifacts.join("files.zip");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let entry = entry_for("artifacts/files.zip".into(), b"expected-artifact-bytes");
+        let stage = dir.join("stage");
+        let err = download_and_stage(
+            &HttpClient::default(),
+            &entry,
+            &stage,
+            Some(&dir),
+            &mut |_| true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "FIFO artifact must refuse as non-regular, got: {err}"
+        );
+        assert!(!stage.join(&entry.app_id).exists());
+
+        // Same discipline on the staged side: an artifact
+        // swapped for a FIFO after staging refuses promptly
+        // from pending_staged instead of hanging install.
+        let bytes = b"expected-artifact-bytes";
+        let staged = stage_artifact_bytes(&entry, bytes, &stage, "test").unwrap();
+        fs::remove_file(&staged.staged_path).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&staged.staged_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(pending_staged(&stage, &entry.app_id, &entry.version).is_err());
+        assert!(install_staged(&stage, &dir.join("install"), &entry).is_err());
+
+        // And a FIFO validators sidecar reads as no
+        // validators, promptly, never a hung update check.
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(cache.join(VALIDATORS_FILE))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(load_cached_validators(&cache, "https://example.invalid/m.txt").is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
