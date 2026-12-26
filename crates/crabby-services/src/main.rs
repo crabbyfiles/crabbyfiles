@@ -1057,7 +1057,7 @@ impl App {
     }
 }
 
-// ---------- layout (shared by draw + click) ----------
+// ---------- layout_content (shared by draw + click) ----------
 struct Layout {
     accent_btn: Rect,
     theme_btns: [Rect; 3],
@@ -1070,11 +1070,11 @@ struct Layout {
     table: Rect,
     detail: Rect,
     action_btns: [Rect; 7],
-    footer: Rect,
+    status_bar: Rect,
 }
 
-fn layout(w: f32, h: f32) -> Layout {
-    // Deep navy rail (264) + content capped at 1720 and centred
+fn layout_content(w: f32, h: f32) -> Layout {
+    // Deep navy sidebar (264) + content capped at 1720 and centred
     // on desktop widths; full-frame on laptop widths.
     let sidebar = Rect::new(0.0, 0.0, 264.0, h);
     let mut nav = [Rect::ZERO; 6];
@@ -1103,8 +1103,8 @@ fn layout(w: f32, h: f32) -> Layout {
     ];
     let search = Rect::new(cx, content.y() + card_h + 14.0, 360.0_f32.min(cw), 38.0);
     let main_y = search.bottom() + 14.0;
-    let footer = Rect::new(cx, h - 48.0, cw, 36.0);
-    let main_h = (footer.y() - 12.0 - main_y).max(80.0);
+    let status_bar = Rect::new(cx, h - 48.0, cw, 36.0);
+    let main_h = (status_bar.y() - 12.0 - main_y).max(80.0);
     let detail_w = 368.0_f32.min(cw * 0.42);
     let table = Rect::new(cx, main_y, (cw - detail_w - 16.0).max(160.0), main_h);
     let detail = Rect::new(table.right() + 16.0, main_y, detail_w, main_h);
@@ -1133,7 +1133,7 @@ fn layout(w: f32, h: f32) -> Layout {
         table,
         detail,
         action_btns,
-        footer,
+        status_bar,
     }
 }
 
@@ -1278,7 +1278,7 @@ fn draw_clipped(
 ) {
     let t = &app.theme;
     let pal = app_palette(t.kind);
-    let l = layout(w, h);
+    let l = layout_content(w, h);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     if let Some(c) = clip {
@@ -1286,7 +1286,7 @@ fn draw_clipped(
     }
     p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bottom);
 
-    // Deep navy rail in every theme (shared chrome tokens):
+    // Deep navy sidebar in every theme (shared chrome tokens):
     // small 18px crab mark, no tile, coral-active filters.
     p.rounded_rect_gradient(l.sidebar, 0.0, pal.chrome, pal.chrome_bottom);
     suite::crab_mark(&mut p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
@@ -1349,7 +1349,7 @@ fn draw_clipped(
             );
         }
     }
-    draw_command_pill(app, text, &mut p, &l);
+    draw_command_bar(app, text, &mut p, &l);
 
     draw_cards(app, text, &mut p, &l, &c);
 
@@ -1408,14 +1408,14 @@ fn draw_clipped(
     if app.ui_state != UiState::Normal {
         draw_state(app, text, &mut p, &l);
     }
-    draw_footer(app, text, &mut p, &l, vis.len());
+    draw_status_bar(app, text, &mut p, &l, vis.len());
 
     if let Some(pending) = app.gate.pending().or(app.render_dialog.as_ref()) {
         draw_confirm_dialog(app, text, &mut p, w, h, pending);
     }
 }
 
-fn draw_command_pill(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette(app.theme.kind);
     let pill_r = Rect::new(
         l.accent_btn.x() - 8.0,
@@ -1499,7 +1499,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             if active { fg } else { white_a },
         );
     }
-    // Backend mini-list pinned to the rail foot.
+    // Backend mini-list pinned to the sidebar foot.
     let base = l.sidebar.bottom() - 92.0;
     text.draw(p, "BACKEND", 28.0, base, 11.5, white_a);
     p.circle(
@@ -1599,11 +1599,11 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 }
 
-fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout, shown: usize) {
+fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, shown: usize) {
     let t = &app.theme;
     let pal = app_palette(t.kind);
-    p.rounded_rect(l.footer, 18.0, pal.card);
-    p.border(l.footer, 18.0, 1.0, pal.line);
+    p.rounded_rect(l.status_bar, 18.0, pal.card);
+    p.border(l.status_bar, 18.0, 1.0, pal.line);
     let hint = if app.status.is_empty() {
         format!(
             "{shown} of {} services shown  \u{b7}  type to search  \u{b7}  Up/Down select  \u{b7}  F5 refresh  \u{b7}  actions always ask first",
@@ -1627,15 +1627,15 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout, shown: usize
         .iter()
         .any(|m| app.status.contains(m));
     p.circle(
-        Point::new(l.footer.x() + 20.0, l.footer.center().y),
+        Point::new(l.status_bar.x() + 20.0, l.status_bar.center().y),
         4.0,
         if is_error { t.danger } else { accent_fill(app) },
     );
     text.draw(
         p,
-        &text.fit(&hint, 13.0, l.footer.width() - 48.0),
-        l.footer.x() + 34.0,
-        l.footer.center().y + 5.0,
+        &text.fit(&hint, 13.0, l.status_bar.width() - 48.0),
+        l.status_bar.x() + 34.0,
+        l.status_bar.center().y + 5.0,
         13.0,
         if is_error { t.danger } else { pal.muted },
     );
@@ -2275,7 +2275,7 @@ fn click(app: &mut App, text: &Text, x: f32, y: f32, w: f32, h: f32) {
         }
         return;
     }
-    let l = layout(w, h);
+    let l = layout_content(w, h);
     // Action buttons are drawn last (topmost): in a small
     // window they overlap the chips/search area, and the
     // visible button must be the one that receives the click.
@@ -2360,7 +2360,7 @@ struct PendingRedraw {
     full: bool,
 }
 impl PendingRedraw {
-    fn request_damage(&mut self) {
+    fn invalidate_region(&mut self) {
         self.dirty = true;
     }
     fn request_full(&mut self) {
@@ -2754,7 +2754,7 @@ fn main() {
                             96,
                         ));
                     }
-                    pending.request_damage();
+                    pending.invalidate_region();
                 }
             }
             Some(Event::MouseDown {
@@ -2774,7 +2774,7 @@ fn main() {
                 if app.swallow_next_input {
                     app.swallow_next_input = false;
                 } else if !app.expire_pending(Instant::now()) && app.gate.pending().is_none() {
-                    let page = page_size(&layout(w as f32, h as f32));
+                    let page = page_size(&layout_content(w as f32, h as f32));
                     let n = app.visible().len();
                     let max_scroll = n.saturating_sub(page);
                     let step = (delta_y * 3.0).round() as i32;
@@ -2830,7 +2830,7 @@ fn main() {
                         _ => {}
                     }
                 } else {
-                    let page = page_size(&layout(w as f32, h as f32));
+                    let page = page_size(&layout_content(w as f32, h as f32));
                     match key {
                         Key::Escape => {
                             app.query.clear();
@@ -3281,7 +3281,7 @@ mod services_ui_tests {
             assert_eq!(t.border, pal.line);
             assert_eq!(t.accent, pal.accent_ink);
             assert_eq!(t.accent_hover, pal.accent);
-            // Navy ink is palette ink, never the rail colour.
+            // Navy ink is palette ink, never the sidebar colour.
             let navy = services_theme(kind, AccentChoice::Navy);
             assert_eq!(navy.accent, pal.ink);
             assert_eq!(navy.accent_hover, pal.sidebar);
@@ -3290,35 +3290,35 @@ mod services_ui_tests {
 
     #[test]
     fn layout_caps_content_and_fits_laptop() {
-        let l = layout(2560.0, 1440.0);
+        let l = layout_content(2560.0, 1440.0);
         assert!(l.content.width() <= 1720.0);
         assert_eq!(l.sidebar.width(), 264.0);
         assert!(l.accent_btn.x() > l.content.x());
         assert!(l.refresh_btn.right() <= l.content.right() + 0.5);
-        assert!(l.footer.bottom() <= 1440.0);
+        assert!(l.status_bar.bottom() <= 1440.0);
         for nav in l.nav {
             assert!(nav.right() <= l.sidebar.right());
         }
-        let l = layout(1366.0, 768.0);
+        let l = layout_content(1366.0, 768.0);
         assert!(l.content.width() > 1000.0);
         assert!(l.table.right() < l.detail.x());
         assert!(l.detail.right() <= 1366.0);
-        assert!(l.footer.bottom() <= 768.0);
+        assert!(l.status_bar.bottom() <= 768.0);
         assert!(l.action_btns[6].bottom() <= l.detail.bottom());
     }
 
     #[test]
     fn full_redraw_survives_coalesced_hover_damage() {
         let mut pending = PendingRedraw::default();
-        pending.request_damage();
+        pending.invalidate_region();
         pending.request_full();
         assert!(pending.dirty && pending.full);
         pending.clear_after_present();
         assert!(!pending.dirty && !pending.full);
-        pending.request_damage();
+        pending.invalidate_region();
         assert!(pending.dirty && !pending.full);
         pending.request_full();
-        pending.request_damage();
+        pending.invalidate_region();
         assert!(pending.full, "hover must not downgrade full");
     }
 

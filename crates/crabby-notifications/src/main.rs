@@ -93,7 +93,7 @@ struct PendingRedraw {
     full: bool,
 }
 impl PendingRedraw {
-    fn request_damage(&mut self) {
+    fn invalidate_region(&mut self) {
         self.dirty = true;
     }
     fn request_full(&mut self) {
@@ -170,13 +170,13 @@ fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>
     }
 }
 
-/// Frame geometry shared by draw and tests: deep navy rail
+/// Frame geometry shared by draw and tests: deep navy sidebar
 /// (density `sidebar_w`, 264 at 100%) on wide windows,
 /// collapsing to a tab chip row below 1100px; content capped
 /// at 1720 and centred on desktop widths, full-frame on
 /// laptop widths.
 struct Layout {
-    rail: Option<Rect>,
+    sidebar: Option<Rect>,
     nav: [Rect; 4],
     content_x: f32,
     content_w: f32,
@@ -185,30 +185,30 @@ struct Layout {
     accent_btn: Rect,
     theme_btns: [Rect; 3],
     refresh_btn: Rect,
-    footer: Rect,
+    status_bar: Rect,
 }
 
-fn layout(w: f32, h: f32) -> Layout {
-    let rail_w = if w >= 1100.0 {
+fn layout_content(w: f32, h: f32) -> Layout {
+    let sidebar_w = if w >= 1100.0 {
         crabby_suite_ui::density_metrics()
             .sidebar_w
             .clamp(232.0, 300.0)
     } else {
         0.0
     };
-    let rail = (rail_w > 0.0).then(|| Rect::new(0.0, 0.0, rail_w, h));
+    let sidebar = (sidebar_w > 0.0).then(|| Rect::new(0.0, 0.0, sidebar_w, h));
     let mut nav = [Rect::ZERO; 4];
     for (i, r) in nav.iter_mut().enumerate() {
         *r = Rect::new(
             16.0,
             124.0 + i as f32 * 48.0,
-            (rail_w - 32.0).max(0.0),
+            (sidebar_w - 32.0).max(0.0),
             42.0,
         );
     }
-    let avail = (w - rail_w - 48.0).max(320.0);
+    let avail = (w - sidebar_w - 48.0).max(320.0);
     let content_w = avail.min(1720.0);
-    let content_x = rail_w + 24.0 + (avail - content_w) / 2.0;
+    let content_x = sidebar_w + 24.0 + (avail - content_w) / 2.0;
     let refresh_btn = Rect::new(content_x + content_w - 84.0, 20.0, 84.0, 36.0);
     let tx = refresh_btn.x() - 12.0 - 192.0;
     let theme_btns = [
@@ -217,12 +217,12 @@ fn layout(w: f32, h: f32) -> Layout {
         Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
     ];
     let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
-    let footer = Rect::new(content_x, h - 48.0, content_w, 36.0);
-    // Collapsed rail: a tab chip row sits under the header.
-    let content_y = if rail.is_some() { 84.0 } else { 128.0 };
-    let content_h = (footer.y() - 12.0 - content_y).max(200.0);
+    let status_bar = Rect::new(content_x, h - 48.0, content_w, 36.0);
+    // Collapsed sidebar: a tab chip row sits under the header.
+    let content_y = if sidebar.is_some() { 84.0 } else { 128.0 };
+    let content_h = (status_bar.y() - 12.0 - content_y).max(200.0);
     Layout {
-        rail,
+        sidebar,
         nav,
         content_x,
         content_w,
@@ -231,7 +231,7 @@ fn layout(w: f32, h: f32) -> Layout {
         accent_btn,
         theme_btns,
         refresh_btn,
-        footer,
+        status_bar,
     }
 }
 
@@ -1174,7 +1174,7 @@ fn draw_clipped(
         return;
     }
     let glass = app.kind == ThemeKind::Glass;
-    let l = layout(w, h);
+    let l = layout_content(w, h);
     // Fill the derived cache before borrowing counts/groups.
     let counts = app.derived().counts;
     app.hits.clear();
@@ -1189,8 +1189,8 @@ fn draw_clipped(
         app_pal.bg_top,
         app_pal.bg_bottom,
     );
-    if let Some(rail) = l.rail {
-        draw_sidebar(app, text, &mut p, &l, rail, counts);
+    if let Some(sidebar) = l.sidebar {
+        draw_sidebar(app, text, &mut p, &l, sidebar, counts);
     }
     // Header: title/subtitle clamped clear of the command pill.
     let title_max = (l.accent_btn.x() - l.content_x - 24.0).max(120.0);
@@ -1215,9 +1215,9 @@ fn draw_clipped(
         13.0,
         app_pal.muted,
     );
-    draw_command_pill(app, text, &mut p, &l);
-    if l.rail.is_none() {
-        // Collapsed rail: tab chips under the header.
+    draw_command_bar(app, text, &mut p, &l);
+    if l.sidebar.is_none() {
+        // Collapsed sidebar: tab chips under the header.
         let mut cx = l.content_x;
         for (i, label) in app.locale.tabs().iter().enumerate() {
             let cw = text.width(label, 13.0) + 36.0;
@@ -1300,7 +1300,7 @@ fn draw_clipped(
     ) {
         draw_state(app, text, &mut p, &l);
     }
-    draw_footer(app, text, &mut p, &l, &pal);
+    draw_status_bar(app, text, &mut p, &l, &pal);
     draw_toast(app, text, &mut p, &l, &pal);
     draw_dialog(app, text, &mut p, w, h, &pal);
     if clip.is_some() {
@@ -1313,13 +1313,13 @@ fn draw_sidebar(
     text: &Text,
     p: &mut Painter,
     l: &Layout,
-    rail: Rect,
+    sidebar: Rect,
     counts: Counts,
 ) {
     let app_pal = app_palette(app.kind);
-    // Deep navy rail in every theme (shared chrome tokens):
+    // Deep navy sidebar in every theme (shared chrome tokens):
     // small 18px crab mark, no tile, coral-active section.
-    p.rounded_rect_gradient(rail, 0.0, app_pal.chrome, app_pal.chrome_bottom);
+    p.rounded_rect_gradient(sidebar, 0.0, app_pal.chrome, app_pal.chrome_bottom);
     chrome::crab_mark(p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
     text.draw(p, "Notifications", 54.0, 42.0, 17.0, Color::WHITE);
     text.draw(
@@ -1379,7 +1379,7 @@ fn draw_sidebar(
         );
         app.hits.push(r, format!("tab:{i}"));
     }
-    // Honest source/status list pinned to the rail foot.
+    // Honest source/status list pinned to the sidebar foot.
     let store_label = if app.demo {
         "demo seed (sample)"
     } else if app.store_reload_failed {
@@ -1395,14 +1395,14 @@ fn draw_sidebar(
         ("Linux D-Bus", "opt-in --serve-dbus"),
         ("Win/macOS", "stubs (Platform)"),
     ];
-    let base = rail.bottom() - 24.0 - sources.len() as f32 * 18.0 - 22.0;
+    let base = sidebar.bottom() - 24.0 - sources.len() as f32 * 18.0 - 22.0;
     text.draw(p, "SOURCES", 28.0, base, 11.5, white_a);
     for (i, (label, source)) in sources.iter().enumerate() {
         let ry = base + 20.0 + i as f32 * 18.0;
         p.circle(Point::new(34.0, ry - 4.0), 4.0, app_pal.teal);
         text.draw(
             p,
-            &text.fit(&format!("{label}: {source}"), 11.5, rail.width() - 56.0),
+            &text.fit(&format!("{label}: {source}"), 11.5, sidebar.width() - 56.0),
             48.0,
             ry,
             11.5,
@@ -1411,7 +1411,7 @@ fn draw_sidebar(
     }
 }
 
-fn draw_command_pill(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
+fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
     let app_pal = app_palette(app.kind);
     let pill_r = Rect::new(
         l.accent_btn.x() - 8.0,
@@ -1464,28 +1464,28 @@ fn draw_command_pill(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
     app.hits.push(r, "refresh");
 }
 
-fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal) {
+fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal) {
     let app_pal = app_palette(app.kind);
-    p.rounded_rect(l.footer, 18.0, app_pal.content.with_alpha(255));
-    p.border(l.footer, 18.0, 1.0, app_pal.line);
+    p.rounded_rect(l.status_bar, 18.0, app_pal.content.with_alpha(255));
+    p.border(l.status_bar, 18.0, 1.0, app_pal.line);
     p.circle(
-        Point::new(l.footer.x() + 20.0, l.footer.center().y),
+        Point::new(l.status_bar.x() + 20.0, l.status_bar.center().y),
         4.0,
         accent_fill(app),
     );
     let hint = "Linux D-Bus wired opt-in - see Platform";
     let hint_w = text.width(hint, 12.0);
-    let show_hint = l.footer.width() > hint_w + 420.0;
+    let show_hint = l.status_bar.width() > hint_w + 420.0;
     let status_max = if show_hint {
-        l.footer.width() - hint_w - 64.0
+        l.status_bar.width() - hint_w - 64.0
     } else {
-        l.footer.width() - 48.0
+        l.status_bar.width() - 48.0
     };
     text.draw(
         p,
         &text.fit(&app.status, 12.5, status_max.max(80.0)),
-        l.footer.x() + 34.0,
-        l.footer.center().y + 4.5,
+        l.status_bar.x() + 34.0,
+        l.status_bar.center().y + 4.5,
         12.5,
         pal.muted,
     );
@@ -1493,8 +1493,8 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal) {
         text.draw_right(
             p,
             hint,
-            l.footer.right() - 18.0,
-            l.footer.center().y + 4.5,
+            l.status_bar.right() - 18.0,
+            l.status_bar.center().y + 4.5,
             12.0,
             pal.faint,
             false,
@@ -4731,7 +4731,7 @@ fn main() {
                             96,
                         ));
                     }
-                    pending.request_damage();
+                    pending.invalidate_region();
                 }
             }
             Some(Event::MouseDown {
@@ -5523,7 +5523,7 @@ mod notifications_ui_tests {
             assert_eq!(pal.ink, app.ink);
             assert_eq!(pal.border, app.line);
             assert_eq!(pal.selected, app.teal_soft);
-            // Navy accent ink is palette ink, never the rail.
+            // Navy accent ink is palette ink, never the sidebar.
             let navy = notifications_pal(kind, AccentChoice::Navy);
             assert_eq!(navy.accent, app.sidebar);
             assert_eq!(navy.accent_ink, app.ink);
@@ -5536,22 +5536,22 @@ mod notifications_ui_tests {
 
     #[test]
     fn layout_caps_content_rail_and_collapse() {
-        let desktop = layout(2560.0, 1440.0);
-        assert!(desktop.rail.is_some());
+        let desktop = layout_content(2560.0, 1440.0);
+        assert!(desktop.sidebar.is_some());
         assert!(desktop.content_w <= 1720.0);
         assert!(desktop.content_x >= 232.0);
         assert!(desktop.refresh_btn.right() <= desktop.content_x + desktop.content_w + 0.5);
-        assert!(desktop.content_y + desktop.content_h <= desktop.footer.y());
-        let laptop = layout(1366.0, 768.0);
-        assert!(laptop.rail.is_some());
+        assert!(desktop.content_y + desktop.content_h <= desktop.status_bar.y());
+        let laptop = layout_content(1366.0, 768.0);
+        assert!(laptop.sidebar.is_some());
         assert!(laptop.content_w > 1000.0);
-        assert!(laptop.footer.bottom() <= 768.0);
-        assert!(laptop.content_y + laptop.content_h <= laptop.footer.y());
+        assert!(laptop.status_bar.bottom() <= 768.0);
+        assert!(laptop.content_y + laptop.content_h <= laptop.status_bar.y());
         for r in laptop.nav {
             assert!(r.right() <= 300.0);
         }
-        let narrow = layout(900.0, 640.0);
-        assert!(narrow.rail.is_none());
+        let narrow = layout_content(900.0, 640.0);
+        assert!(narrow.sidebar.is_none());
         assert!(narrow.content_w <= 900.0);
         assert!(narrow.content_y > desktop.content_y);
     }
@@ -5559,10 +5559,10 @@ mod notifications_ui_tests {
     #[test]
     fn full_redraw_survives_coalesced_hover_damage() {
         let mut pending = PendingRedraw::default();
-        pending.request_damage();
+        pending.invalidate_region();
         assert!(pending.dirty && !pending.full);
         pending.request_full();
-        pending.request_damage();
+        pending.invalidate_region();
         assert!(pending.dirty && pending.full);
         pending.clear_after_present();
         assert!(!pending.dirty && !pending.full);

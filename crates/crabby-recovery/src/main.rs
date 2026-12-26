@@ -649,13 +649,13 @@ struct Layout {
     sidebar: Rect,
     nav: [Rect; 5],
     content: Rect,
-    footer: Rect,
+    status_bar: Rect,
     primary_btn: Rect,
     secondary_btn: Rect,
 }
 
-fn layout(w: f32, h: f32) -> Layout {
-    // Deep navy rail (264) + content capped at 1720 and centred
+fn layout_content(w: f32, h: f32) -> Layout {
+    // Deep navy sidebar (264) + content capped at 1720 and centred
     // on desktop widths; full-frame on laptop widths.
     let sidebar = Rect::new(0.0, 0.0, 264.0, h);
     let mut nav = [Rect::ZERO; 5];
@@ -674,9 +674,9 @@ fn layout(w: f32, h: f32) -> Layout {
         Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
     ];
     let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
-    let footer = Rect::new(cx, h - 48.0, cw, 36.0);
-    let primary_btn = Rect::new(footer.right() - 204.0, footer.y(), 196.0, 36.0);
-    let secondary_btn = Rect::new(primary_btn.x() - 12.0 - 168.0, footer.y(), 168.0, 36.0);
+    let status_bar = Rect::new(cx, h - 48.0, cw, 36.0);
+    let primary_btn = Rect::new(status_bar.right() - 204.0, status_bar.y(), 196.0, 36.0);
+    let secondary_btn = Rect::new(primary_btn.x() - 12.0 - 168.0, status_bar.y(), 168.0, 36.0);
     Layout {
         accent_btn,
         theme_btns,
@@ -684,7 +684,7 @@ fn layout(w: f32, h: f32) -> Layout {
         sidebar,
         nav,
         content,
-        footer,
+        status_bar,
         primary_btn,
         secondary_btn,
     }
@@ -1011,7 +1011,7 @@ fn draw_clipped(
 ) {
     let t = &app.theme;
     let pal = app_palette(t.kind);
-    let l = layout(w, h);
+    let l = layout_content(w, h);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     if let Some(c) = clip {
@@ -1019,7 +1019,7 @@ fn draw_clipped(
     }
     p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bottom);
 
-    // Deep navy rail in every theme (shared chrome tokens):
+    // Deep navy sidebar in every theme (shared chrome tokens):
     // small 18px crab mark, no tile, coral-active sections.
     p.rounded_rect_gradient(l.sidebar, 0.0, pal.chrome, pal.chrome_bottom);
     suite::crab_mark(&mut p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
@@ -1080,7 +1080,7 @@ fn draw_clipped(
             );
         }
     }
-    draw_command_pill(app, text, &mut p, &l);
+    draw_command_bar(app, text, &mut p, &l);
 
     match app.section {
         Section::Points => draw_points(app, text, &mut p, &l),
@@ -1092,7 +1092,7 @@ fn draw_clipped(
     if app.ui_state != UiState::Normal {
         draw_state(app, text, &mut p, &l);
     }
-    draw_footer(app, text, &mut p, &l);
+    draw_status_bar(app, text, &mut p, &l);
 
     if app.dialog.is_some() {
         draw_dialog(app, text, &mut p, w, h);
@@ -1100,7 +1100,7 @@ fn draw_clipped(
     app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
 }
 
-fn draw_command_pill(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+fn draw_command_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette(app.theme.kind);
     let pill_r = Rect::new(
         l.accent_btn.x() - 8.0,
@@ -1211,17 +1211,17 @@ fn section_key(section: Section) -> I18nKey {
     }
 }
 
-/// Semantic hits for keyboard/AT: nav, theme, refresh, footer.
+/// Semantic hits for keyboard/AT: nav, theme, refresh, status_bar.
 /// Activation reuses click() at the rect centre, so pointer,
 /// keyboard and AT cannot drift apart.
 fn build_hits(app: &App, w: f32, h: f32) -> (Hits, Vec<(String, Rect)>) {
     // Modal: no background semantic hits (refresh, nav,
-    // theme, footer) are exposed to keyboard/AT while a
+    // theme, status_bar) are exposed to keyboard/AT while a
     // dialog is open.
     if app.dialog.is_some() {
         return (Hits::default(), Vec::new());
     }
-    let l = layout(w, h);
+    let l = layout_content(w, h);
     let mut hits = Hits::default();
     let mut rects = Vec::new();
     let push = |hits: &mut Hits,
@@ -1269,7 +1269,7 @@ fn build_hits(app: &App, w: f32, h: f32) -> (Hits, Vec<(String, Rect)>) {
         tr(app.locale, I18nKey::Refresh),
         false,
     );
-    // Footer hits mirror draw_footer per section: no invisible
+    // Footer hits mirror draw_status_bar per section: no invisible
     // secondary button, labels match what is on screen.
     let (primary, secondary) = match app.section {
         Section::Points => (I18nKey::CreatePoint, Some(I18nKey::RestoreSelected)),
@@ -1343,7 +1343,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
     }
 
-    // Providers mini-list pinned to the rail foot.
+    // Providers mini-list pinned to the sidebar foot.
     let base = l.sidebar.bottom() - 16.0 - app.state.providers.len() as f32 * 34.0 - 28.0;
     text.draw(
         p,
@@ -2332,13 +2332,13 @@ fn draw_drive(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 }
 
-fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
     let pal = app_palette(t.kind);
-    p.rounded_rect(l.footer, 16.0, pal.card);
-    p.border(l.footer, 16.0, 1.0, pal.line);
+    p.rounded_rect(l.status_bar, 16.0, pal.card);
+    p.border(l.status_bar, 16.0, 1.0, pal.line);
     p.circle(
-        Point::new(l.footer.x() + 18.0, l.footer.center().y),
+        Point::new(l.status_bar.x() + 18.0, l.status_bar.center().y),
         4.0,
         accent_fill(app),
     );
@@ -2357,10 +2357,10 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         &text.fit(
             &status,
             12.5,
-            (l.secondary_btn.x() - l.footer.x() - 46.0).max(60.0),
+            (l.secondary_btn.x() - l.status_bar.x() - 46.0).max(60.0),
         ),
-        l.footer.x() + 30.0,
-        l.footer.center().y + 4.0,
+        l.status_bar.x() + 30.0,
+        l.status_bar.center().y + 4.0,
         12.5,
         t.text_muted,
     );
@@ -2890,7 +2890,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
 
-    let l = layout(w, h);
+    let l = layout_content(w, h);
     if l.accent_btn.contains(pt) {
         app.accent = app.accent.next();
         app.theme = recovery_theme(app.theme.kind, app.accent);
@@ -2974,7 +2974,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 let r = list_row(l.content, i, top, 104.0);
                 // Same bound as drawing: rows past the
                 // content bottom are invisible and must not
-                // be clickable through the footer.
+                // be clickable through the status_bar.
                 if r.bottom() > l.content.bottom() || !l.content.contains(pt) {
                     break;
                 }
@@ -2987,7 +2987,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             }
         }
         Section::Drive => {
-            // Whole section click opens the plan dialog via footer too;
+            // Whole section click opens the plan dialog via status_bar too;
             // content click is a no-op to avoid surprises.
         }
         _ => {}
@@ -3058,7 +3058,7 @@ struct PendingRedraw {
     full: bool,
 }
 impl PendingRedraw {
-    fn request_damage(&mut self) {
+    fn invalidate_region(&mut self) {
         self.dirty = true;
     }
     fn request_full(&mut self) {
@@ -3860,7 +3860,7 @@ fn main() {
                 h = height;
                 retained = None;
                 // Keep scroll/selection inside the new page.
-                let page = visible_rows(points_table(layout(w as f32, h as f32).content));
+                let page = visible_rows(points_table(layout_content(w as f32, h as f32).content));
                 app.scroll = app.scroll.min(app.state.points.len().saturating_sub(page));
                 pending.request_full();
             }
@@ -3876,7 +3876,7 @@ fn main() {
                             96,
                         ));
                     }
-                    pending.request_damage();
+                    pending.invalidate_region();
                 }
             }
             Some(Event::MouseDown {
@@ -3890,7 +3890,8 @@ fn main() {
             }
             Some(Event::Wheel { delta_y, .. }) => {
                 if app.section == Section::Points && app.dialog.is_none() {
-                    let page = visible_rows(points_table(layout(w as f32, h as f32).content));
+                    let page =
+                        visible_rows(points_table(layout_content(w as f32, h as f32).content));
                     let max_scroll = app.state.points.len().saturating_sub(page);
                     let step = (delta_y * 3.0).round() as i32;
                     let cur = app.scroll.min(i32::MAX as usize) as i32;
@@ -4003,8 +4004,9 @@ fn main() {
                         if app.dialog.is_none() {
                             app.section = Section::Points;
                             app.section_changed_by_user = true;
-                            let page =
-                                visible_rows(points_table(layout(w as f32, h as f32).content));
+                            let page = visible_rows(points_table(
+                                layout_content(w as f32, h as f32).content,
+                            ));
                             app.move_selection_page(1, page);
                         }
                     }
@@ -4012,8 +4014,9 @@ fn main() {
                         if app.dialog.is_none() {
                             app.section = Section::Points;
                             app.section_changed_by_user = true;
-                            let page =
-                                visible_rows(points_table(layout(w as f32, h as f32).content));
+                            let page = visible_rows(points_table(
+                                layout_content(w as f32, h as f32).content,
+                            ));
                             app.move_selection_page(-1, page);
                         }
                     }
@@ -4523,39 +4526,39 @@ mod recovery_ui_tests {
             assert_eq!(t.accent, pal.accent_ink);
             assert_eq!(t.accent_hover, pal.accent);
         }
-        // Navy accent ink is palette ink, never the rail colour.
+        // Navy accent ink is palette ink, never the sidebar colour.
         let pal = app_palette(ThemeKind::Dark);
         assert_eq!(AccentChoice::Navy.tokens(&pal).1, pal.ink);
     }
 
     #[test]
     fn layout_caps_content_and_fits_laptop() {
-        let d = layout(2560.0, 1440.0);
+        let d = layout_content(2560.0, 1440.0);
         assert!(d.content.width() <= 1720.0);
         assert!(d.content.x() > 264.0);
         assert!(d.refresh_btn.right() <= d.content.right() + 0.5);
         assert!(d.accent_btn.x() > d.content.x());
-        assert!(d.content.bottom() <= d.footer.y());
+        assert!(d.content.bottom() <= d.status_bar.y());
         assert!(d.nav[4].bottom() < d.sidebar.bottom() - 120.0);
-        let l = layout(1366.0, 768.0);
+        let l = layout_content(1366.0, 768.0);
         assert!(l.content.right() <= 1366.0);
         assert!(l.content.width() > 900.0);
-        assert!(l.footer.right() <= 1366.0);
-        assert!(l.primary_btn.right() <= l.footer.right());
+        assert!(l.status_bar.right() <= 1366.0);
+        assert!(l.primary_btn.right() <= l.status_bar.right());
     }
 
     #[test]
     fn full_redraw_survives_coalesced_hover_damage() {
         let mut pending = PendingRedraw::default();
-        pending.request_damage(); // hover, pacer not due
+        pending.invalidate_region(); // hover, pacer not due
         pending.request_full(); // click coalesces in same interval
         assert!(pending.dirty && pending.full);
         pending.clear_after_present();
         assert!(!pending.dirty && !pending.full);
-        pending.request_damage(); // hover alone stays clipped
+        pending.invalidate_region(); // hover alone stays clipped
         assert!(pending.dirty && !pending.full);
         pending.request_full();
-        pending.request_damage(); // hover must not downgrade full
+        pending.invalidate_region(); // hover must not downgrade full
         assert!(pending.full);
     }
 

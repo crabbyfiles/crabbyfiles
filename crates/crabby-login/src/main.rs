@@ -144,7 +144,7 @@ struct PendingRedraw {
     full: bool,
 }
 impl PendingRedraw {
-    fn request_damage(&mut self) {
+    fn invalidate_region(&mut self) {
         self.dirty = true;
     }
     fn request_full(&mut self) {
@@ -2175,15 +2175,15 @@ fn draw_clipped(
         p.push_clip(c);
     }
     chrome::draw_background(&mut p, w, h, app.kind, &pal);
-    // Deep navy rail (shared sidebar token, every theme):
+    // Deep navy sidebar (shared sidebar token, every theme):
     // small 18px crab mark, no tile, mode + honest source.
-    let rail_w = if w >= 1100.0 { 264.0 } else { 0.0 };
-    if rail_w > 0.0 {
-        let rail = Rect::new(0.0, 0.0, rail_w, h);
+    let sidebar_w = if w >= 1100.0 { 264.0 } else { 0.0 };
+    if sidebar_w > 0.0 {
+        let sidebar = Rect::new(0.0, 0.0, sidebar_w, h);
         if glass {
-            p.glass_panel(rail, 0.0, pal.sidebar, 7.0);
+            p.glass_panel(sidebar, 0.0, pal.sidebar, 7.0);
         } else {
-            p.fill_rect(rail, pal.sidebar);
+            p.fill_rect(sidebar, pal.sidebar);
         }
         chrome::crab_mark(&mut p, Point::new(34.0, 36.0), 9.0, accent_fill(app));
         text.draw_bold(&mut p, "Crabby Login", 56.0, 42.0, 17.0, Color::WHITE);
@@ -2212,7 +2212,7 @@ fn draw_clipped(
             "Power",
         ];
         for (i, label) in sections.iter().enumerate() {
-            let row = Rect::new(14.0, 96.0 + i as f32 * 44.0, rail_w - 28.0, 36.0);
+            let row = Rect::new(14.0, 96.0 + i as f32 * 44.0, sidebar_w - 28.0, 36.0);
             if i == 0 {
                 p.rounded_rect(row, 10.0, Color::WHITE.with_alpha(26));
                 p.fill_rect(Rect::new(row.x(), row.y() + 8.0, 3.0, 20.0), pal.accent);
@@ -2254,8 +2254,8 @@ fn draw_clipped(
             );
         }
     }
-    let (cx0, cw) = content_layout(w - rail_w);
-    let x0 = rail_w + cx0;
+    let (cx0, cw) = content_layout(w - sidebar_w);
+    let x0 = sidebar_w + cx0;
     // Header + command pill: accent dot | Light/Dark/Glass.
     text.draw_bold(&mut p, "Welcome", x0 + 20.0, 42.0, 22.0, pal.ink);
     text.draw(
@@ -2274,7 +2274,7 @@ fn draw_clipped(
         12.5,
         pal.muted,
     );
-    draw_command_pill(app, text, &mut p, x0 + cw - 20.0, &pal);
+    draw_command_bar(app, text, &mut p, x0 + cw - 20.0, &pal);
     let cy = 84.0;
     let ch = (h - cy - 56.0).max(200.0);
     let avail = cw - 32.0;
@@ -2330,7 +2330,7 @@ fn draw_clipped(
 
 /// Command pill: accent dot (cycles coral/teal/navy) |
 /// Light/Dark/Glass segmented control. Right-aligned at `right`.
-fn draw_command_pill(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal: &Pal) {
+fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, right: f32, pal: &Pal) {
     let pill_w = 320.0;
     let pill = Rect::new(right - pill_w, 20.0, pill_w, 40.0);
     p.rounded_rect(pill, 20.0, pal.sidebar);
@@ -4261,7 +4261,7 @@ fn main() {
                             96,
                         ));
                     }
-                    pending.request_damage();
+                    pending.invalidate_region();
                 }
             }
             Some(Event::MouseDown {
@@ -5298,11 +5298,11 @@ mod ui_overhaul_tests {
     fn full_redraw_survives_coalesced_hover_damage() {
         let mut pending = PendingRedraw::default();
         pending.request_full();
-        pending.request_damage();
+        pending.invalidate_region();
         assert!(pending.dirty && pending.full);
         pending.clear_after_present();
         assert!(!pending.dirty && !pending.full);
-        pending.request_damage();
+        pending.invalidate_region();
         assert!(pending.dirty && !pending.full);
     }
 }
