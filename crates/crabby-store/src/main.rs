@@ -13,6 +13,7 @@
 //!
 //!   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
 //!   crabby-store --render out.png          (headless screenshot)
+//! CRABBY_STORE_RENDER_SIZE=WxH sets the bounded screenshot size.
 //!   crabby-store --once                    (text catalog, then exit)
 //!   crabby-store --check-updates           (configured remote, if any)
 //!   crabby-store --check-remote <url> --pubkey <64 hex>
@@ -49,8 +50,9 @@ use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
+mod design;
+
 const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
-const NAVY: Color = Color::rgb(0x12, 0x2a, 0x4a);
 const NAVY_DEEP: Color = Color::rgb(0x0b, 0x1c, 0x33);
 const PAPER: Color = Color::rgb(0xf7, 0xf3, 0xec);
 /// Simulated artifact size for preview downloads (real sizes come
@@ -163,6 +165,11 @@ enum View {
 
 struct App {
     theme: Theme,
+    /// Unified design tokens + bridged suite palette, resolved
+    /// once per frame in `draw` (was: palette rebuilt per
+    /// button/row/dialog).
+    design: design::StoreDesign,
+    pal: suite::Pal,
     locale: Locale,
     catalog: Catalog,
     store: Store,
@@ -800,8 +807,12 @@ impl App {
             }
             _ => status,
         };
+        let design = design::StoreDesign::from(theme.kind, suite::palette(theme.kind));
+        let pal = suite::palette(theme.kind);
         Self {
             theme,
+            design,
+            pal,
             locale: Locale::from_env(),
             selected: "com.crabbyfiles.files".to_string(),
             catalog,
@@ -9652,7 +9663,7 @@ fn draw_button(p: &mut Painter, text: &Text, app: &App, rect: Rect, label: &str,
     let hovered = rect.contains(app.hover);
     // Suite palette through SuiteA11y: high contrast / reduced
     // transparency apply to buttons.
-    let pal = app.a11y.palette(app.theme.kind);
+    let pal = app.pal;
     let style = if primary {
         suite::Btn::Accent
     } else {
@@ -9690,7 +9701,7 @@ fn draw_chip(
     let w = text.width(label, 11.5) + 16.0;
     let rect = Rect::new(x, y, w, 20.0);
     let fill = if accent {
-        CRAB.with_alpha(38).blend_over(theme.content)
+        theme.accent.with_alpha(38).blend_over(theme.content)
     } else {
         theme.surface_hover
     };
@@ -9701,7 +9712,11 @@ fn draw_chip(
         x + w / 2.0,
         y + 14.5,
         11.5,
-        if accent { CRAB } else { theme.text_muted },
+        if accent {
+            theme.accent
+        } else {
+            theme.text_muted
+        },
     );
     w
 }
@@ -9717,31 +9732,70 @@ fn draw_progress(p: &mut Painter, theme: &Theme, rect: Rect, fraction: f64) {
 }
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    // Unified tokens + bridged palette resolved once per frame;
+    // accessibility palettes win verbatim (see design.rs).
+    let kind = app.theme.kind;
+    app.pal = crabby_suite_ui::app_pal(&app.a11y, kind);
+    app.design = design::StoreDesign::from(kind, app.a11y.palette(kind));
+    app.design.apply_to_theme(&mut app.theme);
+    let d = app.design;
     let theme = &app.theme;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    p.clear(if theme.is_glass() {
-        NAVY_DEEP
-    } else {
-        theme.background
-    });
+    p.clear(d.canvas_bottom);
+    // Whole frame clipped to the window radius: no square
+    // background corners inside the rounded host window.
+    p.push_rounded_clip(
+        Rect::new(0.0, 0.0, w, h),
+        render::CornerRadii::uniform(design::WINDOW_RADIUS),
+    );
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, h),
+        design::WINDOW_RADIUS,
+        d.canvas,
+        d.canvas_bottom,
+    );
     let lay = layout(app, w, h);
 
-    // --- top bar (navy brand band, Windows-familiar chrome below)
-    p.fill_rect(Rect::new(0.0, 0.0, w, top_h()), NAVY);
-    draw_crab(&mut p, 34.0, top_h() / 2.0 + 2.0, 26.0, NAVY);
-    text.draw(&mut p, "Crabby Store", 66.0, 35.0, 19.0, PAPER);
+    // --- floating navy command pill (geometry/hits unchanged)
+    let pill = Rect::new(8.0, 6.0, w - 16.0, top_h() - 12.0);
+    p.shadow(
+        pill,
+        design::RADIUS_PILL,
+        Point::new(0.0, 2.0),
+        8.0,
+        d.shadow,
+    );
+    p.rounded_rect_gradient(pill, design::RADIUS_PILL, d.chrome, d.chrome_bottom);
+    p.border(pill, design::RADIUS_PILL, 1.0, Color::WHITE.with_alpha(36));
+    draw_crab(
+        &mut p,
+        34.0,
+        top_h() / 2.0 + 1.0,
+        design::LOGO_PX / 2.0 + 3.0,
+        d.chrome,
+    );
+    text.draw(&mut p, "Crabby Store", 58.0, 35.0, 19.0, d.on_chrome);
     text.draw(
         &mut p,
         app.t("tagline"),
-        66.0 + text.width("Crabby Store", 19.0) + 14.0,
+        58.0 + text.width("Crabby Store", 19.0) + 14.0,
         35.0,
         13.0,
-        PAPER.with_alpha(170).blend_over(NAVY),
+        d.on_chrome_muted,
     );
-    // search
-    p.rounded_rect(lay.search, 6.0, PAPER.with_alpha(24).blend_over(NAVY));
-    p.border(lay.search, 6.0, 1.0, PAPER.with_alpha(70).blend_over(NAVY));
+    // search pill
+    p.rounded_rect(
+        lay.search,
+        design::RADIUS_PILL,
+        Color::WHITE.with_alpha(24).blend_over(d.chrome),
+    );
+    p.border(
+        lay.search,
+        design::RADIUS_PILL,
+        1.0,
+        Color::WHITE.with_alpha(70).blend_over(d.chrome),
+    );
     let query_label = if app.query.is_empty() {
         app.t("search_hint").to_string()
     } else {
@@ -9754,25 +9808,28 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         lay.search.origin.y + 21.0,
         13.5,
         if app.query.is_empty() {
-            PAPER.with_alpha(150).blend_over(NAVY)
+            d.on_chrome_muted
         } else {
-            PAPER
+            d.on_chrome
         },
     );
 
-    // --- left nav
-    p.fill_rect(
-        Rect::new(0.0, top_h(), NAV_W, h - top_h() - status_h()),
-        if theme.is_glass() {
-            theme.surface
-        } else {
-            theme.surface
-        },
+    // --- left nav: navy sidebar card
+    let side = Rect::new(
+        8.0,
+        top_h() + 4.0,
+        NAV_W - 16.0,
+        h - top_h() - status_h() - 10.0,
     );
-    p.fill_rect(
-        Rect::new(NAV_W - 1.0, top_h(), 1.0, h - top_h() - status_h()),
-        theme.border,
+    p.shadow(
+        side,
+        design::RADIUS_CARD,
+        Point::new(0.0, 2.0),
+        8.0,
+        d.shadow,
     );
+    p.rounded_rect_gradient(side, design::RADIUS_CARD, d.sidebar, d.sidebar_bottom);
+    p.border(side, design::RADIUS_CARD, 1.0, Color::WHITE.with_alpha(28));
     let nav_labels = [
         (View::Home, app.t("nav_home")),
         (View::Updates, app.t("nav_updates")),
@@ -9780,25 +9837,27 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     ];
     for ((view, rect), (_, label)) in lay.nav_items.iter().zip(nav_labels.iter()) {
         let active = app.view == *view || (app.view == View::Detail && *view == View::Home);
-        suite::list_row(
-            &mut p,
-            *rect,
-            &app.a11y.palette(theme.kind),
-            rect.contains(app.hover),
-            active,
-        );
+        if active {
+            p.rounded_rect(*rect, design::RADIUS_PILL, d.active_pill);
+        } else if rect.contains(app.hover) {
+            p.rounded_rect(
+                *rect,
+                design::RADIUS_PILL,
+                Color::WHITE.with_alpha(22).blend_over(d.sidebar),
+            );
+        }
         text.draw(
             &mut p,
             label,
             rect.origin.x + 16.0,
             rect.origin.y + 23.0,
             14.0,
-            theme.text,
+            if active { d.on_accent } else { d.on_sidebar },
         );
         if *view == View::Updates && app.store.updates_pending() > 0 {
             let n = app.store.updates_pending().to_string();
             let bx = rect.origin.x + rect.size.width - 30.0;
-            p.circle(Point::new(bx, rect.origin.y + 18.0), 10.0, CRAB);
+            p.circle(Point::new(bx, rect.origin.y + 18.0), 10.0, d.teal);
             text.draw_center(&mut p, &n, bx, rect.origin.y + 22.5, 11.5, Color::WHITE);
         }
     }
@@ -9809,25 +9868,27 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         16.0,
         top_h() + 14.0 + 3.0 * 42.0 + 20.0,
         12.0,
-        theme.text_faint,
+        d.on_sidebar_muted,
     );
     for (category, rect) in &lay.category_items {
         let label = category_label(app.locale, *category);
         let active = app.category == *category;
-        suite::list_row(
-            &mut p,
-            *rect,
-            &app.a11y.palette(theme.kind),
-            rect.contains(app.hover),
-            active,
-        );
+        if active {
+            p.rounded_rect(*rect, design::RADIUS_PILL, d.active_pill);
+        } else if rect.contains(app.hover) {
+            p.rounded_rect(
+                *rect,
+                design::RADIUS_PILL,
+                Color::WHITE.with_alpha(22).blend_over(d.sidebar),
+            );
+        }
         text.draw(
             &mut p,
             label,
             rect.origin.x + 16.0,
             rect.origin.y + 19.0,
             13.0,
-            theme.text,
+            if active { d.on_accent } else { d.on_sidebar },
         );
     }
     // nav footer: honest source label
@@ -9843,7 +9904,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             14.0,
             foot_y + i as f32 * 15.0,
             11.5,
-            theme.text_faint,
+            d.on_sidebar_muted,
         );
     }
 
@@ -9869,14 +9930,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             theme.text_muted,
         );
     }
-    // --- status bar
-    p.fill_rect(Rect::new(0.0, h - status_h(), w, status_h()), theme.surface);
-    p.fill_rect(Rect::new(0.0, h - status_h(), w, 1.0), theme.border);
-    text.draw(&mut p, &app.status, 14.0, h - 10.0, 12.0, theme.text_muted);
+    // --- status pill
+    let status_pill = Rect::new(8.0, h - status_h() + 2.0, w - 16.0, status_h() - 6.0);
+    p.rounded_rect(status_pill, design::RADIUS_PILL, d.card);
+    p.border(status_pill, design::RADIUS_PILL, 1.0, d.line);
+    text.draw(&mut p, &app.status, 22.0, h - 10.0, 12.0, theme.text_muted);
     text.draw_right(
         &mut p,
         app.t("status_unsigned"),
-        w - 14.0,
+        w - 22.0,
         h - 10.0,
         12.0,
         theme.text_faint,
@@ -9979,11 +10041,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
-    let suite_pal = app.a11y.palette(app.theme.kind);
+    let suite_pal = app.pal;
     app.a11y.draw_focus_ring(&mut p, &suite_pal);
     if let (Some(node), _issues) = app.a11y.publish("Crabby Store", Rect::new(0.0, 0.0, w, h)) {
         app.a11y_shared.set(node);
     }
+    p.pop_clip();
 }
 
 fn artifact_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
@@ -10021,7 +10084,7 @@ fn artifact_button_rects(d: Rect) -> [Rect; 3] {
 
 fn draw_artifact_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = &app.theme;
-    let pal = app.a11y.palette(theme.kind);
+    let pal = app.pal;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let d = artifact_dialog_rect(app, w, h);
     p.shadow(
@@ -10166,7 +10229,7 @@ fn updates_close_rect(d: Rect) -> Rect {
 }
 fn draw_updates_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = &app.theme;
-    let pal = app.a11y.palette(theme.kind);
+    let pal = app.pal;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let d = updates_dialog_rect(app, w, h);
     p.shadow(
@@ -10238,7 +10301,7 @@ fn library_button_rects(d: Rect) -> (Rect, Rect) {
 }
 fn draw_library_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = &app.theme;
-    let pal = app.a11y.palette(theme.kind);
+    let pal = app.pal;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let d = library_dialog_rect(app, w, h);
     p.shadow(
@@ -10344,7 +10407,7 @@ fn draw_lines_dialog(
     buttons: [(&str, bool); 3],
 ) {
     let theme = &app.theme;
-    let pal = app.a11y.palette(theme.kind);
+    let pal = app.pal;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let d = lines_dialog_rect(w, h);
     p.shadow(
@@ -10851,7 +10914,7 @@ fn draw_family_approvals_dialog(app: &App, text: &Text, p: &mut Painter, w: f32,
 
 fn draw_wishlist_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = &app.theme;
-    let pal = app.a11y.palette(theme.kind);
+    let pal = app.pal;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let d = picker_dialog_rect(w, h);
     p.shadow(
@@ -10957,7 +11020,7 @@ fn host_button_rects(d: Rect) -> (Rect, Rect) {
 
 fn draw_host_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = &app.theme;
-    let pal = app.a11y.palette(theme.kind);
+    let pal = app.pal;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let d = host_dialog_rect(app, w, h);
     p.shadow(
@@ -11149,7 +11212,7 @@ fn draw_checkbox(
 
 fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = &app.theme;
-    let pal = app.a11y.palette(theme.kind);
+    let pal = app.pal;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let d = channel_dialog_rect(app, w, h);
     p.shadow(
@@ -11327,7 +11390,7 @@ fn batch_buttons(w: f32, h: f32) -> (Rect, Rect, Rect, Rect) {
 
 fn draw_batch_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let theme = &app.theme;
-    let pal = app.a11y.palette(theme.kind);
+    let pal = app.pal;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let d = batch_dialog_rect(w, h);
     p.shadow(
@@ -11427,15 +11490,24 @@ fn draw_home(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
     let theme = &app.theme;
     // hero band
     let hero = Rect::new(cx, top_h() + 14.0, cw, 108.0);
-    p.rounded_rect_gradient(hero, 10.0, NAVY, NAVY_DEEP);
-    draw_crab(p, cx + cw - 74.0, hero.origin.y + 56.0, 54.0, NAVY);
+    let d = app.design;
+    p.shadow(
+        hero,
+        design::RADIUS_CARD,
+        Point::new(0.0, 3.0),
+        10.0,
+        d.shadow,
+    );
+    p.rounded_rect_gradient(hero, design::RADIUS_CARD, d.chrome, d.chrome_bottom);
+    p.border(hero, design::RADIUS_CARD, 1.0, Color::WHITE.with_alpha(28));
+    draw_crab(p, cx + cw - 66.0, hero.origin.y + 56.0, 40.0, d.chrome);
     text.draw(
         p,
         app.t("home_title"),
         cx + 24.0,
         hero.origin.y + 40.0,
         24.0,
-        PAPER,
+        d.on_chrome,
     );
     let sub = app.t("home_sub");
     for (i, line) in text.wrap(sub, 13.5, cw - 190.0, 2).iter().enumerate() {
@@ -11445,7 +11517,7 @@ fn draw_home(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             cx + 24.0,
             hero.origin.y + 64.0 + i as f32 * 18.0,
             13.5,
-            PAPER.with_alpha(190).blend_over(NAVY),
+            d.on_chrome_muted,
         );
     }
     // cards
@@ -11455,12 +11527,23 @@ fn draw_home(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
         };
         let state = app.store.state(id);
         let hovered = card.contains(app.hover);
-        p.rounded_rect(*card, 10.0, theme.content);
+        p.shadow(
+            *card,
+            design::RADIUS_CARD,
+            Point::new(0.0, 2.0),
+            7.0,
+            app.design.shadow,
+        );
+        p.rounded_rect(*card, design::RADIUS_CARD, theme.content);
         p.border(
             *card,
-            10.0,
+            design::RADIUS_CARD,
             1.0,
-            if hovered { theme.accent } else { theme.border },
+            if hovered {
+                app.design.teal
+            } else {
+                theme.border
+            },
         );
         // icon tile
         let tile = Rect::new(card.origin.x + 16.0, card.origin.y + 16.0, 48.0, 48.0);
@@ -11621,8 +11704,15 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
     }
     if app.view == View::Library {
         let panel = portability_panel_rect(app, cx, cw);
-        p.rounded_rect(panel, 12.0, theme.dialog_card());
-        p.border(panel, 12.0, 1.0, theme.border);
+        p.shadow(
+            panel,
+            design::RADIUS_CARD,
+            Point::new(0.0, 2.0),
+            7.0,
+            app.design.shadow,
+        );
+        p.rounded_rect(panel, design::RADIUS_CARD, theme.dialog_card());
+        p.border(panel, design::RADIUS_CARD, 1.0, theme.border);
         text.draw(
             p,
             "STATE PORTABILITY",
@@ -11735,8 +11825,15 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             continue;
         };
         let state = app.store.state(id);
-        p.rounded_rect(*card, 10.0, theme.content);
-        p.border(*card, 10.0, 1.0, theme.border);
+        p.shadow(
+            *card,
+            design::RADIUS_CARD,
+            Point::new(0.0, 2.0),
+            7.0,
+            app.design.shadow,
+        );
+        p.rounded_rect(*card, design::RADIUS_CARD, theme.content);
+        p.border(*card, design::RADIUS_CARD, 1.0, theme.border);
         let tile = Rect::new(card.origin.x + 12.0, card.origin.y + 11.0, 44.0, 44.0);
         p.rounded_rect(tile, 9.0, tile_color(entry.category));
         text.draw_center(
@@ -11876,8 +11973,15 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     }
     // header card (opaque even in Glass)
     let header = Rect::new(cx, top_h() + 58.0, cw, 196.0);
-    p.rounded_rect(header, 12.0, theme.dialog_card());
-    p.border(header, 12.0, 1.0, theme.border);
+    p.shadow(
+        header,
+        design::RADIUS_CARD,
+        Point::new(0.0, 2.0),
+        7.0,
+        app.design.shadow,
+    );
+    p.rounded_rect(header, design::RADIUS_CARD, theme.dialog_card());
+    p.border(header, design::RADIUS_CARD, 1.0, theme.border);
     let tile = Rect::new(cx + 24.0, header.origin.y + 24.0, 80.0, 80.0);
     p.rounded_rect(tile, 16.0, tile_color(entry.category));
     text.draw_center(
@@ -16435,7 +16539,16 @@ fn main() {
     let text = Text::load();
 
     if let Some(path) = render {
-        let (w, h) = (1180u32, 760u32);
+        let (w, h) = match std::env::var("CRABBY_STORE_RENDER_SIZE") {
+            Ok(v) => match design::parse_render_size(&v) {
+                Some(size) => size,
+                None => {
+                    eprintln!("crabby-store: invalid CRABBY_STORE_RENDER_SIZE");
+                    std::process::exit(2);
+                }
+            },
+            Err(_) => (1180u32, 760u32),
+        };
         let mut fb = Framebuffer::new(w, h);
         if std::env::var("CRABBY_STORE_RENDER_STATE").as_deref() == Ok("a11y-focus") {
             app.status = "Keyboard focus on Get Crabby Notes. Tab moves, Enter activates.".into();
