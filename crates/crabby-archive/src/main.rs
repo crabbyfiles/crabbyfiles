@@ -77,8 +77,6 @@
 //! CRABBY_ARCHIVE_RENDER_SIZE the same scaling applies to
 //! that logical size.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -95,8 +93,7 @@ use crabby_archive::{
     Result as ArchiveResult, SortKey,
 };
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
-use crabby_text::{AlphaBitmap, Font};
+use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y, Text};
 use foundation::{Color, Point, Rect};
 use i18n::{tr, Locale};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
@@ -198,82 +195,10 @@ fn row_h() -> f32 {
     34.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
 }
 
-// ---------- text (same pattern as crabby-terminal) ----------
-struct Text {
-    font: Option<Font>,
-    cache: RefCell<HashMap<(char, u32), AlphaBitmap>>,
-}
-impl Text {
-    fn load() -> Self {
-        // Shared density/scale/text settings (Shell/Explorer
-        // Settings) drive this app's text, buttons and rows.
-        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
-        DENSITY_ONCE.call_once(|| {
-            crabby_suite_ui::load_and_publish_density();
-        });
-        Self {
-            font: crabby_text::load_ui_font(),
-            cache: RefCell::new(HashMap::new()),
-        }
-    }
-    fn width(&self, s: &str, size: f32) -> f32 {
-        let size = size * crabby_suite_ui::current_density().text();
-        self.font
-            .as_ref()
-            .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55)
-    }
-    fn fit(&self, s: &str, size: f32, max: f32) -> String {
-        if self.width(s, size) <= max {
-            return s.into();
-        }
-        let mut out = String::new();
-        for ch in s.chars() {
-            if self.width(&out, size) + self.width("…", size) > max {
-                break;
-            }
-            out.push(ch);
-        }
-        out.push('…');
-        out
-    }
-    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
-        let size = size * crabby_suite_ui::current_density().text();
-        let Some(font) = &self.font else { return };
-        let k = p.scale();
-        let mut pen = x;
-        for ch in s.chars() {
-            let adv = font.advance(font.glyph_id(ch)) * size / font.units_per_em() as f32;
-            let ds = size * k;
-            let key = (ch, (ds * 16.0).round() as u32);
-            let mut cache = self.cache.borrow_mut();
-            if !cache.contains_key(&key) {
-                cache.insert(key, font.rasterize(font.glyph_id(ch), ds));
-            }
-            let bmp = &cache[&key];
-            p.glyph_at(
-                bmp,
-                pen + bmp.left as f32 / k,
-                baseline - bmp.top as f32 / k,
-                color,
-            );
-            drop(cache);
-            pen += adv;
-        }
-    }
-    fn draw_right(
-        &self,
-        p: &mut Painter,
-        s: &str,
-        right: f32,
-        baseline: f32,
-        size: f32,
-        color: Color,
-    ) {
-        let w = self.width(s, size);
-        self.draw(p, s, right - w, baseline, size, color);
-    }
-}
+// Text rendering uses the shared `crabby_suite_ui::Text`
+// (imported above): load/width/fit/draw signatures match the
+// former local copy, and right-aligned labels go through its
+// `draw_right` with `bold = false`, same geometry/baselines.
 
 // ---------- app ----------
 /// Operation waiting on the password prompt. Carries everything
@@ -2674,7 +2599,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             (side.width() - 40.0 - text.width(&v, 12.5)).max(40.0),
         );
         text.draw(&mut p, &label, sx, sy, 12.5, Color::WHITE.with_alpha(172));
-        text.draw_right(&mut p, &v, side.right() - 16.0, sy, 12.5, Color::WHITE);
+        text.draw_right(
+            &mut p,
+            &v,
+            side.right() - 16.0,
+            sy,
+            12.5,
+            Color::WHITE,
+            false,
+        );
     }
     sy += 34.0 * scale_s();
     p.fill_rect(
@@ -2770,7 +2703,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             }
             let name = text.fit(&item.archive_name, 12.5, side.width() - 150.0);
             text.draw(&mut p, &name, sx + 28.0, sy, 12.5, Color::WHITE);
-            text.draw_right(&mut p, mark, side.right() - 38.0, sy, 11.5, color);
+            text.draw_right(&mut p, mark, side.right() - 38.0, sy, 11.5, color, false);
             // Remove control for this queue row.
             let remove = Rect::new(
                 side.right() - 32.0,
@@ -2983,7 +2916,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let header_y = table.y() + 26.0 * scale_s();
     for (label, off, right) in cols {
         if right {
-            text.draw_right(&mut p, label, col_x(off) + 70.0, header_y, 12.0, ap.muted);
+            text.draw_right(
+                &mut p,
+                label,
+                col_x(off) + 70.0,
+                header_y,
+                12.0,
+                ap.muted,
+                false,
+            );
         } else {
             text.draw(&mut p, label, col_x(off), header_y, 12.0, ap.muted);
         }
@@ -3038,17 +2979,34 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 base,
                 12.5,
                 ap.muted,
+                false,
             );
             let packed = entry
                 .packed_size
                 .map(format_size)
                 .unwrap_or_else(|| "-".into());
-            text.draw_right(&mut p, &packed, col_x(470.0) + 70.0, base, 12.5, ap.muted);
+            text.draw_right(
+                &mut p,
+                &packed,
+                col_x(470.0) + 70.0,
+                base,
+                12.5,
+                ap.muted,
+                false,
+            );
             let ratio = entry
                 .ratio_percent()
                 .map(|r| format!("{r:.0}%"))
                 .unwrap_or_else(|| "-".into());
-            text.draw_right(&mut p, &ratio, col_x(530.0) + 70.0, base, 12.5, ap.muted);
+            text.draw_right(
+                &mut p,
+                &ratio,
+                col_x(530.0) + 70.0,
+                base,
+                12.5,
+                ap.muted,
+                false,
+            );
         }
         text.draw(&mut p, &entry.method, col_x(625.0), base, 12.5, ap.muted);
         let prot = entry.encryption.label();
@@ -3071,6 +3029,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             table.bottom() - 10.0,
             11.5,
             ap.muted,
+            false,
         );
     }
     if app.drag_over {
@@ -3631,6 +3590,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         pill.center().y + 4.5 * scale_s(),
         12.0,
         Color::WHITE.with_alpha(178),
+        false,
     );
     // One registry for pointer, keyboard and AT: sync this
     // frame's controls, fix modal/return focus, paint the ring
