@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use crabby_diskmgr::*;
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{elevation, hover_fill, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -984,8 +984,8 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
         p.shadow(
             r,
             radius,
-            Point::new(0.0, 6.0),
-            18.0,
+            elevation::CARD.offset(),
+            elevation::CARD.blur,
             Color::BLACK.with_alpha(80),
         );
         p.glass_panel(r, radius, tk.panel, 6.0);
@@ -993,8 +993,8 @@ fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
         p.shadow(
             r,
             radius,
-            Point::new(0.0, 2.0),
-            8.0,
+            elevation::RESTING.offset(),
+            elevation::RESTING.blur,
             Color::BLACK.with_alpha(28),
         );
         p.rounded_rect(r, radius, tk.panel);
@@ -1069,8 +1069,8 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     p.shadow(
         l.header_pill,
         radius_token(20.0),
-        Point::new(0.0, 3.0),
-        10.0,
+        elevation::PILL.offset(),
+        elevation::PILL.blur,
         Color::BLACK.with_alpha(36),
     );
     if t.is_glass() {
@@ -2253,8 +2253,8 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.shadow(
         pill,
         radius_token(26.0),
-        Point::new(0.0, 3.0),
-        10.0,
+        elevation::PILL.offset(),
+        elevation::PILL.blur,
         Color::BLACK.with_alpha(36),
     );
     p.rounded_rect(pill, radius_token(26.0), tk.chrome);
@@ -2426,8 +2426,8 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.shadow(
         r,
         radius_token(16.0),
-        Point::new(0.0, 10.0),
-        28.0,
+        elevation::DIALOG.offset(),
+        elevation::DIALOG.blur,
         Color::BLACK.with_alpha(160),
     );
     p.rounded_rect(r, radius_token(16.0), surface);
@@ -3535,5 +3535,27 @@ mod audit_disk3_gui_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod elevation_token_tests {
+    use super::elevation;
+
+    #[test]
+    fn elevation_levels_preserve_shadow_pairs() {
+        // Shared elevation.* levels pin the exact nominal
+        // (offset, blur) pairs this app drew before adoption;
+        // the painter applies UI scale downstream.
+        for (level, offset_y, blur) in [
+            (elevation::RESTING, 2.0, 8.0),
+            (elevation::PILL, 3.0, 10.0),
+            (elevation::CARD, 6.0, 18.0),
+            (elevation::DIALOG, 10.0, 28.0),
+        ] {
+            assert_eq!(level.offset_y, offset_y);
+            assert_eq!(level.blur, blur);
+            assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
+        }
     }
 }
