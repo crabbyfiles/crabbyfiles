@@ -46,7 +46,7 @@ pub use model::{
     CredentialKind, DemoAuthenticator, EntryFeedback, LockController, LockNotification, LockPhase,
     LockTrigger, LockoutPolicy, LockoutState, MediaSession, NetworkKind, NetworkStatus,
     NotificationPreview, NotificationPrivacy, PlaybackState, SecureAuthenticator, SecureEntry,
-    SubmitResult, UnavailableAuthenticator, UserAccount,
+    SubmitResult, UnavailableAuthenticator, UserAccount, SHAKE_DURATION_MS,
 };
 pub use persist::{
     default_path, default_path_from, IdleDecision, IdleTracker, LockInhibitor, LockPrefs,

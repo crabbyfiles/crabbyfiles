@@ -44,7 +44,7 @@ use crabby_lock::model::{
     ConfiguredMethods, CredentialKind, DemoAuthenticator, EntryFeedback, FamilyGate,
     LockController, LockNotification, LockPhase, MediaSession, NetworkKind, NetworkStatus,
     NotificationPreview, NotificationPrivacy, PlaybackState, SubmitResult,
-    UnavailableAuthenticator, UserAccount,
+    UnavailableAuthenticator, UserAccount, SHAKE_DURATION_MS,
 };
 use crabby_lock::persist::{default_path, LockPrefs};
 use crabby_suite_ui::{app_palette, app_palette_with_accent, load_shared_accent, AccentChoice};
@@ -190,6 +190,20 @@ enum SeedState {
 // `appearance.accent`) and app_palette_with_accent are
 // shared crabby-suite-ui tokens, not a per-app copy;
 // the per-app CRABBY_<APP>_ACCENT env still wins.
+
+/// `motion.*` adoption: the only transition animation in
+/// this app is the credential shake, whose duration is
+/// the shared `motion.duration.slow` token plus a 40ms
+/// offset (`SHAKE_DURATION_MS` in the model, exactly
+/// the previous 360ms); hover is instant, so the
+/// hover tokens have no literal to replace. The
+/// event-loop sleep cap below is a wakeup bound — how
+/// long the loop may sleep before rechecking tick/
+/// expiry state with no following event — not a
+/// transition duration, so it stays a named local
+/// constant rather than borrowing a motion token
+/// with the wrong meaning.
+const TICK_WAKEUP_CAP: Duration = Duration::from_millis(250);
 
 /// `radius.*` token-plus-offset helper: this app's corner
 /// radii sit above the shared WinUI scale (sm/md/lg/xl =
@@ -3893,8 +3907,8 @@ fn main() {
     loop {
         let wait = pacer
             .wait_duration(Instant::now())
-            .unwrap_or(Duration::from_millis(250))
-            .min(Duration::from_millis(250));
+            .unwrap_or(TICK_WAKEUP_CAP)
+            .min(TICK_WAKEUP_CAP);
         match window.next_event(wait) {
             Some(Event::Close) => {
                 app.persist_prefs();
@@ -3984,7 +3998,7 @@ fn main() {
         }
         if app
             .shake_started
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(600))
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(SHAKE_DURATION_MS + 240))
         {
             pending.request_full();
         }
