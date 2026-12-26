@@ -33,9 +33,6 @@ use ui::ThemeKind;
 /// `density.logo` — small crab mark size. The old oversized
 /// logo tile is gone; 18px matches native icon scale.
 pub(crate) const LOGO_PX: f32 = 18.0;
-/// `radius.window` — corner radius the frame background is
-/// clipped to inside a rounded host window.
-pub(crate) const WINDOW_RADIUS: f32 = 14.0;
 /// Default accent: crab coral.
 pub(crate) const DEFAULT_ACCENT: Color = Color::rgb(0xf0, 0x64, 0x23);
 /// Secondary brand mark colour (sea teal), sparing use.
@@ -404,9 +401,6 @@ impl PaintDesign {
         }
     }
 
-    pub(crate) fn is_light(&self) -> bool {
-        self.kind == ThemeKind::Light
-    }
     pub(crate) fn is_glass(&self) -> bool {
         self.kind == ThemeKind::Glass
     }
@@ -689,7 +683,6 @@ mod tests {
             assert!((8.0..=12.0).contains(&d.radius_control));
             assert_eq!(d.radius_pill, 25.0);
         }
-        assert_eq!(WINDOW_RADIUS, 14.0);
     }
 
     #[test]
