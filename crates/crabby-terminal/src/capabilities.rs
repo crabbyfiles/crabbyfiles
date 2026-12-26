@@ -292,10 +292,15 @@ impl Capabilities {
             24
         } else if self.usable(Feature::Palette256) {
             8
-        } else if self.color_depth_bits == 24 || self.color_depth_bits == 8 {
-            0
-        } else {
+        } else if matches!(self.color_depth_bits, 1 | 4) {
+            // Honest mono / 16-colour evidence (dumb /
+            // linux console) survives refresh.
             self.color_depth_bits
+        } else {
+            // 24/8 without the feature, and any forged
+            // depth outside {0,1,4,8,24}, canonicalise
+            // to unknown (proof35).
+            0
         };
     }
 
@@ -521,12 +526,17 @@ pub fn from_env(env: &[(String, String)]) -> Capabilities {
         }
         caps.color_depth_bits = 1;
     }
-    if family("linux") && !family("256color") {
-        // The Linux console: 16 colours, no OSC 8/52, no mouse SGR.
-        caps.color_depth_bits = 4;
+    if family("linux") && !family("256color") && !family("dumb") {
+        // The Linux console: 16 colours, no OSC 8/52, no
+        // mouse SGR. A COLORTERM claim does not widen
+        // it, and `dumb` (above) already said no colour
+        // at all — the linux branch must not resurrect
+        // 16 colours over it (proof35).
         caps.set(Feature::Hyperlinks, Support::No);
         caps.set(Feature::ClipboardOsc52, Support::No);
         caps.set(Feature::TrueColor, Support::No);
+        caps.set(Feature::Palette256, Support::No);
+        caps.color_depth_bits = 4;
     }
     caps
 }

@@ -138,9 +138,13 @@ impl MacroStep {
     /// text steps report length only.
     pub fn describe(&self) -> String {
         match self {
-            Self::Text(text) => format!("type {} char(s)", text.chars().count()),
+            // Forged steps cap at the producer domain
+            // (proof35): describe counted/echoed whole.
+            Self::Text(text) => {
+                format!("type {} char(s)", text.chars().take(MAX_TEXT_BYTES).count())
+            }
             Self::Key(chord) => format!("key {}", chord.label()),
-            Self::DelayMs(ms) => format!("delay {ms} ms"),
+            Self::DelayMs(ms) => format!("delay {} ms", (*ms).min(MAX_DELAY_MS)),
             Self::Action(action) => format!("action {}", action.name()),
         }
     }
@@ -945,15 +949,19 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
         for b in &macros[i + 1..] {
             if a.name == b.name && !dup_names.contains(&a.name.as_str()) {
                 dup_names.push(&a.name);
-                conflicts.push(MacroConflict::DuplicateName(a.name.clone()));
+                // Cap the cloned name (proof35): a forged
+                // mega-name was cloned whole per conflict.
+                conflicts.push(MacroConflict::DuplicateName(
+                    a.name.chars().take(MAX_NAME_CHARS).collect(),
+                ));
             }
             if let (Some(ca), Some(cb)) = (a.trigger, b.trigger) {
                 if ca == cb && !dup_triggers.contains(&ca) {
                     dup_triggers.push(ca);
                     conflicts.push(MacroConflict::DuplicateTrigger {
                         chord: ca,
-                        first: a.name.clone(),
-                        second: b.name.clone(),
+                        first: a.name.chars().take(MAX_NAME_CHARS).collect(),
+                        second: b.name.chars().take(MAX_NAME_CHARS).collect(),
                     });
                 }
             }
@@ -969,7 +977,7 @@ pub fn validate_set(macros: &[MacroPlan], bindings: &[Binding]) -> Vec<MacroConf
             if let Some(action) = bindings.iter().find(|b| b.chord == chord).map(|b| b.action) {
                 conflicts.push(MacroConflict::ShadowsBinding {
                     chord,
-                    macro_name: a.name.clone(),
+                    macro_name: a.name.chars().take(MAX_NAME_CHARS).collect(),
                     action,
                 });
             }
