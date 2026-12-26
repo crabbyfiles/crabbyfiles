@@ -30,7 +30,7 @@ use crabby_suite_ui::{
     app_palette, app_palette_with_accent, load_shared_accent, A11yKey, A11yKeyOutcome,
     AccentChoice, HitMeta, Hits, SuiteA11y,
 };
-use crabby_suite_ui::{hover_fill, radius_token, HoverFades};
+use crabby_suite_ui::{elevation, hover_fill, radius_token, HoverFades};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -764,7 +764,13 @@ fn list_row(content: Rect, i: usize, top: f32, row_h: f32) -> Rect {
 fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
     let pal = app_palette(app.theme.kind);
     if app.theme.is_glass() {
-        p.shadow(r, radius, Point::new(0.0, 6.0), 18.0, pal.shadow);
+        p.shadow(
+            r,
+            radius,
+            elevation::CARD.offset(),
+            elevation::CARD.blur,
+            pal.shadow,
+        );
         p.glass_panel(r, radius, pal.card, 6.0);
     } else {
         p.rounded_rect(r, radius, pal.card);
@@ -2553,8 +2559,8 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.shadow(
         r,
         radius_token(16.0),
-        Point::new(0.0, 10.0),
-        28.0,
+        elevation::DIALOG.offset(),
+        elevation::DIALOG.blur,
         Color::BLACK.with_alpha(160),
     );
     // Opaque dialog surface in every theme (Glass included).
@@ -4695,5 +4701,25 @@ mod recovery_ui_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod elevation_token_tests {
+    use super::elevation;
+
+    #[test]
+    fn elevation_levels_preserve_shadow_pairs() {
+        // Shared elevation.* levels pin the exact nominal
+        // (offset, blur) pairs this app drew before adoption;
+        // the painter applies UI scale downstream.
+        for (level, offset_y, blur) in [
+            (elevation::CARD, 6.0, 18.0),
+            (elevation::DIALOG, 10.0, 28.0),
+        ] {
+            assert_eq!(level.offset_y, offset_y);
+            assert_eq!(level.blur, blur);
+            assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
+        }
     }
 }
