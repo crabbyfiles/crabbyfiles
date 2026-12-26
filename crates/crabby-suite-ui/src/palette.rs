@@ -76,7 +76,7 @@ pub struct AppPalette {
     /// `color.accent.teal-soft` — translucent teal wash for
     /// selected/hover rows.
     pub teal_soft: Color,
-    /// `color.shadow` — floating-surface shadow colour (from
+    /// `color.elevation.shadow` — floating-surface shadow colour (from
     /// [`crate::chrome::palette`]).
     pub shadow: Color,
 }

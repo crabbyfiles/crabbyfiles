@@ -33,9 +33,9 @@ pub mod png;
 pub use chrome::{
     button, button_ex, button_surface, button_width, card, card_selected, chip, draw_background,
     draw_dialog, draw_scrollbar, draw_statusbar, draw_titlebar, field_surface, heading, list_row,
-    palette, panel, panel_gradient, radius, search_bar, status_h, status_pill, tab_strip,
-    theme_for, theme_from_str, theme_name, title_h, type_scale, Btn, BtnState, HitMeta, Hits, Pal,
-    PillTone, Text, CRAB, NAVY, STATUS_H, TITLE_H,
+    motion, palette, panel, panel_gradient, radius, search_bar, space, status_h, status_pill,
+    tab_strip, theme_for, theme_from_str, theme_name, title_h, type_scale, Btn, BtnState, HitMeta,
+    Hits, Pal, PillTone, Text, CRAB, NAVY, STATUS_H, TITLE_H,
 };
 pub use density::load_shared as load_density_settings;
 pub use density::{
