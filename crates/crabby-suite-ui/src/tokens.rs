@@ -4,7 +4,8 @@
 //! `layout.content.max-width.*` content cap scale, the
 //! `layout.breakpoint.*` threshold scale, the
 //! `layout.dialog.size.*` dialog size scale and the
-//! `layout.panel.size.*` panel/card size scale.
+//! `layout.panel.size.*` panel/card size scale and the
+//! `layout.row.pitch.*` row pitch scale.
 //!
 //! This is the single owner of the `space_token` /
 //! `type_token` pair that the system apps (devmgr, diskmgr,
@@ -710,6 +711,132 @@ pub fn panel_token(nominal: f32) -> f32 {
     nominal
 }
 
+/// `layout.row.pitch.*` scale: the exact vertical strides
+/// between repeated rows (sidebar nav, table/list rows,
+/// card rows) the system apps already drew, named by role
+/// so a future reconciliation has one place to land.
+/// Levels are nominal 100%-density pitches. Table/list
+/// rows that already density-scaled resolve through
+/// [`row_pitch_token`] (nominal / 40 x the density
+/// `row_h` metric, whose 100% value is 40 — the exact
+/// arithmetic those apps already used); fixed nav/card
+/// rows use the nominal level directly, exactly as
+/// before, so adoption is pixel-identical at every
+/// density. Text line-height, dialog-internal rows and
+/// proportional rows (only their clamp bounds are here)
+/// stay literal at call sites. Near-duplicate and
+/// same-value role levels are preserved exactly rather
+/// than reconciled.
+pub mod row_pitch {
+    /// Compact sidebar nav pitch (login sections).
+    pub const NAV_COMPACT: f32 = 44.0;
+    /// Sidebar nav pitch (lock/notifications/search).
+    pub const NAV: f32 = 48.0;
+    /// Tall sidebar nav pitch (security).
+    pub const NAV_TALL: f32 = 52.0;
+    /// Wide sidebar nav pitch (recovery/services).
+    pub const NAV_WIDE: f32 = 54.0;
+    /// Sidebar section pitch (launcher).
+    pub const SECTION: f32 = 44.0;
+    /// Compact sidebar section pitch (launcher Linux).
+    pub const SECTION_COMPACT: f32 = 38.0;
+    /// Category row pitch, density-scaled (devmgr).
+    pub const CATEGORY: f32 = 38.0;
+    /// Device table row pitch, density-scaled (devmgr).
+    pub const DEVICE: f32 = 54.0;
+    /// Disk row pitch, density-scaled (diskmgr).
+    pub const DISK: f32 = 58.0;
+    /// Partition row pitch, density-scaled (diskmgr).
+    pub const PARTITION: f32 = 36.0;
+    /// Event table row pitch, density-scaled.
+    pub const EVENT: f32 = 30.0;
+    /// Event source row pitch, density-scaled.
+    pub const SOURCE: f32 = 46.0;
+    /// Event level row pitch, density-scaled.
+    pub const LEVEL: f32 = 34.0;
+    /// Firewall rule row pitch, density-scaled.
+    pub const RULE: f32 = 36.0;
+    /// Recovery points row pitch, density-scaled.
+    pub const POINT: f32 = 46.0;
+    /// Search result row pitch, density-scaled.
+    pub const RESULT: f32 = 60.0;
+    /// Services table row pitch, density-scaled.
+    pub const SERVICE: f32 = 42.0;
+    /// Launcher app row pitch (recommended/discovered).
+    pub const APP: f32 = 48.0;
+    /// Launcher all-apps row pitch.
+    pub const ALL_APPS: f32 = 35.0;
+    /// Lock notification preview row pitch (panel-scaled).
+    pub const PREVIEW: f32 = 50.0;
+    /// Lock policy row pitch (panel-scaled).
+    pub const POLICY: f32 = 36.0;
+    /// Lock toggle row pitch (panel-scaled).
+    pub const TOGGLE: f32 = 32.0;
+    /// Login user row pitch.
+    pub const USER: f32 = 50.0;
+    /// Login user row pitch, short windows.
+    pub const USER_COMPACT: f32 = 40.0;
+    /// Login session row pitch.
+    pub const SESSION: f32 = 40.0;
+    /// Login session row pitch, short windows.
+    pub const SESSION_COMPACT: f32 = 36.0;
+    /// Notifications history row height (pitch adds GAP).
+    pub const HISTORY_ROW_H: f32 = 58.0;
+    /// Notifications permission row height (pitch adds GAP).
+    pub const PERMISSION_ROW_H: f32 = 62.0;
+    /// Gap between notification card rows.
+    pub const GAP: f32 = 8.0;
+    /// Recovery provider row pitch (sidebar foot).
+    pub const PROVIDER: f32 = 34.0;
+    /// Recovery plan row pitch.
+    pub const PLAN: f32 = 34.0;
+    /// Recovery step row pitch.
+    pub const STEP: f32 = 44.0;
+    /// Gap between recovery list card rows.
+    pub const LIST_GAP: f32 = 10.0;
+    /// Recovery backup list card row height.
+    pub const LIST_BACKUP_H: f32 = 92.0;
+    /// Recovery startup list card row height.
+    pub const LIST_STARTUP_H: f32 = 84.0;
+    /// Recovery reset list card row height.
+    pub const LIST_RESET_H: f32 = 104.0;
+    /// Security recommendation row pitch.
+    pub const RECOMMENDATION: f32 = 30.0;
+    /// Security quarantine row pitch.
+    pub const QUARANTINE: f32 = 30.0;
+    /// Security privacy toggle row pitch.
+    pub const PRIVACY: f32 = 76.0;
+    /// Security agent-scope row pitch.
+    pub const AGENT_SCOPE: f32 = 58.0;
+    /// Security audit row pitch.
+    pub const AUDIT: f32 = 50.0;
+    /// Security check row pitch, lower clamp (proportional).
+    pub const CHECK_MIN: f32 = 30.0;
+    /// Security check row pitch, upper clamp (proportional).
+    pub const CHECK_MAX: f32 = 88.0;
+}
+
+/// `layout.row.pitch.*` helper for a density-scaled row:
+/// resolve a nominal pitch against the density `row_h`
+/// metric (40 at 100%), preserving the exact
+/// `nominal / 40 * row_h` arithmetic the table/list rows
+/// already used. Pixel-identical at default density;
+/// honours the UI/text-scale sliders via `row_h`.
+/// Non-finite or non-positive pitches fail closed to
+/// zero. Fixed nav/card rows use the nominal
+/// [`row_pitch`] level directly instead.
+pub fn row_pitch_token(nominal: f32) -> f32 {
+    row_pitch_token_with(metrics(), nominal)
+}
+
+/// [`row_pitch_token`] against explicit [`Metrics`].
+pub fn row_pitch_token_with(m: Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    nominal / 40.0 * m.row_h
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1124,5 +1251,74 @@ mod tests {
         for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -84.0] {
             assert_eq!(panel_token(nominal), 0.0);
         }
+    }
+    #[test]
+    fn row_pitch_scale_pinned() {
+        // Levels pin the exact strides the apps already
+        // drew; nominal 100%-density pitches.
+        assert_eq!(row_pitch::NAV_COMPACT, 44.0);
+        assert_eq!(row_pitch::NAV, 48.0);
+        assert_eq!(row_pitch::NAV_TALL, 52.0);
+        assert_eq!(row_pitch::NAV_WIDE, 54.0);
+        assert_eq!(row_pitch::SECTION, 44.0);
+        assert_eq!(row_pitch::SECTION_COMPACT, 38.0);
+        assert_eq!(row_pitch::CATEGORY, 38.0);
+        assert_eq!(row_pitch::DEVICE, 54.0);
+        assert_eq!(row_pitch::DISK, 58.0);
+        assert_eq!(row_pitch::PARTITION, 36.0);
+        assert_eq!(row_pitch::EVENT, 30.0);
+        assert_eq!(row_pitch::SOURCE, 46.0);
+        assert_eq!(row_pitch::LEVEL, 34.0);
+        assert_eq!(row_pitch::RULE, 36.0);
+        assert_eq!(row_pitch::POINT, 46.0);
+        assert_eq!(row_pitch::RESULT, 60.0);
+        assert_eq!(row_pitch::SERVICE, 42.0);
+        assert_eq!(row_pitch::APP, 48.0);
+        assert_eq!(row_pitch::ALL_APPS, 35.0);
+        assert_eq!(row_pitch::PREVIEW, 50.0);
+        assert_eq!(row_pitch::POLICY, 36.0);
+        assert_eq!(row_pitch::TOGGLE, 32.0);
+        assert_eq!(row_pitch::USER, 50.0);
+        assert_eq!(row_pitch::USER_COMPACT, 40.0);
+        assert_eq!(row_pitch::SESSION, 40.0);
+        assert_eq!(row_pitch::SESSION_COMPACT, 36.0);
+        assert_eq!(row_pitch::HISTORY_ROW_H, 58.0);
+        assert_eq!(row_pitch::PERMISSION_ROW_H, 62.0);
+        assert_eq!(row_pitch::GAP, 8.0);
+        assert_eq!(row_pitch::PROVIDER, 34.0);
+        assert_eq!(row_pitch::PLAN, 34.0);
+        assert_eq!(row_pitch::STEP, 44.0);
+        assert_eq!(row_pitch::LIST_GAP, 10.0);
+        assert_eq!(row_pitch::LIST_BACKUP_H, 92.0);
+        assert_eq!(row_pitch::LIST_STARTUP_H, 84.0);
+        assert_eq!(row_pitch::LIST_RESET_H, 104.0);
+        assert_eq!(row_pitch::RECOMMENDATION, 30.0);
+        assert_eq!(row_pitch::QUARANTINE, 30.0);
+        assert_eq!(row_pitch::PRIVACY, 76.0);
+        assert_eq!(row_pitch::AGENT_SCOPE, 58.0);
+        assert_eq!(row_pitch::AUDIT, 50.0);
+        assert_eq!(row_pitch::CHECK_MIN, 30.0);
+        assert_eq!(row_pitch::CHECK_MAX, 88.0);
+        assert!(row_pitch::CHECK_MIN < row_pitch::CHECK_MAX);
+        // Density-scaled rows: pixel-identical at the
+        // default row_h metric (40), scaling with it.
+        let mut m = UiDensity::default().metrics();
+        assert_eq!(m.row_h, 40.0);
+        for nominal in [30.0, 38.0, 46.0, 54.0, 60.0] {
+            assert_eq!(row_pitch_token_with(m, nominal), nominal);
+        }
+        m.row_h = 80.0;
+        assert_eq!(row_pitch_token_with(m, 46.0), 92.0);
+        m.row_h = 20.0;
+        assert_eq!(row_pitch_token_with(m, 46.0), 23.0);
+        // Invalid pitches fail closed to zero.
+        for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -46.0] {
+            assert_eq!(row_pitch_token_with(m, nominal), 0.0);
+        }
+        // The current-metrics wrapper reads global density.
+        let _guard = TEST_DENSITY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_current(UiDensity::default());
+        assert_eq!(row_pitch_token(row_pitch::POINT), 46.0);
+        set_current(UiDensity::default());
     }
 }
