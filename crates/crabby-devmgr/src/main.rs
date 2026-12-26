@@ -31,7 +31,8 @@ use std::time::{Duration, Instant};
 use crabby_devmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    elevation, hover_fill, radius_token, scrim_alpha, shadow_alpha, wash_alpha, HoverFades,
+    border_alpha, hover_fill, ink_alpha, radius_token, scrim_alpha, shadow_alpha, wash_alpha,
+    HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1758,8 +1759,8 @@ fn draw_panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
         p.shadow(
             r,
             radius,
-            elevation::CARD.offset(),
-            elevation::CARD.blur,
+            Point::new(0.0, 6.0),
+            18.0,
             Color::BLACK.with_alpha(shadow_alpha::CARD),
         );
         p.glass_panel(r, radius, tk.surface_panel, 6.0);
@@ -1767,8 +1768,8 @@ fn draw_panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
         p.shadow(
             r,
             radius,
-            elevation::RESTING.offset(),
-            elevation::RESTING.blur,
+            Point::new(0.0, 2.0),
+            8.0,
             Color::BLACK.with_alpha(shadow_alpha::RESTING),
         );
         p.rounded_rect(r, radius, tk.surface_panel);
@@ -2098,8 +2099,8 @@ fn draw_header(
     p.shadow(
         l.command_bar,
         radius_token(20.0),
-        elevation::PILL.offset(),
-        elevation::PILL.blur,
+        Point::new(0.0, 3.0),
+        10.0,
         Color::BLACK.with_alpha(shadow_alpha::FLOATING),
     );
     if app.theme.is_glass() {
@@ -2485,7 +2486,12 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let selected = app.selected.as_deref() == Some(dev.id.as_str());
         if selected {
             p.rounded_rect(r, radius_token(12.0), tk.accent_soft);
-            p.border(r, radius_token(12.0), 1.0, tk.accent.with_alpha(140));
+            p.border(
+                r,
+                radius_token(12.0),
+                1.0,
+                tk.accent.with_alpha(border_alpha::MEDIUM),
+            );
         } else if r.contains(app.hover) {
             p.rounded_rect(r, radius_token(12.0), tk.surface_panel2);
         }
@@ -2664,7 +2670,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         y += 22.0 + (vlines.len().saturating_sub(1) as f32) * 16.0;
         p.fill_rect(
             Rect::new(x, divider_y, inner_w, 1.0),
-            tk.border.with_alpha(90),
+            tk.border.with_alpha(border_alpha::SOFT),
         );
     }
     if shown_rows < rows.len() {
@@ -2693,7 +2699,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         radius_token(14.0),
         sev_color.with_alpha(wash_alpha::CARD),
     );
-    p.border(card, radius_token(14.0), 1.0, sev_color.with_alpha(140));
+    p.border(
+        card,
+        radius_token(14.0),
+        1.0,
+        sev_color.with_alpha(border_alpha::MEDIUM),
+    );
     p.rounded_rect(Rect::new(x, diag_top, 4.0, diag_h), 2.0, sev_color);
     text.draw(p, "DIAGNOSIS", x + 14.0, diag_top + 22.0, 10.5, sev_color);
     text.draw(
@@ -2754,8 +2765,11 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ub,
         urad,
         1.0,
-        tk.danger
-            .with_alpha(if uninstall_block.is_none() { 255 } else { 90 }),
+        tk.danger.with_alpha(if uninstall_block.is_none() {
+            255
+        } else {
+            border_alpha::SOFT
+        }),
     );
     text.draw_center(
         p,
@@ -2763,8 +2777,11 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ub.center().x,
         ub.center().y + 5.0,
         13.5,
-        tk.danger
-            .with_alpha(if uninstall_block.is_none() { 255 } else { 120 }),
+        tk.danger.with_alpha(if uninstall_block.is_none() {
+            255
+        } else {
+            ink_alpha::DISABLED
+        }),
     );
     let update_block = action_block_reason(dev, Action::UpdateDriver, app.permission);
     if let Some(reason) = toggle_block
@@ -2833,7 +2850,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             r.right() - 20.0 - keys_w,
             r.center().y + 4.5,
             12.0,
-            Color::WHITE.with_alpha(172),
+            Color::WHITE.with_alpha(ink_alpha::SIDEBAR_MUTED),
         );
     }
 }
@@ -2914,8 +2931,8 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
     p.shadow(
         d,
         radius_token(16.0),
-        elevation::DIALOG.offset(),
-        elevation::DIALOG.blur,
+        Point::new(0.0, 10.0),
+        28.0,
         Color::BLACK.with_alpha(shadow_alpha::DIALOG),
     );
     // Opaque content surface from the shared palette.
@@ -4254,6 +4271,14 @@ mod devmgr_ui_tests {
     }
 
     #[test]
+    fn border_ink_alpha_levels_pinned() {
+        assert_eq!(border_alpha::MEDIUM, 140);
+        assert_eq!(border_alpha::SOFT, 90);
+        assert_eq!(ink_alpha::DISABLED, 120);
+        assert_eq!(ink_alpha::SIDEBAR_MUTED, 172);
+    }
+
+    #[test]
     fn radius_token_offset_preserves_nominal_and_scales() {
         // Device call sites resolve to the shared suite-ui helper.
         assert_eq!(
@@ -4279,27 +4304,5 @@ mod devmgr_ui_tests {
         assert_eq!(crabby_suite_ui::radius_token_with(at(50), 16.0), 8.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(0), 16.0), 0.0);
         assert_eq!(crabby_suite_ui::radius_token_with(at(100), f32::NAN), 0.0);
-    }
-}
-
-#[cfg(test)]
-mod elevation_token_tests {
-    use super::elevation;
-
-    #[test]
-    fn elevation_levels_preserve_shadow_pairs() {
-        // Shared elevation.* levels pin the exact nominal
-        // (offset, blur) pairs this app drew before adoption;
-        // the painter applies UI scale downstream.
-        for (level, offset_y, blur) in [
-            (elevation::RESTING, 2.0, 8.0),
-            (elevation::PILL, 3.0, 10.0),
-            (elevation::CARD, 6.0, 18.0),
-            (elevation::DIALOG, 10.0, 28.0),
-        ] {
-            assert_eq!(level.offset_y, offset_y);
-            assert_eq!(level.blur, blur);
-            assert_eq!(level.offset(), super::Point::new(0.0, offset_y));
-        }
     }
 }
