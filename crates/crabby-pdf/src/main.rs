@@ -62,7 +62,10 @@
 //! the same file prompts again. Owner-restricted files with
 //! an empty user password open directly, decrypted in memory.
 //! QA hooks: CRABBY_PDF_RENDER=/path/out.ppm renders headless
-//! and exits; CRABBY_PDF_DEMO=1 seeds annotations, fills the
+//! and exits (a `.png` path writes PNG instead, e.g.
+//! pdf-<theme>-<size>-<state>.png); CRABBY_PDF_RENDER_SIZE=
+//! <w>x<h> sets the logical render window (strict parse,
+//! 640-5120 x 480-2880, default 1280x800); CRABBY_PDF_DEMO=1 seeds annotations, fills the
 //! sample form and opens search;
 //! CRABBY_PDF_DIALOG=forms|print|open|password|password-error
 //! opens a dialog (password states open the locked sample so
@@ -143,6 +146,152 @@ const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
 const NAVY_DEEP: Color = Color::rgb(0x0b, 0x17, 0x28);
 const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
 const PAPER: Color = Color::rgb(0xf7, 0xf3, 0xea);
+/// PDF's allowed per-app accent: deep teal, always blended
+/// with the suite palette's `info` token (never a PDF-only
+/// palette). Coral (`suite::palette().accent`) stays primary.
+/// App-local for this bundle, matching Media; promotion to a
+/// shared suite token is a follow-up, not a silent fork.
+const TEAL_DEEP: Color = Color::rgb(0x0b, 0x5e, 0x63);
+const TEAL_BRIGHT: Color = Color::rgb(0x2d, 0xc4, 0xb6);
+
+/// Unified-system tokens for PDF surfaces, derived from
+/// `suite::palette` + density metrics. One place computes
+/// every surface/ink so draw and contrast tests share values.
+#[derive(Clone, Copy)]
+struct PdfPalette {
+    bg_top: Color,
+    bg_bottom: Color,
+    chrome: Color,
+    chrome_bottom: Color,
+    chrome_ink: Color,
+    chrome_muted: Color,
+    sidebar: Color,
+    canvas: Color,
+    card: Color,
+    /// Opaque card fill for surfaces stacked over scrolled
+    /// content (translucent card would let thumbnails bleed
+    /// through the Document tools card in Dark/Glass).
+    card_solid: Color,
+    ink: Color,
+    muted: Color,
+    faint: Color,
+    line: Color,
+    accent: Color,
+    accent_ink: Color,
+    on_accent: Color,
+    teal: Color,
+    teal_soft: Color,
+    shadow: Color,
+}
+
+fn pdf_palette(kind: ThemeKind) -> PdfPalette {
+    let pal = suite::palette(kind);
+    match kind {
+        ThemeKind::Light => PdfPalette {
+            bg_top: PAPER,
+            bg_bottom: PAPER.lerp(TEAL_DEEP, 0.07),
+            chrome: NAVY_DEEP.lerp(TEAL_DEEP, 0.24),
+            chrome_bottom: NAVY.lerp(TEAL_DEEP, 0.32),
+            chrome_ink: Color::WHITE,
+            chrome_muted: Color::rgb(0xb9, 0xd2, 0xd8),
+            sidebar: Color::rgb(0xf3, 0xee, 0xe2).lerp(TEAL_DEEP, 0.04),
+            canvas: Color::rgb(0xe9, 0xe3, 0xd3).lerp(TEAL_DEEP, 0.06),
+            card: Color::WHITE,
+            card_solid: Color::WHITE,
+            ink: Color::rgb(0x1c, 0x2b, 0x3a),
+            muted: Color::rgb(0x4f, 0x5f, 0x6d),
+            faint: Color::rgb(0x66, 0x72, 0x7d),
+            line: Color::rgb(0xdf, 0xd6, 0xc4),
+            accent: pal.accent,
+            accent_ink: pal.accent_ink,
+            on_accent: pal.on_accent,
+            teal: pal.info.lerp(TEAL_DEEP, 0.25),
+            teal_soft: pal.info.with_alpha(30),
+            shadow: pal.shadow,
+        },
+        ThemeKind::Dark => PdfPalette {
+            bg_top: Color::rgb(0x0b, 0x1d, 0x29),
+            bg_bottom: Color::rgb(0x07, 0x14, 0x20),
+            chrome: Color::rgb(0x08, 0x18, 0x24),
+            chrome_bottom: Color::rgb(0x0c, 0x24, 0x31),
+            chrome_ink: Color::WHITE,
+            chrome_muted: Color::rgb(0xa9, 0xc3, 0xcf),
+            sidebar: Color::rgb(0x0d, 0x23, 0x30),
+            canvas: Color::rgb(0x10, 0x26, 0x33),
+            card: Color::WHITE.with_alpha(16),
+            card_solid: Color::rgb(0x11, 0x2a, 0x38),
+            ink: Color::WHITE,
+            muted: Color::rgb(0xb4, 0xc9, 0xd6),
+            faint: Color::rgb(0x8f, 0xa9, 0xb8),
+            line: Color::WHITE.with_alpha(36),
+            accent: pal.accent,
+            accent_ink: pal.accent_ink,
+            on_accent: pal.on_accent,
+            teal: TEAL_BRIGHT.lerp(pal.info, 0.30),
+            teal_soft: TEAL_BRIGHT.with_alpha(34),
+            shadow: pal.shadow,
+        },
+        ThemeKind::Glass => PdfPalette {
+            bg_top: Color::rgb(0x0e, 0x33, 0x42),
+            bg_bottom: Color::rgb(0x05, 0x12, 0x1c),
+            chrome: Color::rgb(0x07, 0x20, 0x2c).with_alpha(212),
+            chrome_bottom: Color::rgb(0x0a, 0x2b, 0x38).with_alpha(212),
+            chrome_ink: Color::WHITE,
+            chrome_muted: Color::rgb(0xb8, 0xd2, 0xda),
+            sidebar: Color::rgb(0x0a, 0x2a, 0x38).with_alpha(178),
+            // Canvas is opaque-enough by design (Glass rule):
+            // page text contrast never depends on the glow
+            // behind it, and no full-pane blur runs per frame.
+            canvas: Color::rgb(0x0d, 0x24, 0x31).with_alpha(232),
+            card: Color::WHITE.with_alpha(22),
+            card_solid: Color::rgb(0x0c, 0x2c, 0x3a).with_alpha(238),
+            ink: Color::WHITE,
+            muted: Color::rgb(0xc2, 0xd8, 0xde),
+            faint: Color::rgb(0x9d, 0xb8, 0xc2),
+            line: Color::WHITE.with_alpha(44),
+            accent: pal.accent,
+            accent_ink: pal.accent_ink,
+            on_accent: pal.on_accent,
+            teal: TEAL_BRIGHT.lerp(pal.info, 0.22),
+            teal_soft: TEAL_BRIGHT.with_alpha(42),
+            shadow: pal.shadow,
+        },
+    }
+}
+
+/// WCAG contrast ratio between two opaque colors.
+#[cfg(test)]
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (la, lb) = (a.relative_luminance(), b.relative_luminance());
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Card corner radius from density tokens, clamped to the
+/// unified 10-14px card language.
+fn card_radius() -> f32 {
+    (crabby_suite_ui::density_metrics().radius_xl + 2.0).clamp(10.0, 14.0)
+}
+fn control_radius() -> f32 {
+    crabby_suite_ui::density_metrics().radius_md + 2.0
+}
+/// Strict `CRABBY_PDF_RENDER_SIZE` parse: exactly
+/// `<digits>x<digits>`, no spaces/signs/leading zeros, within
+/// sane window bounds. Anything else is refused, never guessed.
+fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (w, h) = v.split_once('x')?;
+    let parse = |t: &str| -> Option<u32> {
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if t.len() > 1 && t.starts_with('0') {
+            return None;
+        }
+        t.parse().ok()
+    };
+    let (w, h) = (parse(w)?, parse(h)?);
+    ((640..=5120).contains(&w) && (480..=2880).contains(&h)).then_some((w, h))
+}
 
 /// Density-scaled (was const 54.0 at 100%).
 fn toolbar_h() -> f32 {
@@ -306,7 +455,7 @@ enum Action {
     Save,
     Bake,
     Print,
-    ThemeCycle,
+    ThemeSet(ThemeKind),
 }
 
 /// Open waiting on the password prompt. Carries everything
@@ -1395,15 +1544,6 @@ impl App {
         }
     }
 
-    fn cycle_theme(&mut self) {
-        let next = match self.theme.kind {
-            ThemeKind::Light => ThemeKind::Dark,
-            ThemeKind::Dark => ThemeKind::Glass,
-            ThemeKind::Glass => ThemeKind::Light,
-        };
-        self.theme = self.a11y.theme(next);
-    }
-
     fn theme_label(&self) -> &'static str {
         match self.theme.kind {
             ThemeKind::Light => "Light",
@@ -1829,12 +1969,32 @@ impl App {
 }
 
 // ---------- layout ----------
+/// Toolbar layout constants: command-pill groups (open /
+/// page / zoom+fit / find+mark / save+bake+print) with a
+/// wider gap between groups, theme segmented pinned right.
+/// One geometry source for draw, hits, click and tests.
+const TB_X: f32 = 188.0;
+const TB_GAP: f32 = 4.0;
+const TB_GROUP_GAP: f32 = 10.0;
+const TB_PAGE_W: f32 = 80.0;
+const TB_ZOOM_W: f32 = 48.0;
+const THEME_SEG_W: f32 = 52.0;
+
+fn theme_seg_rect(w: f32, i: usize) -> Rect {
+    Rect::new(
+        w - 12.0 - THEME_SEG_W * 3.0 + i as f32 * THEME_SEG_W,
+        11.0,
+        THEME_SEG_W,
+        32.0,
+    )
+}
+
 fn toolbar_buttons(w: f32, app: &App) -> Vec<(Rect, Action, String, bool, bool)> {
     // (rect, action, label, enabled, active)
     let mut out = Vec::new();
     let y = 11.0;
     let h = 32.0;
-    let mut x = 196.0;
+    let mut x = TB_X;
     macro_rules! push {
         ($width:expr, $action:expr, $label:expr, $enabled:expr, $active:expr $(,)?) => {{
             let label: String = $label.into();
@@ -1842,107 +2002,163 @@ fn toolbar_buttons(w: f32, app: &App) -> Vec<(Rect, Action, String, bool, bool)>
             // overflowing it (English widths unchanged).
             let width = ($width as f32).max(label.chars().count() as f32 * 7.0 + 16.0);
             out.push((Rect::new(x, y, width, h), $action, label, $enabled, $active));
-            x += width + 6.0;
+            x += width + TB_GAP;
         }};
     }
     push!(
-        62.0,
+        58.0,
         Action::Open,
         crabby_pdf::tr_chrome(app.locale, "open"),
         true,
         false
     );
-    push!(34.0, Action::Prev, "<", app.view.can_prev(), false,);
-    push!(34.0, Action::Next, ">", app.view.can_next(), false,);
+    x += TB_GROUP_GAP - TB_GAP;
+    push!(30.0, Action::Prev, "<", app.view.can_prev(), false,);
+    push!(30.0, Action::Next, ">", app.view.can_next(), false,);
     // Page label occupies the next slot (drawn, not a button).
-    x += 92.0;
-    push!(34.0, Action::ZoomOut, "-", true, false);
-    x += 58.0; // zoom % label
-    push!(34.0, Action::ZoomIn, "+", true, false);
+    x += TB_PAGE_W + TB_GAP;
+    x += TB_GROUP_GAP - TB_GAP;
+    push!(30.0, Action::ZoomOut, "-", true, false);
+    x += TB_ZOOM_W + TB_GAP; // zoom % label
+    push!(30.0, Action::ZoomIn, "+", true, false);
     push!(
-        74.0,
+        66.0,
         Action::FitPage,
         crabby_pdf::tr_chrome(app.locale, "fit_page"),
         true,
         app.view.zoom == ZoomMode::FitPage,
     );
     push!(
-        78.0,
+        70.0,
         Action::FitWidth,
         crabby_pdf::tr_chrome(app.locale, "fit_width"),
         true,
         app.view.zoom == ZoomMode::FitWidth,
     );
+    x += TB_GROUP_GAP - TB_GAP;
     push!(
-        66.0,
+        58.0,
         Action::Search,
         crabby_pdf::tr_chrome(app.locale, "search"),
         true,
         app.search_open,
     );
     push!(
-        84.0,
+        76.0,
         Action::HighlightTool,
         crabby_pdf::tr_chrome(app.locale, "highlight"),
         true,
         app.tool == Tool::Highlight,
     );
     push!(
-        56.0,
+        48.0,
         Action::NoteTool,
         crabby_pdf::tr_chrome(app.locale, "note"),
         true,
         app.tool == Tool::Note,
     );
+    x += TB_GROUP_GAP - TB_GAP;
     push!(
-        56.0,
+        48.0,
         Action::Save,
         crabby_pdf::tr_chrome(app.locale, "save"),
         app.annotations_dirty,
         false,
     );
     push!(
-        52.0,
+        46.0,
         Action::Bake,
         crabby_pdf::tr_chrome(app.locale, "bake"),
         !app.annotations.items.is_empty(),
         false,
     );
     push!(
-        58.0,
+        50.0,
         Action::Print,
         crabby_pdf::tr_chrome(app.locale, "print"),
         true,
         false
     );
     let _ = x;
-    // Theme button pinned right.
-    out.push((
-        Rect::new(w - 92.0, y, 80.0, h),
-        Action::ThemeCycle,
-        app.theme_label().into(),
-        true,
-        false,
-    ));
+    // Theme segmented control pinned right: three real radio
+    // segments (Light/Dark/Glass), not a cycle button.
+    for (i, (kind, label)) in [
+        (ThemeKind::Light, "Light"),
+        (ThemeKind::Dark, "Dark"),
+        (ThemeKind::Glass, "Glass"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        out.push((
+            theme_seg_rect(w, i),
+            Action::ThemeSet(kind),
+            label.into(),
+            true,
+            app.theme.kind == kind,
+        ));
+    }
     out
 }
 
+/// Command-pill group tracks behind the toolbar buttons,
+/// derived from the actual button rects so localized widening
+/// moves the track with its buttons. Groups: open, page,
+/// zoom/fit, find/mark, save/bake/print. The theme segmented
+/// track is drawn separately.
+fn toolbar_group_rects(w: f32, app: &App) -> Vec<Rect> {
+    let buttons = toolbar_buttons(w, app);
+    let rect_of = |want: Action| {
+        buttons
+            .iter()
+            .find(|(_, a, _, _, _)| *a == want)
+            .map(|(r, _, _, _, _)| *r)
+    };
+    let spans: [(Action, Action); 5] = [
+        (Action::Open, Action::Open),
+        (Action::Prev, Action::Next),
+        (Action::ZoomOut, Action::FitWidth),
+        (Action::Search, Action::NoteTool),
+        (Action::Save, Action::Print),
+    ];
+    let pad = 5.0;
+    spans
+        .into_iter()
+        .filter_map(|(first, last)| {
+            let (a, b) = (rect_of(first)?, rect_of(last)?);
+            // Page/zoom label slots sit inside their group.
+            let (left, right) = match first {
+                Action::Prev => (a.x(), page_label_rect().right()),
+                Action::ZoomOut => (a.x(), b.right()),
+                _ => (a.x(), b.right()),
+            };
+            Some(Rect::new(
+                left - pad,
+                a.y() - pad,
+                right - left + pad * 2.0,
+                a.height() + pad * 2.0,
+            ))
+        })
+        .collect()
+}
+
 fn page_label_rect() -> Rect {
-    Rect::new(
-        196.0 + 62.0 + 6.0 + 34.0 + 6.0 + 34.0 + 6.0,
-        11.0,
-        86.0,
-        32.0,
-    )
+    // After Open | Prev Next (see toolbar_buttons layout).
+    let x = TB_X + 58.0 + TB_GROUP_GAP + 30.0 + TB_GAP + 30.0 + TB_GAP;
+    Rect::new(x, 11.0, TB_PAGE_W, 32.0)
 }
 fn zoom_label_rect() -> Rect {
-    // After Open/Prev/Next/page/ZoomOut.
-    Rect::new(
-        page_label_rect().right() + 6.0 + 34.0 + 6.0,
-        11.0,
-        52.0,
-        32.0,
-    )
+    // After the page group | ZoomOut.
+    let x = page_label_rect().right() + TB_GROUP_GAP + 30.0 + TB_GAP;
+    Rect::new(x, 11.0, TB_ZOOM_W, 32.0)
+}
+
+/// Thumbnail card geometry: stride must exceed card height
+/// (cards previously overlapped by 24px).
+const THUMB_CARD_H: f32 = 168.0;
+const THUMB_STRIDE: f32 = THUMB_CARD_H + 10.0;
+fn thumb_card_rect(y: f32) -> Rect {
+    Rect::new(52.0, y, 150.0, THUMB_CARD_H)
 }
 
 fn sidebar_tabs() -> [(Rect, SidebarTab, &'static str); 4] {
@@ -2640,6 +2856,33 @@ fn canvas_rect(w: f32, h: f32) -> Rect {
     )
 }
 
+/// Inset rounded canvas card framing the page (rounded
+/// clipped corners against the window background). Page
+/// geometry still derives from `canvas_rect`; only painting
+/// is framed/clipped to this card.
+fn canvas_card_rect(w: f32, h: f32) -> Rect {
+    let canvas = canvas_rect(w, h);
+    let m = 10.0;
+    Rect::new(
+        canvas.x() + m,
+        canvas.y() + m,
+        (canvas.width() - m * 2.0).max(50.0),
+        (canvas.height() - m * 2.0).max(50.0),
+    )
+}
+
+/// Floating page/zoom pill geometry (display only): centred
+/// at the canvas card's bottom edge, width from its label.
+fn floating_pill_rect(canvas: Rect, label_w: f32) -> Rect {
+    let pw = label_w + 36.0;
+    Rect::new(
+        canvas.x() + (canvas.width() - pw) / 2.0,
+        canvas.bottom() - 44.0,
+        pw,
+        30.0,
+    )
+}
+
 /// Display rect + scale for the current page.
 fn page_display(app: &App, w: f32, h: f32) -> (Rect, f32, (f32, f32)) {
     let canvas = canvas_rect(w, h);
@@ -2725,7 +2968,9 @@ fn action_id(action: Action) -> &'static str {
         Action::Save => "action:save",
         Action::Bake => "action:bake",
         Action::Print => "action:print",
-        Action::ThemeCycle => "action:theme",
+        Action::ThemeSet(ThemeKind::Light) => "theme:light",
+        Action::ThemeSet(ThemeKind::Dark) => "theme:dark",
+        Action::ThemeSet(ThemeKind::Glass) => "theme:glass",
     }
 }
 
@@ -3075,7 +3320,18 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                 Some("Ctrl+B"),
             ),
             Action::Print => ("Print".into(), Some('p'), Some("Ctrl+P")),
-            Action::ThemeCycle => (format!("Theme: {}", app.theme_label()), Some('t'), None),
+            Action::ThemeSet(kind) => (
+                format!(
+                    "{} theme",
+                    match kind {
+                        ThemeKind::Light => "Light",
+                        ThemeKind::Dark => "Dark",
+                        ThemeKind::Glass => "Glass",
+                    }
+                ),
+                None,
+                None,
+            ),
         };
         let toggle = matches!(
             action,
@@ -3086,12 +3342,19 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                 | Action::NoteTool
         );
         let mut meta = HitMeta::button(name)
-            .group("Toolbar")
+            .group(if matches!(action, Action::ThemeSet(_)) {
+                "Theme"
+            } else {
+                "Toolbar"
+            })
             .disabled(!enabled)
             .selected(active)
             .checked(active);
         if toggle {
             meta = meta.role(ui::Role::ToggleButton);
+        }
+        if matches!(action, Action::ThemeSet(_)) {
+            meta = meta.role(ui::Role::RadioButton);
         }
         if let Some(k) = key {
             meta = meta.access_key(k);
@@ -3146,7 +3409,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
         SidebarTab::Pages => {
             let mut y = top + 6.0 - app.sidebar_scroll;
             for page in 0..app.doc.page_count() {
-                let card = Rect::new(52.0, y, 150.0, 168.0);
+                let card = thumb_card_rect(y);
                 if visible(card) {
                     app.hits.push_semantic(
                         card,
@@ -3161,7 +3424,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                         .selected(page == app.view.page),
                     );
                 }
-                y += 144.0;
+                y += THUMB_STRIDE;
             }
         }
         SidebarTab::Layers => {
@@ -3419,7 +3682,9 @@ fn activate_id(app: &mut App, id: &str, w: f32, h: f32) {
                 Action::Save,
                 Action::Bake,
                 Action::Print,
-                Action::ThemeCycle,
+                Action::ThemeSet(ThemeKind::Light),
+                Action::ThemeSet(ThemeKind::Dark),
+                Action::ThemeSet(ThemeKind::Glass),
             ]
             .into_iter()
             .find(|a| action_id(*a) == id)
@@ -3690,13 +3955,81 @@ fn button(
             ..Default::default()
         },
     );
-    // Disabled buttons sit on navy chrome: faint ink would vanish.
-    let color = if enabled {
-        color
-    } else {
-        Color::rgb(0xb9, 0xc7, 0xda)
-    };
+    // Dialog/sidebar surfaces: disabled ink from suite tokens
+    // (the toolbar has its own chrome pill helper below).
+    let color = if enabled { color } else { pal.disabled_ink };
     text.draw_centered(p, label, rect, 13.0, color);
+}
+
+/// Toolbar pill on the dark teal-navy chrome (all themes):
+/// ghost white-alpha resting, coral when active, teal ring
+/// for the Open command, dimmed when disabled.
+fn chrome_button(
+    p: &mut Painter,
+    text: &Text,
+    pp: &PdfPalette,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+    active: bool,
+    hover: Point,
+    teal_ring: bool,
+) {
+    let rad = rect.height() / 2.0;
+    let hov = rect.contains(hover) && enabled;
+    if active {
+        p.rounded_rect(rect, rad, pp.accent);
+    } else if hov {
+        p.rounded_rect(rect, rad, Color::WHITE.with_alpha(38));
+    } else if enabled {
+        p.rounded_rect(rect, rad, Color::WHITE.with_alpha(14));
+    }
+    if teal_ring && enabled {
+        p.border(rect, rad, 1.2, pp.teal.with_alpha(190));
+    } else if !active {
+        p.border(rect, rad, 1.0, Color::WHITE.with_alpha(36));
+    }
+    let ink = if !enabled {
+        Color::WHITE.with_alpha(105)
+    } else if active {
+        pp.on_accent
+    } else {
+        pp.chrome_ink
+    };
+    text.draw_centered(p, label, rect, 13.0, ink);
+}
+
+/// Pill button on sidebar/search card surfaces: teal-soft
+/// hover, coral active, hairline resting border.
+fn pill_button(
+    p: &mut Painter,
+    text: &Text,
+    pp: &PdfPalette,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+    active: bool,
+    hover: Point,
+) {
+    let rad = rect.height() / 2.0;
+    let hov = rect.contains(hover) && enabled;
+    if active {
+        p.rounded_rect(rect, rad, pp.accent);
+    } else if hov {
+        p.rounded_rect(rect, rad, pp.teal_soft);
+        p.border(rect, rad, 1.0, pp.teal.with_alpha(140));
+    } else {
+        p.rounded_rect(rect, rad, pp.card);
+        p.border(rect, rad, 1.0, pp.line);
+    }
+    let ink = if !enabled {
+        pp.faint
+    } else if active {
+        pp.on_accent
+    } else {
+        pp.ink
+    };
+    text.draw_centered(p, label, rect, 12.5, ink);
 }
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
@@ -3708,77 +4041,105 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     let dark_chrome = t.is_dark();
-    // Chrome background: paper in light, navy in dark/glass.
-    let chrome_bg = match t.kind {
-        ThemeKind::Light => PAPER,
-        ThemeKind::Dark => NAVY_DEEP,
-        ThemeKind::Glass => NAVY,
-    };
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), chrome_bg);
+    let pp = pdf_palette(t.kind);
+    // Background: paper (light), teal-tinted navy (dark),
+    // deep teal-navy gradient + teal/coral glow (glass).
+    // Translucent glass surfaces sit over this; no full-pane
+    // blur pass runs per frame.
+    p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, pp.bg_top, pp.bg_bottom);
     if t.is_glass() {
-        p.glass_panel(Rect::new(0.0, 0.0, w, toolbar_h()), 0.0, t.surface, 18.0);
-        p.glass_panel(
-            Rect::new(0.0, toolbar_h(), SIDEBAR_W, h - toolbar_h()),
-            0.0,
-            t.content,
-            18.0,
+        p.circle(
+            Point::new(w * 0.86, h * 0.12),
+            190.0,
+            pp.teal.with_alpha(38),
         );
-    } else {
-        suite::panel_gradient(
-            &mut p,
-            Rect::new(0.0, 0.0, w, toolbar_h()),
-            suite::palette(t.kind).chrome_top,
-            suite::palette(t.kind).chrome_bottom,
-            t.is_glass(),
+        p.circle(Point::new(w * 0.08, h * 0.92), 140.0, CRAB.with_alpha(24));
+        p.circle(
+            Point::new(w * 0.55, h * 0.98),
+            170.0,
+            pp.teal.with_alpha(20),
         );
-        p.fill_rect(
-            Rect::new(0.0, toolbar_h(), SIDEBAR_W, h - toolbar_h()),
-            t.surface,
+    } else if dark_chrome {
+        p.circle(
+            Point::new(w * 0.90, h * 0.08),
+            150.0,
+            pp.teal.with_alpha(15),
         );
     }
-    p.fill_rect(Rect::new(0.0, toolbar_h() - 1.0, w, 1.0), t.border);
+    // Sidebar panel (glass: translucent over the glow).
+    let sidebar_panel = Rect::new(0.0, toolbar_h(), SIDEBAR_W, h - toolbar_h() - status_h());
+    if t.is_glass() {
+        p.rounded_rect(sidebar_panel, 0.0, pp.sidebar);
+    } else {
+        p.rounded_rect_gradient(sidebar_panel, 0.0, pp.sidebar, pp.bg_bottom);
+    }
     p.fill_rect(
-        Rect::new(SIDEBAR_W - 1.0, toolbar_h(), 1.0, h - toolbar_h()),
-        t.border,
+        Rect::new(
+            SIDEBAR_W - 1.0,
+            toolbar_h(),
+            1.0,
+            h - toolbar_h() - status_h(),
+        ),
+        pp.line,
+    );
+    // Toolbar chrome: dark teal-navy in every theme (Media
+    // titlebar language), gradient + hairline.
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, toolbar_h()),
+        0.0,
+        pp.chrome,
+        pp.chrome_bottom,
+    );
+    p.fill_rect(
+        Rect::new(0.0, toolbar_h() - 1.0, w, 1.0),
+        pp.teal.with_alpha(90),
     );
 
-    // Brand mark: navy rounded square, crab-orange dot pair.
-    let mark = Rect::new(14.0, 11.0, 32.0, 32.0);
-    suite::button_surface(
-        &mut p,
-        mark,
-        suite::Btn::Accent,
-        &suite::palette(t.kind),
-        suite::BtnState::default(),
-    );
-    p.circle(
-        Point::new(mark.x() + 11.0, mark.center().y - 2.0),
-        5.0,
-        CRAB,
-    );
-    p.circle(
-        Point::new(mark.x() + 21.0, mark.center().y - 2.0),
-        5.0,
-        CRAB,
-    );
-    p.rounded_rect(
-        Rect::new(mark.x() + 9.0, mark.center().y + 5.0, 14.0, 4.0),
-        2.0,
-        PAPER,
-    );
-    text.draw(&mut p, "Crabby PDF", 54.0, 30.0, 16.0, t.text);
+    // Brand: small crab mark (16-20px), no app-icon tile.
+    suite::crab_mark(&mut p, Point::new(26.0, toolbar_h() / 2.0), 9.5, CRAB);
+    text.draw(&mut p, "Crabby PDF", 46.0, 30.0, 16.0, pp.chrome_ink);
     let subtitle = text.fit(&app.doc.title, 11.5, 132.0);
-    text.draw(&mut p, &subtitle, 54.0, 46.0, 11.5, t.text_muted);
+    text.draw(&mut p, &subtitle, 46.0, 46.0, 11.5, pp.chrome_muted);
 
-    for (rect, _action, label, enabled, active) in toolbar_buttons(w, app) {
-        button(&mut p, text, t, rect, &label, enabled, active, app.hover);
+    // Command-pill group tracks behind the toolbar buttons.
+    for group in toolbar_group_rects(w, app) {
+        let rad = group.height() / 2.0;
+        p.rounded_rect(group, rad, Color::WHITE.with_alpha(9));
+        p.border(group, rad, 1.0, Color::WHITE.with_alpha(26));
+    }
+    // Theme segmented track.
+    {
+        let first = theme_seg_rect(w, 0);
+        let last = theme_seg_rect(w, 2);
+        let track = Rect::new(
+            first.x() - 5.0,
+            first.y() - 5.0,
+            last.right() - first.x() + 10.0,
+            first.height() + 10.0,
+        );
+        let rad = track.height() / 2.0;
+        p.rounded_rect(track, rad, Color::WHITE.with_alpha(12));
+        p.border(track, rad, 1.0, Color::WHITE.with_alpha(34));
+    }
+    for (rect, action, label, enabled, active) in toolbar_buttons(w, app) {
+        chrome_button(
+            &mut p,
+            text,
+            &pp,
+            rect,
+            &label,
+            enabled,
+            active,
+            app.hover,
+            action == Action::Open,
+        );
     }
     text.draw_centered(
         &mut p,
         &app.page_display_label(),
         page_label_rect(),
         13.0,
-        t.text,
+        pp.chrome_ink,
     );
     let canvas = canvas_rect(w, h);
     let (pw0, ph0) = app.doc.page_size(app.view.page).unwrap_or((612.0, 792.0));
@@ -3790,7 +4151,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &format!("{}%", (eff * 100.0).round() as i32),
         zoom_label_rect(),
         13.0,
-        t.text,
+        pp.chrome_ink,
     );
 
     draw_sidebar(app, text, &mut p, h);
@@ -3799,17 +4160,21 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         draw_search_bar(app, text, &mut p, w);
     }
 
-    // Status bar.
+    // Status bar: dark teal-navy chrome matching the toolbar.
+    let pp = pdf_palette(t.kind);
     let status_rect = Rect::new(0.0, h - status_h(), w, status_h());
-    p.fill_rect(status_rect, t.surface);
-    p.fill_rect(Rect::new(0.0, h - status_h(), w, 1.0), t.border);
+    p.rounded_rect_gradient(status_rect, 0.0, pp.chrome_bottom, pp.chrome);
+    p.fill_rect(
+        Rect::new(0.0, h - status_h(), w, 1.0),
+        pp.teal.with_alpha(80),
+    );
     let left = if app.status.is_empty() {
         app.doc.summary()
     } else {
         app.status.clone()
     };
     let left = text.fit(&left, 12.0, (w - 700.0).max(80.0));
-    text.draw(&mut p, &left, 12.0, h - 9.0, 12.0, t.text_muted);
+    text.draw(&mut p, &left, 12.0, h - 9.0, 12.0, pp.chrome_muted);
     // Outline breadcrumb for the current page (section path +
     // progress inside the section), centred in the status bar.
     {
@@ -3818,14 +4183,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             let mut label = crumb;
             if let Some((at, total)) = section_progress(&rows, app.view.page) {
                 if total > 1 {
-                    label += &format!("  ·  {at} of {total} in section");
+                    label += &format!("  \u{00b7}  {at} of {total} in section");
                 }
             }
             let label = text.fit(&label, 12.0, 340.0);
             let lw = text.width(&label, 12.0);
             let cx = (w - lw) / 2.0;
-            p.circle(Point::new(cx - 12.0, h - status_h() / 2.0), 3.5, CRAB);
-            text.draw(&mut p, &label, cx, h - 9.0, 12.0, t.text);
+            p.circle(Point::new(cx - 12.0, h - status_h() / 2.0), 3.5, pp.teal);
+            text.draw(&mut p, &label, cx, h - 9.0, 12.0, pp.chrome_ink);
         }
     }
     let right = format!(
@@ -3840,7 +4205,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.theme_label()
     );
     let rw = text.width(&right, 12.0);
-    text.draw(&mut p, &right, w - rw - 14.0, h - 9.0, 12.0, t.text_faint);
+    text.draw(
+        &mut p,
+        &right,
+        w - rw - 14.0,
+        h - 9.0,
+        12.0,
+        pp.chrome_muted,
+    );
 
     match &app.dialog {
         Dialog::Print => draw_print_dialog(app, text, &mut p, w, h),
@@ -3980,13 +4352,20 @@ fn draw_password_prompt(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
         22.0,
         Color::rgba(0, 0, 0, 110),
     );
+    let pp = pdf_palette(t.kind);
     p.rounded_rect(d, 16.0, pal.paper);
-    p.border(d, 16.0, 1.0, pal.border);
-    p.fill_rect(Rect::new(d.x() + 16.0, d.y(), d.width() - 32.0, 4.0), CRAB);
+    p.border(d, 16.0, 1.0, pp.line);
+    p.rounded_rect_gradient(
+        Rect::new(d.x() + 18.0, d.y() + 10.0, d.width() - 36.0, 4.0),
+        2.0,
+        pp.teal,
+        pp.accent,
+    );
     // Lock tile + title.
     let tile = Rect::new(d.x() + 24.0, d.y() + 24.0, 44.0, 44.0);
-    p.rounded_rect(tile, 11.0, pal.accent_soft);
-    draw_lock(p, tile.center().x, tile.center().y + 1.0, CRAB);
+    p.rounded_rect(tile, 11.0, pp.teal_soft);
+    p.border(tile, 11.0, 1.0, pp.teal.with_alpha(130));
+    draw_lock(p, tile.center().x, tile.center().y + 1.0, pp.teal);
     text.draw(
         p,
         &text.fit(&prompt.title, 19.0, d.width() - 190.0),
@@ -4037,8 +4416,7 @@ fn draw_password_prompt(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
         pal.muted,
     );
     // Masked field: bullets only, tail shown when long.
-    p.rounded_rect(field, 9.0, pal.field);
-    p.border(field, 9.0, 1.5, CRAB);
+    suite::field_surface(p, field, &pal, true);
     if prompt.is_empty() {
         text.draw(
             p,
@@ -4050,7 +4428,7 @@ fn draw_password_prompt(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
         );
         p.fill_rect(
             Rect::new(field.x() + 14.0, field.center().y - 9.0, 1.6, 18.0),
-            CRAB,
+            pp.teal,
         );
     } else {
         let bullet_w = text.width("\u{2022}", 15.0).max(6.0);
@@ -4066,7 +4444,10 @@ fn draw_password_prompt(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
             pal.ink,
         );
         let caret_x = field.x() + 16.0 + text.width(&masked, 15.0);
-        p.fill_rect(Rect::new(caret_x, field.center().y - 9.0, 1.6, 18.0), CRAB);
+        p.fill_rect(
+            Rect::new(caret_x, field.center().y - 9.0, 1.6, 18.0),
+            pp.teal,
+        );
     }
     // Wrong-password error banner with retry guidance.
     let mut note_y = d.y() + 220.0;
@@ -4141,36 +4522,32 @@ fn draw_password_prompt(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
 
 fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
     let t = app.theme.clone();
+    let pp = pdf_palette(t.kind);
+    // Sidebar tabs: one pill track, coral active segment.
+    {
+        let tabs = sidebar_tabs();
+        let track = Rect::new(
+            tabs[0].0.x() - 4.0,
+            tabs[0].0.y() - 4.0,
+            tabs[3].0.right() - tabs[0].0.x() + 8.0,
+            tabs[0].0.height() + 8.0,
+        );
+        let rad = track.height() / 2.0;
+        p.rounded_rect(track, rad, pp.card);
+        p.border(track, rad, 1.0, pp.line);
+    }
     for (rect, tab, label) in sidebar_tabs() {
         let active = app.tab == tab;
-        suite::list_row(
-            p,
-            rect,
-            &suite::palette(t.kind),
-            rect.contains(app.hover),
-            active,
-        );
-        text.draw_centered(
-            p,
-            label,
-            rect,
-            13.0,
-            if active { t.text } else { t.text_muted },
-        );
-        if active {
-            p.fill_rect(
-                Rect::new(
-                    rect.x() + 10.0,
-                    rect.bottom() - 3.0,
-                    rect.width() - 20.0,
-                    3.0,
-                ),
-                CRAB,
-            );
-        }
+        pill_button(p, text, &pp, rect, label, true, active, app.hover);
     }
     let top = toolbar_h() + 50.0;
     let bottom = h - status_h() - 212.0;
+    // Content card behind the tab body (glass: translucent).
+    {
+        let card = Rect::new(4.0, top - 4.0, SIDEBAR_W - 8.0, bottom - top + 8.0);
+        p.rounded_rect(card, card_radius(), pp.card);
+        p.border(card, card_radius(), 1.0, pp.line);
+    }
     p.push_clip(Rect::new(0.0, top, SIDEBAR_W, bottom - top));
     match app.tab {
         SidebarTab::Outline => {
@@ -4181,16 +4558,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                 } else {
                     "Outline unavailable: the document structure could not be fully read (see status). Rendering still works."
                 };
-                wrap_text(
-                    text,
-                    p,
-                    msg,
-                    16.0,
-                    top + 18.0,
-                    SIDEBAR_W - 32.0,
-                    12.5,
-                    t.text_muted,
-                );
+                empty_state(text, p, &pp, top, "No outline", msg);
             }
             for (i, item) in rows.iter().enumerate() {
                 let rect = outline_row_rect(i, app.sidebar_scroll);
@@ -4203,7 +4571,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                     current,
                 );
                 if i == app.outline_focus {
-                    p.border(rect, 6.0, 1.5, CRAB);
+                    p.border(rect, 6.0, 1.5, pp.teal);
                 }
                 let indent = 12.0 + item.depth as f32 * 16.0;
                 if item.has_children {
@@ -4214,7 +4582,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                         rect.x() + indent - 2.0,
                         rect.center().y + 5.0,
                         11.0,
-                        t.text_muted,
+                        pp.muted,
                     );
                 }
                 let label = text.fit(&item.title, 13.0, SIDEBAR_W - indent - 64.0);
@@ -4224,7 +4592,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                     rect.x() + indent + 12.0,
                     rect.center().y + 5.0,
                     13.0,
-                    t.text,
+                    pp.ink,
                 );
                 if let Some(page) = item.page {
                     let num = app.doc.page_label(page);
@@ -4235,7 +4603,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                         rect.right() - nw - 10.0,
                         rect.center().y + 5.0,
                         12.0,
-                        t.text_faint,
+                        pp.faint,
                     );
                 }
             }
@@ -4246,60 +4614,72 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                 if y > bottom {
                     break;
                 }
-                if y + 168.0 > top {
+                if y + THUMB_CARD_H > top {
                     if app.thumbs[page].is_none() {
                         app.thumbs[page] = app.doc.render_page_fit(page, 150, 194).ok();
                     }
-                    let card = Rect::new(52.0, y, 150.0, 168.0);
+                    let card = thumb_card_rect(y);
                     let current = page == app.view.page;
+                    p.shadow(card, card_radius(), Point::new(0.0, 3.0), 10.0, pp.shadow);
                     p.rounded_rect(
                         card,
-                        8.0,
-                        if current {
-                            t.surface_selected
-                        } else {
-                            t.control
-                        },
+                        card_radius(),
+                        if current { pp.teal_soft } else { pp.card },
                     );
-                    if current {
-                        p.border(card, 8.0, 2.0, CRAB);
-                    }
+                    p.border(
+                        card,
+                        card_radius(),
+                        if current { 2.0 } else { 1.0 },
+                        if current { pp.accent_ink } else { pp.line },
+                    );
                     if let Some(thumb) = &app.thumbs[page] {
-                        p.image_scaled(thumb, card.x() + 14.0, card.y() + 8.0, 122.0, 132.0);
+                        // White page sheet inside the card.
+                        let sheet = Rect::new(card.x() + 14.0, card.y() + 8.0, 122.0, 132.0);
+                        p.rounded_rect(sheet, 3.0, Color::WHITE);
+                        p.image_scaled(thumb, sheet.x(), sheet.y(), sheet.width(), sheet.height());
+                        p.border(sheet, 3.0, 1.0, pp.line);
                     }
+                    // Page label pill.
+                    let label = format!("Page {}", app.doc.page_label(page));
+                    let lw = text.width(&label, 12.0) + 18.0;
+                    let pill =
+                        Rect::new(card.center().x - lw / 2.0, card.bottom() - 25.0, lw, 19.0);
+                    p.rounded_rect(
+                        pill,
+                        pill.height() / 2.0,
+                        if current { pp.accent } else { pp.teal_soft },
+                    );
                     text.draw_centered(
                         p,
-                        &format!("Page {}", app.doc.page_label(page)),
-                        Rect::new(card.x(), card.bottom() - 26.0, card.width(), 20.0),
+                        &label,
+                        pill,
                         12.0,
-                        t.text_muted,
+                        if current { pp.on_accent } else { pp.muted },
                     );
                 }
-                y += 144.0;
+                y += THUMB_STRIDE;
             }
         }
         SidebarTab::Notes => {
             for (rect, tool, label) in note_tool_buttons() {
-                button(p, text, &t, rect, label, true, app.tool == tool, app.hover);
+                pill_button(p, text, &pp, rect, label, true, app.tool == tool, app.hover);
             }
             let items = app.annotations.sorted();
             if items.is_empty() {
-                wrap_text(
+                empty_state(
                     text,
                     p,
-                    "No annotations yet. Pick a tool above and drag over the page, or Note and click a spot.",
-                    16.0,
-                    top + 86.0,
-                    SIDEBAR_W - 32.0,
-                    12.5,
-                    t.text_muted,
+                    &pp,
+                    top + 68.0,
+                    "No annotations yet",
+                    "Pick a tool above and drag over the page, or Note and click a spot.",
                 );
             }
             let mut y = top + 72.0 - app.sidebar_scroll;
             for item in items {
                 let rect = Rect::new(8.0, y, SIDEBAR_W - 16.0, 44.0);
                 if rect.contains(app.hover) {
-                    p.rounded_rect(rect, 6.0, t.surface_hover);
+                    p.rounded_rect(rect, 6.0, pp.teal_soft);
                 }
                 let (dot, kind_label) = match item.kind.color() {
                     Some(color) => {
@@ -4310,14 +4690,14 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                 };
                 p.circle(Point::new(rect.x() + 14.0, rect.y() + 16.0), 6.0, dot);
                 let label = text.fit(&item.label(), 13.0, SIDEBAR_W - 48.0);
-                text.draw(p, &label, rect.x() + 28.0, rect.y() + 20.0, 13.0, t.text);
+                text.draw(p, &label, rect.x() + 28.0, rect.y() + 20.0, 13.0, pp.ink);
                 text.draw(
                     p,
                     &format!("{kind_label} - page {}", app.doc.page_label(item.page)),
                     rect.x() + 28.0,
                     rect.y() + 38.0,
                     11.5,
-                    t.text_faint,
+                    pp.faint,
                 );
                 y += 48.0;
             }
@@ -4325,15 +4705,13 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
         SidebarTab::Layers => {
             let oc = app.doc.optional_content();
             if oc.groups().is_empty() {
-                wrap_text(
+                empty_state(
                     text,
                     p,
+                    &pp,
+                    top,
+                    "No layers",
                     "This document has no layers (optional content). Layered PDFs list their groups here with visibility toggles.",
-                    16.0,
-                    top + 18.0,
-                    SIDEBAR_W - 32.0,
-                    12.5,
-                    t.text_muted,
                 );
             } else {
                 let visible = oc
@@ -4351,7 +4729,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                     16.0,
                     top + 18.0,
                     12.5,
-                    t.text_muted,
+                    pp.muted,
                 );
                 let config_rows = layer_config_rows(app);
                 if !config_rows.is_empty() {
@@ -4361,7 +4739,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                         16.0,
                         top + 44.0 - app.sidebar_scroll,
                         11.0,
-                        t.text_muted,
+                        pp.muted,
                     );
                     for (rect, _index, name, is_default, selected) in &config_rows {
                         let rect = *rect;
@@ -4375,15 +4753,15 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                         // Radio: ring, filled centre when in
                         // effect.
                         let centre = Point::new(rect.x() + 21.0, rect.center().y);
-                        p.circle(centre, 9.0, t.control);
+                        p.circle(centre, 9.0, pp.card);
                         p.border(
                             Rect::new(centre.x - 9.0, centre.y - 9.0, 18.0, 18.0),
                             9.0,
                             1.5,
-                            if *selected { CRAB } else { t.text_faint },
+                            if *selected { pp.accent_ink } else { pp.faint },
                         );
                         if *selected {
-                            p.circle(centre, 5.0, CRAB);
+                            p.circle(centre, 5.0, pp.accent);
                         }
                         let label = if *is_default {
                             format!("{name} (default)")
@@ -4397,7 +4775,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                             rect.x() + 40.0,
                             rect.y() + 19.0,
                             13.0,
-                            if *selected { t.text } else { t.text_muted },
+                            if *selected { pp.ink } else { pp.muted },
                         );
                     }
                 }
@@ -4409,7 +4787,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                         16.0,
                         top + 44.0 + layer_config_block_h(app) - app.sidebar_scroll,
                         11.0,
-                        t.text_muted,
+                        pp.muted,
                     );
                     for row in &context_rows {
                         suite::list_row(
@@ -4420,7 +4798,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                             row.editing,
                         );
                         if row.editing {
-                            p.border(row.rect, 6.0, 2.0, CRAB);
+                            p.border(row.rect, 6.0, 2.0, pp.teal);
                         }
                         text.draw(
                             p,
@@ -4428,7 +4806,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                             row.rect.x() + 12.0,
                             row.rect.y() + 19.0,
                             13.0,
-                            t.text,
+                            pp.ink,
                         );
                         let value = text.fit(&row.value, 13.0, row.rect.width() - 110.0);
                         let vw = text.width(&value, 13.0);
@@ -4438,7 +4816,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                             row.rect.right() - 28.0 - vw,
                             row.rect.y() + 19.0,
                             13.0,
-                            if row.editing { t.text } else { t.text_muted },
+                            if row.editing { pp.ink } else { pp.muted },
                         );
                         if !row.editing {
                             text.draw(
@@ -4447,7 +4825,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                                 row.rect.right() - 20.0,
                                 row.rect.y() + 19.0,
                                 13.0,
-                                t.text_faint,
+                                pp.faint,
                             );
                         }
                     }
@@ -4461,7 +4839,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                             Point::new(guide_x, row.rect.y() - 2.0),
                             Point::new(guide_x, row.rect.bottom() + 2.0),
                             1.0,
-                            t.border,
+                            pp.line,
                         );
                     }
                     if row.index.is_none() {
@@ -4470,7 +4848,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                         // indented by depth; collapsed shows
                         // the hidden layer count.
                         if app.layer_heading_focus.as_deref() == row.heading_key.as_deref() {
-                            p.border(row.rect, 6.0, 2.0, CRAB);
+                            p.border(row.rect, 6.0, 2.0, pp.teal);
                         }
                         text.draw(
                             p,
@@ -4478,7 +4856,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                             row.rect.x() + 2.0,
                             row.rect.y() + 16.0,
                             11.0,
-                            t.text_muted,
+                            pp.muted,
                         );
                         let heading = if row.collapsed {
                             format!("{} ({})", row.name.to_uppercase(), row.child_count)
@@ -4492,7 +4870,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                             row.rect.x() + 16.0,
                             row.rect.y() + 16.0,
                             11.0,
-                            t.text_muted,
+                            pp.muted,
                         );
                         let rule_x = row.rect.x() + 24.0 + text.width(&label, 11.0);
                         if rule_x < row.rect.right() - 8.0 {
@@ -4500,7 +4878,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                                 Point::new(rule_x, row.rect.y() + 12.0),
                                 Point::new(row.rect.right() - 8.0, row.rect.y() + 12.0),
                                 1.0,
-                                t.border,
+                                pp.line,
                             );
                         }
                         continue;
@@ -4514,7 +4892,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                         focused,
                     );
                     if focused {
-                        p.border(row.rect, 6.0, 2.0, CRAB);
+                        p.border(row.rect, 6.0, 2.0, pp.teal);
                     }
                     // Checkbox: filled + check when visible.
                     let box_rect = Rect::new(row.rect.x() + 12.0, row.rect.y() + 13.0, 18.0, 18.0);
@@ -4522,7 +4900,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                         p.rounded_rect(
                             box_rect,
                             4.0,
-                            if row.toggleable { CRAB } else { t.text_faint },
+                            if row.toggleable { pp.accent } else { pp.faint },
                         );
                         let c = box_rect.center();
                         p.line(
@@ -4538,9 +4916,9 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                             Color::WHITE,
                         );
                     } else {
-                        p.border(box_rect, 4.0, 1.5, t.text_faint);
+                        p.border(box_rect, 4.0, 1.5, pp.faint);
                     }
-                    let ink = if row.toggleable { t.text } else { t.text_muted };
+                    let ink = if row.toggleable { pp.ink } else { pp.muted };
                     let label = text.fit(&row.name, 13.0, row.rect.width() - 52.0);
                     text.draw(
                         p,
@@ -4568,7 +4946,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                         row.rect.x() + 40.0,
                         row.rect.y() + 37.0,
                         11.5,
-                        t.text_faint,
+                        pp.faint,
                     );
                 }
                 if let Some(rect) = layer_reset_rect(app) {
@@ -4590,47 +4968,53 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
     }
     p.pop_clip();
 
-    // Document tools card (always visible, every tab).
+    // Document tools card (always visible, every tab):
+    // glass card, teal heading rule, pill buttons.
     let card = Rect::new(8.0, h - status_h() - 204.0, SIDEBAR_W - 16.0, 196.0);
-    p.rounded_rect(card, 10.0, t.control);
-    p.border(card, 10.0, 1.0, t.border);
-    p.fill_rect(
-        Rect::new(card.x(), card.y() + 10.0, 3.0, card.height() - 20.0),
-        CRAB,
+    p.shadow(card, card_radius(), Point::new(0.0, 3.0), 10.0, pp.shadow);
+    p.rounded_rect(card, card_radius(), pp.card_solid);
+    p.border(card, card_radius(), 1.0, pp.line);
+    p.rounded_rect(
+        Rect::new(card.x() + 12.0, card.y() + 12.0, 3.0, 12.0),
+        1.5,
+        pp.teal,
     );
     text.draw(
         p,
         "DOCUMENT TOOLS",
-        card.x() + 14.0,
-        card.y() + 20.0,
+        card.x() + 22.0,
+        card.y() + 22.0,
         11.0,
-        t.text_faint,
+        pp.faint,
     );
     for (rect, _action, label, enabled, active) in sidebar_tools(h, app) {
-        // Sidebar buttons sit on the surface, not navy chrome:
-        // disabled ink from the toolbar helper would vanish in
-        // Light, so dim with the theme's faint ink instead.
-        let pal = suite::palette(t.kind);
-        let style = if !enabled {
-            suite::Btn::Disabled
-        } else if active {
-            suite::Btn::Accent
-        } else {
-            suite::Btn::Normal
-        };
-        let (color, _) = suite::button_surface(
-            p,
-            rect,
-            style,
-            &pal,
-            suite::BtnState {
-                hover: rect.contains(app.hover) && enabled,
-                ..Default::default()
-            },
-        );
-        let color = if enabled { color } else { t.text_faint };
-        text.draw_centered(p, &label, rect, 12.5, color);
+        pill_button(p, text, &pp, rect, &label, enabled, active, app.hover);
     }
+}
+
+/// Sidebar empty state: teal ring mark, heading, wrapped body
+/// inside the content card. Display only, no fake actions.
+fn empty_state(text: &Text, p: &mut Painter, pp: &PdfPalette, top: f32, title: &str, body: &str) {
+    let cx = SIDEBAR_W / 2.0;
+    p.circle_border(
+        Point::new(cx, top + 34.0),
+        15.0,
+        2.0,
+        pp.teal.with_alpha(170),
+    );
+    p.circle(Point::new(cx, top + 34.0), 4.0, pp.teal);
+    let tw = text.width(title, 13.5);
+    text.draw(p, title, cx - tw / 2.0, top + 70.0, 13.5, pp.ink);
+    wrap_text(
+        text,
+        p,
+        body,
+        22.0,
+        top + 92.0,
+        SIDEBAR_W - 44.0,
+        12.5,
+        pp.muted,
+    );
 }
 
 fn wrap_text(
@@ -4665,15 +5049,35 @@ fn wrap_text(
 
 fn draw_page(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, _dark: bool) {
     let t = app.theme.clone();
-    let canvas = canvas_rect(w, h);
-    // Canvas backdrop: deep navy in dark/glass, warm gray-paper in light.
-    let backdrop = match t.kind {
-        ThemeKind::Light => Color::rgb(0xe8, 0xe2, 0xd4),
-        ThemeKind::Dark => Color::rgb(0x16, 0x24, 0x38),
-        ThemeKind::Glass => Color::rgb(0x0e, 0x1c, 0x30),
-    };
-    p.fill_rect(canvas, backdrop);
+    let pp = pdf_palette(t.kind);
+    // Framed canvas card: warm paper-teal (light), teal-navy
+    // (dark), opaque-enough teal glass. Rounded corners clip
+    // against the window background; the page clips inside.
+    let card = canvas_card_rect(w, h);
+    p.shadow(
+        card,
+        card_radius() + 2.0,
+        Point::new(0.0, 4.0),
+        16.0,
+        pp.shadow,
+    );
+    p.rounded_rect(card, card_radius() + 2.0, pp.canvas);
+    p.border(card, card_radius() + 2.0, 1.0, pp.line);
+    if app.doc.page_count() == 0 {
+        // No-document empty state (real Open/drag paths only).
+        let cx = card.center().x;
+        let cy = card.center().y - 40.0;
+        suite::crab_mark(p, Point::new(cx, cy), 20.0, CRAB);
+        let title = "No document open";
+        let tw = text.width(title, 19.0);
+        text.draw(p, title, cx - tw / 2.0, cy + 52.0, 19.0, pp.ink);
+        let body = "Use Open, or drag a PDF onto the window to start reading.";
+        let bw = text.width(body, 13.0);
+        text.draw(p, body, cx - bw / 2.0, cy + 78.0, 13.0, pp.muted);
+        return;
+    }
     let (disp, scale, (pw, ph)) = page_display(app, w, h);
+    p.push_clip(card);
 
     // Render (cached) at a bit above display scale for crispness.
     let render_scale = (scale * 1.5).clamp(0.2, 4.0);
@@ -4691,15 +5095,15 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, _dark:
     p.shadow(
         disp,
         4.0,
-        Point::new(0.0, 6.0),
-        18.0,
-        Color::rgba(0, 0, 0, 90),
+        Point::new(0.0, 7.0),
+        20.0,
+        Color::rgba(0, 0, 0, 95),
     );
     p.fill_rect(disp, Color::WHITE);
     if let Some((_, _, _, img)) = &app.page_cache {
         p.image_scaled(img, disp.x(), disp.y(), disp.width(), disp.height());
     }
-    p.border(disp, 2.0, 1.0, Color::rgba(0x12, 0x22, 0x38, 70));
+    p.border(disp, 2.0, 1.0, pp.line);
 
     // Annotation overlays for this page.
     for ann in app.annotations.for_page(app.view.page) {
@@ -4753,7 +5157,16 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, _dark:
                 p.fill_rect(screen, Color::rgba(r, g, b, 60));
                 p.border(screen, 4.0, 1.2, Color::rgba(r, g, b, 220));
                 let label = text.fit(box_text, 12.0, (screen.width() - 12.0).max(10.0));
-                text.draw(p, &label, screen.x() + 6.0, screen.y() + 17.0, 12.0, t.text);
+                // Free-text tint is always light: ink stays dark in
+                // every theme (white vanished on the tint in Dark).
+                text.draw(
+                    p,
+                    &label,
+                    screen.x() + 6.0,
+                    screen.y() + 17.0,
+                    12.0,
+                    Color::rgb(0x1c, 0x2b, 0x3a),
+                );
             }
             AnnotationKind::Note { at, .. } => {
                 let rr = rotate_rect(
@@ -4852,6 +5265,39 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, _dark:
         p.border(rect, 2.0, 1.0, CRAB);
     }
 
+    p.pop_clip();
+    // Floating page/zoom pill (display only; the toolbar
+    // keeps the real controls). Rotation shown when set.
+    {
+        let mut label = format!(
+            "{}  \u{00b7}  {}%  \u{00b7}  {}",
+            app.page_display_label(),
+            (scale * 100.0).round() as i32,
+            app.view.zoom.label()
+        );
+        if app.view.rotation != 0 {
+            label += &format!("  \u{00b7}  {}\u{00b0}", app.view.rotation);
+        }
+        let rect = floating_pill_rect(card, text.width(&label, 12.5));
+        p.shadow(
+            rect,
+            rect.height() / 2.0,
+            Point::new(0.0, 4.0),
+            12.0,
+            pp.shadow,
+        );
+        p.rounded_rect(rect, rect.height() / 2.0, pp.chrome_bottom.with_alpha(232));
+        p.border(rect, rect.height() / 2.0, 1.0, pp.teal.with_alpha(120));
+        p.circle(Point::new(rect.x() + 16.0, rect.center().y), 3.5, pp.teal);
+        text.draw(
+            p,
+            &label,
+            rect.x() + 26.0,
+            rect.center().y + 4.5,
+            12.5,
+            pp.chrome_ink,
+        );
+    }
     if app.tool != Tool::Select && app.dialog == Dialog::None {
         let hint = match app.tool {
             Tool::Highlight => "Drag over the page to highlight",
@@ -4863,13 +5309,14 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, _dark:
         };
         let hw = text.width(hint, 12.5) + 24.0;
         let rect = Rect::new(
-            canvas.x() + (canvas.width() - hw) / 2.0,
-            canvas.bottom() - 40.0,
+            card.x() + (card.width() - hw) / 2.0,
+            card.bottom() - 84.0,
             hw,
             28.0,
         );
-        p.rounded_rect(rect, 14.0, NAVY.with_alpha(225));
-        text.draw_centered(p, hint, rect, 12.5, PAPER);
+        p.rounded_rect(rect, 14.0, pp.chrome.with_alpha(228));
+        p.border(rect, 14.0, 1.0, pp.teal.with_alpha(110));
+        text.draw_centered(p, hint, rect, 12.5, pp.chrome_ink);
     }
 }
 
@@ -4894,34 +5341,38 @@ fn search_bar_buttons(w: f32) -> [Rect; 5] {
 
 fn draw_search_bar(app: &App, text: &Text, p: &mut Painter, w: f32) {
     let t = &app.theme;
+    let pp = pdf_palette(t.kind);
     let rect = search_bar_rect(w);
-    p.shadow(
-        rect,
-        10.0,
-        Point::new(0.0, 4.0),
-        14.0,
-        Color::rgba(0, 0, 0, 70),
-    );
+    let rad = rect.height() / 2.0;
+    p.shadow(rect, rad, Point::new(0.0, 5.0), 14.0, pp.shadow);
     // Opaque even in Glass: search text must stay readable.
-    p.rounded_rect(rect, 10.0, t.dialog_surface());
-    p.border(rect, 10.0, 1.0, t.border);
+    p.rounded_rect(rect, rad, pp.card_solid);
+    p.border(rect, rad, 1.0, pp.teal.with_alpha(150));
     let field = Rect::new(rect.x() + 10.0, rect.y() + 7.0, 200.0, 30.0);
-    p.rounded_rect(field, 6.0, t.control);
-    p.border(field, 6.0, 1.0, CRAB);
+    suite::field_surface(p, field, &suite::palette(t.kind), true);
+    // Magnifier inside the field.
+    let mc = Point::new(field.x() + 15.0, field.center().y - 1.0);
+    p.circle_border(mc, 5.5, 1.7, pp.teal);
+    p.line(
+        Point::new(mc.x + 4.0, mc.y + 4.0),
+        Point::new(mc.x + 8.5, mc.y + 8.5),
+        1.7,
+        pp.teal,
+    );
     let shown = if app.search_query.is_empty() {
         "Search document".to_string()
     } else {
         format!("{}|", app.search_query)
     };
     let color = if app.search_query.is_empty() {
-        t.text_faint
+        pp.faint
     } else {
-        t.text
+        pp.ink
     };
     text.draw(
         p,
-        &text.fit(&shown, 13.0, field.width() - 16.0),
-        field.x() + 8.0,
+        &text.fit(&shown, 13.0, field.width() - 40.0),
+        field.x() + 28.0,
         field.center().y + 5.0,
         13.0,
         color,
@@ -4933,7 +5384,7 @@ fn draw_search_bar(app: &App, text: &Text, p: &mut Painter, w: f32) {
         field.right() + 10.0,
         rect.center().y + 5.0,
         12.5,
-        t.text_muted,
+        pp.muted,
     );
     let labels = ["Aa", "W", "<", ">", "x"];
     let actives = [
@@ -4944,7 +5395,7 @@ fn draw_search_bar(app: &App, text: &Text, p: &mut Painter, w: f32) {
         false,
     ];
     for (i, b) in search_bar_buttons(w).iter().enumerate() {
-        button(p, text, t, *b, labels[i], true, actives[i], app.hover);
+        pill_button(p, text, &pp, *b, labels[i], true, actives[i], app.hover);
     }
 }
 
@@ -4965,17 +5416,32 @@ fn dialog_frame(
         Color::rgba(0x08, 0x12, 0x20, 120),
     );
     let rect = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+    let pp = pdf_palette(t.kind);
+    let rad = card_radius() + 2.0;
     p.shadow(
         rect,
-        14.0,
+        rad,
         Point::new(0.0, 8.0),
         24.0,
         Color::rgba(0, 0, 0, 110),
     );
-    p.rounded_rect(rect, 14.0, t.dialog_surface());
-    p.border(rect, 14.0, 1.0, t.border);
-    p.fill_rect(Rect::new(rect.x(), rect.y(), rect.width(), 4.0), CRAB);
-    text.draw(p, title, rect.x() + 22.0, rect.y() + 38.0, 17.0, t.text);
+    p.rounded_rect(rect, rad, pp.card_solid);
+    p.border(rect, rad, 1.0, pp.line);
+    // Teal-to-coral accent strip, inset so the rounded
+    // corners stay clean.
+    p.rounded_rect_gradient(
+        Rect::new(rect.x() + 18.0, rect.y() + 10.0, rect.width() - 36.0, 4.0),
+        2.0,
+        pp.teal,
+        pp.accent,
+    );
+    text.draw(p, title, rect.x() + 22.0, rect.y() + 42.0, 17.0, pp.ink);
+    suite::crab_mark(
+        p,
+        Point::new(rect.right() - 26.0, rect.y() + 34.0),
+        8.5,
+        CRAB,
+    );
     rect
 }
 
@@ -5088,7 +5554,7 @@ fn draw_print_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let cancel = Rect::new(rect.right() - 222.0, rect.bottom() - 52.0, 96.0, 36.0);
     let print = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0);
     button(p, text, &t, cancel, "Cancel", true, false, app.hover);
-    p.rounded_rect(print, 7.0, CRAB);
+    p.rounded_rect(print, control_radius(), pdf_palette(t.kind).accent);
     text.draw_centered(p, "Print", print, 13.5, Color::WHITE);
 }
 
@@ -5250,10 +5716,10 @@ fn draw_forms_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         let field = &form.fields[idx];
         let selected = idx == app.form_selected;
         if selected {
-            p.rounded_rect(row, 8.0, t.surface_selected);
-            p.border(row, 8.0, 1.5, CRAB);
+            p.rounded_rect(row, 8.0, pdf_palette(t.kind).teal_soft);
+            p.border(row, 8.0, 1.5, pdf_palette(t.kind).teal);
         } else if row.contains(app.hover) {
-            p.rounded_rect(row, 8.0, t.surface_hover);
+            p.rounded_rect(row, 8.0, pdf_palette(t.kind).teal_soft);
         }
         let kind = match field.kind {
             FieldKind::Text => "Text",
@@ -5278,8 +5744,15 @@ fn draw_forms_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
         // Value box.
         let value_box = Rect::new(row.right() - 252.0, row.y() + 4.0, 180.0, 30.0);
-        p.rounded_rect(value_box, 6.0, t.control);
-        p.border(value_box, 6.0, 1.0, if selected { CRAB } else { t.border });
+        suite::field_surface(p, value_box, &suite::palette(t.kind), selected);
+        if selected {
+            p.border(
+                value_box,
+                control_radius(),
+                1.2,
+                pdf_palette(t.kind).teal.with_alpha(170),
+            );
+        }
         let raw = field.value.as_text();
         let shown = if field.password && !raw.is_empty() {
             "*".repeat(raw.chars().count().min(24))
@@ -5370,7 +5843,7 @@ fn draw_forms_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         false,
         app.hover,
     );
-    p.rounded_rect(export, 7.0, CRAB);
+    p.rounded_rect(export, control_radius(), pdf_palette(t.kind).accent);
     text.draw_centered(p, "Export XFDF", export, 13.0, Color::WHITE);
 }
 
@@ -6137,7 +6610,7 @@ fn handle_action(app: &mut App, action: Action, w: f32, h: f32) {
         Action::Save => app.save_annotations(),
         Action::Bake => app.bake_annotations(),
         Action::Print => app.dialog = Dialog::Print,
-        Action::ThemeCycle => app.cycle_theme(),
+        Action::ThemeSet(kind) => app.theme = app.a11y.theme(kind),
     }
     if matches!(
         action,
@@ -6470,12 +6943,12 @@ fn sidebar_click(app: &mut App, pt: Point, h: f32) {
         SidebarTab::Pages => {
             let mut y = top + 6.0 - app.sidebar_scroll;
             for page in 0..app.doc.page_count() {
-                let card = Rect::new(52.0, y, 150.0, 168.0);
+                let card = thumb_card_rect(y);
                 if card.contains(pt) {
                     app.goto_page(page);
                     return;
                 }
-                y += 144.0;
+                y += THUMB_STRIDE;
             }
         }
         SidebarTab::Layers => {
@@ -7322,7 +7795,18 @@ fn main() {
     }
 
     if let Ok(path) = std::env::var("CRABBY_PDF_RENDER") {
-        let (w, h) = (1280u32, 800u32);
+        let (w, h) = match std::env::var("CRABBY_PDF_RENDER_SIZE") {
+            Ok(v) => match parse_render_size(&v) {
+                Some(size) => size,
+                None => {
+                    eprintln!(
+                        "crabby-pdf: CRABBY_PDF_RENDER_SIZE must be <w>x<h> (640-5120 x 480-2880), got {v:?}"
+                    );
+                    std::process::exit(2);
+                }
+            },
+            Err(_) => (1280, 800),
+        };
         let mut fb = Framebuffer::new(w, h);
         if std::env::var("CRABBY_PDF_RENDER_STATE").as_deref() == Ok("a11y-focus") {
             app.dialog = Dialog::None;
@@ -7346,15 +7830,25 @@ fn main() {
             }
         }
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
-        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
-        for px in fb.pixels() {
-            ppm.extend_from_slice(&[
-                ((px >> 16) & 0xff) as u8,
-                ((px >> 8) & 0xff) as u8,
-                (px & 0xff) as u8,
-            ]);
+        let bytes = if path.to_ascii_lowercase().ends_with(".png") {
+            crabby_suite_ui::encode_png_argb(fb.pixels(), w, h)
+        } else {
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for px in fb.pixels() {
+                ppm.extend_from_slice(&[
+                    ((px >> 16) & 0xff) as u8,
+                    ((px >> 8) & 0xff) as u8,
+                    (px & 0xff) as u8,
+                ]);
+            }
+            ppm
+        };
+        if let Some(parent) = PathBuf::from(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
         }
-        std::fs::write(&path, ppm).expect("write render");
+        std::fs::write(&path, bytes).expect("write render");
         println!("rendered {path}");
         return;
     }
@@ -8122,6 +8616,147 @@ mod gui_wiring_tests {
 
     fn app() -> App {
         App::new(suite::theme_for(ThemeKind::Light), Document::sample())
+    }
+
+    #[test]
+    fn render_size_parse_is_strict() {
+        assert_eq!(parse_render_size("1280x800"), Some((1280, 800)));
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
+        for bad in [
+            "",
+            "1280",
+            "1280x",
+            "x800",
+            "1280X800",
+            " 1280x800",
+            "1280x800 ",
+            "01280x800",
+            "1280x0800",
+            "-1280x800",
+            "+1280x800",
+            "1280.5x800",
+            "639x800",
+            "5121x800",
+            "1280x479",
+            "1280x2881",
+            "1280x800x1",
+            "99999999999x800",
+        ] {
+            assert_eq!(parse_render_size(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn pdf_palette_contrast_holds_in_all_themes() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let pp = pdf_palette(kind);
+            // Chrome is dark teal-navy in every theme.
+            assert!(
+                contrast_ratio(pp.chrome_ink, pp.chrome_bottom) >= 7.0,
+                "{kind:?} chrome ink"
+            );
+            assert!(
+                contrast_ratio(pp.chrome_muted, pp.chrome_bottom) >= 4.5,
+                "{kind:?} chrome muted {}",
+                contrast_ratio(pp.chrome_muted, pp.chrome_bottom)
+            );
+            // Coral primary carries its on-accent ink (AA).
+            assert!(
+                contrast_ratio(pp.on_accent, pp.accent) >= 4.5,
+                "{kind:?} accent"
+            );
+            // Teal secondary reads on the canvas (large/graphic).
+            let canvas = if kind == ThemeKind::Glass {
+                Color::rgb(0x0d, 0x24, 0x31)
+            } else {
+                pp.canvas
+            };
+            assert!(
+                contrast_ratio(pp.teal, canvas) >= 3.0,
+                "{kind:?} teal {}",
+                contrast_ratio(pp.teal, canvas)
+            );
+            // Sidebar ink/muted on the solid card.
+            let card = if kind == ThemeKind::Glass {
+                Color::rgb(0x0c, 0x2c, 0x3a)
+            } else {
+                pp.card_solid
+            };
+            assert!(contrast_ratio(pp.ink, card) >= 7.0, "{kind:?} ink");
+            assert!(
+                contrast_ratio(pp.muted, card) >= 4.5,
+                "{kind:?} muted {}",
+                contrast_ratio(pp.muted, card)
+            );
+        }
+    }
+
+    #[test]
+    fn toolbar_groups_and_theme_segments_do_not_overlap() {
+        let app = app();
+        for w in [1280.0f32, 1366.0, 2560.0] {
+            let buttons = toolbar_buttons(w, &app);
+            let mut rects: Vec<Rect> = buttons.iter().map(|(r, _, _, _, _)| *r).collect();
+            rects.push(page_label_rect());
+            rects.push(zoom_label_rect());
+            for (i, a) in rects.iter().enumerate() {
+                assert!(a.x() >= 0.0 && a.right() <= w, "w={w} rect {a:?}");
+                for b in &rects[i + 1..] {
+                    let overlap = a.x() < b.right()
+                        && b.x() < a.right()
+                        && a.y() < b.bottom()
+                        && b.y() < a.bottom();
+                    assert!(!overlap, "w={w} {a:?} vs {b:?}");
+                }
+            }
+            // Group tracks enclose their buttons and stay in-window.
+            for group in toolbar_group_rects(w, &app) {
+                assert!(group.x() >= 0.0 && group.right() <= w, "w={w} {group:?}");
+            }
+            // Theme segments are ordered, adjacent, right-pinned.
+            let segs: Vec<Rect> = (0..3).map(|i| theme_seg_rect(w, i)).collect();
+            assert_eq!(segs[0].right(), segs[1].x());
+            assert_eq!(segs[1].right(), segs[2].x());
+            assert_eq!(segs[2].right(), w - 12.0);
+        }
+    }
+
+    #[test]
+    fn theme_segments_set_theme_via_registry_ids() {
+        let mut app = app();
+        assert_eq!(app.theme.kind, ThemeKind::Light);
+        activate_id(&mut app, "theme:dark", 1280.0, 800.0);
+        assert_eq!(app.theme.kind, ThemeKind::Dark);
+        activate_id(&mut app, "theme:glass", 1280.0, 800.0);
+        assert_eq!(app.theme.kind, ThemeKind::Glass);
+        activate_id(&mut app, "theme:light", 1280.0, 800.0);
+        assert_eq!(app.theme.kind, ThemeKind::Light);
+        // Registry carries the three radio segments.
+        build_hits(&mut app, 1280.0, 800.0);
+        for id in ["theme:light", "theme:dark", "theme:glass"] {
+            assert!(
+                app.hits.entries().any(|(_, hid, _)| hid == id),
+                "missing {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn thumb_cards_and_floating_pill_geometry() {
+        // Stride exceeds card height: no overlap (was 144 < 168).
+        assert!(THUMB_STRIDE > THUMB_CARD_H);
+        let a = thumb_card_rect(110.0);
+        let b = thumb_card_rect(110.0 + THUMB_STRIDE);
+        assert!(a.bottom() < b.y());
+        for (w, h) in [(1280.0f32, 800.0f32), (1366.0, 768.0), (2560.0, 1440.0)] {
+            let card = canvas_card_rect(w, h);
+            assert!(card.x() > SIDEBAR_W && card.right() < w);
+            assert!(card.y() > toolbar_h() && card.bottom() < h - status_h());
+            let pill = floating_pill_rect(card, 180.0);
+            assert!(pill.x() >= card.x() && pill.right() <= card.right());
+            assert!(pill.bottom() <= card.bottom() && pill.y() > card.y());
+        }
     }
 
     #[test]
@@ -9026,6 +9661,15 @@ mod gui_wiring_tests {
         assert_eq!(app.a11y.focused_id(), Some("action:next-page"));
         handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
         assert_eq!(app.view.page, 1);
+        // Tab moves to the theme segmented group (its own
+        // roving stop, selected segment first); arrows +
+        // Enter switch theme.
+        handle_key(&mut app, Key::Tab, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.a11y.focused_id(), Some("theme:light"));
+        handle_key(&mut app, Key::Right, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.a11y.focused_id(), Some("theme:dark"));
+        handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
+        assert_eq!(app.theme.kind, ThemeKind::Dark);
         // Tab moves on to the sidebar tab list; arrows + Enter
         // switch tabs.
         handle_key(&mut app, Key::Tab, false, false, false, 1280.0, 800.0);
@@ -9034,7 +9678,17 @@ mod gui_wiring_tests {
         assert_eq!(app.a11y.focused_id(), Some("tab:pages"));
         handle_key(&mut app, Key::Enter, false, false, false, 1280.0, 800.0);
         assert!(matches!(app.tab, SidebarTab::Pages));
-        // Shift+Tab walks back to the toolbar group.
+        // Shift+Tab walks back to the theme group, then the
+        // toolbar group.
+        handle_key(&mut app, Key::Tab, false, true, false, 1280.0, 800.0);
+        assert!(
+            app.a11y
+                .focused_id()
+                .map(|id| id.starts_with("theme:"))
+                .unwrap_or(false),
+            "{:?}",
+            app.a11y.focused_id()
+        );
         handle_key(&mut app, Key::Tab, false, true, false, 1280.0, 800.0);
         assert!(
             app.a11y
