@@ -332,7 +332,7 @@ pub use remote::{
     fetch_bytes_conditional, fetch_remote_manifest, fetch_remote_signed_manifest,
     gate_fetched_manifest, gate_fetched_manifest_with_digest, install_staged, load_cached_manifest,
     load_cached_validators, parse_pubkey_hex, parse_retry_after, pending_staged, plan_download,
-    remote_config_from_env, require_secure_url, resolve_remote_config,
+    redact_url_for_display, remote_config_from_env, require_secure_url, resolve_remote_config,
     resolve_remote_config_with_mirrors, save_cached_manifest, save_cached_validators,
     stage_artifact_bytes, uninstall_artifact, CachedManifest, DownloadPlan, FetchOutcome,
     GatedCheckReport, InstalledArtifact, RemoteConfig, RemoteError, StagedInstall, Validators,
@@ -2933,7 +2933,38 @@ impl UpdateOffer {
 /// installed are not updates and are skipped.
 pub fn check_updates(installed: &[(String, Version)], manifest: &Manifest) -> Vec<UpdateOffer> {
     let mut offers = Vec::new();
+    // Case-insensitive identity: duplicate installed rows
+    // for one app yield one offer, and rows that disagree
+    // on the installed version are ambiguous facts that
+    // yield none (never a guess at which build is live).
+    let mut seen: Vec<(String, Version, bool)> = Vec::new();
     for (app_id, version) in installed {
+        let key = app_id.to_ascii_lowercase();
+        if let Some((_, first, ambiguous)) = seen.iter_mut().find(|(k, _, _)| *k == key) {
+            if first != version {
+                *ambiguous = true;
+            }
+            continue;
+        }
+        seen.push((key, version.clone(), false));
+    }
+    for (app_id, version) in installed {
+        let key = app_id.to_ascii_lowercase();
+        let Some((_, first, ambiguous)) = seen.iter().find(|(k, _, _)| *k == key) else {
+            continue;
+        };
+        if *ambiguous || first != version {
+            continue;
+        }
+        // Only the first row per app reaches here; later
+        // identical rows were folded above, so mark the
+        // app consumed by clearing via offers check below.
+        if offers
+            .iter()
+            .any(|o: &UpdateOffer| o.app_id.eq_ignore_ascii_case(app_id))
+        {
+            continue;
+        }
         if let Some(entry) = manifest.entry(app_id) {
             // A yanked offered version is never an update,
             // however new: the publisher pulled that build.

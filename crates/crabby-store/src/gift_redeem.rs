@@ -177,6 +177,26 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
     {
         return Err(format!("gift plan {what} holds control characters"));
     }
+    // A full code (or a respelling with spaces/dashes
+    // stripped) must never ride in a label field: the
+    // denomination persists verbatim, so code-shaped
+    // material there would store the secret the masked
+    // form exists to withhold.
+    let squashed: String = text
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if squashed.contains("CRAB")
+        && squashed
+            .split("CRAB")
+            .skip(1)
+            .any(|tail| tail.len() >= 12 && tail[..12].bytes().all(|b| ALPHABET.contains(&b)))
+    {
+        return Err(format!(
+            "gift plan {what} carries a full gift code; refusing to store secrets"
+        ));
+    }
     let lower = text.to_ascii_lowercase();
     if ["password=", "token=", "secret=", "api_key=", "private key"]
         .iter()

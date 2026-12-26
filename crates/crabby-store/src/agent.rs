@@ -2093,8 +2093,12 @@ impl AgentApi {
             Some(config) => RemoteStatusView {
                 configured: true,
                 source_label: Some(config.source_label.clone()),
-                manifest_url: Some(config.manifest_url.clone()),
-                mirror_urls: config.mirror_urls.clone(),
+                manifest_url: Some(crate::remote::redact_url_for_display(&config.manifest_url)),
+                mirror_urls: config
+                    .mirror_urls
+                    .iter()
+                    .map(|u| crate::remote::redact_url_for_display(u))
+                    .collect(),
                 pinned_key_configured: self.pinned_key.is_some(),
                 blockers,
             },
@@ -2583,9 +2587,20 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        // Cap total edges, not just rows: one row with
+        // 100k dependencies must refuse before the merge
+        // in the resolver turns quadratic.
+        let total_edges: usize = relations
+            .iter()
+            .map(|r| r.depends_on.len() + r.conflicts_with.len())
+            .sum::<usize>()
+            + ranged.len()
+            + policy.opt_in.len();
         if requested.len() > crate::deps::MAX_RESOLVE_APPS
             || relations.len() > crate::deps::MAX_RELATIONS
             || ranged.len() > crate::version_range::MAX_OPTIONAL_RELATIONS
+            || total_edges > crate::deps::MAX_RELATIONS
+            || policy.opt_in.len() > crate::deps::MAX_RESOLVE_APPS
         {
             self.log(
                 now,

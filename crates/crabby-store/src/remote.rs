@@ -354,9 +354,31 @@ pub fn parse_pubkey_hex(hex: &str) -> Result<[u8; 32]> {
 
 /// HTTPS everywhere; plain HTTP only to loopback. Credentials in the
 /// URL are refused (they would leak into logs/markers).
+/// Display form of a store URL: scheme, host and path
+/// only. Query strings can carry signed-URL tokens and
+/// userinfo is credential material; neither may reach
+/// errors, reports, status views or logs. The fetch
+/// itself still uses the exact URL (query included).
+pub fn redact_url_for_display(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(parsed) => {
+            let path = parsed.path.split('?').next().unwrap_or("/");
+            format!("{}://{}{}", parsed.scheme, parsed.host_header(), path)
+        }
+        Err(_) => "<unparseable url>".to_string(),
+    }
+}
+
 pub fn require_secure_url(url: &str) -> Result<Url> {
-    let parsed =
-        Url::parse(url).map_err(|e| RemoteError::Invalid(format!("bad url {url:?}: {e}")))?;
+    if url.contains('#') {
+        // The parser silently drops fragments; a store URL
+        // whose meaning rides in a fragment would fetch a
+        // different object than the one named. Refuse.
+        return invalid("store URLs must not contain a fragment");
+    }
+    // Parse errors from the core parser echo the raw URL;
+    // never forward them (query tokens / userinfo).
+    let parsed = Url::parse(url).map_err(|_| RemoteError::Invalid("bad url (redacted)".into()))?;
     if parsed.username.is_some() || parsed.password.is_some() {
         return invalid("store URLs must not contain credentials");
     }
@@ -585,7 +607,7 @@ pub fn fetch_bytes_conditional(
             if !send_validators {
                 return Err(RemoteError::Network(format!(
                     "HTTP 304 from {} without validators sent",
-                    url_to_string(&current)
+                    redact_url_for_display(&url_to_string(&current))
                 )));
             }
             // Prefer fresh validators from the 304; fall back
@@ -611,13 +633,13 @@ pub fn fetch_bytes_conditional(
                 "HTTP {} {} for {}",
                 response.status,
                 response.reason,
-                url_to_string(&current)
+                redact_url_for_display(&url_to_string(&current))
             )));
         }
         if response.body.len() as u64 > max_bytes {
             return invalid(format!(
                 "response from {} exceeds {max_bytes} byte cap",
-                url_to_string(&current)
+                redact_url_for_display(&url_to_string(&current))
             ));
         }
         let validators =
@@ -1967,7 +1989,7 @@ fn check_one_url(
                         manifest: cached.manifest,
                         offers,
                         freshness,
-                        source_url: url.to_string(),
+                        source_url: redact_url_for_display(url),
                         not_modified: true,
                         mirrors_tried: 0,
                     });
@@ -1997,7 +2019,7 @@ fn check_one_url(
         manifest: signed.manifest,
         offers,
         freshness,
-        source_url: url.to_string(),
+        source_url: redact_url_for_display(url),
         not_modified,
         mirrors_tried: 0,
     })
