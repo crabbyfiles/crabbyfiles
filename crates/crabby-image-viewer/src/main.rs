@@ -46,7 +46,6 @@
 //! variant, so edit sliders publish as buttons whose labels
 //! carry the value and the arrow-key adjustment.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::PathBuf;
@@ -82,8 +81,9 @@ use crabby_image_viewer::{
     tiff_page_info, Rotation, ViewTransform,
 };
 use crabby_suite_ui::chrome as suite;
-use crabby_suite_ui::{app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, Hits, SuiteA11y};
-use crabby_text::{AlphaBitmap, Font};
+use crabby_suite_ui::{
+    app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, Hits, SuiteA11y, Text,
+};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Image, Painter};
@@ -336,82 +336,23 @@ fn render_physical_size(logical: (u32, u32), scale: f32) -> (u32, u32) {
     )
 }
 
-// ---------- text (same pattern as crabby-shell) ----------
-struct Text {
-    font: Option<Font>,
-    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
-}
-impl Text {
-    fn load() -> Self {
-        // Shared density/scale/text settings (Shell/Explorer
-        // Settings) drive this app's text, buttons and rows.
-        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
-        DENSITY_ONCE.call_once(|| {
-            crabby_suite_ui::load_and_publish_density();
-        });
-        Self {
-            font: crabby_text::load_ui_font(),
-            cache: RefCell::new(HashMap::new()),
-        }
-    }
-    fn width(&self, s: &str, size: f32) -> f32 {
-        let size = size * crabby_suite_ui::current_density().text();
-        self.font
-            .as_ref()
-            .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55)
-    }
-    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
-        let size = size * crabby_suite_ui::current_density().text();
-        let Some(font) = &self.font else { return };
-        let k = p.scale();
-        let ds = size * k;
-        let mut pen = x;
-        for ch in s.chars() {
-            let key = (ch, (ds * 16.0).round() as u32);
-            let mut cache = self.cache.borrow_mut();
-            if !cache.contains_key(&key) {
-                let gid = font.glyph_id(ch);
-                let adv = font.advance(gid) * size / font.units_per_em() as f32;
-                cache.insert(key, (font.rasterize(gid, ds), adv));
-            }
-            let (bmp, adv) = &cache[&key];
-            let adv = *adv;
-            p.glyph_at(
-                bmp,
-                pen + bmp.left as f32 / k,
-                baseline - bmp.top as f32 / k,
-                color,
-            );
-            drop(cache);
-            pen += adv;
-        }
-    }
-    fn fit(&self, s: &str, size: f32, max: f32) -> String {
-        if self.width(s, size) <= max {
-            return s.into();
-        }
-        let mut out = String::new();
-        for ch in s.chars() {
-            if self.width(&out, size) + self.width("…", size) > max {
-                break;
-            }
-            out.push(ch);
-        }
-        out.push('…');
-        out
-    }
-    fn centered(&self, p: &mut Painter, s: &str, r: Rect, size: f32, color: Color) {
-        let label = self.fit(s, size, r.width() - 10.0);
-        self.draw(
-            p,
-            &label,
-            r.center().x - self.width(&label, size) / 2.0,
-            r.center().y + size * 0.36,
-            size,
-            color,
-        );
-    }
+// Text rendering uses the shared `crabby_suite_ui::Text`
+// (imported above): load/width/fit/draw signatures match the
+// former local copy. The app-specific rect-centered label
+// below keeps its exact geometry (fit to `width - 10`,
+// baseline `center.y + size * 0.36`) on the shared
+// `fit` + `draw_center` with `bold = false`.
+fn centered_label(text: &Text, p: &mut Painter, s: &str, r: Rect, size: f32, color: Color) {
+    let label = text.fit(s, size, r.width() - 10.0);
+    text.draw_center(
+        p,
+        &label,
+        r.center().x,
+        r.center().y + size * 0.36,
+        size,
+        color,
+        false,
+    );
 }
 
 // ---------- model ----------
@@ -3360,7 +3301,7 @@ fn pill_button(
     } else {
         ip.ink
     };
-    text.centered(p, label, rect, size, ink);
+    centered_label(text, p, label, rect, size, ink);
 }
 
 /// Toolbar pill on the dark teal-navy chrome (all themes):
@@ -3396,7 +3337,7 @@ fn chrome_button(
     } else {
         ip.chrome_ink
     };
-    text.centered(p, label, rect, size, ink);
+    centered_label(text, p, label, rect, size, ink);
 }
 
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
@@ -3606,7 +3547,8 @@ fn draw_canvas(
         let card = Rect::new(vp.center().x - 300.0, vp.center().y - 70.0, 600.0, 140.0);
         p.rounded_rect(card, 14.0, ip.error_card);
         p.border(card, 14.0, 1.0, ip.on_pill.with_alpha(50));
-        text.centered(
+        centered_label(
+            text,
             p,
             strings(app.locale).could_not_open,
             Rect::new(card.x(), card.y() + 18.0, card.width(), 30.0),
@@ -3614,14 +3556,16 @@ fn draw_canvas(
             ip.on_pill,
         );
         let msg = text.fit(err, 13.0, card.width() - 40.0);
-        text.centered(
+        centered_label(
+            text,
             p,
             &msg,
             Rect::new(card.x(), card.y() + 58.0, card.width(), 24.0),
             13.0,
             ip.on_pill.with_alpha(180),
         );
-        text.centered(
+        centered_label(
+            text,
             p,
             "Use ‹ › to move to another image in the folder",
             Rect::new(card.x(), card.y() + 92.0, card.width(), 24.0),
@@ -3679,7 +3623,7 @@ fn draw_canvas(
             };
             let pill = Rect::new(rect.x() + 12.0, rect.y() + 12.0, 74.0, 26.0);
             p2.rounded_rect(pill, 13.0, ip.pill);
-            text.centered(&mut p2, label, pill, 12.0, ip.on_pill);
+            centered_label(text, &mut p2, label, pill, 12.0, ip.on_pill);
         }
         return;
     }
@@ -3736,7 +3680,7 @@ fn draw_canvas(
                 26.0,
             );
             p2.rounded_rect(pill, 13.0, ip.pill);
-            text.centered(&mut p2, &label, pill, 12.5, ip.on_pill);
+            centered_label(text, &mut p2, &label, pill, 12.5, ip.on_pill);
         }
         return;
     }
@@ -3772,7 +3716,7 @@ fn draw_canvas(
         let hw = text.width(hint, 12.0) + 24.0;
         let pill = Rect::new(vp.right() - hw - 14.0, vp.bottom() - 40.0, hw, 28.0);
         p.rounded_rect(pill, 14.0, ip.pill.with_alpha(150));
-        text.centered(p, hint, pill, 12.0, ip.on_pill.with_alpha(210));
+        centered_label(text, p, hint, pill, 12.0, ip.on_pill.with_alpha(210));
     }
     if let Some(player) = &app.anim {
         // Animation chip: format, frame position, loop behaviour.
@@ -3823,9 +3767,10 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, vp: Rect, ip: &ImagePalet
     p.circle(Point::new(c.x - 16.0, c.y - 104.0), 4.5, ip.canvas);
     p.circle(Point::new(c.x + 16.0, c.y - 104.0), 4.5, ip.canvas);
     let title = Rect::new(vp.x(), c.y - 24.0, vp.width(), 36.0);
-    text.centered(p, "Crabby Image Viewer", title, 28.0, ip.on_pill);
+    centered_label(text, p, "Crabby Image Viewer", title, 28.0, ip.on_pill);
     let sub = Rect::new(vp.x(), c.y + 16.0, vp.width(), 26.0);
-    text.centered(
+    centered_label(
+        text,
         p,
         strings(app.locale).drop_hint,
         sub,
@@ -3833,7 +3778,8 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, vp: Rect, ip: &ImagePalet
         ip.on_pill.with_alpha(190),
     );
     let sub2 = Rect::new(vp.x(), c.y + 42.0, vp.width(), 26.0);
-    text.centered(
+    centered_label(
+        text,
         p,
         strings(app.locale).drop_hint2,
         sub2,
@@ -3850,11 +3796,19 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, vp: Rect, ip: &ImagePalet
             ip.accent
         },
     );
-    text.centered(p, strings(app.locale).open_demo, btn, 15.0, ip.on_accent);
+    centered_label(
+        text,
+        p,
+        strings(app.locale).open_demo,
+        btn,
+        15.0,
+        ip.on_accent,
+    );
     let rects = recent_rects(app, vp);
     if !rects.is_empty() {
         let head = Rect::new(vp.x(), vp.center().y + 140.0, vp.width(), 22.0);
-        text.centered(
+        centered_label(
+            text,
             p,
             strings(app.locale).recent,
             head,
@@ -3869,7 +3823,7 @@ fn draw_empty(app: &App, text: &Text, p: &mut Painter, vp: Rect, ip: &ImagePalet
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            text.centered(p, &name, r, 14.0, ip.on_pill.with_alpha(220));
+            centered_label(text, p, &name, r, 14.0, ip.on_pill.with_alpha(220));
         }
     }
 }
@@ -3938,7 +3892,7 @@ fn draw_filmstrip(
         let mut p = Painter::new(fb);
         p.set_scale(scale);
         if thumb.is_none() {
-            text.centered(&mut p, "?", r, 18.0, ip.on_pill.with_alpha(120));
+            centered_label(text, &mut p, "?", r, 18.0, ip.on_pill.with_alpha(120));
         }
         if app
             .lib_id_of(i)
@@ -4005,7 +3959,14 @@ fn draw_grid(
         let mut p = Painter::new(fb);
         p.set_scale(scale);
         if thumb.is_none() {
-            text.centered(&mut p, "?", img_rect, 22.0, ip.on_pill.with_alpha(120));
+            centered_label(
+                text,
+                &mut p,
+                "?",
+                img_rect,
+                22.0,
+                ip.on_pill.with_alpha(120),
+            );
         }
         if i == app.index {
             p.border(r, 10.0, 2.5, ip.accent);
@@ -4488,7 +4449,7 @@ fn draw_tools(
             if member == group.keeper {
                 let pill = Rect::new(r.x() + 14.0, y - 13.0, 62.0, 18.0);
                 p.rounded_rect(pill, 9.0, ip.accent);
-                text.centered(&mut p, t.keeper, pill, 10.5, ip.on_accent);
+                centered_label(text, &mut p, t.keeper, pill, 10.5, ip.on_accent);
             }
             let line = text.fit(&format!("{name}   {detail}"), 13.0, r.width() - 110.0);
             text.draw(&mut p, &line, r.x() + 88.0, y, 13.0, ip.muted);
@@ -4654,7 +4615,7 @@ fn draw_albums(
         let pill_w = text.width(kind_label, 10.0) + 16.0;
         let pill = Rect::new(r.x() + 10.0, r.y() + 10.0, pill_w, 20.0);
         p.rounded_rect(pill, 10.0, ip.accent);
-        text.centered(&mut p, kind_label, pill, 10.0, ip.on_accent);
+        centered_label(text, &mut p, kind_label, pill, 10.0, ip.on_accent);
         let name = text.fit(name, 15.0, r.width() - 20.0);
         text.draw(&mut p, &name, r.x() + 12.0, r.bottom() - 30.0, 15.0, ip.ink);
         text.draw(
