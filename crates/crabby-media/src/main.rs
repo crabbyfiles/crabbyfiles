@@ -58,6 +58,9 @@
 //!   linearly, so labels keep fitting at 125%/150%.
 //!   CRABBY_MEDIA_RENDER_STATE=search-no-matches|queue-shuffle|recent|keyboard|settings
 //!     (screenshot states; unknown names are inert)
+//!   CRABBY_MEDIA_RENDER_SIZE=<w>x<h>  logical render window
+//!     (e.g. 2560x1440 desktop, 1366x768 laptop; strict parse,
+//!     default 1280x800; layout adapts, UI scale still applies)
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -97,6 +100,110 @@ const NAVY_DEEP: Color = Color::rgb(0x0d, 0x1f, 0x36);
 const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
 const PAPER: Color = Color::rgb(0xf7, 0xf2, 0xe9);
 const PAPER_CARD: Color = Color::rgb(0xff, 0xfd, 0xf8);
+/// Media's allowed per-app accent: deep teal, always blended
+/// with the suite palette's `info` token (never a Media-only
+/// palette). Coral (`suite::palette().accent`) stays primary.
+const TEAL_DEEP: Color = Color::rgb(0x0b, 0x5e, 0x63);
+const TEAL_BRIGHT: Color = Color::rgb(0x2d, 0xc4, 0xb6);
+
+/// Unified-system tokens for Media surfaces, derived from
+/// `suite::palette` + density metrics. One place computes every
+/// surface/ink so draw and contrast tests share the values.
+#[derive(Clone, Copy)]
+struct MediaPalette {
+    bg_top: Color,
+    bg_bottom: Color,
+    chrome: Color,
+    chrome_bottom: Color,
+    sidebar: Color,
+    content: Color,
+    card: Color,
+    ink: Color,
+    muted: Color,
+    line: Color,
+    accent: Color,
+    accent_ink: Color,
+    on_accent: Color,
+    teal: Color,
+    teal_soft: Color,
+    shadow: Color,
+}
+
+fn media_palette(kind: ThemeKind) -> MediaPalette {
+    let pal = suite::palette(kind);
+    match kind {
+        ThemeKind::Light => MediaPalette {
+            bg_top: PAPER,
+            bg_bottom: PAPER.lerp(TEAL_DEEP, 0.06),
+            chrome: NAVY_DEEP.lerp(TEAL_DEEP, 0.22),
+            chrome_bottom: NAVY.lerp(TEAL_DEEP, 0.30),
+            sidebar: NAVY.lerp(TEAL_DEEP, 0.26),
+            content: PAPER_CARD,
+            card: Color::WHITE,
+            ink: Color::rgb(0x1c, 0x2b, 0x3a),
+            muted: Color::rgb(0x4f, 0x5f, 0x6d),
+            line: Color::rgb(0xdf, 0xd6, 0xc4),
+            accent: pal.accent,
+            accent_ink: pal.accent_ink,
+            on_accent: pal.on_accent,
+            teal: pal.info.lerp(TEAL_DEEP, 0.25),
+            teal_soft: pal.info.with_alpha(30),
+            shadow: pal.shadow,
+        },
+        ThemeKind::Dark => MediaPalette {
+            bg_top: Color::rgb(0x0b, 0x1d, 0x29),
+            bg_bottom: Color::rgb(0x07, 0x14, 0x20),
+            chrome: Color::rgb(0x08, 0x18, 0x24),
+            chrome_bottom: Color::rgb(0x0c, 0x24, 0x31),
+            sidebar: Color::rgb(0x0d, 0x23, 0x30),
+            content: Color::rgb(0x10, 0x26, 0x33),
+            card: Color::WHITE.with_alpha(16),
+            ink: Color::WHITE,
+            muted: Color::rgb(0xb4, 0xc9, 0xd6),
+            line: Color::WHITE.with_alpha(36),
+            accent: pal.accent,
+            accent_ink: pal.accent_ink,
+            on_accent: pal.on_accent,
+            teal: TEAL_BRIGHT.lerp(pal.info, 0.30),
+            teal_soft: TEAL_BRIGHT.with_alpha(34),
+            shadow: pal.shadow,
+        },
+        ThemeKind::Glass => MediaPalette {
+            bg_top: Color::rgb(0x0e, 0x33, 0x42),
+            bg_bottom: Color::rgb(0x05, 0x12, 0x1c),
+            chrome: Color::rgb(0x07, 0x20, 0x2c).with_alpha(205),
+            chrome_bottom: Color::rgb(0x0a, 0x2b, 0x38).with_alpha(205),
+            sidebar: Color::rgb(0x0a, 0x2a, 0x38).with_alpha(175),
+            content: Color::rgb(0x0d, 0x24, 0x31).with_alpha(228),
+            card: Color::WHITE.with_alpha(22),
+            ink: Color::WHITE,
+            muted: Color::rgb(0xc2, 0xd8, 0xde),
+            line: Color::WHITE.with_alpha(44),
+            accent: pal.accent,
+            accent_ink: pal.accent_ink,
+            on_accent: pal.on_accent,
+            teal: TEAL_BRIGHT.lerp(pal.info, 0.22),
+            teal_soft: TEAL_BRIGHT.with_alpha(42),
+            shadow: pal.shadow,
+        },
+    }
+}
+
+/// WCAG contrast ratio between two opaque colors.
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (la, lb) = (a.relative_luminance(), b.relative_luminance());
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Card corner radius from density tokens, clamped to the
+/// unified 10-14px card language.
+fn card_radius() -> f32 {
+    (crabby_suite_ui::density_metrics().radius_xl + 2.0 * layout_s()).clamp(10.0, 14.0)
+}
+fn control_radius() -> f32 {
+    crabby_suite_ui::density_metrics().radius_md + 2.0 * layout_s()
+}
 
 // ---------- text (same approach as crabby-shell) ----------
 struct Text {
@@ -1107,12 +1214,33 @@ fn layout_s() -> f32 {
 /// painter scale grow with the percent, mirroring a HiDPI
 /// window at that display scale. 100% is the historical size.
 fn render_dimensions(ui_scale_pct: u16) -> (u32, u32, f32) {
+    render_dimensions_for((1280, 800), ui_scale_pct)
+}
+/// Framebuffer size for a logical window at a UI-scale percent.
+fn render_dimensions_for(logical: (u32, u32), ui_scale_pct: u16) -> (u32, u32, f32) {
     let scale = ui_scale_pct as f32 / 100.0;
     (
-        (1280.0 * scale).round() as u32,
-        (800.0 * scale).round() as u32,
+        (logical.0 as f32 * scale).round() as u32,
+        (logical.1 as f32 * scale).round() as u32,
         scale,
     )
+}
+/// Strict `CRABBY_MEDIA_RENDER_SIZE` parse: exactly
+/// `<digits>x<digits>`, no spaces/signs/leading zeros, within
+/// sane window bounds. Anything else is refused, never guessed.
+fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (w, h) = v.split_once('x')?;
+    let parse = |t: &str| -> Option<u32> {
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if t.len() > 1 && t.starts_with('0') {
+            return None;
+        }
+        t.parse().ok()
+    };
+    let (w, h) = (parse(w)?, parse(h)?);
+    ((640..=5120).contains(&w) && (480..=2880).contains(&h)).then_some((w, h))
 }
 /// Density-scaled (was const 52.0 at 100%).
 fn title_h() -> f32 {
@@ -1121,8 +1249,31 @@ fn title_h() -> f32 {
 fn side_w() -> f32 {
     216.0 * layout_s()
 }
+/// Sidebar width adapts to window width: compact on laptop
+/// widths, roomier on desktop, canonical 216 at 1280.
+fn side_w_for(w: f32) -> f32 {
+    let base = if w >= 2000.0 {
+        248.0
+    } else if w < 1100.0 {
+        184.0
+    } else {
+        216.0
+    };
+    base * layout_s()
+}
 fn right_w() -> f32 {
     264.0 * layout_s()
+}
+fn right_w_for(w: f32) -> f32 {
+    if w >= 2000.0 {
+        324.0 * layout_s()
+    } else {
+        right_w()
+    }
+}
+/// Inset between window edge / panes and floating surfaces.
+fn float_margin() -> f32 {
+    crabby_suite_ui::density_metrics().space_md.max(10.0 * layout_s())
 }
 fn now_h() -> f32 {
     118.0 * layout_s()
@@ -1151,31 +1302,70 @@ fn chip_h() -> f32 {
 
 fn right_panel(w: f32) -> Option<Rect> {
     if w >= 1080.0 {
-        Some(Rect::new(w - right_w(), title_h(), right_w(), 0.0))
+        Some(Rect::new(w - right_w_for(w), title_h(), right_w_for(w), 0.0))
     } else {
         None
     }
 }
+/// Full right-pane rect (inset card), shared by draw/click.
+fn right_rect(w: f32, h: f32) -> Option<Rect> {
+    right_panel(w).map(|r| {
+        let m = float_margin() * 0.8;
+        Rect::new(
+            r.x() + m * 0.5,
+            title_h() + m,
+            r.width() - m * 1.5,
+            h - title_h() - now_h() - m,
+        )
+    })
+}
+/// Main content card: inset from sidebar/right pane/player so
+/// its rounded corners clip against the window background.
+/// Every draw/click path derives from this one rect.
 fn main_rect(w: f32, h: f32) -> Rect {
     let right = if right_panel(w).is_some() {
-        right_w()
+        right_w_for(w)
     } else {
         0.0
     };
+    let m = float_margin() * 0.8;
     Rect::new(
-        side_w(),
-        title_h(),
-        w - side_w() - right,
-        h - title_h() - now_h(),
+        side_w_for(w) + m,
+        title_h() + m,
+        w - side_w_for(w) - right - m * 1.5,
+        h - title_h() - now_h() - m,
     )
 }
-/// Column-header baseline: below the action chips at any scale.
+/// Library featured-albums strip height (0 when not shown).
+fn hero_h(view: View, query_empty: bool, main: Rect) -> f32 {
+    if view == View::Library && query_empty && main.width() >= 620.0 && main.height() >= 430.0 {
+        104.0 * layout_s()
+    } else {
+        0.0
+    }
+}
+fn hero_rect(main: Rect) -> Rect {
+    Rect::new(
+        main.x() + 24.0 * layout_s(),
+        main.y() + 78.0 * layout_s() + chip_h() + 14.0 * layout_s(),
+        main.width() - 48.0 * layout_s(),
+        hero_h(View::Library, true, main),
+    )
+}
+/// Column-header baseline: below chips (+ hero) at any scale.
 fn head_y(main: Rect) -> f32 {
-    main.y() + 78.0 * layout_s() + chip_h() + 18.0 * layout_s()
+    head_y_for(main, 0.0)
+}
+fn head_y_for(main: Rect, hero: f32) -> f32 {
+    main.y() + 78.0 * layout_s() + chip_h() + 18.0 * layout_s() + hero
+        + if hero > 0.0 { 14.0 * layout_s() } else { 0.0 }
 }
 fn rows_top(h: f32) -> f32 {
     let _ = h;
-    title_h() + 78.0 * layout_s() + chip_h() + 30.0 * layout_s()
+    title_h() + float_margin() * 0.8 + 78.0 * layout_s() + chip_h() + 30.0 * layout_s()
+}
+fn rows_top_for(main: Rect, hero: f32) -> f32 {
+    head_y_for(main, hero) + 12.0 * layout_s()
 }
 
 /// Action chip labels for the current view (see `App::action`).
@@ -1212,11 +1402,30 @@ fn action_chip_rect(main: Rect, i: usize) -> Rect {
     }
     Rect::new(x, main.y() + 78.0 * layout_s(), widths[i], chip_h())
 }
+/// Unified command-toolbar pill group enclosing the action
+/// chips (drawn behind them; chips keep their hit rects).
+fn command_toolbar_rect(main: Rect, count: usize) -> Rect {
+    if count == 0 {
+        return Rect::new(main.x() + 18.0 * layout_s(), main.y() + 72.0 * layout_s(), 0.0, 0.0);
+    }
+    let first = action_chip_rect(main, 0);
+    let last = action_chip_rect(main, count - 1);
+    let pad = 6.0 * layout_s();
+    Rect::new(
+        first.x() - pad,
+        first.y() - pad,
+        last.right() - first.x() + pad * 2.0,
+        chip_h() + pad * 2.0,
+    )
+}
 fn nav_rect(i: usize) -> Rect {
+    nav_rect_for(1280.0, i)
+}
+fn nav_rect_for(w: f32, i: usize) -> Rect {
     Rect::new(
         12.0 * layout_s(),
         title_h() + 56.0 * layout_s() + i as f32 * (nav_row_h() + 6.0 * layout_s()),
-        side_w() - 24.0 * layout_s(),
+        side_w_for(w) - 24.0 * layout_s(),
         nav_row_h(),
     )
 }
@@ -1233,36 +1442,85 @@ fn theme_seg_rect(w: f32, i: usize) -> Rect {
         h,
     )
 }
+/// Titlebar command pill: fully rounded search field, width
+/// adapts (252 canonical, wider on desktop, never under the
+/// logo/title cluster on narrow windows).
 fn search_rect(w: f32) -> Rect {
     let v = layout_s();
     let h = titlebar_control_h();
+    let width = (w * 0.24).clamp(200.0 * v, 430.0 * v);
     Rect::new(
-        w - 222.0 * v - 16.0 * v - 252.0 * v,
+        w - 222.0 * v - 16.0 * v - width,
         (title_h() - h) / 2.0,
-        252.0 * v,
+        width,
         h,
     )
+}
+/// Floating player bar: inset from every window edge with
+/// rounded clipped corners, in all themes. All transport /
+/// progress / volume / CC geometry derives from this rect.
+fn player_bar_rect(w: f32, h: f32) -> Rect {
+    let m = float_margin();
+    Rect::new(m, h - now_h() + m * 0.55, w - m * 2.0, now_h() - m * 1.1)
 }
 fn transport_cx(w: f32) -> f32 {
     w / 2.0 + 30.0 * layout_s()
 }
+fn transport_cy(h: f32) -> f32 {
+    // Window width only affects x; y derives from the bar.
+    player_bar_rect(1280.0, h).y() + 34.0 * layout_s()
+}
 fn play_rect(w: f32, h: f32) -> Rect {
     let v = layout_s();
     Rect::new(
-        transport_cx(w) - 26.0 * v,
-        h - now_h() + 14.0 * v,
-        52.0 * v,
-        52.0 * v,
+        transport_cx(w) - 25.0 * v,
+        transport_cy(h) - 25.0 * v,
+        50.0 * v,
+        50.0 * v,
     )
 }
 fn progress_rect(w: f32, h: f32) -> Rect {
-    // Width stays 420 logical px so the track never runs under
-    // the volume/subtitle cluster at 150%.
+    // Adaptive width, capped so the track never runs under the
+    // volume/subtitle cluster (right 300px) at any width/scale.
+    let bar = player_bar_rect(w, h);
+    let max_w = (w - 300.0 * layout_s() - 24.0 * layout_s()) - (transport_cx(w) - 320.0);
+    let width = (w * 0.34).clamp(280.0, 640.0).min(max_w.max(200.0));
     Rect::new(
-        transport_cx(w) - 210.0,
-        h - now_h() + 76.0 * layout_s(),
-        420.0,
+        transport_cx(w) - width / 2.0,
+        bar.y() + 64.0 * layout_s(),
+        width,
         14.0 * layout_s(),
+    )
+}
+/// Right-cluster origin (subtitles/volume) inside the bar.
+fn cluster_x(w: f32) -> f32 {
+    player_bar_rect(w, 800.0).right() - 288.0 * layout_s()
+}
+fn volume_hit_rect(w: f32, h: f32) -> Rect {
+    let v = layout_s();
+    Rect::new(
+        cluster_x(w) + 40.0 * v,
+        player_bar_rect(w, h).y() + 42.0 * v,
+        120.0 * v,
+        24.0 * v,
+    )
+}
+fn mute_hit_rect(w: f32, h: f32) -> Rect {
+    let v = layout_s();
+    Rect::new(
+        cluster_x(w),
+        player_bar_rect(w, h).y() + 40.0 * v,
+        36.0 * v,
+        28.0 * v,
+    )
+}
+fn cc_hit_rect(w: f32, h: f32) -> Rect {
+    let v = layout_s();
+    Rect::new(
+        cluster_x(w),
+        player_bar_rect(w, h).y() + 8.0 * v,
+        150.0 * v,
+        28.0 * v,
     )
 }
 
@@ -1501,74 +1759,58 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     let t = &app.theme;
     let glass = t.is_glass();
     let dark = t.is_dark();
+    let mp = media_palette(t.kind);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
 
-    // Background: paper (light), deep navy (dark), gradient (glass).
+    // Background: paper (light), teal-tinted navy (dark),
+    // deep teal-navy gradient + teal/coral glow (glass).
     if glass {
-        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, NAVY, NAVY_DEEP);
-        p.circle(Point::new(w * 0.86, h * 0.16), 170.0, CRAB.with_alpha(34));
-        p.circle(
-            Point::new(w * 0.10, h * 0.88),
-            130.0,
-            Color::rgb(0x4c, 0xc2, 0xff).with_alpha(26),
-        );
+        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, mp.bg_top, mp.bg_bottom);
+        p.circle(Point::new(w * 0.84, h * 0.14), 190.0, mp.teal.with_alpha(38));
+        p.circle(Point::new(w * 0.10, h * 0.90), 140.0, CRAB.with_alpha(26));
+        p.circle(Point::new(w * 0.52, h * 0.98), 170.0, mp.teal.with_alpha(22));
     } else if dark {
-        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgb(0x10, 0x1a, 0x28));
+        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, mp.bg_top, mp.bg_bottom);
+        p.circle(Point::new(w * 0.88, h * 0.10), 150.0, mp.teal.with_alpha(16));
     } else {
-        p.fill_rect(Rect::new(0.0, 0.0, w, h), PAPER);
+        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, mp.bg_top, mp.bg_bottom);
     }
-    let content_bg = if glass {
-        t.dialog_surface() // opaque content; glass is chrome only
-    } else if dark {
-        Color::rgb(0x16, 0x23, 0x35)
-    } else {
-        PAPER_CARD
-    };
-    let ink = if dark {
-        Color::WHITE
-    } else {
-        Color::rgb(0x1c, 0x2b, 0x3a)
-    };
-    let muted = if dark {
-        Color::rgb(0xa9, 0xbc, 0xd2)
-    } else {
-        Color::rgb(0x5d, 0x6b, 0x7a)
-    };
-    let line_c = if dark {
-        Color::WHITE.with_alpha(36)
-    } else {
-        Color::rgb(0xe3, 0xda, 0xc9)
-    };
+    let (ink, muted, line_c) = (mp.ink, mp.muted, mp.line);
 
     draw_titlebar(app, text, &mut p, w);
-    draw_sidebar(app, text, &mut p, h, glass);
+    draw_sidebar(app, text, &mut p, w, h, glass);
 
-    // Main content card
+    // Main content card (rounded, clipped corners).
     let main = main_rect(w, h);
-    p.fill_rect(main, content_bg);
+    let rad = card_radius();
+    p.rounded_rect(
+        Rect::new(main.x(), main.y() + 3.0, main.width(), main.height()),
+        rad,
+        mp.shadow,
+    );
+    if glass {
+        p.glass_panel(main, rad, mp.content, 6.0);
+    } else {
+        p.rounded_rect(main, rad, mp.content);
+    }
+    p.border(main, rad, 1.0, line_c);
     draw_main(app, text, &mut p, main, ink, muted, line_c, dark);
 
-    if let Some(mut right) = right_panel(w) {
-        right = Rect::new(right.x(), title_h(), right_w(), h - title_h() - now_h());
-        if glass {
-            p.glass_panel(right, 0.0, NAVY.with_alpha(170), 6.0);
-        } else {
-            p.fill_rect(
-                right,
-                if dark {
-                    Color::rgb(0x12, 0x1e, 0x30)
-                } else {
-                    Color::rgb(0xf1, 0xe9, 0xda)
-                },
-            );
-        }
-        p.line(
-            Point::new(right.x(), title_h()),
-            Point::new(right.x(), h - now_h()),
-            1.0,
-            line_c,
+    if let Some(right) = right_rect(w, h) {
+        p.rounded_rect(
+            Rect::new(right.x(), right.y() + 3.0, right.width(), right.height()),
+            rad,
+            mp.shadow,
         );
+        if glass {
+            p.glass_panel(right, rad, mp.sidebar, 6.0);
+        } else if dark {
+            p.rounded_rect(right, rad, mp.sidebar);
+        } else {
+            p.rounded_rect(right, rad, Color::rgb(0xf1, 0xe9, 0xda).lerp(TEAL_DEEP, 0.05));
+        }
+        p.border(right, rad, 1.0, line_c);
         draw_right(app, text, &mut p, right, ink, muted, line_c, dark);
     }
 
@@ -1577,12 +1819,19 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 
 fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
     let v = layout_s();
-    p.fill_rect(Rect::new(0.0, 0.0, w, title_h()), NAVY_DEEP);
-    crab_mark(p, 30.0 * v, title_h() / 2.0, 15.0 * v);
+    let mp = media_palette(app.theme.kind);
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, title_h()),
+        0.0,
+        mp.chrome,
+        mp.chrome_bottom,
+    );
+    // Small crab mark (16-20px), no app-icon tile.
+    crab_mark(p, 26.0 * v, title_h() / 2.0, 9.5 * v);
     text.draw(
         p,
         "Crabby Media",
-        56.0 * v,
+        46.0 * v,
         title_h() / 2.0 + 7.0 * v,
         17.0,
         Color::WHITE,
@@ -1592,21 +1841,22 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
             p,
             text,
             app.locale.tr("demo"),
-            56.0 * v + text.width("Crabby Media", 17.0) + 12.0 * v,
+            46.0 * v + text.width("Crabby Media", 17.0) + 12.0 * v,
             (title_h() - pill_h()) / 2.0,
             CRAB,
             Color::WHITE,
         );
     }
-    // Search field
+    // Search command pill (fully rounded, suite tokens).
     let sr = search_rect(w);
-    p.rounded_rect(sr, 8.0, Color::WHITE.with_alpha(24));
+    let sr_rad = sr.height() / 2.0;
+    p.rounded_rect(sr, sr_rad, Color::WHITE.with_alpha(24));
     p.border(
         sr,
-        8.0,
+        sr_rad,
         if app.search_focus { 2.0 } else { 1.0 },
         if app.search_focus {
-            CRAB
+            mp.teal
         } else {
             Color::WHITE.with_alpha(52)
         },
@@ -1652,7 +1902,22 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
             Color::WHITE,
         );
     }
-    // Theme segmented control
+    // Theme segmented control: one pill track, pill thumb.
+    let seg_first = theme_seg_rect(w, 0);
+    let seg_last = theme_seg_rect(w, 2);
+    let seg_track = Rect::new(
+        seg_first.x() - 4.0 * v,
+        seg_first.y() - 4.0 * v,
+        seg_last.right() - seg_first.x() + 8.0 * v,
+        seg_first.height() + 8.0 * v,
+    );
+    p.rounded_rect(seg_track, seg_track.height() / 2.0, Color::WHITE.with_alpha(16));
+    p.border(
+        seg_track,
+        seg_track.height() / 2.0,
+        1.0,
+        Color::WHITE.with_alpha(40),
+    );
     for (i, (label, kind)) in [
         (app.locale.tr("light"), ThemeKind::Light),
         (app.locale.tr("dark"), ThemeKind::Dark),
@@ -1672,7 +1937,7 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
                 suite::BtnState::default(),
             );
         } else {
-            p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(20));
+            p.rounded_rect(r, r.height() / 2.0, Color::WHITE.with_alpha(10));
         }
         let tw = text.width(label, 12.5);
         text.draw(
@@ -1690,13 +1955,14 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
     }
 }
 
-fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
+fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, glass: bool) {
     let v = layout_s();
-    let side = Rect::new(0.0, title_h(), side_w(), h - title_h() - now_h());
+    let mp = media_palette(app.theme.kind);
+    let side = Rect::new(0.0, title_h(), side_w_for(w), h - title_h() - now_h());
     if glass {
-        p.glass_panel(side, 0.0, NAVY.with_alpha(165), 6.0);
+        p.glass_panel(side, 0.0, mp.sidebar, 6.0);
     } else {
-        p.fill_rect(side, NAVY);
+        p.rounded_rect_gradient(side, 0.0, mp.sidebar, mp.chrome_bottom);
     }
     text.draw(
         p,
@@ -1751,10 +2017,15 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
         ),
     ];
     for (i, (view, label, count)) in nav.iter().enumerate() {
-        let r = nav_rect(i);
+        let r = nav_rect_for(w, i);
         let active = app.view == *view;
         if active {
-            p.rounded_rect(r, 8.0, CRAB.with_alpha(235));
+            p.rounded_rect(r, control_radius() + 2.0, mp.accent.with_alpha(235));
+            p.rounded_rect(
+                Rect::new(r.x() + 5.0 * v, r.center().y - 9.0 * v, 3.0 * v, 18.0 * v),
+                1.5,
+                mp.teal,
+            );
         }
         let fg = if active {
             Color::WHITE
@@ -1798,11 +2069,11 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
     let card = Rect::new(
         12.0 * v,
         h - now_h() - 12.0 * v - card_h,
-        side_w() - 24.0 * v,
+        side_w_for(w) - 24.0 * v,
         card_h,
     );
-    p.rounded_rect(card, 10.0, Color::WHITE.with_alpha(18));
-    p.border(card, 10.0, 1.0, Color::WHITE.with_alpha(44));
+    p.rounded_rect(card, card_radius(), Color::WHITE.with_alpha(18));
+    p.border(card, card_radius(), 1.0, mp.teal.with_alpha(90));
     pill(
         p,
         text,
@@ -2909,24 +3180,33 @@ fn draw_nowbar(
     glass: bool,
 ) {
     let v = layout_s();
-    let bar = Rect::new(0.0, h - now_h(), w, now_h());
+    let mp = media_palette(app.theme.kind);
+    // Floating glass player bar: inset, shadow, clipped corners.
+    let bar = player_bar_rect(w, h);
+    let rad = card_radius() + 4.0 * v;
+    p.rounded_rect(
+        Rect::new(bar.x(), bar.y() + 4.0 * v, bar.width(), bar.height()),
+        rad,
+        mp.shadow,
+    );
     if glass {
-        p.glass_panel(bar, 0.0, NAVY_DEEP.with_alpha(215), 7.0);
+        p.glass_panel(bar, rad, mp.chrome, 7.0);
+    } else if dark {
+        p.rounded_rect_gradient(bar, rad, mp.chrome_bottom, mp.chrome);
     } else {
-        p.fill_rect(
+        p.rounded_rect_gradient(
             bar,
-            if dark {
-                Color::rgb(0x0c, 0x17, 0x26)
-            } else {
-                Color::rgb(0xef, 0xe6, 0xd6)
-            },
+            rad,
+            Color::rgb(0xf4, 0xec, 0xdc).lerp(TEAL_DEEP, 0.07),
+            Color::rgb(0xe9, 0xdf, 0xc9).lerp(TEAL_DEEP, 0.10),
         );
     }
-    p.line(
-        Point::new(0.0, h - now_h()),
-        Point::new(w, h - now_h()),
+    p.border(bar, rad, 1.0, if glass || dark { mp.teal.with_alpha(110) } else { line_c });
+    // Teal sheen along the top edge of the floating bar.
+    p.rounded_rect(
+        Rect::new(bar.x() + rad, bar.y() + 1.0, bar.width() - rad * 2.0, 2.0),
         1.0,
-        line_c,
+        mp.teal.with_alpha(if glass || dark { 150 } else { 90 }),
     );
     let bar_ink = if glass || dark { Color::WHITE } else { ink };
     let bar_muted = if glass || dark {
@@ -2939,7 +3219,7 @@ fn draw_nowbar(
     // Album art tile: real embedded/folder cover when the
     // track has one (decoded, center-cropped square), else a
     // generated gradient + glyph (never a fake cover).
-    let art = Rect::new(20.0 * v, h - now_h() + 17.0 * v, 84.0 * v, 84.0 * v);
+    let art = Rect::new(bar.x() + 14.0 * v, bar.y() + 14.0 * v, 76.0 * v, 76.0 * v);
     let cover = current.as_ref().and_then(|t| {
         let mut cache = app.cover_img.borrow_mut();
         if cache.as_ref().map(|(id, _)| *id) != Some(t.id) {
@@ -2963,11 +3243,11 @@ fn draw_nowbar(
     });
     match cover {
         Some(img) => {
-            p.rounded_rect(art, 10.0, NAVY);
+            p.rounded_rect(art, card_radius(), NAVY);
             p.image_rect(&img, art);
         }
         None => {
-            p.rounded_rect_gradient(art, 10.0, NAVY, CRAB);
+            p.rounded_rect_gradient(art, card_radius(), mp.sidebar, mp.teal);
             match current.as_ref().map(|t| t.kind) {
                 Some(MediaKind::Video) => {
                     icon_film(p, art.center().x, art.center().y, 22.0 * v, Color::WHITE)
@@ -2987,7 +3267,7 @@ fn draw_nowbar(
         p,
         &title,
         meta_x,
-        h - now_h() + 48.0 * v,
+        bar.y() + 40.0 * v,
         16.0,
         meta_w,
         bar_ink,
@@ -2996,7 +3276,7 @@ fn draw_nowbar(
         p,
         &artist,
         meta_x,
-        h - now_h() + 70.0 * v,
+        bar.y() + 61.0 * v,
         13.0,
         meta_w,
         bar_muted,
@@ -3019,14 +3299,14 @@ fn draw_nowbar(
         text,
         state_label,
         meta_x,
-        h - now_h() + 80.0 * v,
+        bar.y() + 70.0 * v,
         CRAB,
         Color::WHITE,
     );
 
     // Transport
     let cx = transport_cx(w);
-    let cy = h - now_h() + 40.0 * v;
+    let cy = transport_cy(h);
     let shuffle_c = if app.player.shuffle { CRAB } else { bar_muted };
     icon_shuffle(p, cx - 128.0 * v, cy, 13.0 * v, shuffle_c);
     icon_next(p, cx - 72.0 * v, cy, 15.0 * v, bar_ink, true);
@@ -3091,7 +3371,7 @@ fn draw_nowbar(
             );
             if let Some(frac) = frac {
                 let fill_w = (prog.width() * frac).max(5.0);
-                p.rounded_rect(Rect::new(prog.x(), track_y, fill_w, 5.0 * v), 2.5, CRAB);
+                p.rounded_rect(Rect::new(prog.x(), track_y, fill_w, 5.0 * v), 2.5, mp.teal);
                 p.circle(
                     Point::new(prog.x() + fill_w, track_y + 2.5 * v),
                     7.0 * v,
@@ -3138,7 +3418,7 @@ fn draw_nowbar(
     }
 
     // Right cluster: subtitles, volume, output honesty
-    let rx = w - 300.0 * v;
+    let rx = cluster_x(w);
     let sub_label = match &current {
         Some(t) if !t.subtitles.is_empty() => {
             let label = app.player.subtitles.label(&t.subtitles);
@@ -3154,7 +3434,7 @@ fn draw_nowbar(
         text,
         "CC",
         rx,
-        h - now_h() + 22.0 * v,
+        bar.y() + 12.0 * v,
         if dark || glass {
             Color::WHITE.with_alpha(38)
         } else {
@@ -3166,7 +3446,7 @@ fn draw_nowbar(
         p,
         &sub_label,
         rx + pill_w(text, "CC") + 10.0 * v,
-        h - now_h() + 37.0 * v,
+        bar.y() + 27.0 * v,
         12.5,
         300.0 * v - pill_w(text, "CC") - 30.0 * v,
         bar_muted,
@@ -3174,11 +3454,11 @@ fn draw_nowbar(
     icon_volume(
         p,
         rx + 14.0 * v,
-        h - now_h() + 66.0 * v,
+        bar.y() + 54.0 * v,
         13.0 * v,
         bar_muted,
     );
-    let vol = Rect::new(rx + 40.0 * v, h - now_h() + 63.0 * v, 120.0 * v, 5.0 * v);
+    let vol = Rect::new(rx + 40.0 * v, bar.y() + 51.0 * v, 120.0 * v, 5.0 * v);
     p.rounded_rect(vol, 2.5, bar_muted.with_alpha(90));
     let level = if app.player.muted {
         0.0
@@ -3194,7 +3474,7 @@ fn draw_nowbar(
         p,
         if app.player.muted { "Muted" } else { "Volume" },
         rx + 172.0 * v,
-        h - now_h() + 70.0 * v,
+        bar.y() + 58.0 * v,
         12.0,
         bar_muted,
     );
@@ -3202,7 +3482,7 @@ fn draw_nowbar(
         p,
         &app.player.output.label(),
         rx,
-        h - now_h() + 98.0 * v,
+        bar.y() + 86.0 * v,
         11.5,
         280.0 * v,
         bar_muted,
@@ -3242,7 +3522,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     app.search_focus = false;
     for (i, view) in views.iter().enumerate() {
-        if nav_rect(i).contains(pt) {
+        if nav_rect_for(w, i).contains(pt) {
             app.view = *view;
             app.scroll = 0;
             return;
@@ -3278,7 +3558,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     // Transport
     let v = layout_s();
     let cx = transport_cx(w);
-    let cy = h - now_h() + 40.0 * v;
+    let cy = transport_cy(h);
     let near = |tx: f32, ty: f32, r: f32| (x - tx).abs() < r && (y - ty).abs() < r;
     if play_rect(w, h).contains(pt) {
         app.player.toggle(&app.library, &mut app.recent, now_secs());
@@ -3326,19 +3606,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     // Volume bar + mute toggle on the speaker icon.
-    let vol = Rect::new(
-        w - 300.0 * v + 40.0 * v,
-        h - now_h() + 54.0 * v,
-        120.0 * v,
-        24.0 * v,
-    );
+    let vol = volume_hit_rect(w, h);
     if vol.contains(pt) {
         app.player
             .set_volume(((x - vol.x()) / vol.width()).clamp(0.0, 1.0));
         app.mark_state_dirty();
         return;
     }
-    if Rect::new(w - 300.0 * v, h - now_h() + 52.0 * v, 36.0 * v, 28.0 * v).contains(pt) {
+    if mute_hit_rect(w, h).contains(pt) {
         app.player.toggle_mute();
         app.status = if app.player.muted {
             "Muted".into()
@@ -3349,7 +3624,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     // CC pill cycles subtitle tracks for the current item.
-    if Rect::new(w - 300.0 * v, h - now_h() + 18.0 * v, 150.0 * v, 28.0 * v).contains(pt) {
+    if cc_hit_rect(w, h).contains(pt) {
         let count = app
             .player
             .current(&app.library)
