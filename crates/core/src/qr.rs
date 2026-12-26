@@ -68,7 +68,12 @@ fn data_codewords(version: usize) -> usize {
 
 /// Byte-mode payload capacity of a version at ECC M. The character-count
 /// field is 8 bits for versions 1-9 and 16 bits for version 10.
+/// Versions outside the supported 1..=10 range have no capacity and
+/// return 0 rather than panicking on the block-table index.
 pub fn byte_capacity(version: usize) -> usize {
+    if !(1..=10).contains(&version) {
+        return 0;
+    }
     let header_bits = 4 + if version >= 10 { 16 } else { 8 };
     (data_codewords(version) * 8 - header_bits) / 8
 }
@@ -105,7 +110,12 @@ impl QrCode {
         &self.modules
     }
     /// Standalone SVG with a quiet-zone border, for docs/sharing.
+    /// `scale` is clamped to 1..=128 and `border` to 0..=64 before
+    /// any dimension arithmetic, so extreme caller values can
+    /// neither overflow nor produce an unbounded document.
     pub fn to_svg(&self, scale: usize, border: usize) -> String {
+        let scale = scale.clamp(1, 128);
+        let border = border.min(64);
         let dim = (self.size + border * 2) * scale;
         let mut out = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{dim}\" height=\"{dim}\" viewBox=\"0 0 {dim} {dim}\">\
@@ -543,6 +553,10 @@ mod tests {
             assert_eq!(qr.size(), v * 4 + 17);
         }
         assert_eq!(MAX_PAYLOAD, 213);
+        // Out-of-range versions report no capacity, never panic.
+        assert_eq!(byte_capacity(0), 0);
+        assert_eq!(byte_capacity(11), 0);
+        assert_eq!(byte_capacity(usize::MAX), 0);
         assert!(matches!(
             encode(&vec![b'a'; 214]),
             Err(QrError::TooLong { len: 214, max: 213 })
@@ -754,5 +768,15 @@ mod tests {
         assert!(svg.starts_with("<svg"));
         assert!(svg.contains("fill=\"#000000\""));
         assert!(svg.ends_with("</svg>"));
+        // Extreme scale/border clamp instead of overflowing: the
+        // result equals the explicit maximum (scale 128, border 64)
+        // and stays bounded.
+        let huge = qr.to_svg(usize::MAX, usize::MAX);
+        assert_eq!(huge, qr.to_svg(128, 64));
+        let dim = (qr.size() + 64 * 2) * 128;
+        assert!(huge.contains(&format!("width=\"{dim}\"")));
+        assert!(huge.len() < 1_000_000);
+        // Scale 0 clamps up to 1 rather than collapsing the symbol.
+        assert_eq!(qr.to_svg(0, 0), qr.to_svg(1, 0));
     }
 }
