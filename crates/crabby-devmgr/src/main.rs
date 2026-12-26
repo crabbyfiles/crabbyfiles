@@ -37,16 +37,12 @@ use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
 // ---------- design tokens (unified Crabby: navy / coral / teal) ----------
-// The ONE local token place (chief sequences the final palette
-// decision; swap here only). Values mirror the merged Disk
-// overhaul (`crates/crabby-diskmgr`) so the suite reads as one
-// product. Naming standard: color.surface.* / color.ink.* /
+// Thin field mapping over the shared suite-ui palette
+// (`app_palette` + chrome `Pal`); no per-app colour copy.
+// Naming standard: color.surface.* / color.ink.* /
 // color.accent.* / space.* / radius.* / density.* — space, radius
 // and density come from the shared owner
-// (`crabby_suite_ui::density_metrics`, Glint 34fe4f813), never a
-// local fork. CONFLICT FLAG for chief: shared `Pal` Dark/Glass
-// are neutral charcoal, not navy; like Disk, this app follows
-// the navy reference brief locally until Pal moves.
+// (`crabby_suite_ui::density_metrics`), never a local fork.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AccentChoice {
     Coral,
@@ -98,101 +94,36 @@ struct DevmgrTokens {
     track: Color,             // color.track
 }
 fn tokens_for(kind: ThemeKind, accent: AccentChoice) -> DevmgrTokens {
+    // Shared suite-ui palette is the single owner: surfaces/ink/
+    // teal from `app_palette`, semantic/faint/track tokens from
+    // the chrome `Pal` it derives from. No per-app hex copy.
+    let app = crabby_suite_ui::app_palette(kind);
+    let pal = suite::palette(kind);
     let (a_fill, a_ink) = match accent {
-        AccentChoice::Coral => (
-            Color::rgb(0xd9, 0x4f, 0x30),
-            if kind == ThemeKind::Light {
-                Color::rgb(0xb9, 0x3f, 0x0c)
-            } else {
-                Color::rgb(0xff, 0x8a, 0x66)
-            },
-        ),
-        AccentChoice::Teal => (
-            Color::rgb(0x0f, 0x76, 0x6e),
-            if kind == ThemeKind::Light {
-                Color::rgb(0x0b, 0x6e, 0x7a)
-            } else {
-                Color::rgb(0x2d, 0xd4, 0xbf)
-            },
-        ),
-        AccentChoice::Navy => (
-            Color::rgb(0x1d, 0x4e, 0x89),
-            if kind == ThemeKind::Light {
-                Color::rgb(0x1d, 0x4e, 0x89)
-            } else {
-                Color::rgb(0x7d, 0xb8, 0xf0)
-            },
-        ),
-        AccentChoice::Amber => (
-            Color::rgb(0xb4, 0x53, 0x09),
-            if kind == ThemeKind::Light {
-                Color::rgb(0x8a, 0x52, 0x00)
-            } else {
-                Color::rgb(0xf5, 0xc2, 0x6b)
-            },
-        ),
+        AccentChoice::Coral => (app.accent, app.accent_ink),
+        AccentChoice::Teal => (app.teal, app.teal),
+        AccentChoice::Navy => (app.chrome_bottom, app.chrome_bottom),
+        AccentChoice::Amber => (pal.warn, pal.warn),
     };
-    match kind {
-        ThemeKind::Light => DevmgrTokens {
-            surface_bg_top: Color::rgb(0xe8, 0xee, 0xf6),
-            surface_bg_bottom: Color::rgb(0xf4, 0xf6, 0xfa),
-            surface_chrome: Color::rgb(0xf7, 0xf9, 0xfc),
-            surface_panel: Color::WHITE,
-            surface_panel2: Color::rgb(0xf0, 0xf4, 0xf9),
-            ink_primary: Color::rgb(0x12, 0x23, 0x3d),
-            ink_muted: Color::rgb(0x4c, 0x60, 0x78),
-            ink_faint: Color::rgb(0x6b, 0x7d, 0x94),
-            border: Color::rgb(0xd5, 0xde, 0xea),
-            accent: a_fill,
-            accent_ink: a_ink,
-            accent_soft: a_fill.with_alpha(28),
-            teal: Color::rgb(0x0b, 0x6e, 0x7a),
-            navy: Color::rgb(0x1d, 0x4e, 0x89),
-            warn: Color::rgb(0x8a, 0x52, 0x00),
-            danger: Color::rgb(0xb3, 0x26, 0x1e),
-            good: Color::rgb(0x14, 0x6c, 0x43),
-            track: Color::rgb(0xdd, 0xe6, 0xf0),
-        },
-        ThemeKind::Dark => DevmgrTokens {
-            surface_bg_top: Color::rgb(0x0a, 0x15, 0x26),
-            surface_bg_bottom: Color::rgb(0x0d, 0x1c, 0x33),
-            surface_chrome: Color::rgb(0x0e, 0x1d, 0x33),
-            surface_panel: Color::rgb(0x12, 0x23, 0x3d),
-            surface_panel2: Color::rgb(0x17, 0x2d, 0x4c),
-            ink_primary: Color::rgb(0xf2, 0xf6, 0xfb),
-            ink_muted: Color::rgb(0xa9, 0xbc, 0xd2),
-            ink_faint: Color::rgb(0x7e, 0x93, 0xae),
-            border: Color::rgb(0x24, 0x40, 0x5f),
-            accent: a_fill,
-            accent_ink: a_ink,
-            accent_soft: a_fill.with_alpha(56),
-            teal: Color::rgb(0x2d, 0xd4, 0xbf),
-            navy: Color::rgb(0x3b, 0x82, 0xc4),
-            warn: Color::rgb(0xf0, 0xb3, 0x5e),
-            danger: Color::rgb(0xf5, 0xa4, 0x9a),
-            good: Color::rgb(0x6c, 0xcb, 0x8f),
-            track: Color::rgb(0x1e, 0x36, 0x56),
-        },
-        ThemeKind::Glass => DevmgrTokens {
-            surface_bg_top: Color::rgb(0x13, 0x2a, 0x4a),
-            surface_bg_bottom: Color::rgb(0x07, 0x12, 0x22),
-            surface_chrome: Color::rgb(0x10, 0x22, 0x3c).with_alpha(190),
-            surface_panel: Color::WHITE.with_alpha(26),
-            surface_panel2: Color::WHITE.with_alpha(38),
-            ink_primary: Color::WHITE,
-            ink_muted: Color::rgb(0xc7, 0xd6, 0xe8),
-            ink_faint: Color::rgb(0x9d, 0xb3, 0xcc),
-            border: Color::WHITE.with_alpha(52),
-            accent: a_fill,
-            accent_ink: a_ink,
-            accent_soft: a_fill.with_alpha(72),
-            teal: Color::rgb(0x5e, 0xea, 0xd4),
-            navy: Color::rgb(0x7d, 0xb8, 0xf0),
-            warn: Color::rgb(0xf5, 0xc2, 0x6b),
-            danger: Color::rgb(0xff, 0xa7, 0x9c),
-            good: Color::rgb(0x7f, 0xd6, 0xa4),
-            track: Color::WHITE.with_alpha(36),
-        },
+    DevmgrTokens {
+        surface_bg_top: app.bg_top,
+        surface_bg_bottom: app.bg_bottom,
+        surface_chrome: app.chrome,
+        surface_panel: app.card,
+        surface_panel2: app.content,
+        ink_primary: app.ink,
+        ink_muted: app.muted,
+        ink_faint: pal.faint,
+        border: app.line,
+        accent: a_fill,
+        accent_ink: a_ink,
+        accent_soft: app.teal_soft,
+        teal: app.teal,
+        navy: app.chrome_bottom,
+        warn: pal.warn,
+        danger: pal.danger,
+        good: pal.good,
+        track: pal.chip,
     }
 }
 
@@ -2091,7 +2022,8 @@ fn draw_header(
         if active {
             p.rounded_rect(r, 16.0, tk.accent);
         } else if r.contains(app.hover) {
-            p.rounded_rect(r, 16.0, tk.surface_panel2);
+            // Shared chrome is dark navy-teal in every theme.
+            p.rounded_rect(r, 16.0, tk.navy);
         }
         text.draw_center(
             p,
@@ -2099,7 +2031,7 @@ fn draw_header(
             r.center().x,
             r.center().y + 4.5,
             12.5,
-            if active { Color::WHITE } else { tk.ink_primary },
+            Color::WHITE,
         );
     };
     pill_btn(p, l.locale_btn, &app.locale.code().to_uppercase(), false);
@@ -2761,13 +2693,15 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     } else {
         r.width() - 48.0
     };
+    // Status bar sits on shared chrome (dark navy-teal in every
+    // theme), so its labels are white, not the content ink tokens.
     text.draw(
         p,
         &text.fit(&hint, 13.0, max.max(40.0)),
         r.x() + 34.0,
         r.center().y + 5.0,
         13.0,
-        tk.ink_muted,
+        Color::WHITE,
     );
     if show_keys {
         text.draw(
@@ -2776,7 +2710,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             r.right() - 20.0 - keys_w,
             r.center().y + 4.5,
             12.0,
-            tk.ink_faint,
+            Color::WHITE.with_alpha(172),
         );
     }
 }
@@ -2858,11 +2792,8 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
         28.0,
         Color::BLACK.with_alpha(140),
     );
-    let surface = if app.theme.is_glass() {
-        tk.surface_bg_bottom
-    } else {
-        tk.surface_panel
-    };
+    // Opaque content surface from the shared palette.
+    let surface = tk.surface_panel2;
     p.rounded_rect(d, 16.0, surface);
     p.border(d, 16.0, 1.0, tk.border);
     // Identity comes from the snapshot the confirmation was issued
@@ -4014,6 +3945,38 @@ mod devmgr_ui_tests {
             let teal = tokens_for(kind, AccentChoice::Teal);
             assert_ne!(coral.accent, teal.accent);
             assert_ne!(coral.surface_panel, coral.ink_primary);
+            // Tokens are the shared suite-ui palette, not a local
+            // copy: surfaces/ink/teal from `app_palette`,
+            // semantic/faint/track from the chrome `Pal`.
+            let app = crabby_suite_ui::app_palette(kind);
+            let pal = suite::palette(kind);
+            assert_eq!(coral.surface_bg_top, app.bg_top);
+            assert_eq!(coral.surface_bg_bottom, app.bg_bottom);
+            assert_eq!(coral.surface_chrome, app.chrome);
+            assert_eq!(coral.surface_panel, app.card);
+            assert_eq!(coral.surface_panel2, app.content);
+            assert_eq!(coral.ink_primary, app.ink);
+            assert_eq!(coral.ink_muted, app.muted);
+            assert_eq!(coral.ink_faint, pal.faint);
+            assert_eq!(coral.border, app.line);
+            assert_eq!(coral.accent, app.accent);
+            assert_eq!(coral.accent_ink, app.accent_ink);
+            assert_eq!(coral.accent_soft, app.teal_soft);
+            assert_eq!(coral.teal, app.teal);
+            assert_eq!(coral.navy, app.chrome_bottom);
+            assert_eq!(coral.warn, pal.warn);
+            assert_eq!(coral.danger, pal.danger);
+            assert_eq!(coral.good, pal.good);
+            assert_eq!(coral.track, pal.chip);
+            // Accent choice maps onto shared tokens only.
+            assert_eq!(teal.accent, app.teal);
+            assert_eq!(teal.accent_ink, app.teal);
+            let navy = tokens_for(kind, AccentChoice::Navy);
+            assert_eq!(navy.accent, app.chrome_bottom);
+            assert_eq!(navy.accent_ink, app.chrome_bottom);
+            let amber = tokens_for(kind, AccentChoice::Amber);
+            assert_eq!(amber.accent, pal.warn);
+            assert_eq!(amber.accent_ink, pal.warn);
         }
     }
 
