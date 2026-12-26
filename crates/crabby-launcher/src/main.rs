@@ -25,7 +25,7 @@
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
     breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    row_pitch, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
+    row_pitch, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -198,7 +198,7 @@ fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>
 }
 
 /// Frame geometry shared by draw and tests: deep navy sidebar
-/// (density `sidebar_w`, 264 at 100%) on wide windows,
+/// (density `sidebar_w`, 232 at 100%) on wide windows,
 /// collapsing to a section chip row below 1100px; content
 /// capped at 1720 and centred on desktop widths, full-frame
 /// on laptop widths.
@@ -216,7 +216,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar_w = if w >= breakpoint::SIDEBAR_W {
         crabby_suite_ui::density_metrics()
             .sidebar_w
-            .clamp(232.0, 300.0)
+            .clamp(sidebar_token(232.0), sidebar_token(300.0))
     } else {
         0.0
     };
@@ -1939,8 +1939,9 @@ fn draw_filtered(
     // Linux style keeps its category sidebar while filtering,
     // unless the unified navy sidebar already is that sidebar.
     let (gx, gw) = if app.style == StartStyle::Linux && !sidebar {
-        draw_linux_sidebar(app, text, p, x, y, 216.0, h, pal, glass);
-        (x + 232.0, w - 232.0)
+        let linux_w = sidebar_token(216.0);
+        draw_linux_sidebar(app, text, p, x, y, linux_w, h, pal, glass);
+        (x + linux_w + 16.0, w - linux_w - 16.0)
     } else {
         (x, w)
     };
@@ -2240,8 +2241,9 @@ fn draw_linux_home(
     let (gx, gw) = if sidebar {
         (x, w)
     } else {
-        draw_linux_sidebar(app, text, p, x, y, 216.0, h, pal, glass);
-        (x + 232.0, w - 232.0)
+        let linux_w = sidebar_token(216.0);
+        draw_linux_sidebar(app, text, p, x, y, linux_w, h, pal, glass);
+        (x + linux_w + 16.0, w - linux_w - 16.0)
     };
     chrome::heading(text, p, "All apps", gx, y + 20.0, pal);
     text.draw_right(
@@ -3635,5 +3637,33 @@ mod row_pitch_token_tests {
         assert_eq!(row_pitch::ALL_APPS, 35.0);
         assert_eq!(row_pitch::SECTION, 44.0);
         assert_eq!(row_pitch::SECTION_COMPACT, 38.0);
+    }
+}
+
+#[cfg(test)]
+mod sidebar_token_tests {
+    #[test]
+    fn sidebar_token_preserves_nominal_widths_and_scales() {
+        // Shared sidebar.width.* tokens pin the exact nominal
+        // widths this app drew before adoption; pixel-identical
+        // at default density, sidebar slider scales token+offset.
+        let at = |sidebar_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [216.0, 232.0, 300.0] {
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(150), nominal),
+                nominal * 1.5
+            );
+        }
+        assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
     }
 }

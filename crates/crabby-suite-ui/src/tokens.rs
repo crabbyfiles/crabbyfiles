@@ -1,5 +1,5 @@
-//! Shared token-plus-offset helpers for spacing, type and
-//! icon size, plus the `elevation.*` shadow scale and the
+//! Shared token-plus-offset helpers for spacing, type,
+//! icon size and sidebar width, plus the `elevation.*` shadow scale and the
 //! `stroke.width.*` stroke scale and the
 //! `layout.content.max-width.*` content cap scale, the
 //! `layout.breakpoint.*` threshold scale, the
@@ -38,6 +38,9 @@
 //!   pixel-identical to the literal at default density —
 //!   the painter's HiDPI scale is a separate device-pixel
 //!   conversion and does not double-apply.
+//! * [`sidebar_token`] returns a density-scaled length
+//!   (token and offset scaled by the sidebar/UI-scale
+//!   sliders), pixel-identical at default density.
 
 use crate::chrome::type_scale;
 use crate::density::{metrics, Metrics};
@@ -395,6 +398,37 @@ pub fn icon_token_with(m: Metrics, nominal: f32) -> f32 {
         (m.icon, 20.0)
     };
     (token + (nominal - base) * (token / base)).max(0.0)
+}
+
+/// `sidebar.width.*` token-plus-offset helper: resolve a
+/// nominal sidebar width to the density-scaled shared
+/// sidebar token, preserving its offset from the nominal
+/// token. The shared token is `Metrics::sidebar_w` (232 at
+/// 100% density, scaled by the UI-scale and sidebar
+/// sliders); app sidebars sit below, on and above it
+/// (204/216/232/236/248/264, proportional-panel clamp
+/// bounds 200..384), so a nominal width resolves as the
+/// token plus its offset, with the offset scaled by the
+/// same factor as the token — the pattern Notes already
+/// open-coded as `SIDEBAR_W * metrics.sidebar_w / 232`.
+/// Pixel-identical at default density; honours the
+/// sidebar/UI-scale sliders instead of freezing literals.
+/// Collapse breakpoints, proportional fractions and inner
+/// insets stay literal at call sites — they are layout
+/// policy, not sidebar width tokens. Inner nav widths are
+/// expressed as the resolved sidebar width minus their
+/// inset so the inset survives scaling.
+pub fn sidebar_token(nominal: f32) -> f32 {
+    sidebar_token_with(metrics(), nominal)
+}
+
+/// [`sidebar_token`] against explicit [`Metrics`] (see its
+/// docs for the token/offset semantics).
+pub fn sidebar_token_with(m: Metrics, nominal: f32) -> f32 {
+    if !nominal.is_finite() || nominal <= 0.0 {
+        return 0.0;
+    }
+    (m.sidebar_w + (nominal - 232.0) * (m.sidebar_w / 232.0)).max(0.0)
 }
 
 /// One `elevation.*` shadow level: the nominal vertical
@@ -810,6 +844,8 @@ pub mod row_pitch {
     pub const AGENT_SCOPE: f32 = 58.0;
     /// Security audit row pitch.
     pub const AUDIT: f32 = 50.0;
+    /// Security vault entry row pitch (dialog-internal).
+    pub const VAULT_ENTRY: f32 = 26.0;
     /// Security check row pitch, lower clamp (proportional).
     pub const CHECK_MIN: f32 = 30.0;
     /// Security check row pitch, upper clamp (proportional).
@@ -1090,6 +1126,48 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(icon_token(9.0), 18.0);
+        set_current(UiDensity::default());
+    }
+
+    #[test]
+    fn sidebar_token_offset_preserves_nominal_and_scales() {
+        // Sidebar slider clamps at 75..=150.
+        let at = |sidebar_pct: u16| {
+            UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        // Default density: pixel-identical to the literals
+        // (compact/standard/wide sidebars and the
+        // proportional-panel clamp bounds).
+        for nominal in [
+            200.0, 204.0, 216.0, 232.0, 236.0, 248.0, 256.0, 264.0, 272.0, 300.0, 384.0,
+        ] {
+            assert_eq!(sidebar_token_with(at(100), nominal), nominal);
+        }
+        // Exact token width resolves to the shared token.
+        assert_eq!(sidebar_token_with(at(100), 232.0), at(100).sidebar_w);
+        // Token and offset scale together.
+        assert_eq!(sidebar_token_with(at(150), 264.0), 396.0);
+        assert_eq!(sidebar_token_with(at(75), 264.0), 198.0);
+        assert_eq!(sidebar_token_with(at(150), 204.0), 306.0);
+        assert_eq!(sidebar_token_with(at(75), 204.0), 153.0);
+        // Non-finite / zero / negative are zero width.
+        for nominal in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -264.0] {
+            assert_eq!(sidebar_token_with(at(100), nominal), 0.0);
+        }
+        // The current-metrics wrapper reads the global
+        // density: sidebar 150% scales a 264 nominal.
+        let _guard = TEST_DENSITY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_current(UiDensity::default());
+        assert_eq!(sidebar_token(264.0), 264.0);
+        set_current(UiDensity {
+            sidebar_pct: 150,
+            ..Default::default()
+        });
+        assert_eq!(sidebar_token(264.0), 396.0);
         set_current(UiDensity::default());
     }
 

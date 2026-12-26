@@ -32,7 +32,7 @@ use crabby_devmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
     content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, row_pitch,
-    row_pitch_token, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
+    row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1686,7 +1686,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let status_bar = Rect::new(ox + pad, oy + content_h - 50.0, content_w - pad * 2.0, 40.0);
     let body_y = card_y + card_h + gap;
     let body_h = (status_bar.y() - gap - body_y).max(200.0);
-    let sidebar_w = (content_w * 0.17).clamp(200.0, 256.0);
+    let sidebar_w = (content_w * 0.17).clamp(sidebar_token(200.0), sidebar_token(256.0));
     let detail_w = (content_w * 0.26).clamp(panel_size::DETAIL_W_MIN, panel_size::DETAIL_W_MAX);
     let sidebar = Rect::new(ox + pad, body_y, sidebar_w, body_h);
     let detail = Rect::new(ox + content_w - pad - detail_w, body_y, detail_w, body_h);
@@ -4446,5 +4446,33 @@ mod row_pitch_token_tests {
         // row_pitch_token, fixed rows use the level).
         assert_eq!(row_pitch::DEVICE, 54.0);
         assert_eq!(row_pitch::CATEGORY, 38.0);
+    }
+}
+
+#[cfg(test)]
+mod sidebar_token_tests {
+    #[test]
+    fn sidebar_token_preserves_nominal_widths_and_scales() {
+        // Shared sidebar.width.* tokens pin the exact nominal
+        // widths this app drew before adoption; pixel-identical
+        // at default density, sidebar slider scales token+offset.
+        let at = |sidebar_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [200.0, 256.0] {
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(150), nominal),
+                nominal * 1.5
+            );
+        }
+        assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
     }
 }

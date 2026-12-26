@@ -22,7 +22,8 @@ use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
     breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
+    row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha,
+    HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1175,9 +1176,9 @@ struct Layout {
 
 fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar_w = if w >= breakpoint::SIDEBAR_WIDE_W {
-        236.0
+        sidebar_token(236.0)
     } else {
-        204.0
+        sidebar_token(204.0)
     };
     let sidebar = Rect::new(0.0, 0.0, sidebar_w, h);
     let sidebar_btns = [
@@ -4084,5 +4085,33 @@ mod row_pitch_token_tests {
         // adoption (density-scaled rows resolve through
         // row_pitch_token, fixed rows use the level).
         assert_eq!(row_pitch::RULE, 36.0);
+    }
+}
+
+#[cfg(test)]
+mod sidebar_token_tests {
+    #[test]
+    fn sidebar_token_preserves_nominal_widths_and_scales() {
+        // Shared sidebar.width.* tokens pin the exact nominal
+        // widths this app drew before adoption; pixel-identical
+        // at default density, sidebar slider scales token+offset.
+        let at = |sidebar_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [204.0, 236.0] {
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(150), nominal),
+                nominal * 1.5
+            );
+        }
+        assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
     }
 }

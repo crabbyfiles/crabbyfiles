@@ -27,7 +27,7 @@ use crabby_eventviewer::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
     app_palette, app_palette_with_accent, load_shared_accent, scrim_alpha, shadow_alpha,
-    wash_alpha, AccentChoice,
+    sidebar_token, wash_alpha, AccentChoice,
 };
 use crabby_suite_ui::{
     content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, row_pitch,
@@ -1066,17 +1066,19 @@ struct Layout {
     dialog_clear: Rect,
 }
 
-/// Navy sidebar fixed at 264; content caps at 1720 and centres
+/// Navy sidebar at sidebar_token(264) (264 at 100% density);
+/// content caps at 1720 and centres
 /// on desktop widths, full-frame on laptop.
 fn layout_content(w: f32, h: f32, source_count: usize) -> Layout {
-    let sidebar = Rect::new(0.0, 0.0, 264.0, h);
+    let sidebar_w = sidebar_token(264.0);
+    let sidebar = Rect::new(0.0, 0.0, sidebar_w, h);
     let levels_h = 30.0 + level_row_h() * 5.0;
     let note_h = panel_size::NOTE_H + 16.0;
     let sources_max_h = (h - 124.0 - levels_h - note_h - 12.0).max(source_row_h());
     let sources_area = Rect::new(
         16.0,
         124.0,
-        232.0,
+        sidebar_w - 32.0,
         (source_count.max(1) as f32 * source_row_h()).min(sources_max_h),
     );
     let levels_y = sources_area.bottom() + 12.0;
@@ -1084,14 +1086,14 @@ fn layout_content(w: f32, h: f32, source_count: usize) -> Layout {
         Rect::new(
             16.0,
             levels_y + 30.0 + i as f32 * level_row_h(),
-            232.0,
+            sidebar_w - 32.0,
             level_row_h() - 3.0,
         )
     });
 
-    let avail = (w - 264.0 - 48.0).max(320.0);
+    let avail = (w - sidebar_w - 48.0).max(320.0);
     let cw = avail.min(content::STANDARD);
-    let cx = 264.0 + 24.0 + (avail - cw) / 2.0;
+    let cx = sidebar_w + 24.0 + (avail - cw) / 2.0;
     let content = Rect::new(cx, 0.0, cw, h);
     let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
     let tx = refresh_btn.x() - 12.0 - 192.0;
@@ -1778,7 +1780,12 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 
     // Honest-clear note pinned to sidebar foot.
-    let note = Rect::new(16.0, l.sidebar.bottom() - 86.0, 232.0, panel_size::NOTE_H);
+    let note = Rect::new(
+        16.0,
+        l.sidebar.bottom() - 86.0,
+        l.sidebar.width() - 32.0,
+        panel_size::NOTE_H,
+    );
     p.rounded_rect(note, radius_token(12.0), pal.teal_soft);
     for (i, line) in text
         .wrap(
@@ -3672,5 +3679,33 @@ mod row_pitch_token_tests {
         assert_eq!(row_pitch::EVENT, 30.0);
         assert_eq!(row_pitch::SOURCE, 46.0);
         assert_eq!(row_pitch::LEVEL, 34.0);
+    }
+}
+
+#[cfg(test)]
+mod sidebar_token_tests {
+    #[test]
+    fn sidebar_token_preserves_nominal_widths_and_scales() {
+        // Shared sidebar.width.* tokens pin the exact nominal
+        // widths this app drew before adoption; pixel-identical
+        // at default density, sidebar slider scales token+offset.
+        let at = |sidebar_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [264.0] {
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(150), nominal),
+                nominal * 1.5
+            );
+        }
+        assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
     }
 }

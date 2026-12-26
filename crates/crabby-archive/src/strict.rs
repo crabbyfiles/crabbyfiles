@@ -880,22 +880,10 @@ fn u64le(d: &[u8], o: usize) -> Option<u64> {
         .map(|s| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
 }
 
-/// Bitwise CRC-32 (IEEE); audit inputs are headers, so no
-/// table allocation is needed on hostile bytes.
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
+/// CRC-32 (IEEE), shared table-driven implementation from
+/// `crabby-core`; re-exported so this module's public surface
+/// is unchanged. Known vectors pin it below.
+pub use crabby_core::crc32;
 
 // ------------------------------------------------------------ ZIP
 

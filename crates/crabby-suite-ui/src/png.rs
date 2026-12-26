@@ -7,7 +7,10 @@
 //! Calculator/Clock/Clipboard/Paint/Notes. Decoded pixels are
 //! identical; encoded bytes are smaller.
 
-fn crc32(data: &[u8]) -> u32 {
+/// CRC-32 (IEEE 802.3 polynomial, as used by PNG/ZIP): the
+/// shared implementation apps must use instead of private
+/// copies (Backup/Task Manager/Archive/Store).
+pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &b in data {
         crc ^= b as u32;
@@ -22,7 +25,8 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-fn adler32(data: &[u8]) -> u32 {
+/// Adler-32 (RFC 1950, zlib trailer): shared, see [`crc32`].
+pub fn adler32(data: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
     for &x in data {
         a = (a + x as u32) % 65521;
@@ -31,7 +35,9 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+/// Append one PNG chunk (`len | kind | data | crc32(kind|data)`,
+/// big-endian): shared, see [`crc32`].
+pub fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(kind);
     out.extend_from_slice(data);
@@ -246,9 +252,9 @@ fn encode(pixels: &[u32], width: u32, height: u32, bpp: usize, color_type: u8) -
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
     ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
-    chunk(&mut png, b"IHDR", &ihdr);
-    chunk(&mut png, b"IDAT", &zlib);
-    chunk(&mut png, b"IEND", &[]);
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    png_chunk(&mut png, b"IDAT", &zlib);
+    png_chunk(&mut png, b"IEND", &[]);
     png
 }
 
@@ -335,5 +341,27 @@ mod tests {
         assert!(encode_png_rgba(&[0xff11_2233], 1, 2).is_empty());
         assert!(encode_png_rgba(&[0xff11_2233, 0xff44_5566, 0], 1, 2).is_empty());
         assert!(!encode_png_argb(&[0xff11_2233, 0xff44_5566], 2, 1).is_empty());
+    }
+
+    #[test]
+    fn shared_checksum_vectors_and_chunk_framing() {
+        // Standard known vectors, independent of this code.
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(adler32(b""), 1);
+        assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
+        // IEND framing: len 0, kind, crc32("IEND") = 0xae42_6082.
+        let mut out = Vec::new();
+        png_chunk(&mut out, b"IEND", &[]);
+        assert_eq!(
+            out,
+            vec![0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82]
+        );
+        // Data chunk: length prefix counts data only.
+        let mut out = Vec::new();
+        png_chunk(&mut out, b"teST", b"abc");
+        assert_eq!(&out[..4], &[0, 0, 0, 3]);
+        assert_eq!(&out[4..7], b"teS");
+        assert_eq!(out.len(), 4 + 4 + 3 + 4);
     }
 }

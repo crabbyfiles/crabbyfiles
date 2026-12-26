@@ -82,13 +82,35 @@ use crabby_image_viewer::{
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    app_palette, A11yKey, A11yKeyOutcome, AppPalette, HitMeta, Hits, SuiteA11y, Text,
+    A11yKey, A11yKeyOutcome, AccentChoice, AppPalette, HitMeta, Hits, HoverFades, SuiteA11y, Text,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, Window, WindowConfig};
 use render::framebuffer::{partial_present_region, DamageSet};
 use render::{Framebuffer, Image, Painter};
 use ui::{Theme, ThemeKind};
+
+mod chrome;
+mod command_bar;
+mod content;
+mod dialogs;
+mod sidebar;
+mod theme;
+
+// Region modules reach shared items through `super::*`;
+// these globs re-export region items the same way, so hit
+// ids, Tab order and call sites are unchanged.
+#[allow(unused_imports)]
+use chrome::*;
+#[allow(unused_imports)]
+use command_bar::*;
+#[allow(unused_imports)]
+use content::*;
+#[allow(unused_imports)]
+use dialogs::*;
+#[allow(unused_imports)]
+use sidebar::*;
+use theme::ImageViewerDesign;
 
 /// Image surfaces use the shared app palette
 /// (`crabby_suite_ui::palette`, `color.*`) plus the photo-only
@@ -102,6 +124,9 @@ use ui::{Theme, ThemeKind};
 /// Dark and Glass alike.
 #[derive(Clone, Copy)]
 struct ImagePalette {
+    /// Design tokens (theme.rs) every region draws from:
+    /// radii, accent family, neutral photo stage.
+    design: ImageViewerDesign,
     base: AppPalette,
     /// Ink on the dark chrome (white in every theme).
     chrome_ink: Color,
@@ -138,38 +163,48 @@ impl Deref for ImagePalette {
     }
 }
 
-/// Resolve the image palette once per draw. High contrast:
-/// `app_palette` has no HC variant, so when an HC theme is
-/// active the wrapper derives every chrome/content token from
-/// the a11y palette (`SuiteA11y::palette`, the AAA token set)
-/// instead — HC is preserved, never tinted over. Reduced
-/// transparency opaque-ifies the Glass tokens over the
-/// background, matching `SuiteA11y::palette`. The neutral
-/// photo-canvas extras stay literal in all cases.
-fn image_palette(a11y: &SuiteA11y, kind: ThemeKind) -> ImagePalette {
+/// Resolve the image palette once per draw from the design
+/// tokens (theme.rs): shared `app_palette_with_accent` with
+/// the user's accent family, opaque content/dialog surfaces
+/// in every theme (Glass translucency on chrome only), and
+/// the literal-neutral photo stage. High contrast:
+/// `app_palette_with_accent` has no HC variant, so when an
+/// HC theme is active every chrome/content token derives
+/// from the a11y palette (`SuiteA11y::palette`, the AAA
+/// token set) instead — HC is preserved, never tinted
+/// over. Reduced transparency opaque-ifies Glass chrome in
+/// the design derivation.
+fn image_palette(a11y: &SuiteA11y, kind: ThemeKind, accent: AccentChoice) -> ImagePalette {
+    let settings = a11y.settings();
+    let design = ImageViewerDesign::derive(
+        kind,
+        accent,
+        matches!(settings.reduced_transparency, ui::Preference::On),
+        matches!(settings.reduced_motion, ui::Preference::On),
+    );
     let neutral = |base: AppPalette,
                    chrome_ink: Color,
                    chrome_muted: Color,
                    faint: Color,
                    field: Color,
                    card_solid: Color| ImagePalette {
+        design,
         base,
         chrome_ink,
         chrome_muted,
         faint,
         field,
         card_solid,
-        canvas: Color::rgb(0x10, 0x10, 0x13),
-        checker_a: Color::rgb(0x2a, 0x2a, 0x2e),
-        checker_b: Color::rgb(0x3a, 0x3a, 0x40),
-        thumb_bg: Color::rgb(0x1a, 0x1a, 0x1e),
-        error_card: Color::rgb(0x2b, 0x2b, 0x30),
-        pill: Color::BLACK.with_alpha(205),
-        on_pill: Color::WHITE,
-        good: Color::rgb(0x7e, 0xe6, 0x8a),
-        warn: Color::rgb(0xf2, 0xc6, 0x4c),
+        canvas: design.surface_stage,
+        checker_a: design.checker_a,
+        checker_b: design.checker_b,
+        thumb_bg: design.surface_thumb,
+        error_card: design.surface_error,
+        pill: design.surface_pill,
+        on_pill: design.on_pill,
+        good: design.good_on_pill,
+        warn: design.warn_on_pill,
     };
-    let settings = a11y.settings();
     if matches!(settings.contrast, ui::ContrastMode::Theme(_)) {
         let pal = a11y.palette(kind);
         let base = AppPalette {
@@ -199,41 +234,33 @@ fn image_palette(a11y: &SuiteA11y, kind: ThemeKind) -> ImagePalette {
             pal.card,
         );
     }
-    let mut base = app_palette(kind);
-    if kind == ThemeKind::Glass && matches!(settings.reduced_transparency, ui::Preference::On) {
-        let bg = base.bg_bottom;
-        for c in [
-            &mut base.chrome,
-            &mut base.chrome_bottom,
-            &mut base.sidebar,
-            &mut base.content,
-            &mut base.card,
-            &mut base.line,
-            &mut base.teal_soft,
-        ] {
-            *c = c.blend_over(bg);
-        }
-    }
-    let (faint, field, card_solid) = match kind {
-        ThemeKind::Light => (Color::rgb(0x66, 0x72, 0x7d), Color::WHITE, Color::WHITE),
-        ThemeKind::Dark => (
-            Color::rgb(0x8f, 0xa9, 0xb8),
-            Color::WHITE.with_alpha(16),
-            Color::rgb(0x11, 0x2a, 0x38),
-        ),
-        ThemeKind::Glass => (
-            Color::rgb(0x9d, 0xb8, 0xc2),
-            Color::WHITE.with_alpha(22),
-            Color::rgb(0x0c, 0x2c, 0x3a).with_alpha(238),
-        ),
+    let base = AppPalette {
+        bg_top: design.surface_canvas,
+        bg_bottom: design.surface_canvas_bottom,
+        chrome: design.surface_chrome,
+        chrome_bottom: design.surface_chrome_bottom,
+        sidebar: design.surface_sidebar,
+        // Opaque reading surfaces in every theme (Glass
+        // rule): gallery/panels/dialogs never bleed.
+        content: design.surface_dialog,
+        card: design.surface_card_opaque,
+        ink: design.ink,
+        muted: design.muted,
+        line: design.border,
+        accent: design.accent_fill,
+        accent_ink: design.accent_ink,
+        on_accent: design.on_accent,
+        teal: design.teal,
+        teal_soft: design.teal_soft,
+        shadow: design.shadow,
     };
     neutral(
         base,
-        Color::WHITE,
-        Color::rgb(0xb9, 0xd2, 0xd8),
-        faint,
-        field,
-        card_solid,
+        design.chrome_ink,
+        design.chrome_muted,
+        design.faint,
+        design.surface_field,
+        design.surface_card_opaque,
     )
 }
 
@@ -519,6 +546,10 @@ struct App {
     a11y: SuiteA11y,
     a11y_shared: ui::A11yShared,
     hits: Hits,
+    /// User's accent family (shared loader; theme.rs).
+    accent: AccentChoice,
+    /// Shared hover-fade state for pill/row hovers.
+    hover_fades: HoverFades,
     pending_focus: Option<String>,
     last_size: (f32, f32),
 }
@@ -612,6 +643,8 @@ impl App {
             a11y,
             a11y_shared: ui::A11yShared::new(),
             hits: Hits::default(),
+            accent: theme::load_accent(),
+            hover_fades: HoverFades::new(SuiteA11y::load().reduced_motion()),
             pending_focus: None,
             last_size: (1280.0, 800.0),
         }
@@ -2265,141 +2298,6 @@ fn viewport(app: &App, w: f32, h: f32) -> Rect {
     )
 }
 
-/// Toolbar scale factor: buttons grow sub-linearly with
-/// display scale so their (fully scaled) labels keep fitting,
-/// capped at 1.15 — uncapped growth overflowed 1280 at 150%.
-/// Past the cap the title ellipsises/drops instead (see
-/// `draw_toolbar`) and labels shrink sub-linearly.
-fn toolbar_factor(scale: f32) -> f32 {
-    grown(1.0, scale, 0.6).min(1.15)
-}
-
-/// Command-pill toolbar geometry: one source for draw, hits,
-/// click and tests. Groups: Gallery/Albums/Tools/Edit ·
-/// Prev/Next · Zoom-/label/Zoom+/Fit/1:1 · Rotate/Info/Play ·
-/// Light/Dark/Glass segmented (44px segments, English labels
-/// per Media/PDF precedent). Pure in (w, scale, band_h) so
-/// geometry tests exercise the real layout at any scale.
-fn toolbar_geometry(w: f32, scale: f32, band_h: f32) -> (Vec<(Rect, Action)>, Vec<Rect>) {
-    // (action, width at 100%, group index)
-    let defs: [(Action, f32, usize); 17] = [
-        (Action::Gallery, 76.0, 0),
-        (Action::Albums, 66.0, 0),
-        (Action::Tools, 58.0, 0),
-        (Action::Edit, 60.0, 0),
-        (Action::Prev, 36.0, 1),
-        (Action::Next, 36.0, 1),
-        (Action::ZoomOut, 36.0, 2),
-        (Action::ZoomLabel, 52.0, 2),
-        (Action::ZoomIn, 36.0, 2),
-        (Action::Fit, 56.0, 2),
-        (Action::Actual, 44.0, 2),
-        (Action::Rotate, 64.0, 3),
-        (Action::Info, 52.0, 3),
-        (Action::Slideshow, 56.0, 3),
-        (Action::SetTheme(ThemeKind::Light), 44.0, 4),
-        (Action::SetTheme(ThemeKind::Dark), 44.0, 4),
-        (Action::SetTheme(ThemeKind::Glass), 44.0, 4),
-    ];
-    let f = toolbar_factor(scale);
-    let pad = 3.0 * f; // pill-track padding around each group
-    let gap = 4.0 * f; // between buttons in a group
-    let group_gap = 8.0 * f; // between group tracks
-                             // Segments sit flush inside their track (segmented look).
-    let gap_after = |i: usize| -> f32 {
-        if i + 1 >= defs.len() {
-            0.0
-        } else if defs[i].2 != defs[i + 1].2 {
-            pad + group_gap + pad
-        } else if defs[i].2 == 4 {
-            0.0
-        } else {
-            gap
-        }
-    };
-    let total: f32 = pad
-        + defs
-            .iter()
-            .enumerate()
-            .map(|(i, d)| d.1 * f + gap_after(i))
-            .sum::<f32>()
-        + pad;
-    let bh = (band_h * 0.63).clamp(34.0, 54.0);
-    let by = (band_h - bh) / 2.0;
-    let mut x = w - total - 12.0 + pad;
-    let mut buttons = Vec::with_capacity(defs.len());
-    let mut groups: Vec<Rect> = Vec::new();
-    for (i, (action, bw, group)) in defs.into_iter().enumerate() {
-        let r = Rect::new(x, by, bw * f, bh);
-        if groups.len() == group {
-            groups.push(Rect::new(
-                r.x() - pad,
-                by - pad,
-                r.width() + pad * 2.0,
-                bh + pad * 2.0,
-            ));
-        } else {
-            let g = &mut groups[group];
-            *g = Rect::new(g.x(), g.y(), r.right() + pad - g.x(), g.height());
-        }
-        x += bw * f + gap_after(i);
-        buttons.push((r, action));
-    }
-    (buttons, groups)
-}
-
-fn toolbar(app: &App, w: f32) -> Vec<(Rect, Action, String)> {
-    let zoom = if app.image.is_some() {
-        format!("{}%", (app.transform.scale * 100.0).round() as i64)
-    } else {
-        "--".into()
-    };
-    let t = strings(app.locale);
-    let label = |action: Action| -> String {
-        match action {
-            Action::Gallery => t.gallery.into(),
-            Action::Albums => t.albums.into(),
-            Action::Tools => t.tools.into(),
-            Action::Edit => t.edit.into(),
-            Action::Prev => "‹".into(),
-            Action::Next => "›".into(),
-            Action::ZoomOut => "-".into(),
-            Action::ZoomLabel => zoom.clone(),
-            Action::ZoomIn => "+".into(),
-            Action::Fit => t.fit.into(),
-            Action::Actual => "1:1".into(),
-            Action::Rotate => t.rotate.into(),
-            Action::Info => t.info.into(),
-            Action::Slideshow => {
-                if app.slideshow && !app.slide_paused {
-                    t.pause.into()
-                } else if app.slideshow {
-                    t.resume.into()
-                } else {
-                    t.play.into()
-                }
-            }
-            Action::Theme => t.theme.into(),
-            // English segment labels (Media/PDF precedent);
-            // the a11y group label stays localized.
-            Action::SetTheme(ThemeKind::Light) => "Light".into(),
-            Action::SetTheme(ThemeKind::Dark) => "Dark".into(),
-            Action::SetTheme(ThemeKind::Glass) => "Glass".into(),
-        }
-    };
-    toolbar_geometry(w, ui_scale(), top_h())
-        .0
-        .into_iter()
-        .map(|(r, action)| (r, action, label(action)))
-        .collect()
-}
-
-/// Command-pill group tracks behind the toolbar buttons
-/// (last track is the theme segmented control).
-fn toolbar_groups(w: f32) -> Vec<Rect> {
-    toolbar_geometry(w, ui_scale(), top_h()).1
-}
-
 fn filmstrip_rects(app: &App, w: f32, h: f32) -> Vec<(usize, Rect)> {
     if app.items.len() < 2 || app.grid || app.albums_open || app.tools_open || !app.chrome {
         return Vec::new();
@@ -2458,29 +2356,6 @@ fn grid_cell(app: &App, w: f32, i: usize) -> Rect {
 // and publishes the audited semantics tree; `key_mod` and
 // `activate_id` route keyboard/AT activation through the same
 // helpers pointer clicks use.
-
-fn action_id(action: Action) -> &'static str {
-    match action {
-        Action::Gallery => "action:gallery",
-        Action::Albums => "action:albums",
-        Action::Tools => "action:tools",
-        Action::Edit => "action:edit",
-        Action::Prev => "action:prev",
-        Action::Next => "action:next",
-        Action::ZoomOut => "action:zoom-out",
-        Action::ZoomLabel => "action:zoom-label",
-        Action::ZoomIn => "action:zoom-in",
-        Action::Fit => "action:fit",
-        Action::Actual => "action:actual",
-        Action::Rotate => "action:rotate",
-        Action::Info => "action:info",
-        Action::Slideshow => "action:slideshow",
-        Action::Theme => "action:theme",
-        Action::SetTheme(ThemeKind::Light) => "action:theme-light",
-        Action::SetTheme(ThemeKind::Dark) => "action:theme-dark",
-        Action::SetTheme(ThemeKind::Glass) => "action:theme-glass",
-    }
-}
 
 fn photo_label(app: &App, i: usize) -> String {
     let name = app
@@ -3269,78 +3144,6 @@ fn poll_a11y_commands(app: &mut App) -> bool {
 }
 
 // ---------- drawing ----------
-/// Pill button on content/panel surfaces (Tools/Albums/Edit/
-/// curation controls): coral active, teal-soft hover with a
-/// teal ring, hairline resting border, dimmed when disabled.
-/// Mirrors Archive/PDF `pill_button`; label fitted, never spilled.
-#[allow(clippy::too_many_arguments)]
-fn pill_button(
-    p: &mut Painter,
-    text: &Text,
-    ip: &ImagePalette,
-    rect: Rect,
-    label: &str,
-    primary: bool,
-    enabled: bool,
-    hover: bool,
-    size: f32,
-) {
-    let rad = rect.height() / 2.0;
-    if primary && enabled {
-        p.rounded_rect(rect, rad, ip.accent);
-    } else if hover && enabled {
-        p.rounded_rect(rect, rad, ip.teal_soft);
-        p.border(rect, rad, 1.0, ip.teal.with_alpha(150));
-    } else {
-        p.rounded_rect(rect, rad, ip.card);
-        p.border(rect, rad, 1.0, ip.line);
-    }
-    let ink = if !enabled {
-        ip.faint
-    } else if primary {
-        ip.on_accent
-    } else {
-        ip.ink
-    };
-    centered_label(text, p, label, rect, size, ink);
-}
-
-/// Toolbar pill on the dark teal-navy chrome (all themes):
-/// ghost white-alpha resting, coral when active, dimmed when
-/// disabled. Mirrors PDF `chrome_button`.
-#[allow(clippy::too_many_arguments)]
-fn chrome_button(
-    p: &mut Painter,
-    text: &Text,
-    ip: &ImagePalette,
-    rect: Rect,
-    label: &str,
-    active: bool,
-    enabled: bool,
-    hover: bool,
-    size: f32,
-) {
-    let rad = rect.height() / 2.0;
-    if active && enabled {
-        p.rounded_rect(rect, rad, ip.accent);
-    } else if hover && enabled {
-        p.rounded_rect(rect, rad, Color::WHITE.with_alpha(38));
-    } else if enabled {
-        p.rounded_rect(rect, rad, Color::WHITE.with_alpha(14));
-    }
-    if !active {
-        p.border(rect, rad, 1.0, Color::WHITE.with_alpha(36));
-    }
-    let ink = if !enabled {
-        Color::WHITE.with_alpha(105)
-    } else if active {
-        ip.on_accent
-    } else {
-        ip.chrome_ink
-    };
-    centered_label(text, p, label, rect, size, ink);
-}
-
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let vp = viewport(app, w, h);
     app.last_vp = vp;
@@ -3359,17 +3162,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // Palette resolved once per draw and shared by every
     // surface below (was: per-button `a11y.palette` rebuilds
     // plus three competing token systems).
-    let ip = image_palette(&app.a11y, app.theme_kind);
+    let ip = image_palette(&app.a11y, app.theme_kind, app.accent);
     {
         let mut p = Painter::new(fb);
         p.set_scale(scale);
-        // Background: deep teal-navy gradient + teal/coral
-        // glow (glass, under translucent surfaces); flat
-        // paper/teal-navy fill otherwise.
-        // Translucent glass surfaces sit over this; no
-        // full-pane blur pass runs per frame.
+        // Background: cream (Light) / navy (Dark) canvas
+        // gradient; Glass adds teal/accent glow under the
+        // translucent chrome. Content surfaces are opaque
+        // cards over this; no full-pane blur pass per frame.
+        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, ip.bg_top, ip.bg_bottom);
         if app.theme_kind == ThemeKind::Glass {
-            p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, ip.bg_top, ip.bg_bottom);
             p.circle(
                 Point::new(w * 0.86, h * 0.12),
                 190.0,
@@ -3378,18 +3180,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             p.circle(
                 Point::new(w * 0.08, h * 0.92),
                 140.0,
-                crabby_suite_ui::CRAB.with_alpha(24),
+                ip.design.accent_mark.with_alpha(24),
             );
             p.circle(
                 Point::new(w * 0.55, h * 0.98),
                 170.0,
                 ip.teal.with_alpha(20),
             );
-        } else {
-            // Light/Dark surfaces are opaque and cover the
-            // window; a flat fill is invisible under them and
-            // skips a full-screen gradient per frame.
-            p.fill_rect(Rect::new(0.0, 0.0, w, h), ip.bg_bottom);
         }
     }
     if app.tools_open {
@@ -3425,8 +3222,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         let mut p = Painter::new(fb);
         p.set_scale(scale);
         // Suite palette only where the suite focus-ring
-        // helper still needs it (HC-aware via a11y).
-        let pal = app.a11y.palette(app.theme_kind);
+        // helper still needs it: shared accent bridge with
+        // the documented key_op repair (theme.rs), HC-aware.
+        let pal = ip.design.pal(
+            &app.a11y,
+            matches!(app.a11y.settings().contrast, ui::ContrastMode::Theme(_)),
+        );
         app.a11y.draw_focus_ring(&mut p, &pal);
     }
     if let (Some(node), _issues) = app
@@ -3437,2017 +3238,6 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
 }
 
-fn draw_toolbar(app: &App, text: &Text, p: &mut Painter, w: f32, ip: &ImagePalette) {
-    // Dark teal-navy chrome in every theme (Archive/Media
-    // language), gradient + teal hairline, small crab mark.
-    let bar = Rect::new(0.0, 0.0, w, top_h());
-    p.rounded_rect_gradient(bar, 0.0, ip.chrome, ip.chrome_bottom);
-    p.fill_rect(Rect::new(0.0, 0.0, w, 1.0), Color::WHITE.with_alpha(36));
-    p.fill_rect(
-        Rect::new(0.0, top_h() - 1.0, w, 1.0),
-        ip.teal.with_alpha(90),
-    );
-    suite::crab_mark(
-        &mut *p,
-        Point::new(26.0, top_h() / 2.0),
-        9.5,
-        crabby_suite_ui::CRAB,
-    );
-    // Command-pill group tracks behind the buttons (last
-    // track is the theme segmented control).
-    for group in toolbar_groups(w) {
-        let rad = group.height() / 2.0;
-        p.rounded_rect(group, rad, Color::WHITE.with_alpha(9));
-        p.border(group, rad, 1.0, Color::WHITE.with_alpha(26));
-    }
-    let buttons = toolbar(app, w);
-    let title_x = 46.0;
-    let title_max = buttons.first().map(|b| b.0.x()).unwrap_or(w) - title_x - 15.0;
-    let title = app
-        .current()
-        .map(|i| i.name.clone())
-        .unwrap_or_else(|| "Crabby Image Viewer".into());
-    // Title type grows sub-linearly at display scale: at the
-    // full rate the filename ellipsised beside the wider
-    // toolbar even though the band had room for it.
-    let title_size = 16.0 / grown(1.0, ui_scale(), 0.65);
-    // At >=125% the capped toolbar leaves a narrow title slot:
-    // ellipsise, and drop the title entirely rather than show
-    // a stub when even that would crowd the pill tracks.
-    if ui_scale() < 1.25 || title_max >= 140.0 {
-        let title = text.fit(&title, title_size, title_max.max(40.0));
-        text.draw(
-            p,
-            &title,
-            title_x,
-            top_h() / 2.0 + 6.0 * grown(1.0, ui_scale(), 0.6),
-            title_size,
-            ip.chrome_ink,
-        );
-    }
-    for (r, action, label) in buttons {
-        let active = match action {
-            Action::Gallery => app.grid,
-            Action::Albums => app.albums_open,
-            Action::Tools => app.tools_open,
-            Action::Edit => app.edit_open,
-            Action::Info => app.info,
-            Action::Slideshow => app.slideshow && !app.slide_paused,
-            Action::Fit => app.fit_mode,
-            Action::SetTheme(kind) => app.theme_kind == kind,
-            _ => false,
-        };
-        let enabled = match action {
-            Action::Prev | Action::Next | Action::Slideshow => app.items.len() >= 2,
-            Action::ZoomOut
-            | Action::ZoomLabel
-            | Action::ZoomIn
-            | Action::Fit
-            | Action::Actual
-            | Action::Rotate => app.image.is_some(),
-            _ => true,
-        };
-        chrome_button(
-            p,
-            text,
-            ip,
-            r,
-            &label,
-            active,
-            enabled,
-            r.contains(app.hover),
-            // Labels shrink sub-linearly past the toolbar
-            // factor cap so they keep fitting at 150%.
-            if matches!(action, Action::SetTheme(_)) {
-                12.5 / grown(1.0, ui_scale(), 0.5)
-            } else {
-                13.5 / grown(1.0, ui_scale(), 0.35)
-            },
-        );
-    }
-}
-
-fn draw_canvas(
-    app: &mut App,
-    text: &Text,
-    fb: &mut Framebuffer,
-    vp: Rect,
-    scale: f32,
-    ip: &ImagePalette,
-) {
-    let mut p_owned = Painter::new(fb);
-    p_owned.set_scale(scale);
-    let p = &mut p_owned;
-    // Photo canvas: near-black in every theme, like Photos/Lightroom.
-    p.fill_rect(vp, ip.canvas);
-    if app.items.is_empty() {
-        draw_empty(app, text, p, vp, ip);
-        return;
-    }
-    if let Some(err) = &app.error {
-        let card = Rect::new(vp.center().x - 300.0, vp.center().y - 70.0, 600.0, 140.0);
-        p.rounded_rect(card, 14.0, ip.error_card);
-        p.border(card, 14.0, 1.0, ip.on_pill.with_alpha(50));
-        centered_label(
-            text,
-            p,
-            strings(app.locale).could_not_open,
-            Rect::new(card.x(), card.y() + 18.0, card.width(), 30.0),
-            18.0,
-            ip.on_pill,
-        );
-        let msg = text.fit(err, 13.0, card.width() - 40.0);
-        centered_label(
-            text,
-            p,
-            &msg,
-            Rect::new(card.x(), card.y() + 58.0, card.width(), 24.0),
-            13.0,
-            ip.on_pill.with_alpha(180),
-        );
-        centered_label(
-            text,
-            p,
-            "Use ‹ › to move to another image in the folder",
-            Rect::new(card.x(), card.y() + 92.0, card.width(), 24.0),
-            13.0,
-            ip.on_pill.with_alpha(140),
-        );
-        return;
-    }
-    if app.edit_open {
-        // Editor canvas: fit the rendered preview (or the original
-        // while comparing), with rule-of-thirds guides.
-        // Borrowed, not cloned: a full-size clone per draw was
-        // the single most expensive thing the canvas did.
-        let shown: Option<&Image> = if app.compare_before {
-            app.image.as_ref()
-        } else {
-            app.edited_preview()
-        };
-        if let Some(img) = shown {
-            let area = vp.inset(28.0, 24.0, 28.0, 24.0);
-            let scale_fit = fit_scale(area, img.width, img.height, Rotation::Deg0);
-            let dw = img.width as f32 * scale_fit;
-            let dh = img.height as f32 * scale_fit;
-            let rect = Rect::new(
-                area.center().x - dw / 2.0,
-                area.center().y - dh / 2.0,
-                dw,
-                dh,
-            );
-            drop(p_owned);
-            blit_fit(fb, img, rect, scale, false);
-            let mut p2 = Painter::new(fb);
-            p2.set_scale(scale);
-            p2.border(rect, 2.0, 1.5, ip.accent.with_alpha(200));
-            for i in 1..3 {
-                let gx = rect.x() + rect.width() * i as f32 / 3.0;
-                let gy = rect.y() + rect.height() * i as f32 / 3.0;
-                p2.line(
-                    Point::new(gx, rect.y()),
-                    Point::new(gx, rect.bottom()),
-                    1.0,
-                    ip.on_pill.with_alpha(70),
-                );
-                p2.line(
-                    Point::new(rect.x(), gy),
-                    Point::new(rect.right(), gy),
-                    1.0,
-                    ip.on_pill.with_alpha(70),
-                );
-            }
-            let label = if app.compare_before {
-                strings(app.locale).before
-            } else {
-                strings(app.locale).after
-            };
-            let pill = Rect::new(rect.x() + 12.0, rect.y() + 12.0, 74.0, 26.0);
-            p2.rounded_rect(pill, 13.0, ip.pill);
-            centered_label(text, &mut p2, label, pill, 12.0, ip.on_pill);
-        }
-        return;
-    }
-    if app.compare_active() {
-        // A/B compare: pinned photo left, current right, each
-        // fit into its half with a name pill. Zoom/pan apply to
-        // the single-photo view again once unpinned.
-        let (pin, pinned_img) = app.compare_image.as_ref().unwrap();
-        let pin = *pin;
-        let current_img = app.image.as_ref();
-        let half = vp.width() / 2.0;
-        let left = Rect::new(vp.x(), vp.y(), half, vp.height());
-        let right = Rect::new(vp.x() + half, vp.y(), half, vp.height());
-        drop(p_owned);
-        for (area, img) in [(left, Some(pinned_img)), (right, current_img)] {
-            if let Some(img) = img {
-                let inset = area.inset(18.0, 18.0, 18.0, 44.0);
-                let fit = fit_scale(inset, img.width, img.height, Rotation::Deg0);
-                let (dw, dh) = (img.width as f32 * fit, img.height as f32 * fit);
-                let rect = Rect::new(
-                    inset.center().x - dw / 2.0,
-                    inset.center().y - dh / 2.0,
-                    dw,
-                    dh,
-                );
-                blit_fit(fb, img, rect, scale, false);
-            }
-        }
-        let mut p2 = Painter::new(fb);
-        p2.set_scale(scale);
-        p2.line(
-            Point::new(vp.x() + half, vp.y() + 10.0),
-            Point::new(vp.x() + half, vp.bottom() - 10.0),
-            1.5,
-            ip.accent.with_alpha(200),
-        );
-        let t = strings(app.locale);
-        let pin_name = app
-            .items
-            .get(pin)
-            .map(|i| i.name.clone())
-            .unwrap_or_default();
-        let cur_name = app.current().map(|i| i.name.clone()).unwrap_or_default();
-        for (area, label) in [
-            (left, format!("{} · {pin_name}", t.pinned)),
-            (right, format!("{} · {cur_name}", t.current)),
-        ] {
-            let label = text.fit(&label, 12.5, area.width() - 48.0);
-            let pill_w = text.width(&label, 12.5) + 28.0;
-            let pill = Rect::new(
-                area.center().x - pill_w / 2.0,
-                area.bottom() - 38.0,
-                pill_w,
-                26.0,
-            );
-            p2.rounded_rect(pill, 13.0, ip.pill);
-            centered_label(text, &mut p2, &label, pill, 12.5, ip.on_pill);
-        }
-        return;
-    }
-    let Some(img) = app.image.as_ref() else {
-        return;
-    };
-    let rect = app.transform.display_rect(vp, img.width, img.height);
-    // Checkerboard under transparency, only where the image lands.
-    if let Some(clip) = rect.intersect(vp) {
-        let sq = 12.0;
-        let mut y = (clip.top() / sq).floor() * sq;
-        while y < clip.bottom() {
-            let mut x = (clip.left() / sq).floor() * sq;
-            while x < clip.right() {
-                let dark = (((x / sq) as i32 + (y / sq) as i32) % 2 + 2) % 2 == 0;
-                let cell = Rect::new(x, y, sq, sq);
-                if let Some(c) = cell.intersect(clip) {
-                    p.fill_rect(c, if dark { ip.checker_a } else { ip.checker_b });
-                }
-                x += sq;
-            }
-            y += sq;
-        }
-    }
-    drop(p_owned);
-    blit_transformed(fb, img, vp, &app.transform, scale);
-    let mut p_owned = Painter::new(fb);
-    p_owned.set_scale(scale);
-    let p = &mut p_owned;
-    if !app.chrome {
-        // Immersive hint pill.
-        let hint = strings(app.locale).show_controls;
-        let hw = text.width(hint, 12.0) + 24.0;
-        let pill = Rect::new(vp.right() - hw - 14.0, vp.bottom() - 40.0, hw, 28.0);
-        p.rounded_rect(pill, 14.0, ip.pill.with_alpha(150));
-        centered_label(text, p, hint, pill, 12.0, ip.on_pill.with_alpha(210));
-    }
-    if let Some(player) = &app.anim {
-        // Animation chip: format, frame position, loop behaviour.
-        let label = player.chip_label();
-        let cw = text.width(&label, 12.0) + 28.0;
-        let chip = Rect::new(vp.x() + 14.0, vp.bottom() - 40.0, cw, 28.0);
-        p.rounded_rect(chip, 14.0, ip.pill);
-        p.circle(
-            Point::new(chip.x() + 15.0, chip.center().y),
-            4.0,
-            if player.playing { ip.good } else { ip.warn },
-        );
-        text.draw(
-            p,
-            &label,
-            chip.x() + 26.0,
-            chip.center().y + 4.5,
-            12.0,
-            ip.on_pill.with_alpha(225),
-        );
-    } else if app.tiff_pages > 1 {
-        // Multi-page TIFF chip, same slot/style as animation.
-        let label = format!(
-            "TIFF \u{b7} page {} of {} \u{b7} [ ]",
-            app.tiff_page + 1,
-            app.tiff_pages
-        );
-        let cw = text.width(&label, 12.0) + 28.0;
-        let chip = Rect::new(vp.x() + 14.0, vp.bottom() - 40.0, cw, 28.0);
-        p.rounded_rect(chip, 14.0, ip.pill);
-        p.circle(Point::new(chip.x() + 15.0, chip.center().y), 4.0, ip.accent);
-        text.draw(
-            p,
-            &label,
-            chip.x() + 26.0,
-            chip.center().y + 4.5,
-            12.0,
-            ip.on_pill.with_alpha(225),
-        );
-    }
-}
-
-fn draw_empty(app: &App, text: &Text, p: &mut Painter, vp: Rect, ip: &ImagePalette) {
-    let c = vp.center();
-    p.circle(Point::new(c.x, c.y - 90.0), 44.0, ip.accent);
-    p.circle(Point::new(c.x - 16.0, c.y - 104.0), 10.0, ip.on_pill);
-    p.circle(Point::new(c.x + 16.0, c.y - 104.0), 10.0, ip.on_pill);
-    p.circle(Point::new(c.x - 16.0, c.y - 104.0), 4.5, ip.canvas);
-    p.circle(Point::new(c.x + 16.0, c.y - 104.0), 4.5, ip.canvas);
-    let title = Rect::new(vp.x(), c.y - 24.0, vp.width(), 36.0);
-    centered_label(text, p, "Crabby Image Viewer", title, 28.0, ip.on_pill);
-    let sub = Rect::new(vp.x(), c.y + 16.0, vp.width(), 26.0);
-    centered_label(
-        text,
-        p,
-        strings(app.locale).drop_hint,
-        sub,
-        15.0,
-        ip.on_pill.with_alpha(190),
-    );
-    let sub2 = Rect::new(vp.x(), c.y + 42.0, vp.width(), 26.0);
-    centered_label(
-        text,
-        p,
-        strings(app.locale).drop_hint2,
-        sub2,
-        15.0,
-        ip.on_pill.with_alpha(190),
-    );
-    let btn = demo_button(vp);
-    p.rounded_rect(
-        btn,
-        10.0,
-        if btn.contains(app.hover) {
-            crabby_suite_ui::CRAB
-        } else {
-            ip.accent
-        },
-    );
-    centered_label(
-        text,
-        p,
-        strings(app.locale).open_demo,
-        btn,
-        15.0,
-        ip.on_accent,
-    );
-    let rects = recent_rects(app, vp);
-    if !rects.is_empty() {
-        let head = Rect::new(vp.x(), vp.center().y + 140.0, vp.width(), 22.0);
-        centered_label(
-            text,
-            p,
-            strings(app.locale).recent,
-            head,
-            13.0,
-            ip.on_pill.with_alpha(170),
-        );
-        for (i, r) in rects.into_iter().enumerate() {
-            if r.contains(app.hover) {
-                p.rounded_rect(r, 8.0, ip.on_pill.with_alpha(28));
-            }
-            let name = app.recents.paths[i]
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            centered_label(text, p, &name, r, 14.0, ip.on_pill.with_alpha(220));
-        }
-    }
-}
-
-/// Empty-state recent-photo rows (up to 5 shown; the full list
-/// persists). Shared by drawing, hits and pointer clicks.
-fn recent_rects(app: &App, vp: Rect) -> Vec<Rect> {
-    app.recents
-        .paths
-        .iter()
-        .take(5)
-        .enumerate()
-        .map(|(i, _)| {
-            Rect::new(
-                vp.center().x - 190.0,
-                vp.center().y + 166.0 + i as f32 * 30.0,
-                380.0,
-                28.0,
-            )
-        })
-        .collect()
-}
-
-fn demo_button(vp: Rect) -> Rect {
-    Rect::new(vp.center().x - 95.0, vp.center().y + 86.0, 190.0, 40.0)
-}
-
-fn draw_filmstrip(
-    app: &mut App,
-    text: &Text,
-    fb: &mut Framebuffer,
-    w: f32,
-    h: f32,
-    scale: f32,
-    ip: &ImagePalette,
-) {
-    let w = w - right_w(app);
-    let mut p_owned = Painter::new(fb);
-    p_owned.set_scale(scale);
-    let p = &mut p_owned;
-    let rects = filmstrip_rects(app, w, h);
-    if rects.is_empty() {
-        return;
-    }
-    let strip = Rect::new(0.0, h - status_h() - film_h(), w, film_h());
-    // Filmstrip tray matching the toolbar/status chrome.
-    p.rounded_rect_gradient(strip, 0.0, ip.chrome, ip.chrome_bottom);
-    p.fill_rect(Rect::new(0.0, strip.y(), w, 1.0), ip.on_pill.with_alpha(40));
-    // Warm the thumb cache first (mutable), then paint from
-    // borrowed thumbs: cloning every visible thumbnail per
-    // draw was pure waste (Leap-2 review).
-    for (i, _) in &rects {
-        let _ = app.thumb(*i);
-    }
-    drop(p_owned);
-    for (i, r) in rects {
-        let thumb = app.thumbs.get(&i).and_then(|t| t.as_ref());
-        {
-            let mut p = Painter::new(fb);
-            p.set_scale(scale);
-            p.rounded_rect(r, 8.0, ip.thumb_bg);
-        }
-        if let Some(img) = thumb {
-            blit_fit(fb, img, r.inset(3.0, 3.0, 3.0, 3.0), scale, false);
-        }
-        let mut p = Painter::new(fb);
-        p.set_scale(scale);
-        if thumb.is_none() {
-            centered_label(text, &mut p, "?", r, 18.0, ip.on_pill.with_alpha(120));
-        }
-        if app
-            .lib_id_of(i)
-            .and_then(|id| app.library.get(id))
-            .map(|e| e.favorite)
-            .unwrap_or(false)
-        {
-            let c = Point::new(r.right() - 11.0, r.y() + 11.0);
-            p.circle(c, 5.5, ip.accent);
-            p.circle_border(c, 5.5, 1.4, ip.on_pill);
-        }
-        if i == app.index {
-            p.border(r, 8.0, 2.5, ip.accent);
-        } else if r.contains(app.hover) {
-            p.border(r, 8.0, 1.5, ip.on_pill.with_alpha(120));
-        }
-    }
-}
-
-fn draw_grid(
-    app: &mut App,
-    text: &Text,
-    fb: &mut Framebuffer,
-    w: f32,
-    h: f32,
-    scale: f32,
-    ip: &ImagePalette,
-) {
-    let mut p_owned = Painter::new(fb);
-    p_owned.set_scale(scale);
-    let p = &mut p_owned;
-    let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
-    p.fill_rect(area, ip.content);
-    if app.items.is_empty() {
-        draw_empty(app, text, p, area, ip);
-        return;
-    }
-    if !app.album_title.is_empty() {
-        text.draw(p, &app.album_title, 20.0, area.y() + 30.0, 20.0, ip.ink);
-    }
-    let mut cells: Vec<(usize, Rect)> = Vec::new();
-    for (pos, i) in app.display_indices().into_iter().enumerate() {
-        let r = grid_cell(app, area.width(), pos);
-        if r.bottom() < area.y() || r.y() > area.bottom() {
-            continue;
-        }
-        let _ = app.thumb(i);
-        cells.push((i, r));
-    }
-    drop(p_owned);
-    for (i, r) in cells {
-        let thumb = app.thumbs.get(&i).and_then(|t| t.as_ref());
-        let name = &app.items[i].name;
-        let img_rect = Rect::new(r.x(), r.y(), r.width(), r.height() - 26.0);
-        {
-            let mut p = Painter::new(fb);
-            p.set_scale(scale);
-            p.rounded_rect(r, 10.0, ip.card);
-            p.rounded_rect(img_rect, 10.0, ip.thumb_bg);
-        }
-        if let Some(img) = thumb {
-            blit_fit(fb, img, img_rect.inset(4.0, 4.0, 4.0, 4.0), scale, false);
-        }
-        let mut p = Painter::new(fb);
-        p.set_scale(scale);
-        if thumb.is_none() {
-            centered_label(
-                text,
-                &mut p,
-                "?",
-                img_rect,
-                22.0,
-                ip.on_pill.with_alpha(120),
-            );
-        }
-        if i == app.index {
-            p.border(r, 10.0, 2.5, ip.accent);
-        } else if r.contains(app.hover) {
-            p.border(r, 10.0, 1.5, ip.line);
-        }
-        // Library overlay: favorite dot + star rating pill.
-        if let Some(entry) = app.lib_id_of(i).and_then(|id| app.library.get(id)) {
-            if entry.favorite {
-                let c = Point::new(img_rect.right() - 14.0, img_rect.y() + 14.0);
-                p.circle(c, 7.0, ip.accent);
-                p.circle_border(c, 7.0, 1.6, ip.on_pill);
-            }
-            if entry.rating > 0 {
-                let pill = Rect::new(img_rect.x() + 8.0, img_rect.y() + 8.0, 46.0, 22.0);
-                p.rounded_rect(pill, 11.0, ip.pill);
-                draw_star(
-                    &mut p,
-                    Point::new(pill.x() + 14.0, pill.center().y),
-                    7.0,
-                    ip.accent,
-                );
-                text.draw(
-                    &mut p,
-                    &entry.rating.to_string(),
-                    pill.x() + 26.0,
-                    pill.center().y + 4.5,
-                    12.0,
-                    ip.on_pill,
-                );
-            }
-        }
-        let label = text.fit(name, 12.0, r.width() - 12.0);
-        text.draw(&mut p, &label, r.x() + 8.0, r.bottom() - 8.0, 12.0, ip.ink);
-    }
-}
-
-// ---------- albums + editor surfaces ----------
-
-fn album_card_rect(area: Rect, i: usize) -> Rect {
-    let cols = if area.width() > 1000.0 {
-        4usize
-    } else {
-        3usize
-    };
-    let gap = 14.0;
-    let cw = (area.width() - gap * (cols as f32 + 1.0)) / cols as f32;
-    let ch = 122.0;
-    Rect::new(
-        area.x() + gap + (i % cols) as f32 * (cw + gap),
-        area.y() + 124.0 + (i / cols) as f32 * (ch + gap),
-        cw,
-        ch,
-    )
-}
-
-/// Albums search/filter controls, shared by drawing and input.
-/// Wires `library::PhotoQuery` (text, favorites, min rating,
-/// tag, sort) plus user-album creation into the GUI.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AlbumCtl {
-    Search,
-    Favorites,
-    Rating,
-    Tag,
-    Sort,
-    Results,
-    NewAlbum,
-    Clear,
-}
-
-fn album_controls(app: &App, area: Rect) -> Vec<(Rect, AlbumCtl, String, bool)> {
-    let y = area.y() + 78.0;
-    let h = 36.0;
-    let mut x = area.x() + 20.0;
-    let mut out = Vec::new();
-    let mut push = |out: &mut Vec<(Rect, AlbumCtl, String, bool)>,
-                    w: f32,
-                    ctl: AlbumCtl,
-                    label: String,
-                    active: bool| {
-        out.push((Rect::new(x, y, w, h), ctl, label, active));
-        x += w + 8.0;
-    };
-    push(
-        &mut out,
-        292.0,
-        AlbumCtl::Search,
-        String::new(),
-        app.search_focus,
-    );
-    push(
-        &mut out,
-        104.0,
-        AlbumCtl::Favorites,
-        "Favorites".into(),
-        app.fav_only,
-    );
-    push(
-        &mut out,
-        96.0,
-        AlbumCtl::Rating,
-        if app.min_rating == 0 {
-            "Any rating".into()
-        } else {
-            format!("{}+ stars", app.min_rating)
-        },
-        app.min_rating > 0,
-    );
-    push(
-        &mut out,
-        128.0,
-        AlbumCtl::Tag,
-        match &app.tag_filter {
-            Some(tag) => format!("#{tag}"),
-            None => "All tags".into(),
-        },
-        app.tag_filter.is_some(),
-    );
-    push(
-        &mut out,
-        118.0,
-        AlbumCtl::Sort,
-        format!("Sort: {}", App::sort_label(app.sort)),
-        false,
-    );
-    push(
-        &mut out,
-        122.0,
-        AlbumCtl::Results,
-        format!(
-            "{} ({})",
-            strings(app.locale).results,
-            app.search_results().len()
-        ),
-        app.query_active(),
-    );
-    push(
-        &mut out,
-        104.0,
-        AlbumCtl::NewAlbum,
-        strings(app.locale).new_album.into(),
-        false,
-    );
-    push(
-        &mut out,
-        92.0,
-        AlbumCtl::Clear,
-        strings(app.locale).clear_filters.into(),
-        false,
-    );
-    out
-}
-
-fn album_control_click(app: &mut App, ctl: AlbumCtl) {
-    match ctl {
-        AlbumCtl::Search => {
-            app.search_focus = true;
-            app.tag_focus = false;
-        }
-        AlbumCtl::Favorites => {
-            app.fav_only = !app.fav_only;
-            app.status = if app.fav_only {
-                "Showing favorites only".into()
-            } else {
-                "Showing all photos".into()
-            };
-        }
-        AlbumCtl::Rating => {
-            app.min_rating = (app.min_rating + 1) % 6;
-            app.status = if app.min_rating == 0 {
-                "Any rating".into()
-            } else {
-                format!("{}+ stars only", app.min_rating)
-            };
-        }
-        AlbumCtl::Tag => {
-            let tags: Vec<String> = app.library.tags().into_iter().map(|(t, _)| t).collect();
-            app.tag_filter = match &app.tag_filter {
-                None => tags.first().cloned(),
-                Some(current) => {
-                    let pos = tags.iter().position(|t| t == current);
-                    match pos {
-                        Some(i) if i + 1 < tags.len() => Some(tags[i + 1].clone()),
-                        _ => None,
-                    }
-                }
-            };
-            app.status = match &app.tag_filter {
-                Some(tag) => format!("Tag filter: #{tag}"),
-                None => "All tags".into(),
-            };
-        }
-        AlbumCtl::Sort => {
-            app.cycle_sort();
-            app.persist_prefs();
-        }
-        AlbumCtl::Results => app.open_search_results(),
-        AlbumCtl::NewAlbum => app.new_album(),
-        AlbumCtl::Clear => {
-            app.search_text.clear();
-            app.fav_only = false;
-            app.min_rating = 0;
-            app.tag_filter = None;
-            app.status = "Search and filters cleared".into();
-        }
-    }
-}
-
-// ---------- library tools surface (Leap-3) ----------
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ToolsCtl {
-    Scan,
-    Scope,
-    Format,
-    Size,
-    Cols,
-    Batch,
-    Contact,
-    Dismiss,
-}
-
-fn tools_controls(app: &App, area: Rect) -> Vec<(Rect, ToolsCtl, String, bool)> {
-    let t = strings(app.locale);
-    let y = area.y() + 78.0;
-    let h = 36.0;
-    let mut x = area.x() + 20.0;
-    let mut out = Vec::new();
-    let mut push = |out: &mut Vec<(Rect, ToolsCtl, String, bool)>,
-                    w: f32,
-                    ctl: ToolsCtl,
-                    label: String,
-                    active: bool| {
-        out.push((Rect::new(x, y, w, h), ctl, label, active));
-        x += w + 8.0;
-    };
-    push(
-        &mut out,
-        168.0,
-        ToolsCtl::Scan,
-        t.scan_duplicates.into(),
-        false,
-    );
-    push(
-        &mut out,
-        150.0,
-        ToolsCtl::Scope,
-        format!("Scope: {}", app.batch_scope.label()),
-        app.batch_scope != BatchScope::All,
-    );
-    push(
-        &mut out,
-        104.0,
-        ToolsCtl::Format,
-        format!("Format: {}", app.export_format.extension().to_uppercase()),
-        false,
-    );
-    push(
-        &mut out,
-        118.0,
-        ToolsCtl::Size,
-        if app.export_max_dim == 0 {
-            "Size: full".into()
-        } else {
-            format!("Size: {}px", app.export_max_dim)
-        },
-        false,
-    );
-    push(
-        &mut out,
-        104.0,
-        ToolsCtl::Cols,
-        format!("Sheet: {} col", app.contact_cols),
-        false,
-    );
-    push(
-        &mut out,
-        132.0,
-        ToolsCtl::Batch,
-        t.batch_export.into(),
-        true,
-    );
-    push(
-        &mut out,
-        132.0,
-        ToolsCtl::Contact,
-        t.contact_sheet.into(),
-        false,
-    );
-    push(
-        &mut out,
-        140.0,
-        ToolsCtl::Dismiss,
-        t.dismiss_group.into(),
-        false,
-    );
-    out
-}
-
-fn tools_control_click(app: &mut App, ctl: ToolsCtl) {
-    match ctl {
-        ToolsCtl::Scan => app.scan_duplicates(),
-        ToolsCtl::Scope => {
-            app.batch_scope = app.batch_scope.next();
-            app.persist_prefs();
-            app.status = format!("Batch scope: {}", app.batch_scope.label());
-        }
-        ToolsCtl::Format => {
-            app.export_format = app.export_format.next();
-            app.persist_prefs();
-            app.status = format!(
-                "Export format {}",
-                app.export_format.extension().to_uppercase()
-            );
-        }
-        ToolsCtl::Size => {
-            app.export_max_dim = match app.export_max_dim {
-                0 => 1024,
-                1024 => 2048,
-                2048 => 4096,
-                _ => 0,
-            };
-            app.persist_prefs();
-            app.status = if app.export_max_dim == 0 {
-                "Export at full size".into()
-            } else {
-                format!("Export capped at {}px long edge", app.export_max_dim)
-            };
-        }
-        ToolsCtl::Cols => {
-            app.contact_cols = if app.contact_cols >= 8 {
-                2
-            } else {
-                app.contact_cols + 1
-            };
-            app.persist_prefs();
-            app.status = format!("Contact sheet: {} columns", app.contact_cols);
-        }
-        ToolsCtl::Batch => app.run_batch_export(),
-        ToolsCtl::Contact => app.run_contact_sheet(),
-        ToolsCtl::Dismiss => app.dismiss_selected_group(),
-    }
-}
-
-/// Duplicate-group card rects, scrolled so the selected group
-/// is visible. Shared by drawing, hits and clicks.
-fn tools_group_rects(app: &App, area: Rect) -> Vec<(usize, Rect)> {
-    let Some(scan) = &app.dup_scan else {
-        return Vec::new();
-    };
-    let heights: Vec<f32> = scan
-        .groups
-        .iter()
-        .map(|g| 44.0 + g.members.len() as f32 * 24.0)
-        .collect();
-    let top = area.y() + 132.0;
-    let avail = (area.bottom() - top - 12.0).max(60.0);
-    let mut scroll = 0.0f32;
-    let selected_top: f32 = heights
-        .iter()
-        .take(app.dup_selected)
-        .map(|h| h + 12.0)
-        .sum();
-    if selected_top + heights.get(app.dup_selected).copied().unwrap_or(0.0) > avail {
-        scroll = selected_top + heights.get(app.dup_selected).copied().unwrap_or(0.0) - avail;
-    }
-    let mut y = top - scroll;
-    let mut out = Vec::new();
-    for (i, hgt) in heights.iter().enumerate() {
-        out.push((i, Rect::new(area.x() + 20.0, y, area.width() - 40.0, *hgt)));
-        y += hgt + 12.0;
-    }
-    out
-}
-
-fn draw_tools(
-    app: &mut App,
-    text: &Text,
-    fb: &mut Framebuffer,
-    w: f32,
-    h: f32,
-    scale: f32,
-    ip: &ImagePalette,
-) {
-    let t = strings(app.locale);
-    let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
-    let mut p = Painter::new(fb);
-    p.set_scale(scale);
-    p.fill_rect(area, ip.content);
-    text.draw(&mut p, t.tools, 20.0, area.y() + 40.0, 26.0, ip.ink);
-    let sub = match &app.dup_scan {
-        Some(scan) => format!(
-            "{} · {} group(s) · {} reclaimable · {} photo(s) scanned{} · D closes, arrows choose group, Enter opens keeper, N dismisses",
-            t.duplicates,
-            scan.groups.len(),
-            human_bytes(scan.reclaimable_bytes()),
-            scan.facts.len(),
-            if scan.failures.is_empty() {
-                String::new()
-            } else {
-                format!(" · {} unreadable", scan.failures.len())
-            }
-        ),
-        None => format!("{} · not scanned yet", t.duplicates),
-    };
-    let sub = text.fit(&sub, 13.0, area.width() - 40.0);
-    text.draw(&mut p, &sub, 20.0, area.y() + 64.0, 13.0, ip.muted);
-    for (r, _ctl, label, active) in tools_controls(app, area) {
-        pill_button(
-            &mut p,
-            text,
-            ip,
-            r,
-            &label,
-            active,
-            true,
-            r.contains(app.hover),
-            12.5,
-        );
-    }
-    let Some(scan) = &app.dup_scan else {
-        return;
-    };
-    if scan.groups.is_empty() {
-        text.draw(
-            &mut p,
-            "No duplicates found. Batch export and contact sheets still work from the controls above.",
-            20.0,
-            area.y() + 156.0,
-            14.0,
-            ip.muted,
-        );
-        return;
-    }
-    for (gi, r) in tools_group_rects(app, area) {
-        if r.bottom() < area.y() + 124.0 || r.y() > area.bottom() {
-            continue;
-        }
-        let group = &scan.groups[gi];
-        p.rounded_rect(r, 12.0, ip.card);
-        if gi == app.dup_selected {
-            p.border(r, 12.0, 2.0, ip.accent);
-        }
-        let keeper_name = app
-            .items
-            .get(group.keeper)
-            .map(|i| i.name.clone())
-            .unwrap_or_default();
-        let head = format!(
-            "Group {} · {} · {} photos · {} reclaimable · {}: {}",
-            gi + 1,
-            group.kind.label(),
-            group.members.len(),
-            human_bytes(group.reclaimable_bytes),
-            t.keeper,
-            keeper_name
-        );
-        let head = text.fit(&head, 14.5, r.width() - 24.0);
-        text.draw(&mut p, &head, r.x() + 14.0, r.y() + 26.0, 14.5, ip.ink);
-        for (mi, &member) in group.members.iter().enumerate() {
-            let y = r.y() + 44.0 + mi as f32 * 24.0 + 16.0;
-            let name = app
-                .items
-                .get(member)
-                .map(|i| i.name.clone())
-                .unwrap_or_default();
-            let facts = scan.facts.iter().find(|f| f.index == member);
-            let detail = facts
-                .map(|f| {
-                    format!(
-                        "{}x{} · {} · sharpness {:.0}%",
-                        f.width,
-                        f.height,
-                        human_bytes(f.bytes),
-                        f.sharpness * 100.0
-                    )
-                })
-                .unwrap_or_default();
-            if member == group.keeper {
-                let pill = Rect::new(r.x() + 14.0, y - 13.0, 62.0, 18.0);
-                p.rounded_rect(pill, 9.0, ip.accent);
-                centered_label(text, &mut p, t.keeper, pill, 10.5, ip.on_accent);
-            }
-            let line = text.fit(&format!("{name}   {detail}"), 13.0, r.width() - 110.0);
-            text.draw(&mut p, &line, r.x() + 88.0, y, 13.0, ip.muted);
-        }
-    }
-}
-
-/// The 10 vertices of a 5-point star (alternating outer/inner
-/// radius, first point up). Split out for testing: the loop
-/// once ran 0..12 over a TAU/10 step, drawing two extra
-/// vertices past a full turn and distorting every star
-/// (Leap-2 review regression).
-fn star_points(center: Point, r: f32) -> Vec<Point> {
-    (0..10)
-        .map(|i| {
-            let rad = if i % 2 == 0 { r } else { r * 0.45 };
-            let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 10.0;
-            Point::new(center.x + a.cos() * rad, center.y + a.sin() * rad)
-        })
-        .collect()
-}
-
-/// Drawn star (never a glyph/emoji), filled or muted.
-fn draw_star(p: &mut Painter, center: Point, r: f32, color: Color) {
-    p.polygon(&star_points(center, r), color);
-}
-
-fn draw_albums(
-    app: &mut App,
-    text: &Text,
-    fb: &mut Framebuffer,
-    w: f32,
-    h: f32,
-    scale: f32,
-    ip: &ImagePalette,
-) {
-    let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
-    let albums = app.library.albums();
-    {
-        let mut p = Painter::new(fb);
-        p.set_scale(scale);
-        p.fill_rect(area, ip.content);
-        text.draw(
-            &mut p,
-            strings(app.locale).albums,
-            20.0,
-            area.y() + 40.0,
-            26.0,
-            ip.ink,
-        );
-        let (count, bytes, favorites) = app.library.totals();
-        let mut sub = format!(
-            "{count} photos · {} · {favorites} favorites · {} albums",
-            human_bytes(bytes),
-            albums.len()
-        );
-        if app.query_active() {
-            sub.push_str(&format!(
-                " · {} match the search/filter",
-                app.search_results().len()
-            ));
-        }
-        if app.library_path.is_none() {
-            sub.push_str(" · demo curation is in-memory");
-        }
-        text.draw(&mut p, &sub, 20.0, area.y() + 64.0, 13.0, ip.muted);
-        // Search / filter control bar.
-        for (r, ctl, label, active) in album_controls(app, area) {
-            if ctl == AlbumCtl::Search {
-                p.rounded_rect(r, 9.0, ip.field);
-                p.border(
-                    r,
-                    9.0,
-                    if app.search_focus { 1.8 } else { 1.0 },
-                    if app.search_focus { ip.accent } else { ip.line },
-                );
-                let shown = if app.search_text.is_empty() {
-                    strings(app.locale).search_photos.to_string()
-                } else {
-                    app.search_text.clone()
-                };
-                let shown = text.fit(&shown, 13.0, r.width() - 28.0);
-                text.draw(
-                    &mut p,
-                    &shown,
-                    r.x() + 12.0,
-                    r.center().y + 4.5,
-                    13.0,
-                    if app.search_text.is_empty() {
-                        ip.faint
-                    } else {
-                        ip.ink
-                    },
-                );
-                if app.search_focus {
-                    let cx = r.x() + 14.0 + text.width(&shown, 13.0);
-                    p.line(
-                        Point::new(cx, r.y() + 9.0),
-                        Point::new(cx, r.bottom() - 9.0),
-                        1.6,
-                        ip.accent,
-                    );
-                }
-            } else {
-                pill_button(
-                    &mut p,
-                    text,
-                    ip,
-                    r,
-                    &label,
-                    active,
-                    true,
-                    r.contains(app.hover),
-                    12.5,
-                );
-            }
-        }
-    }
-    // Warm cover thumbs first (mutable cache), then paint
-    // borrowed: no per-draw clone of the index, album names or
-    // cover images.
-    let mut cards: Vec<(Rect, usize, Option<usize>)> = Vec::new();
-    for (i, album) in albums.iter().enumerate() {
-        let r = album_card_rect(area, i);
-        if r.y() > area.bottom() {
-            continue;
-        }
-        let cover_idx = album
-            .cover()
-            .and_then(|id| app.lib_index_of.get((id - 1) as usize).copied());
-        if let Some(idx) = cover_idx {
-            let _ = app.thumb(idx);
-        }
-        cards.push((r, i, cover_idx));
-    }
-    for (r, album_i, cover_idx) in cards {
-        let album = &albums[album_i];
-        let (name, count, kind) = (&album.name, album.count_label(), album.kind);
-        let cover = cover_idx.and_then(|idx| app.thumbs.get(&idx).and_then(|t| t.as_ref()));
-        let img_rect = Rect::new(r.x(), r.y(), r.width(), r.height() - 52.0);
-        {
-            let mut p = Painter::new(fb);
-            p.set_scale(scale);
-            p.rounded_rect(r, 12.0, ip.card);
-            p.rounded_rect(img_rect, 12.0, ip.thumb_bg);
-        }
-        if let Some(img) = cover {
-            blit_fit(fb, img, img_rect.inset(3.0, 3.0, 3.0, 3.0), scale, true);
-        }
-        let mut p = Painter::new(fb);
-        p.set_scale(scale);
-        if r.contains(app.hover) {
-            p.border(r, 12.0, 2.0, ip.accent);
-        }
-        let kind_label = match kind {
-            AlbumKind::AllPhotos => "LIBRARY",
-            AlbumKind::Favorites => "FAVORITES",
-            AlbumKind::TopRated => "TOP RATED",
-            AlbumKind::Folder => "FOLDER",
-            AlbumKind::Month => "MONTH",
-            AlbumKind::User => "ALBUM",
-        };
-        let pill_w = text.width(kind_label, 10.0) + 16.0;
-        let pill = Rect::new(r.x() + 10.0, r.y() + 10.0, pill_w, 20.0);
-        p.rounded_rect(pill, 10.0, ip.accent);
-        centered_label(text, &mut p, kind_label, pill, 10.0, ip.on_accent);
-        let name = text.fit(name, 15.0, r.width() - 20.0);
-        text.draw(&mut p, &name, r.x() + 12.0, r.bottom() - 30.0, 15.0, ip.ink);
-        text.draw(
-            &mut p,
-            &count,
-            r.x() + 12.0,
-            r.bottom() - 11.0,
-            12.0,
-            ip.muted,
-        );
-    }
-}
-
-/// Adjustment sliders (see `Adjustments::sliders`) plus the
-/// straighten slider that follows them in the Edit panel.
-const EDIT_ADJ_SLIDERS: usize = 14;
-const EDIT_SLIDERS: usize = EDIT_ADJ_SLIDERS + 1;
-
-/// Editor panel layout shared by drawing and input.
-struct EditLayout {
-    panel: Rect,
-    sliders_top: f32,
-    slider_row_h: f32,
-}
-
-fn edit_layout(w: f32, h: f32) -> EditLayout {
-    let top = top_h();
-    EditLayout {
-        panel: Rect::new(w - edit_w(), top, edit_w(), h - status_h() - top),
-        sliders_top: top + grown(118.0, ui_scale(), 0.5),
-        // Density-token row height, clamped so filters + export
-        // options still fit the panel at large densities (the
-        // Export button overflowed an 800px window at 21px rows).
-        slider_row_h: crabby_suite_ui::density_metrics().row_h.clamp(18.0, 20.0),
-    }
-}
-
-/// Slider rows: 0..14 adjustments, 14 = straighten.
-fn edit_slider_track(layout: &EditLayout, i: usize) -> Rect {
-    Rect::new(
-        layout.panel.x() + 108.0,
-        layout.sliders_top + i as f32 * layout.slider_row_h + 6.0,
-        layout.panel.width() - 108.0 - 52.0,
-        6.0,
-    )
-}
-
-/// Filter chips in the Edit panel (engine `filters::Filter`).
-const FILTERS: [(Filter, &str); 9] = [
-    (Filter::None, "None"),
-    (Filter::GaussianBlur { sigma: 2.0 }, "Blur"),
-    (
-        Filter::Sharpen {
-            amount: 1.2,
-            sigma: 1.0,
-        },
-        "Sharpen",
-    ),
-    (Filter::EdgeDetect, "Edge"),
-    (Filter::Emboss, "Emboss"),
-    (Filter::Median3, "Median"),
-    (Filter::Pixelate { block: 12 }, "Pixelate"),
-    (Filter::Posterize { levels: 5 }, "Posterize"),
-    (Filter::Invert, "Invert"),
-];
-
-#[derive(Clone, Copy, PartialEq)]
-enum EditBtn {
-    Undo,
-    Redo,
-    Auto,
-    Reset,
-    FlipH,
-    FlipV,
-    RotateEdit,
-    Compare,
-    Export,
-    Aspect(usize),
-    Filter(usize),
-    Format,
-    JpegQuality,
-    MaxDim,
-    ResampleKind,
-}
-
-fn edit_buttons(app: &App, layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> {
-    let x = layout.panel.x() + 16.0;
-    let inner = layout.panel.width() - 32.0;
-    let y = layout.sliders_top + EDIT_SLIDERS as f32 * layout.slider_row_h + 8.0;
-    let mut out = Vec::new();
-    let t = strings(app.locale);
-    let row1 = [
-        (EditBtn::Undo, t.undo),
-        (EditBtn::Redo, t.redo),
-        (EditBtn::Auto, t.auto),
-        (EditBtn::Reset, t.reset),
-    ];
-    for (i, (btn, label)) in row1.iter().enumerate() {
-        out.push((
-            Rect::new(x + i as f32 * (inner / 4.0), y, inner / 4.0 - 6.0, 32.0),
-            *btn,
-            label.to_string(),
-        ));
-    }
-    // Aspect chips.
-    for (i, preset) in AspectPreset::ALL.iter().enumerate() {
-        out.push((
-            Rect::new(
-                x + i as f32 * (inner / 7.0),
-                y + 42.0,
-                inner / 7.0 - 5.0,
-                28.0,
-            ),
-            EditBtn::Aspect(i),
-            if *preset == AspectPreset::Original {
-                "Orig".to_string()
-            } else {
-                preset.label().to_string()
-            },
-        ));
-    }
-    let row3 = [
-        (EditBtn::FlipH, "Flip H"),
-        (EditBtn::FlipV, "Flip V"),
-        (EditBtn::RotateEdit, "Rotate"),
-        (EditBtn::Compare, t.before),
-    ];
-    for (i, (btn, label)) in row3.iter().enumerate() {
-        out.push((
-            Rect::new(
-                x + i as f32 * (inner / 4.0),
-                y + 80.0,
-                inner / 4.0 - 6.0,
-                32.0,
-            ),
-            *btn,
-            label.to_string(),
-        ));
-    }
-    // Filter chips (3x3).
-    for (i, (_, label)) in FILTERS.iter().enumerate() {
-        let col = i % 3;
-        let row = i / 3;
-        out.push((
-            Rect::new(
-                x + col as f32 * (inner / 3.0),
-                y + 126.0 + row as f32 * 32.0,
-                inner / 3.0 - 6.0,
-                28.0,
-            ),
-            EditBtn::Filter(i),
-            label.to_string(),
-        ));
-    }
-    // Export options: format / JPEG quality / size cap /
-    // resampler (all cycle on click). Short labels so four chips
-    // fit the panel width without truncation.
-    let size_label = if app.export_max_dim == 0 {
-        "Full".to_string()
-    } else {
-        format!("{}px", app.export_max_dim)
-    };
-    let resample_label = match app.resample {
-        Resample::AreaAverage => "Area",
-        other => other.label(),
-    };
-    let options = [
-        (
-            EditBtn::Format,
-            app.export_format.extension().to_uppercase(),
-        ),
-        (
-            EditBtn::JpegQuality,
-            format!("Q{}", app.export_jpeg_quality),
-        ),
-        (EditBtn::MaxDim, size_label),
-        (EditBtn::ResampleKind, resample_label.to_string()),
-    ];
-    for (i, (btn, label)) in options.into_iter().enumerate() {
-        out.push((
-            Rect::new(
-                x + i as f32 * (inner / 4.0),
-                y + 228.0,
-                inner / 4.0 - 6.0,
-                30.0,
-            ),
-            btn,
-            label,
-        ));
-    }
-    out.push((
-        Rect::new(x, y + 264.0, inner, 36.0),
-        EditBtn::Export,
-        if app.export_format == ExportFormat::Jpeg {
-            format!(
-                "{} (JPG Q{})",
-                strings(app.locale).export_copy,
-                app.export_jpeg_quality
-            )
-        } else {
-            format!(
-                "{} ({})",
-                strings(app.locale).export_copy,
-                app.export_format.extension().to_uppercase()
-            )
-        },
-    ));
-    out
-}
-
-fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, ip: &ImagePalette) {
-    let layout = edit_layout(w, h);
-    let panel = layout.panel;
-    if app.theme_kind == ThemeKind::Glass {
-        p.glass_panel(panel, 0.0, ip.content, 8.0);
-    } else {
-        p.fill_rect(panel, ip.content);
-    }
-    p.line(
-        Point::new(panel.x(), panel.y()),
-        Point::new(panel.x(), panel.bottom()),
-        1.0,
-        ip.line,
-    );
-    let x = panel.x() + 16.0;
-    text.draw(
-        p,
-        strings(app.locale).edit,
-        x,
-        panel.y() + 32.0,
-        20.0,
-        ip.ink,
-    );
-    let stack = app.history.current();
-    let state = if stack.is_identity() && app.filter.is_none() {
-        strings(app.locale).original_no_edits.to_string()
-    } else {
-        format!(
-            "{} edit step{} · non-destructive",
-            app.history.labels().len(),
-            if app.history.labels().len() == 1 {
-                ""
-            } else {
-                "s"
-            }
-        )
-    };
-    text.draw(p, &state, x, panel.y() + 54.0, 12.0, ip.muted);
-
-    // Histogram of the edited preview.
-    let hist_rect = Rect::new(x, panel.y() + 58.0, panel.width() - 32.0, 56.0);
-    p.rounded_rect(hist_rect, 10.0, ip.canvas);
-    if let Some(preview) = app.edited_preview() {
-        let hist = Histogram::compute(preview);
-        // RGB channels (common-normalized, translucent so
-        // overlaps read as mixes) with the luma shape overlaid
-        // as a narrow pale bar; edge bins keep the accent
-        // clipping warning colour on the luma overlay.
-        let channels = hist.channel_bars(72);
-        let luma = hist.luma_bars(72);
-        let bw = (hist_rect.width() - 16.0) / luma.len() as f32;
-        let channel_colors = [
-            Color::rgb(0xff, 0x5a, 0x5a).with_alpha(205),
-            Color::rgb(0x51, 0xd8, 0x7a).with_alpha(205),
-            Color::rgb(0x5a, 0x8c, 0xff).with_alpha(205),
-        ];
-        for (channel, color) in channels.iter().zip(channel_colors) {
-            for (i, v) in channel.iter().enumerate() {
-                let bh = (*v).powf(0.55) * (hist_rect.height() - 30.0);
-                let bx = hist_rect.x() + 8.0 + i as f32 * bw;
-                let by = hist_rect.bottom() - 22.0 - bh;
-                p.fill_rect(Rect::new(bx, by, (bw * 0.85).max(1.0), bh.max(1.0)), color);
-            }
-        }
-        for (i, v) in luma.iter().enumerate() {
-            let bh = (*v).powf(0.55) * (hist_rect.height() - 30.0);
-            let bx = hist_rect.x() + 8.0 + i as f32 * bw + bw * 0.3;
-            let by = hist_rect.bottom() - 22.0 - bh;
-            let color = if i < 4 || i > luma.len() - 5 {
-                ip.accent
-            } else {
-                ip.on_pill.with_alpha(110)
-            };
-            p.fill_rect(Rect::new(bx, by, (bw * 0.3).max(1.0), bh.max(1.0)), color);
-        }
-        let (black, white) = hist.clipped();
-        let clip = format!(
-            "RGB histogram · clipped {:.1}% black · {:.1}% white",
-            black * 100.0,
-            white * 100.0
-        );
-        text.draw(
-            p,
-            &clip,
-            hist_rect.x() + 10.0,
-            hist_rect.bottom() - 7.0,
-            11.0,
-            ip.on_pill.with_alpha(190),
-        );
-    }
-
-    // Sliders.
-    let sliders = stack.adj.sliders();
-    for i in 0..EDIT_SLIDERS {
-        let (label, value, min, max) = if i < EDIT_ADJ_SLIDERS {
-            sliders[i]
-        } else {
-            ("Straighten", stack.straighten_deg, -15.0, 15.0)
-        };
-        let row_y = layout.sliders_top + i as f32 * layout.slider_row_h;
-        if i == app.edit_focus {
-            p.rounded_rect(
-                Rect::new(
-                    x - 6.0,
-                    row_y - 3.0,
-                    panel.width() - 20.0,
-                    layout.slider_row_h,
-                ),
-                7.0,
-                ip.accent.with_alpha(28),
-            );
-        }
-        text.draw(p, label, x, row_y + 14.0, 12.5, ip.ink);
-        let track = edit_slider_track(&layout, i);
-        let frac = ((value - min) / (max - min)).clamp(0.0, 1.0);
-        p.rounded_rect(track, 3.0, ip.line.with_alpha(140));
-        // Center tick for bipolar sliders.
-        if min < 0.0 {
-            let cx = track.x() + track.width() / 2.0;
-            p.line(
-                Point::new(cx, track.y() - 3.0),
-                Point::new(cx, track.bottom() + 3.0),
-                1.0,
-                ip.faint,
-            );
-        }
-        if min < 0.0 {
-            let cx = track.x() + track.width() / 2.0;
-            let kx = track.x() + track.width() * frac;
-            let (fx, fw) = if kx >= cx {
-                (cx, kx - cx)
-            } else {
-                (kx, cx - kx)
-            };
-            if fw > 1.0 {
-                p.rounded_rect(Rect::new(fx, track.y(), fw, track.height()), 3.0, ip.accent);
-            }
-        } else {
-            let fill_w = (track.width() * frac).max(6.0);
-            p.rounded_rect(
-                Rect::new(track.x(), track.y(), fill_w, track.height()),
-                3.0,
-                ip.accent,
-            );
-        }
-        let knob = Point::new(track.x() + track.width() * frac, track.center().y);
-        p.circle(knob, 8.0, ip.card_solid);
-        p.circle_border(knob, 8.0, 1.6, ip.accent);
-        let shown = if i == 0 {
-            format!("{value:+.2}")
-        } else if i == 11 || i == EDIT_SLIDERS - 1 {
-            format!("{value:+.1}°")
-        } else {
-            format!("{:+.0}", value * 100.0)
-        };
-        text.draw(p, &shown, track.right() + 8.0, row_y + 14.0, 12.0, ip.muted);
-    }
-
-    // Filter heading above the chips.
-    text.draw(
-        p,
-        &format!("{} · {}", strings(app.locale).filter, app.filter.label()),
-        x,
-        layout.sliders_top + EDIT_SLIDERS as f32 * layout.slider_row_h + 8.0 + 122.0,
-        12.0,
-        ip.muted,
-    );
-    // Buttons.
-    for (r, btn, label) in edit_buttons(app, &layout) {
-        let enabled = match btn {
-            EditBtn::Undo => app.history.can_undo(),
-            EditBtn::Redo => app.history.can_redo(),
-            _ => true,
-        };
-        let accent = btn == EditBtn::Export
-            || (btn == EditBtn::Compare && app.compare_before)
-            || matches!(btn, EditBtn::Filter(i) if FILTERS[i].0 == app.filter);
-        pill_button(
-            p,
-            text,
-            ip,
-            r,
-            &label,
-            accent,
-            enabled,
-            r.contains(app.hover),
-            12.5,
-        );
-    }
-    let _crop_label = if stack.crop.is_full() {
-        "Crop: full frame".to_string()
-    } else {
-        let (ow, oh) = app
-            .image
-            .as_ref()
-            .map(|img| stack.output_dims(img.width, img.height))
-            .unwrap_or((0, 0));
-        format!("Crop output: {ow} × {oh} px")
-    };
-}
-
-/// Info-panel Library curation card layout (favorite, stars,
-/// tag entry, add-to-album), shared by drawing and input.
-struct CurationLayout {
-    card: Rect,
-    favorite: Rect,
-    stars: [Rect; 5],
-    tag_field: Rect,
-    tag_add: Rect,
-    album: Rect,
-}
-
-fn curation_layout(panel: Rect, bottom: f32) -> CurationLayout {
-    // Card geometry grows sub-linearly with display scale so
-    // the scaled labels ("Favorited", album button) keep
-    // fitting their controls at 125%/150%.
-    let f = grown(1.0, ui_scale(), 0.45);
-    let card_h = 178.0 * f;
-    let card = Rect::new(
-        panel.x() + 14.0,
-        bottom - card_h - 14.0,
-        panel.width() - 28.0,
-        card_h,
-    );
-    let x = card.x() + 14.0;
-    let inner = card.width() - 28.0;
-    let fav_w = grown(118.0, ui_scale(), 0.6);
-    let star_w = grown(26.0, ui_scale(), 0.45);
-    let add_w = grown(58.0, ui_scale(), 0.6);
-    CurationLayout {
-        card,
-        favorite: Rect::new(x, card.y() + 36.0 * f, fav_w, 34.0 * f),
-        stars: std::array::from_fn(|i| {
-            Rect::new(
-                x + fav_w + 10.0 + i as f32 * star_w,
-                card.y() + 36.0 * f,
-                star_w - 2.0,
-                34.0 * f,
-            )
-        }),
-        tag_field: Rect::new(x, card.y() + 94.0 * f, inner - add_w - 8.0, 34.0 * f),
-        tag_add: Rect::new(x + inner - add_w, card.y() + 94.0 * f, add_w, 34.0 * f),
-        album: Rect::new(x, card.y() + 136.0 * f, inner, 34.0 * f),
-    }
-}
-
-fn draw_curation(
-    app: &App,
-    text: &Text,
-    p: &mut Painter,
-    panel: Rect,
-    bottom: f32,
-    ip: &ImagePalette,
-) {
-    let layout = curation_layout(panel, bottom);
-    let card = layout.card;
-    p.rounded_rect(card, 12.0, ip.card);
-    p.border(card, 12.0, 1.0, ip.line);
-    let f = grown(1.0, ui_scale(), 0.45);
-    text.draw(
-        p,
-        strings(app.locale).library,
-        card.x() + 14.0,
-        card.y() + 24.0 * f,
-        14.0,
-        ip.ink,
-    );
-    let entry = app.current_entry();
-    let favorite = entry.map(|e| e.favorite).unwrap_or(false);
-    let rating = entry.map(|e| e.rating).unwrap_or(0);
-    let tags: &[String] = entry.map(|e| e.tags.as_slice()).unwrap_or(&[]);
-    // Favorite toggle.
-    pill_button(
-        p,
-        text,
-        ip,
-        layout.favorite,
-        if favorite {
-            strings(app.locale).favorited
-        } else {
-            strings(app.locale).favorite
-        },
-        favorite,
-        true,
-        layout.favorite.contains(app.hover),
-        12.5,
-    );
-    // Star rating (drawn stars; click again to clear).
-    for (i, r) in layout.stars.iter().enumerate() {
-        let filled = (i as u8) < rating;
-        draw_star(
-            p,
-            r.center(),
-            grown(10.0, ui_scale(), 0.45),
-            if filled {
-                ip.accent
-            } else {
-                ip.faint.with_alpha(120)
-            },
-        );
-    }
-    let tag_line = if tags.is_empty() {
-        "No tags yet".to_string()
-    } else {
-        tags.iter()
-            .map(|t| format!("#{t}"))
-            .collect::<Vec<_>>()
-            .join("  ")
-    };
-    let tag_line = text.fit(&tag_line, 12.0, card.width() - 28.0);
-    text.draw(
-        p,
-        &tag_line,
-        card.x() + 14.0,
-        card.y() + 86.0 * f,
-        12.0,
-        ip.muted,
-    );
-    // Tag entry field + Add.
-    let field = layout.tag_field;
-    p.rounded_rect(field, 9.0, ip.field);
-    p.border(
-        field,
-        9.0,
-        if app.tag_focus { 1.8 } else { 1.0 },
-        if app.tag_focus { ip.accent } else { ip.line },
-    );
-    let shown = if app.tag_text.is_empty() {
-        "Add a tag".to_string()
-    } else {
-        app.tag_text.clone()
-    };
-    let shown = text.fit(&shown, 12.5, field.width() - 24.0);
-    text.draw(
-        p,
-        &shown,
-        field.x() + 10.0,
-        field.center().y + 4.5,
-        12.5,
-        if app.tag_text.is_empty() {
-            ip.faint
-        } else {
-            ip.ink
-        },
-    );
-    if app.tag_focus {
-        let cx = field.x() + 12.0 + text.width(&shown, 12.5);
-        p.line(
-            Point::new(cx, field.y() + 8.0),
-            Point::new(cx, field.bottom() - 8.0),
-            1.6,
-            ip.accent,
-        );
-    }
-    pill_button(
-        p,
-        text,
-        ip,
-        layout.tag_add,
-        "Add",
-        false,
-        true,
-        layout.tag_add.contains(app.hover),
-        12.5,
-    );
-    // Add to a user album.
-    let album_label = if app.library.user_albums().is_empty() {
-        "Add to album (creates Keepers)".to_string()
-    } else {
-        format!(
-            "Add to album ({} album{})",
-            app.library.user_albums().len(),
-            if app.library.user_albums().len() == 1 {
-                ""
-            } else {
-                "s"
-            }
-        )
-    };
-    pill_button(
-        p,
-        text,
-        ip,
-        layout.album,
-        &album_label,
-        false,
-        true,
-        layout.album.contains(app.hover),
-        12.5,
-    );
-}
-
-fn curation_click(app: &mut App, pt: Point, w: f32, h: f32) -> bool {
-    let top = if app.chrome { top_h() } else { 0.0 };
-    let bottom = if app.chrome { h - status_h() } else { h };
-    let panel = Rect::new(w - info_w(), top, info_w(), bottom - top);
-    let layout = curation_layout(panel, bottom);
-    if layout.favorite.contains(pt) {
-        app.toggle_favorite();
-    } else if let Some(i) = layout.stars.iter().position(|r| r.contains(pt)) {
-        app.set_current_rating(i as u8 + 1);
-    } else if layout.tag_field.contains(pt) {
-        app.tag_focus = true;
-        app.search_focus = false;
-    } else if layout.tag_add.contains(pt) {
-        app.add_current_tag();
-    } else if layout.album.contains(pt) {
-        app.add_current_to_album();
-    } else {
-        return false;
-    }
-    true
-}
-
-fn draw_info(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, ip: &ImagePalette) {
-    let top = if app.chrome { top_h() } else { 0.0 };
-    let bottom = if app.chrome { h - status_h() } else { h };
-    let panel = Rect::new(w - info_w(), top, info_w(), bottom - top);
-    if app.theme_kind == ThemeKind::Glass {
-        p.glass_panel(panel, 0.0, ip.content, 8.0);
-    } else {
-        p.fill_rect(panel, ip.content);
-    }
-    p.line(
-        Point::new(panel.x(), top),
-        Point::new(panel.x(), bottom),
-        1.0,
-        ip.line,
-    );
-    let f = grown(1.0, ui_scale(), 0.5);
-    text.draw(
-        p,
-        strings(app.locale).info,
-        panel.x() + 18.0,
-        top + 34.0 * f,
-        19.0,
-        ip.ink,
-    );
-    let name = app.current().map(|i| i.name.clone()).unwrap_or_default();
-    let name = text.fit(&name, 13.0, panel.width() - 36.0);
-    text.draw(p, &name, panel.x() + 18.0, top + 58.0 * f, 13.0, ip.muted);
-    let mut rows: Vec<(String, String)> = Vec::new();
-    if let Some(img) = &app.image {
-        rows.push((
-            strings(app.locale).dimensions.into(),
-            format!("{} × {} px", img.width, img.height),
-        ));
-        let mp = img.width as f64 * img.height as f64 / 1_000_000.0;
-        rows.push((strings(app.locale).megapixels.into(), format!("{mp:.1} MP")));
-    }
-    if let Some(player) = &app.anim {
-        rows.push((
-            strings(app.locale).animation.into(),
-            format!(
-                "{} \u{b7} {} frames \u{b7} {:.1} s",
-                player.anim.kind.label(),
-                player.anim.frames.len(),
-                player.anim.pass_duration_ms() as f64 / 1000.0
-            ),
-        ));
-        rows.push((
-            strings(app.locale).frame.into(),
-            format!(
-                "{} / {} \u{b7} {}",
-                player.frame + 1,
-                player.anim.frames.len(),
-                player.anim.loop_label()
-            ),
-        ));
-    }
-    // Aggregate analysis (palette/sharpness/exposure) — the
-    // same summary the agent analyze verb returns.
-    let analysis = app.current_analysis();
-    if let Some(a) = &analysis {
-        rows.push((strings(app.locale).analysis.into(), a.summary()));
-        rows.push((
-            strings(app.locale).sharpness.into(),
-            format!(
-                "{} ({:.0}%)",
-                sharpness_label(a.sharpness),
-                a.sharpness * 100.0
-            ),
-        ));
-        rows.push((
-            strings(app.locale).palette.into(),
-            a.palette
-                .iter()
-                .take(4)
-                .map(|c| c.hex())
-                .collect::<Vec<_>>()
-                .join(" "),
-        ));
-    }
-    rows.extend(app.fields.iter().cloned());
-    if rows.is_empty() {
-        text.draw(
-            p,
-            strings(app.locale).no_exif,
-            panel.x() + 18.0,
-            top + 96.0 * f,
-            13.0,
-            ip.muted,
-        );
-    }
-    let mut y = top + 88.0 * f;
-    for (label, value) in rows {
-        if y > bottom - grown(178.0, ui_scale(), 0.45) - 30.0 {
-            break;
-        }
-        text.draw(p, &label, panel.x() + 18.0, y, 12.5, ip.faint);
-        // Value gets whatever the (scaled) label leaves, so
-        // long values stop ellipsising at 125%/150% just
-        // because the reserve was a fixed 140px.
-        let label_w = text.width(&label, 12.5);
-        let value = text.fit(&value, 13.5, (panel.width() - 48.0 - label_w).max(40.0));
-        let vw = text.width(&value, 13.5);
-        text.draw(p, &value, panel.right() - 18.0 - vw, y, 13.5, ip.ink);
-        y += 27.0 * grown(1.0, ui_scale(), 0.25);
-        p.line(
-            Point::new(panel.x() + 18.0, y - 18.0 * f),
-            Point::new(panel.right() - 18.0, y - 18.0 * f),
-            1.0,
-            ip.line.with_alpha(90),
-        );
-    }
-    // Palette swatch strip above the curation card.
-    if let Some(a) = &analysis {
-        if !a.palette.is_empty() {
-            let sw_y = bottom - grown(178.0, ui_scale(), 0.45) - 34.0;
-            if sw_y > y {
-                let sw_w = (panel.width() - 36.0) / a.palette.len() as f32;
-                for (i, c) in a.palette.iter().enumerate() {
-                    let r = Rect::new(panel.x() + 18.0 + i as f32 * sw_w, sw_y, sw_w - 4.0, 14.0);
-                    p.rounded_rect(r, 4.0, Color::rgb(c.r, c.g, c.b));
-                    p.border(r, 4.0, 1.0, ip.line.with_alpha(120));
-                }
-            }
-        }
-    }
-    draw_curation(app, text, p, panel, bottom, ip);
-}
-
-fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, ip: &ImagePalette) {
-    // Status band matching the toolbar chrome.
-    let bar = Rect::new(0.0, h - status_h(), w, status_h());
-    p.rounded_rect_gradient(bar, 0.0, ip.chrome_bottom, ip.chrome);
-    p.fill_rect(Rect::new(0.0, bar.y(), w, 1.0), ip.teal.with_alpha(80));
-    p.circle(Point::new(16.0, bar.center().y), 3.5, ip.teal);
-    let left = if app.items.is_empty() {
-        strings(app.locale).no_image.to_string()
-    } else {
-        let dims = app
-            .image
-            .as_ref()
-            .map(|i| format!(" · {}×{}", i.width, i.height))
-            .unwrap_or_default();
-        format!(
-            "{} / {}{} · {}",
-            app.index + 1,
-            app.items.len(),
-            dims,
-            app.current().map(|i| i.name.as_str()).unwrap_or("")
-        )
-    };
-    let left = text.fit(&left, 12.5, w * 0.42);
-    text.draw(p, &left, 28.0, bar.center().y + 4.5, 12.5, ip.chrome_ink);
-    let hint = if !app.status.is_empty() {
-        app.status.clone()
-    } else if app.edit_open {
-        "Drag sliders · Ctrl+Z undo · Ctrl+Y redo · E close editor".into()
-    } else if app.albums_open {
-        "Search/filter above · Results opens the grid · click an album · A back".into()
-    } else if app.grid {
-        "Click to select · double-click or Enter to open · G back to viewer".into()
-    } else {
-        "+/− zoom · arrows pan when zoomed (navigate when fit) · 0 fit · 1 actual · I info · G gallery"
-            .into()
-    };
-    let right = if app.image.is_none() {
-        String::new()
-    } else {
-        format!(
-            "{}%{}",
-            (app.transform.scale * 100.0).round() as i64,
-            match app.transform.rotation {
-                Rotation::Deg0 => "",
-                Rotation::Deg90 => " · rot 90",
-                Rotation::Deg180 => " · rot 180",
-                Rotation::Deg270 => " · rot 270",
-            }
-        )
-    };
-    text.draw(
-        p,
-        &right,
-        w - text.width(&right, 12.5) - 14.0,
-        bar.center().y + 4.5,
-        12.5,
-        ip.chrome_ink,
-    );
-    // Hint gets the space actually left between the left and
-    // right segments (a fixed 44% of width ellipsised it at
-    // 125%/150% even when the bar had room), centred in it.
-    let left_end = 28.0 + text.width(&left, 12.5);
-    let right_start = w - text.width(&right, 12.5) - 14.0;
-    let avail = (right_start - left_end - 32.0).max(0.0);
-    if avail > 60.0 {
-        let hint = text.fit(&hint, 12.5, avail);
-        let hint_w = text.width(&hint, 12.5);
-        text.draw(
-            p,
-            &hint,
-            left_end + (right_start - left_end - hint_w) / 2.0,
-            bar.center().y + 4.5,
-            12.5,
-            ip.chrome_muted,
-        );
-    }
-}
-
-// ---------- input ----------
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let vp = viewport(app, w, h);
@@ -6869,6 +4659,9 @@ fn present_damage(
 }
 
 fn main() {
+    // Shared density/scale/text settings drive chrome text,
+    // buttons and rows (Text::load publishes them once too).
+    crabby_suite_ui::load_and_publish_density();
     platform::enable_dpi_awareness();
     let args = parse_args();
 
@@ -7235,13 +5028,27 @@ fn main() {
     // Reused frame buffers (previously allocated per present).
     let mut fb = Framebuffer::new(w.max(1), h.max(1));
     let mut presented = Framebuffer::new(w.max(1), h.max(1));
+    // Shared frame pacer: pointer-motion-only redraws
+    // (hover fades) pace to display rate; discrete actions
+    // present immediately. Damage present is unchanged
+    // (shared partial_present_region, full damage never
+    // downgraded — see present_damage).
+    let mut pacer = suite::motion::frame_pacer();
+    let mut pointer_dirty = false;
+    let mut hover_last_tick = Instant::now();
     loop {
-        let timeout = if app.anim.is_some() || app.slideshow {
+        let hover_animating = app
+            .hover_fades
+            .tick(hover_last_tick.elapsed().as_secs_f32());
+        hover_last_tick = Instant::now();
+        let timeout = if hover_animating {
+            Duration::from_millis(16)
+        } else if app.anim.is_some() || app.slideshow {
             Duration::from_millis(50)
         } else {
             Duration::from_millis(500)
         };
-        let mut dirty = app.tick() | poll_a11y_commands(&mut app);
+        let mut dirty = app.tick() | poll_a11y_commands(&mut app) | hover_animating;
         match window.next_event(timeout) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -7272,6 +5079,7 @@ fn main() {
                     }
                 }
                 dirty = true;
+                pointer_dirty = true;
             }
             Some(Event::MouseDown {
                 x,
@@ -7476,6 +5284,14 @@ fn main() {
             _ => {}
         }
         if dirty {
+            if pointer_dirty {
+                pacer.request_redraw();
+                if let Some(wait) = pacer.wait_duration(Instant::now()) {
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                }
+            }
             let title = app
                 .current()
                 .map(|i| format!("{} — Crabby Image Viewer", i.name))
@@ -7491,6 +5307,8 @@ fn main() {
             }
             draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             present_damage(&mut *window, &mut fb, &mut presented, pw, ph);
+            pacer.record_present(Instant::now());
+            pointer_dirty = false;
         }
     }
 }
@@ -8619,7 +6437,7 @@ mod gui_wiring_tests {
         let a11y = SuiteA11y::default();
         let mut canvases = Vec::new();
         for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
-            let ip = image_palette(&a11y, kind);
+            let ip = image_palette(&a11y, kind, AccentChoice::Coral);
             // Composite translucent surfaces over the window
             // background, as drawn (Glass content/chrome).
             let over = |c: Color| {
@@ -8685,7 +6503,7 @@ mod gui_wiring_tests {
             ..Default::default()
         };
         let a11y = SuiteA11y::new(settings, ui::SystemPreferences::default());
-        let ip = image_palette(&a11y, ThemeKind::Glass);
+        let ip = image_palette(&a11y, ThemeKind::Glass, AccentChoice::Coral);
         let pal = a11y.palette(ThemeKind::Glass);
         assert_eq!(ip.ink, pal.ink);
         assert_eq!(ip.accent, pal.accent);

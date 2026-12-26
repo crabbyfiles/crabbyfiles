@@ -25,7 +25,7 @@ use crabby_diskmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
     content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, row_pitch,
-    row_pitch_token, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
+    row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -883,7 +883,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let main_y = card_y + card_h + gap;
     let status_bar_h = 88.0;
     let main_h = (h - main_y - status_bar_h - gap).max(220.0);
-    let sidebar_w = (content_w * 0.24).clamp(272.0, 384.0);
+    let sidebar_w = (content_w * 0.24).clamp(sidebar_token(272.0), sidebar_token(384.0));
     let disk_list = Rect::new(ox + pad, main_y, sidebar_w, main_h);
     let detail = Rect::new(
         disk_list.right() + gap,
@@ -3737,5 +3737,33 @@ mod row_pitch_token_tests {
         // row_pitch_token, fixed rows use the level).
         assert_eq!(row_pitch::DISK, 58.0);
         assert_eq!(row_pitch::PARTITION, 36.0);
+    }
+}
+
+#[cfg(test)]
+mod sidebar_token_tests {
+    #[test]
+    fn sidebar_token_preserves_nominal_widths_and_scales() {
+        // Shared sidebar.width.* tokens pin the exact nominal
+        // widths this app drew before adoption; pixel-identical
+        // at default density, sidebar slider scales token+offset.
+        let at = |sidebar_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [272.0, 384.0] {
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(150), nominal),
+                nominal * 1.5
+            );
+        }
+        assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
     }
 }

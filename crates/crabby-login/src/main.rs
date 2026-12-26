@@ -30,7 +30,7 @@
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
     breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    row_pitch, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
+    row_pitch, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha, HoverFades,
 };
 
 use std::time::{Duration, Instant};
@@ -2218,7 +2218,7 @@ fn draw_clipped(
     // Deep navy sidebar (shared sidebar token, every theme):
     // small 18px crab mark, no tile, mode + honest source.
     let sidebar_w = if w >= breakpoint::SIDEBAR_W {
-        264.0
+        sidebar_token(264.0)
     } else {
         0.0
     };
@@ -5708,5 +5708,33 @@ mod row_pitch_token_tests {
         assert_eq!(row_pitch::USER_COMPACT, 40.0);
         assert_eq!(row_pitch::SESSION, 40.0);
         assert_eq!(row_pitch::SESSION_COMPACT, 36.0);
+    }
+}
+
+#[cfg(test)]
+mod sidebar_token_tests {
+    #[test]
+    fn sidebar_token_preserves_nominal_widths_and_scales() {
+        // Shared sidebar.width.* tokens pin the exact nominal
+        // widths this app drew before adoption; pixel-identical
+        // at default density, sidebar slider scales token+offset.
+        let at = |sidebar_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [264.0] {
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(150), nominal),
+                nominal * 1.5
+            );
+        }
+        assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
     }
 }

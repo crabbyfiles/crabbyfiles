@@ -18,8 +18,9 @@
 //!   alpha scaling; the single owner replacing the per-app
 //!   `hover_fade` / `hover_fill` copies.
 //! * [`tokens`] — shared token-plus-offset helpers
-//!   ([`space_token`] / [`icon_token`] density-scaled,
-//!   [`type_token`] nominal, [`elevation`] shadow scale,
+//!   ([`space_token`] / [`icon_token`] / [`sidebar_token`]
+//!   density-scaled, [`type_token`] nominal, [`elevation`]
+//!   shadow scale,
 //!   [`shadow_alpha`] elevation
 //!   opacity scale, [`scrim_alpha`] / [`wash_alpha`] overlay
 //!   opacity scales, [`stroke`] stroke-width scale,
@@ -53,6 +54,9 @@
 //! `icon_tile` steps on [`Metrics`] ([`icon_token`] maps a
 //! nominal icon size onto them preserving its band offset,
 //! mirroring [`space_token`]);
+//! `sidebar.width.*` is the density-scaled `sidebar_w` on
+//! [`Metrics`] (232 nominal; [`sidebar_token`] maps a
+//! nominal sidebar width onto it preserving its offset);
 //! `elevation.*` is the [`elevation`] shadow scale in
 //! [`tokens`] (nominal offset/blur pairs; the painter applies
 //! UI scale, colour/alpha stay per-surface);
@@ -124,15 +128,15 @@ pub use icons::{draw_app_tile_icon, draw_glyph, svg_icon, IconGlyph, SuiteIcon, 
 pub use os::{default_tokens, tokens, OsTokens};
 pub use palette::{
     accent_from_config, accent_from_config_str, app_pal, app_pal_with_accent, app_palette,
-    app_palette_with_accent, load_shared_accent, AccentChoice, AppPalette,
+    app_palette_with_accent, ink_on, load_shared_accent, AccentChoice, AppPalette,
 };
-pub use png::{encode_png_argb, encode_png_rgba};
+pub use png::{adler32, crc32, encode_png_argb, encode_png_rgba, png_chunk};
 pub use tokens::{
     breakpoint, breakpoint_token, content, content_token, dialog, dialog_token, elevation,
     elevation_token, icon_token, icon_token_with, panel_size, panel_token, row_pitch,
-    row_pitch_token, row_pitch_token_with, scrim_alpha, shadow_alpha, space_token,
-    space_token_with, stroke, stroke_token, type_token, type_token_with, wash_alpha, DialogSize,
-    Elevation,
+    row_pitch_token, row_pitch_token_with, scrim_alpha, shadow_alpha, sidebar_token,
+    sidebar_token_with, space_token, space_token_with, stroke, stroke_token, type_token,
+    type_token_with, wash_alpha, DialogSize, Elevation,
 };
 pub use ui::{Density, DensityMetrics, UiScaleSettings};
 
@@ -167,6 +171,8 @@ mod token_tests {
             elevation_token,
             icon_token,
             icon_token_with,
+            sidebar_token,
+            sidebar_token_with,
             elevation::CARD,
             stroke::HAIRLINE,
             stroke_token,

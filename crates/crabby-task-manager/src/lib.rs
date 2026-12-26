@@ -144,6 +144,10 @@ pub use platform::process_control::PriorityClass;
 
 use std::collections::HashMap;
 
+#[cfg(test)]
+use crabby_suite_ui::crc32;
+use crabby_suite_ui::{adler32, png_chunk};
+
 /// Canonical kernel decimal: digits only, no sign, no leading
 /// zero unless the value is exactly `0`. Rust's `parse` also
 /// accepts `+1`/`001`, which `/proc` never prints — accepting
@@ -4083,44 +4087,6 @@ CPU % is per-core: 100% is one fully busy core.
 ";
 
 // ---------- PNG writer (stored zlib blocks, no dependencies) ----------
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for chunk in data.chunks(5552) {
-        for &x in chunk {
-            a += x as u32;
-            b += a;
-        }
-        a %= 65_521;
-        b %= 65_521;
-    }
-    (b << 16) | a
-}
-
-fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let mut crc_data = Vec::with_capacity(4 + data.len());
-    crc_data.extend_from_slice(kind);
-    crc_data.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
-}
 
 /// Encode an ARGB framebuffer (`0xAARRGGBB` pixels) as an RGB PNG.
 /// Per-row filter choice (None/Sub/Up by signed-byte cost) + a small

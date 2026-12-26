@@ -51,7 +51,8 @@
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
     breakpoint, content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token,
-    row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, stroke, wash_alpha, HoverFades,
+    row_pitch, row_pitch_token, scrim_alpha, shadow_alpha, sidebar_token, stroke, wash_alpha,
+    HoverFades,
 };
 
 use std::path::PathBuf;
@@ -238,7 +239,7 @@ fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>
 }
 
 /// Frame geometry shared by draw and tests: deep navy sidebar
-/// (264) on wide windows, collapsing to a category chip row
+/// (sidebar_token(264), 264 at 100% density) on wide windows, collapsing to a category chip row
 /// below 980px; content capped at 1720 and centred on
 /// desktop widths, full-frame on laptop widths.
 struct Layout {
@@ -254,14 +255,19 @@ struct Layout {
 
 fn layout_content(w: f32, h: f32) -> Layout {
     let sidebar_w = if w >= breakpoint::SIDEBAR_COMPACT_W {
-        264.0
+        sidebar_token(264.0)
     } else {
         0.0
     };
     let sidebar = (sidebar_w > 0.0).then(|| Rect::new(0.0, 0.0, sidebar_w, h));
     let mut nav = [Rect::ZERO; 8];
     for (i, r) in nav.iter_mut().enumerate() {
-        *r = Rect::new(16.0, 124.0 + i as f32 * row_pitch::NAV, 232.0, 42.0);
+        *r = Rect::new(
+            16.0,
+            124.0 + i as f32 * row_pitch::NAV,
+            (sidebar_w - 32.0).max(0.0),
+            42.0,
+        );
     }
     let avail = (w - sidebar_w - 48.0).max(320.0);
     let content_w = avail.min(content::STANDARD);
@@ -4357,5 +4363,33 @@ mod row_pitch_token_tests {
         // row_pitch_token, fixed rows use the level).
         assert_eq!(row_pitch::NAV, 48.0);
         assert_eq!(row_pitch::RESULT, 60.0);
+    }
+}
+
+#[cfg(test)]
+mod sidebar_token_tests {
+    #[test]
+    fn sidebar_token_preserves_nominal_widths_and_scales() {
+        // Shared sidebar.width.* tokens pin the exact nominal
+        // widths this app drew before adoption; pixel-identical
+        // at default density, sidebar slider scales token+offset.
+        let at = |sidebar_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [264.0] {
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(150), nominal),
+                nominal * 1.5
+            );
+        }
+        assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
     }
 }
