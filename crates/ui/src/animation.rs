@@ -2,6 +2,39 @@
 //! Tick-based, host-driven; hover fades honour reduced motion by
 //! snapping straight to their target.
 
+/// Motion duration/easing tokens (`motion.*` in the shared
+/// naming standard). Frame pacing tokens live with the suite
+/// chrome (`chrome::motion::FRAME_INTERVAL*`); these are the
+/// duration/spring tokens hosts pass to [`Tween`]/[`Spring`]/
+/// [`HoverFade`] and to the a11y `motion_duration_ms` gate
+/// (which collapses them to zero under reduced motion).
+pub mod motion {
+    use std::time::Duration;
+
+    use super::Easing;
+
+    /// `motion.hover-in` — hover highlight fade-in.
+    pub const HOVER_IN: Duration = Duration::from_millis(120);
+    /// `motion.hover-out` — hover highlight fade-out.
+    pub const HOVER_OUT: Duration = Duration::from_millis(180);
+    /// `motion.duration.fast` — small state changes.
+    pub const DURATION_FAST: Duration = Duration::from_millis(120);
+    /// `motion.duration.standard` — panel/dialog transitions.
+    pub const DURATION_STANDARD: Duration = Duration::from_millis(200);
+    /// `motion.duration.slow` — large surface transitions.
+    pub const DURATION_SLOW: Duration = Duration::from_millis(320);
+    /// `motion.spring.stiffness` — default spring stiffness.
+    pub const SPRING_STIFFNESS: f32 = 170.0;
+    /// `motion.spring.damping` — default spring damping.
+    pub const SPRING_DAMPING: f32 = 26.0;
+    /// `motion.ease.standard` — default easing for UI transitions.
+    pub const EASE_STANDARD: Easing = Easing::EaseOutCubic;
+    /// `motion.ease.enter` — surfaces entering.
+    pub const EASE_ENTER: Easing = Easing::EaseOut;
+    /// `motion.ease.exit` — surfaces leaving.
+    pub const EASE_EXIT: Easing = Easing::EaseIn;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Easing {
     Linear,
@@ -150,8 +183,8 @@ impl Spring {
             value: fin(value),
             velocity: 0.0,
             target: fin(target),
-            stiffness: 170.0,
-            damping: 26.0,
+            stiffness: motion::SPRING_STIFFNESS,
+            damping: motion::SPRING_DAMPING,
         }
     }
     pub fn with_params(mut self, stiffness: f32, damping: f32) -> Self {
@@ -160,12 +193,12 @@ impl Spring {
         self.stiffness = if stiffness.is_finite() && stiffness > 0.0 {
             stiffness.clamp(1.0, 10_000.0)
         } else {
-            170.0
+            motion::SPRING_STIFFNESS
         };
         self.damping = if damping.is_finite() && damping >= 0.0 {
             damping.clamp(0.0, 1_000.0)
         } else {
-            26.0
+            motion::SPRING_DAMPING
         };
         self
     }
@@ -235,8 +268,10 @@ pub struct HoverFade {
     target: f32,
 }
 
-pub const HOVER_IN_SECS: f32 = 0.12;
-pub const HOVER_OUT_SECS: f32 = 0.18;
+/// Seconds spelling of `motion::HOVER_IN` (legacy alias).
+pub const HOVER_IN_SECS: f32 = motion::HOVER_IN.as_secs_f32();
+/// Seconds spelling of `motion::HOVER_OUT` (legacy alias).
+pub const HOVER_OUT_SECS: f32 = motion::HOVER_OUT.as_secs_f32();
 
 impl Default for HoverFade {
     fn default() -> Self {
@@ -383,6 +418,22 @@ impl<K: Eq + std::hash::Hash + Clone> HoverMap<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_tokens_match_legacy_spellings() {
+        assert_eq!(motion::HOVER_IN.as_millis(), 120);
+        assert_eq!(motion::HOVER_OUT.as_millis(), 180);
+        assert_eq!(HOVER_IN_SECS, motion::HOVER_IN.as_secs_f32());
+        assert_eq!(HOVER_OUT_SECS, motion::HOVER_OUT.as_secs_f32());
+        assert!(motion::DURATION_FAST < motion::DURATION_STANDARD);
+        assert!(motion::DURATION_STANDARD < motion::DURATION_SLOW);
+        let s = Spring::new(0.0, 1.0);
+        assert_eq!(s.stiffness, motion::SPRING_STIFFNESS);
+        assert_eq!(s.damping, motion::SPRING_DAMPING);
+        let s = Spring::new(0.0, 1.0).with_params(f32::NAN, f32::NAN);
+        assert_eq!(s.stiffness, motion::SPRING_STIFFNESS);
+        assert_eq!(s.damping, motion::SPRING_DAMPING);
+    }
 
     #[test]
     fn easing_endpoints_and_monotonic() {

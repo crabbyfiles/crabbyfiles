@@ -19,18 +19,25 @@ use ui::ThemeKind;
 
 use crate::chrome::{crab_mark, hex, CRAB};
 
-/// Radius scale (logical px).
+/// Nominal 100%-density radius scale (`radius.sm/md/lg/xl`,
+/// logical px). Drawing code should prefer the density-scaled
+/// `crate::chrome::radius::*()` accessors / `density::metrics()`
+/// so the radius and UI-scale sliders apply; these constants are
+/// kept for nominal-value compatibility.
 pub const RADIUS_SM: f32 = 4.0;
 pub const RADIUS_MD: f32 = 6.0;
 pub const RADIUS_LG: f32 = 8.0;
 pub const RADIUS_XL: f32 = 12.0;
-/// Type scale (logical px).
+/// Nominal type scale (logical px); canonical owner is
+/// `crate::chrome::type_scale` (same values).
 pub const TYPE_CAPTION: f32 = 12.0;
 pub const TYPE_BODY: f32 = 14.0;
 pub const TYPE_BODY_LG: f32 = 16.0;
 pub const TYPE_TITLE: f32 = 16.0;
 pub const TYPE_DISPLAY: f32 = 32.0;
-/// Window title-bar height used by [`draw_window_chrome`].
+/// Nominal window title-bar height. [`draw_window_chrome`]
+/// itself uses the density-scaled `density::metrics().title_h`
+/// (48 at 100%); kept for nominal-value compatibility.
 pub const WINDOW_TITLE_H: f32 = 44.0;
 
 /// Minimal text surface window chrome needs, so the shell (which
@@ -60,11 +67,28 @@ impl ChromeText for crate::chrome::Text {
 /// Richer design tokens than the legacy flat palette: accent +
 /// soft accent, four elevation surfaces, two stroke weights,
 /// hover/selected fills and the acrylic tint for floating chrome.
+///
+/// Naming-standard mapping (`color.*`): `accent` =
+/// `color.accent.primary`, `on_accent` = `color.accent.on-accent`,
+/// `surface0..3` = `color.surface.elevation-0..3`, `hover`/
+/// `selected` = `color.surface.hover`/`color.surface.selected`,
+/// `stroke`/`stroke_strong` = `color.stroke.line`/
+/// `color.stroke.strong`, `text`/`muted`/`faint` =
+/// `color.text.ink`/`color.text.muted`/`color.text.faint`,
+/// `shadow` = `color.elevation.shadow`, `danger` =
+/// `color.semantic.danger`.
 #[derive(Clone, Copy, Debug)]
 pub struct OsTokens {
     pub kind: ThemeKind,
     pub accent: Color,
     pub accent_soft: Color,
+    /// `color.accent.on-accent` — ink drawn ON `accent`.
+    /// Canonical name (matches `AppPalette::on_accent` / `Pal`).
+    pub on_accent: Color,
+    /// Legacy alias of `on_accent`. NOTE the opposite meaning
+    /// of `AppPalette::accent_ink` / `Pal::accent_ink`, which is
+    /// accent-as-text on resting surfaces (`color.accent.ink`);
+    /// prefer `on_accent` in new code.
     pub accent_ink: Color,
     /// Elevation layers, back to front.
     pub surface0: Color,
@@ -91,6 +115,7 @@ pub fn tokens(kind: ThemeKind, accent: Color) -> OsTokens {
             kind,
             accent,
             accent_soft: accent.with_alpha(34),
+            on_accent: Color::WHITE,
             accent_ink: Color::WHITE,
             surface0: hex(0xf3f3f3),
             surface1: hex(0xf9f9f9),
@@ -112,6 +137,7 @@ pub fn tokens(kind: ThemeKind, accent: Color) -> OsTokens {
             kind,
             accent,
             accent_soft: accent.with_alpha(46),
+            on_accent: Color::WHITE,
             accent_ink: Color::WHITE,
             surface0: hex(0x202020),
             surface1: hex(0x2b2b2b),
@@ -133,6 +159,7 @@ pub fn tokens(kind: ThemeKind, accent: Color) -> OsTokens {
             kind,
             accent,
             accent_soft: accent.with_alpha(64),
+            on_accent: Color::WHITE,
             accent_ink: Color::WHITE,
             surface0: Color::rgb(0x20, 0x20, 0x20).with_alpha(150),
             surface1: Color::rgb(0x28, 0x28, 0x28).with_alpha(168),
@@ -579,10 +606,10 @@ pub fn draw_window_chrome(
     if !subtitle.is_empty() {
         text.draw(
             p,
-            &text.fit(subtitle, TYPE_CAPTION, max_w),
+            &text.fit(subtitle, crate::chrome::type_scale::CAPTION, max_w),
             tile.right() + m.space_md,
             win.y() + title_h / 2.0 + 14.0 * crate::density::current().text(),
-            TYPE_CAPTION,
+            crate::chrome::type_scale::CAPTION,
             sub_ink,
         );
     }
@@ -671,11 +698,12 @@ pub fn draw_snap_hint(p: &mut Painter, area: Rect, tok: &OsTokens) {
         area.width() - 20.0,
         area.height() - 20.0,
     );
-    p.rounded_rect(inset, RADIUS_LG, tok.accent.with_alpha(36));
-    p.border(inset, RADIUS_LG, 1.6, tok.accent.with_alpha(190));
+    let m = crate::density::metrics();
+    p.rounded_rect(inset, m.radius_lg, tok.accent.with_alpha(36));
+    p.border(inset, m.radius_lg, 1.6, tok.accent.with_alpha(190));
     // Quadrant picker.
     let picker = Rect::new(inset.center().x - 52.0, inset.y() + 16.0, 104.0, 40.0);
-    draw_acrylic(p, picker, RADIUS_MD, tok, true);
+    draw_acrylic(p, picker, m.radius_md, tok, true);
     for i in 0..4 {
         let cell = Rect::new(
             picker.x() + 10.0 + (i % 2) as f32 * 44.0,
@@ -918,6 +946,15 @@ pub fn default_tokens(kind: ThemeKind) -> OsTokens {
 mod tests {
     use super::*;
     use render::Framebuffer;
+
+    #[test]
+    fn on_accent_is_canonical_and_accent_ink_aliases_it() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let tok = default_tokens(kind);
+            assert_eq!(tok.on_accent, Color::WHITE, "{kind:?}");
+            assert_eq!(tok.accent_ink, tok.on_accent, "{kind:?}");
+        }
+    }
 
     fn distinct_colors(fb: &Framebuffer) -> usize {
         let mut seen = std::collections::HashSet::new();
