@@ -1,5 +1,4 @@
-//! Shared token-plus-offset helpers for spacing and type,
-//! plus the `elevation.*` shadow scale.
+//! Shared token-plus-offset helpers for spacing and type.
 //!
 //! This is the single owner of the `space_token` /
 //! `type_token` pair that the system apps (devmgr, diskmgr,
@@ -30,7 +29,6 @@
 
 use crate::chrome::type_scale;
 use crate::density::{metrics, Metrics};
-use foundation::Point;
 
 /// `elevation.shadow.alpha.*` scale: the exact shadow
 /// opacities the system apps already drew, named by surface
@@ -95,9 +93,9 @@ pub mod scrim_alpha {
 /// panels, named by surface role. Colour stays at call
 /// sites (accent, danger, warn, panel and white washes are
 /// per-surface choices); only the alpha is tokenised here.
-/// Border strokes, text ink, opaque (255) fills and
-/// icon/data-viz detail alphas are deliberately not on
-/// this scale. Values are nominal 0..=255 alphas and do
+/// Border strokes and text ink live on
+/// [`border_alpha`] / [`ink_alpha`]; opaque (255) fills
+/// and icon/data-viz detail alphas are not on this scale. Values are nominal 0..=255 alphas and do
 /// not scale by density. Near-duplicate levels (and
 /// same-value roles such as [`TRACK`] / [`DISABLED`]) are
 /// preserved exactly rather than reconciled.
@@ -153,6 +151,85 @@ pub mod wash_alpha {
     pub const LOCKED: u8 = 140;
     /// Hover row panel wash (firewall).
     pub const PANEL_HOVER: u8 = 160;
+}
+
+/// `color.border.alpha.*` scale: the exact border, divider,
+/// keyline and ring stroke opacities the system apps already
+/// drew, named by surface role. Colour stays at call sites;
+/// only alpha is tokenised. Icon/data-viz detail strokes,
+/// decorative wallpaper alphas and opaque (255) borders are
+/// deliberately not on this scale. Values are nominal
+/// 0..=255 alphas and do not scale by density.
+/// Near-duplicate and same-value role levels are preserved
+/// exactly rather than reconciled.
+pub mod border_alpha {
+    /// Faint glass-card border (firewall).
+    pub const FAINT: u8 = 36;
+    /// Sidebar divider (launcher).
+    pub const DIVIDER: u8 = 45;
+    /// Glass button border (login).
+    pub const GLASS: u8 = 60;
+    /// Soft divider / pin / top-highlight stroke.
+    pub const SOFT: u8 = 90;
+    /// Unavailable control border (services).
+    pub const DISABLED: u8 = 110;
+    /// Soft semantic chip border (search).
+    pub const CHIP_SOFT: u8 = 120;
+    /// Soft avatar outer ring (lock/login).
+    pub const RING_SOFT: u8 = 120;
+    /// Stronger divider (security audit list).
+    pub const DIVIDER_STRONG: u8 = 130;
+    /// Selected / severity / pill border.
+    pub const MEDIUM: u8 = 140;
+    /// Chip / banner border.
+    pub const CHIP: u8 = 150;
+    /// Standard accent / semantic / high-contrast border.
+    pub const STANDARD: u8 = 160;
+    /// Accent top keyline / danger button border.
+    pub const KEYLINE: u8 = 170;
+    /// Badge / danger-action border.
+    pub const BADGE: u8 = 180;
+    /// Avatar inner ring (lock/login).
+    pub const RING: u8 = 200;
+}
+
+/// `color.ink.alpha.*` scale: the exact translucent text
+/// and glyph ink opacities the system apps already drew,
+/// named by role. Colour stays at call sites; only alpha
+/// is tokenised. Opaque (255) ink and icon/data-viz detail
+/// alphas are deliberately not on this scale. Values are
+/// nominal 0..=255 alphas and do not scale by density.
+/// Near-duplicate levels are preserved exactly rather than
+/// reconciled.
+pub mod ink_alpha {
+    /// Disabled action ink (devmgr).
+    pub const DISABLED: u8 = 120;
+    /// Placeholder ink (disk dialog).
+    pub const PLACEHOLDER: u8 = 140;
+    /// Muted count ink (launcher hero).
+    pub const MUTED: u8 = 150;
+    /// Faint timestamp ink (notifications toast).
+    pub const FAINT: u8 = 160;
+    /// Muted sidebar ink (devmgr/firewall).
+    pub const SIDEBAR_MUTED: u8 = 172;
+    /// Sidebar section ink (event viewer).
+    pub const SIDEBAR: u8 = 175;
+    /// Muted taskbar ink (launcher).
+    pub const MUTED_STRONG: u8 = 180;
+    /// Subtitle ink (disk/launcher).
+    pub const SUBTITLE: u8 = 190;
+    /// Strong sidebar / note / close-glyph ink.
+    pub const STRONG: u8 = 200;
+    /// Dialog / toast body ink.
+    pub const BODY: u8 = 205;
+    /// Card body ink (launcher).
+    pub const CARD: u8 = 210;
+    /// Active on-accent ink (launcher).
+    pub const ON_ACCENT: u8 = 210;
+    /// Bright sidebar ink (security).
+    pub const SIDEBAR_BRIGHT: u8 = 225;
+    /// Active navigation ink (security).
+    pub const NAV: u8 = 235;
 }
 
 /// `space.*` token-plus-offset helper: resolve a nominal
@@ -232,77 +309,6 @@ pub fn type_token_with(scale: f32, nominal: f32) -> f32 {
         type_scale::MICRO
     };
     (base + (nominal - base)) * scale
-}
-
-/// One `elevation.*` shadow level: the nominal vertical
-/// offset and blur radius handed to `Painter::shadow`.
-/// Colour/alpha stay at the call site (palette shadow,
-/// fixed black alpha, or accent glow are per-surface
-/// choices, not elevation). Values are nominal: the
-/// painter already multiplies offset and blur by the UI
-/// scale, so scaling here would double-apply — exactly
-/// like [`type_token`]. Pixel-identical at every density.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Elevation {
-    pub offset_y: f32,
-    pub blur: f32,
-}
-
-impl Elevation {
-    pub const fn new(offset_y: f32, blur: f32) -> Self {
-        Self { offset_y, blur }
-    }
-
-    /// Shadow offset point (shadows fall straight down).
-    pub fn offset(self) -> Point {
-        Point::new(0.0, self.offset_y)
-    }
-}
-
-/// `elevation.*` shadow scale, named by surface role.
-/// The levels are the exact (offset, blur) pairs the
-/// system apps already drew with, so adoption is
-/// pixel-identical; reconciling near-duplicate levels
-/// (e.g. CARD_SM vs CARD) is a later design step.
-pub mod elevation {
-    use super::Elevation;
-
-    /// Accent badge glow (launcher pin badge).
-    pub const GLOW: Elevation = Elevation::new(1.5, 4.0);
-    /// Accent active-pill glow (launcher section pill).
-    pub const ACCENT: Elevation = Elevation::new(2.0, 5.0);
-    /// Resting panel in Light/Dark (devmgr/diskmgr panels).
-    pub const RESTING: Elevation = Elevation::new(2.0, 8.0);
-    /// Text field (lock/login credential, search field).
-    pub const FIELD: Elevation = Elevation::new(3.0, 8.0);
-    /// Small raised sheet (search preview paper).
-    pub const RAISED_SM: Elevation = Elevation::new(3.0, 9.0);
-    /// Command pill / header pill.
-    pub const PILL: Elevation = Elevation::new(3.0, 10.0);
-    /// Toast (notifications).
-    pub const TOAST: Elevation = Elevation::new(5.0, 14.0);
-    /// Small card/dialog (lock/login/notifications dialog).
-    pub const CARD_SM: Elevation = Elevation::new(6.0, 16.0);
-    /// Card / glass panel.
-    pub const CARD: Elevation = Elevation::new(6.0, 18.0);
-    /// Floating card (launcher launch dialog).
-    pub const FLOATING: Elevation = Elevation::new(8.0, 22.0);
-    /// Modal dialog, compact blur (security/services).
-    pub const DIALOG_SM: Elevation = Elevation::new(10.0, 24.0);
-    /// Modal dialog.
-    pub const DIALOG: Elevation = Elevation::new(10.0, 28.0);
-}
-
-/// `elevation.*` token-plus-offset helper for an off-scale
-/// shadow: name a nominal (offset, blur) pair as an
-/// [`Elevation`], preserving both values exactly (the
-/// painter applies UI scale downstream). Non-finite or
-/// negative components fail closed to a zero shadow.
-pub fn elevation_token(offset_y: f32, blur: f32) -> Elevation {
-    if !offset_y.is_finite() || offset_y < 0.0 || !blur.is_finite() || blur < 0.0 {
-        return Elevation::new(0.0, 0.0);
-    }
-    Elevation::new(offset_y, blur)
 }
 
 #[cfg(test)]
@@ -417,6 +423,38 @@ mod tests {
     }
 
     #[test]
+    fn border_ink_alpha_scales_pinned() {
+        assert_eq!(border_alpha::FAINT, 36);
+        assert_eq!(border_alpha::DIVIDER, 45);
+        assert_eq!(border_alpha::GLASS, 60);
+        assert_eq!(border_alpha::SOFT, 90);
+        assert_eq!(border_alpha::DISABLED, 110);
+        assert_eq!(border_alpha::CHIP_SOFT, 120);
+        assert_eq!(border_alpha::RING_SOFT, 120);
+        assert_eq!(border_alpha::DIVIDER_STRONG, 130);
+        assert_eq!(border_alpha::MEDIUM, 140);
+        assert_eq!(border_alpha::CHIP, 150);
+        assert_eq!(border_alpha::STANDARD, 160);
+        assert_eq!(border_alpha::KEYLINE, 170);
+        assert_eq!(border_alpha::BADGE, 180);
+        assert_eq!(border_alpha::RING, 200);
+        assert_eq!(ink_alpha::DISABLED, 120);
+        assert_eq!(ink_alpha::PLACEHOLDER, 140);
+        assert_eq!(ink_alpha::MUTED, 150);
+        assert_eq!(ink_alpha::FAINT, 160);
+        assert_eq!(ink_alpha::SIDEBAR_MUTED, 172);
+        assert_eq!(ink_alpha::SIDEBAR, 175);
+        assert_eq!(ink_alpha::MUTED_STRONG, 180);
+        assert_eq!(ink_alpha::SUBTITLE, 190);
+        assert_eq!(ink_alpha::STRONG, 200);
+        assert_eq!(ink_alpha::BODY, 205);
+        assert_eq!(ink_alpha::CARD, 210);
+        assert_eq!(ink_alpha::ON_ACCENT, 210);
+        assert_eq!(ink_alpha::SIDEBAR_BRIGHT, 225);
+        assert_eq!(ink_alpha::NAV, 235);
+    }
+
+    #[test]
     fn type_token_offset_preserves_nominal() {
         // Pixel-identical to the literals at every density:
         // type_token returns the nominal size (density scaling
@@ -448,42 +486,6 @@ mod tests {
         }
         for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0] {
             assert_eq!(type_token_with(scale, 14.0), 0.0);
-        }
-    }
-
-    #[test]
-    fn elevation_scale_preserves_nominal_pairs() {
-        // Levels pin the exact pairs the apps already drew.
-        let levels = [
-            (elevation::GLOW, 1.5, 4.0),
-            (elevation::ACCENT, 2.0, 5.0),
-            (elevation::RESTING, 2.0, 8.0),
-            (elevation::FIELD, 3.0, 8.0),
-            (elevation::RAISED_SM, 3.0, 9.0),
-            (elevation::PILL, 3.0, 10.0),
-            (elevation::TOAST, 5.0, 14.0),
-            (elevation::CARD_SM, 6.0, 16.0),
-            (elevation::CARD, 6.0, 18.0),
-            (elevation::FLOATING, 8.0, 22.0),
-            (elevation::DIALOG_SM, 10.0, 24.0),
-            (elevation::DIALOG, 10.0, 28.0),
-        ];
-        for (level, offset_y, blur) in levels {
-            assert_eq!(level.offset_y, offset_y);
-            assert_eq!(level.blur, blur);
-            assert_eq!(level.offset(), Point::new(0.0, offset_y));
-            assert_eq!(elevation_token(offset_y, blur), level);
-        }
-        // Off-scale pairs pass through nominally; invalid
-        // components fail closed to a zero shadow.
-        assert_eq!(elevation_token(4.0, 12.0), Elevation::new(4.0, 12.0));
-        for (y, b) in [
-            (f32::NAN, 8.0),
-            (2.0, f32::INFINITY),
-            (-1.0, 8.0),
-            (2.0, -8.0),
-        ] {
-            assert_eq!(elevation_token(y, b), Elevation::new(0.0, 0.0));
         }
     }
 }
