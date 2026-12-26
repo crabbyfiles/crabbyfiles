@@ -53,7 +53,11 @@
 //! screen reader (Orca/Accerciser pass still owed).
 //!
 //! QA hooks: CRABBY_ARCHIVE_RENDER=/path/out.ppm renders headless
-//! and exits; CRABBY_ARCHIVE_RENDER_STATE=a11y-focus renders the
+//! and exits (a `.png` path writes PNG instead, e.g.
+//! archive-<theme>-<size>-<state>.png);
+//! CRABBY_ARCHIVE_RENDER_SIZE=<w>x<h> sets the logical render
+//! window (strict parse, 640-5120 x 480-2880; default
+//! 1280x800); CRABBY_ARCHIVE_RENDER_STATE=a11y-focus renders the
 //! keyboard-focus state for screenshots; CRABBY_ARCHIVE_DEMO=1
 //! loads the labeled sample,
 //! queues two sample files, and runs the integrity test;
@@ -69,7 +73,9 @@
 //! CRABBY_UI_SCALE=<pct> (shared suite density override) also
 //! scales the headless framebuffer: 125% renders 1600x1000 and
 //! 150% renders 1920x1200 physical pixels for the same
-//! 1280x800 logical window (issue #11 display-scale QA).
+//! 1280x800 logical window (issue #11 display-scale QA); with
+//! CRABBY_ARCHIVE_RENDER_SIZE the same scaling applies to
+//! that logical size.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -98,6 +104,143 @@ use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
 const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
+const NAVY: Color = Color::rgb(0x12, 0x2a, 0x45);
+const NAVY_DEEP: Color = Color::rgb(0x0d, 0x1f, 0x36);
+const PAPER: Color = Color::rgb(0xf7, 0xf2, 0xe9);
+const PAPER_CARD: Color = Color::rgb(0xff, 0xfd, 0xf8);
+/// Archive's allowed per-app accent: deep teal, always blended
+/// with the suite palette's `info` token (never an
+/// Archive-only palette). Coral (`suite::palette().accent`)
+/// stays primary. Values copy Media's overhaul palette.
+const TEAL_DEEP: Color = Color::rgb(0x0b, 0x5e, 0x63);
+const TEAL_BRIGHT: Color = Color::rgb(0x2d, 0xc4, 0xb6);
+/// Semantic danger ink on the always-dark sidebar surface.
+const DANGER_ON_DARK: Color = Color::rgb(0xff, 0xa7, 0x9c);
+
+/// Unified-system tokens for Archive surfaces, derived from
+/// `suite::palette`. Field-for-field the shared
+/// `crabby_suite_ui::app_palette(ThemeKind) -> AppPalette`
+/// shape landing in parallel: the integrator swaps
+/// `archive_palette()` for `app_palette()` and every call
+/// site below keeps reading fields only. One place computes
+/// every surface/ink so draw and contrast tests share values;
+/// `draw` computes it once per frame (the old code rebuilt
+/// the suite palette per button and per entry row).
+#[derive(Clone, Copy)]
+struct ArchivePalette {
+    bg_top: Color,
+    bg_bottom: Color,
+    chrome: Color,
+    chrome_bottom: Color,
+    sidebar: Color,
+    content: Color,
+    card: Color,
+    ink: Color,
+    muted: Color,
+    line: Color,
+    accent: Color,
+    accent_ink: Color,
+    on_accent: Color,
+    teal: Color,
+    teal_soft: Color,
+    shadow: Color,
+}
+
+fn archive_palette(kind: ThemeKind) -> ArchivePalette {
+    let pal = suite::palette(kind);
+    match kind {
+        ThemeKind::Light => ArchivePalette {
+            bg_top: PAPER,
+            bg_bottom: PAPER.lerp(TEAL_DEEP, 0.06),
+            chrome: NAVY_DEEP.lerp(TEAL_DEEP, 0.22),
+            chrome_bottom: NAVY.lerp(TEAL_DEEP, 0.30),
+            sidebar: NAVY.lerp(TEAL_DEEP, 0.26),
+            content: PAPER_CARD,
+            card: Color::WHITE,
+            ink: Color::rgb(0x1c, 0x2b, 0x3a),
+            muted: Color::rgb(0x4f, 0x5f, 0x6d),
+            line: Color::rgb(0xdf, 0xd6, 0xc4),
+            accent: pal.accent,
+            accent_ink: pal.accent_ink,
+            on_accent: pal.on_accent,
+            teal: pal.info.lerp(TEAL_DEEP, 0.25),
+            teal_soft: pal.info.with_alpha(30),
+            shadow: pal.shadow,
+        },
+        ThemeKind::Dark => ArchivePalette {
+            bg_top: Color::rgb(0x0b, 0x1d, 0x29),
+            bg_bottom: Color::rgb(0x07, 0x14, 0x20),
+            chrome: Color::rgb(0x08, 0x18, 0x24),
+            chrome_bottom: Color::rgb(0x0c, 0x24, 0x31),
+            sidebar: Color::rgb(0x0d, 0x23, 0x30),
+            content: Color::rgb(0x10, 0x26, 0x33),
+            card: Color::WHITE.with_alpha(16),
+            ink: Color::WHITE,
+            muted: Color::rgb(0xb4, 0xc9, 0xd6),
+            line: Color::WHITE.with_alpha(36),
+            accent: pal.accent,
+            accent_ink: pal.accent_ink,
+            on_accent: pal.on_accent,
+            teal: TEAL_BRIGHT.lerp(pal.info, 0.30),
+            teal_soft: TEAL_BRIGHT.with_alpha(34),
+            shadow: pal.shadow,
+        },
+        ThemeKind::Glass => ArchivePalette {
+            bg_top: Color::rgb(0x0e, 0x33, 0x42),
+            bg_bottom: Color::rgb(0x05, 0x12, 0x1c),
+            chrome: Color::rgb(0x07, 0x20, 0x2c).with_alpha(205),
+            chrome_bottom: Color::rgb(0x0a, 0x2b, 0x38).with_alpha(205),
+            sidebar: Color::rgb(0x0a, 0x2a, 0x38).with_alpha(175),
+            // Content is opaque-enough by design (Glass rule):
+            // entry text contrast never depends on the glow
+            // behind it, and no full-pane blur runs per frame.
+            content: Color::rgb(0x0d, 0x24, 0x31).with_alpha(228),
+            card: Color::WHITE.with_alpha(22),
+            ink: Color::WHITE,
+            muted: Color::rgb(0xc2, 0xd8, 0xde),
+            line: Color::WHITE.with_alpha(44),
+            accent: pal.accent,
+            accent_ink: pal.accent_ink,
+            on_accent: pal.on_accent,
+            teal: TEAL_BRIGHT.lerp(pal.info, 0.22),
+            teal_soft: TEAL_BRIGHT.with_alpha(42),
+            shadow: pal.shadow,
+        },
+    }
+}
+
+/// WCAG contrast ratio between two opaque colors.
+#[cfg(test)]
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (la, lb) = (a.relative_luminance(), b.relative_luminance());
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Card corner radius from density tokens, clamped to the
+/// unified 10-14px card language (Media/PDF).
+fn card_radius() -> f32 {
+    (crabby_suite_ui::density_metrics().radius_xl + 2.0).clamp(10.0, 14.0)
+}
+
+/// Strict `CRABBY_ARCHIVE_RENDER_SIZE` parse: exactly
+/// `<digits>x<digits>`, no spaces/signs/leading zeros, within
+/// sane window bounds. Anything else is refused, never
+/// guessed (mirrors PDF).
+fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (w, h) = v.split_once('x')?;
+    let parse = |t: &str| -> Option<u32> {
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if t.len() > 1 && t.starts_with('0') {
+            return None;
+        }
+        t.parse().ok()
+    };
+    let (w, h) = (parse(w)?, parse(h)?);
+    ((640..=5120).contains(&w) && (480..=2880).contains(&h)).then_some((w, h))
+}
 /// Density-scaled (was const 52.0 at 100%).
 fn title_h() -> f32 {
     52.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
@@ -132,10 +275,16 @@ fn side_w() -> f32 {
 /// painter scale grow with the percent, mirroring a HiDPI
 /// window at that display scale. 100% is the historical size.
 fn render_dimensions(ui_scale_pct: u16) -> (u32, u32, f32) {
+    render_dimensions_for((1280, 800), ui_scale_pct)
+}
+
+/// Physical framebuffer for a logical render window at a
+/// UI-scale percent (see `render_dimensions`).
+fn render_dimensions_for(logical: (u32, u32), ui_scale_pct: u16) -> (u32, u32, f32) {
     let scale = ui_scale_pct as f32 / 100.0;
     (
-        (1280.0 * scale).round() as u32,
-        (800.0 * scale).round() as u32,
+        (logical.0 as f32 * scale).round() as u32,
+        (logical.1 as f32 * scale).round() as u32,
         scale,
     )
 }
@@ -1131,14 +1280,19 @@ impl App {
         }
         lines
     }
+    /// Set the theme directly (the Light/Dark/Glass segmented
+    /// control); no cycling through the other themes.
+    fn set_theme(&mut self, kind: ThemeKind) {
+        self.theme = self.a11y.theme(kind);
+        self.status = format!("{} theme.", self.theme_label());
+    }
     fn cycle_theme(&mut self) {
         let next = match self.theme.kind {
             ThemeKind::Light => ThemeKind::Dark,
             ThemeKind::Dark => ThemeKind::Glass,
             ThemeKind::Glass => ThemeKind::Light,
         };
-        self.theme = self.a11y.theme(next);
-        self.status = format!("{} theme.", self.theme_label());
+        self.set_theme(next);
     }
     fn theme_label(&self) -> &'static str {
         match self.theme.kind {
@@ -1259,6 +1413,9 @@ impl App {
                 self.status = "Create queue cleared.".into();
             }
             "theme" => self.cycle_theme(),
+            "theme:light" => self.set_theme(ThemeKind::Light),
+            "theme:dark" => self.set_theme(ThemeKind::Dark),
+            "theme:glass" => self.set_theme(ThemeKind::Glass),
             "filter" => {
                 self.filter_focused = true;
                 self.status = "Filter entries: type to narrow the listing, Esc clears.".into();
@@ -1689,10 +1846,9 @@ enum Btn {
     Level,
     Create,
     ClearQueue,
-    Theme,
 }
 
-fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
+fn buttons(_w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
     // (id, rect, label, primary)
     let y = title_h() + 8.0 * scale_s();
     let mut x = 14.0;
@@ -1779,18 +1935,81 @@ fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
         0.0,
         &mut out,
     );
-    out.push((
-        Btn::Theme,
-        Rect::new(
-            w - 14.0 - 118.0 * scale_s().sqrt(),
-            10.0,
-            118.0 * scale_s().sqrt(),
-            32.0 * scale_s(),
-        ),
-        format!("{}: {}", tr(app.locale, "theme"), app.theme_label()),
-        false,
-    ));
     out
+}
+
+/// Theme segmented control pinned top-right in the title
+/// chrome: three real radio segments (Light/Dark/Glass), not
+/// a cycle button. One geometry source for draw/hits/tests.
+fn theme_seg_rect(w: f32, i: usize) -> Rect {
+    let seg_w = 58.0 * scale_s().sqrt();
+    let seg_h = 32.0 * scale_s();
+    Rect::new(
+        w - 14.0 - seg_w * 3.0 + i as f32 * seg_w,
+        (title_h() - seg_h) / 2.0,
+        seg_w,
+        seg_h,
+    )
+}
+
+fn theme_segments(w: f32, app: &App) -> [(ThemeKind, Rect, &'static str); 3] {
+    [
+        (
+            ThemeKind::Light,
+            theme_seg_rect(w, 0),
+            tr(app.locale, "light"),
+        ),
+        (
+            ThemeKind::Dark,
+            theme_seg_rect(w, 1),
+            tr(app.locale, "dark"),
+        ),
+        (
+            ThemeKind::Glass,
+            theme_seg_rect(w, 2),
+            tr(app.locale, "glass"),
+        ),
+    ]
+}
+
+/// Command-pill group tracks behind the command buttons,
+/// derived from the actual button rects: archive actions
+/// (Extract..Convert) and create actions (Format..Clear).
+fn command_group_rects(w: f32, app: &App) -> Vec<Rect> {
+    let btns = buttons(w, app);
+    let rect_of = |want: Btn| {
+        btns.iter()
+            .find(|(b, _, _, _)| *b == want)
+            .map(|(_, r, _, _)| *r)
+    };
+    let pad = 5.0;
+    [
+        (Btn::ExtractAll, Btn::Convert),
+        (Btn::Format, Btn::ClearQueue),
+    ]
+    .into_iter()
+    .filter_map(|(first, last)| {
+        let (a, b) = (rect_of(first)?, rect_of(last)?);
+        Some(Rect::new(
+            a.x() - pad,
+            a.y() - pad,
+            b.right() - a.x() + pad * 2.0,
+            a.height() + pad * 2.0,
+        ))
+    })
+    .collect()
+}
+
+/// Floating status pill inset in the reserved status band:
+/// layout heights are unchanged, the pill floats over the
+/// background with a shadow instead of a flat chrome strip.
+fn status_pill_rect(w: f32, h: f32) -> Rect {
+    Rect::new(
+        14.0,
+        h - status_h() + 2.0,
+        (w - 28.0).max(120.0),
+        (status_h() - 6.0).max(18.0),
+    )
 }
 
 fn table_rect(w: f32, h: f32) -> Rect {
@@ -1839,12 +2058,57 @@ fn draw_folder(p: &mut Painter, x: f32, y: f32) {
     p.rounded_rect(Rect::new(x, y + 3.0, 20.0, 14.0), 3.0, c);
     p.rounded_rect(Rect::new(x, y, 10.0, 6.0), 2.0, c);
 }
-fn draw_file(p: &mut Painter, x: f32, y: f32, t: &Theme) {
-    p.rounded_rect(Rect::new(x + 3.0, y, 14.0, 18.0), 2.0, t.control);
-    p.border(Rect::new(x + 3.0, y, 14.0, 18.0), 2.0, 1.0, t.border);
-    p.fill_rect(Rect::new(x + 6.0, y + 5.0, 8.0, 2.0), CRAB);
-    p.fill_rect(Rect::new(x + 6.0, y + 9.0, 8.0, 2.0), t.text_faint);
-    p.fill_rect(Rect::new(x + 6.0, y + 13.0, 5.0, 2.0), t.text_faint);
+fn draw_file(p: &mut Painter, x: f32, y: f32, ap: &ArchivePalette) {
+    p.rounded_rect(Rect::new(x + 3.0, y, 14.0, 18.0), 2.0, ap.card);
+    p.border(Rect::new(x + 3.0, y, 14.0, 18.0), 2.0, 1.0, ap.line);
+    p.fill_rect(Rect::new(x + 6.0, y + 5.0, 8.0, 2.0), ap.accent);
+    p.fill_rect(Rect::new(x + 6.0, y + 9.0, 8.0, 2.0), ap.muted);
+    p.fill_rect(Rect::new(x + 6.0, y + 13.0, 5.0, 2.0), ap.muted);
+}
+
+/// Pill button on content/card surfaces (command bar, listing
+/// controls, dialogs): coral primary, teal-soft hover with a
+/// teal ring, hairline resting border, dimmed when disabled.
+/// Mirrors PDF's `pill_button`; label is fitted, never spilled.
+#[allow(clippy::too_many_arguments)]
+fn pill_button(
+    p: &mut Painter,
+    text: &Text,
+    ap: &ArchivePalette,
+    rect: Rect,
+    label: &str,
+    primary: bool,
+    enabled: bool,
+    hover: bool,
+    size: f32,
+) {
+    let rad = rect.height() / 2.0;
+    if primary && enabled {
+        p.rounded_rect(rect, rad, ap.accent);
+    } else if hover && enabled {
+        p.rounded_rect(rect, rad, ap.teal_soft);
+        p.border(rect, rad, 1.0, ap.teal.with_alpha(150));
+    } else {
+        p.rounded_rect(rect, rad, ap.card);
+        p.border(rect, rad, 1.0, ap.line);
+    }
+    let ink = if !enabled {
+        ap.muted
+    } else if primary {
+        ap.on_accent
+    } else {
+        ap.ink
+    };
+    let label = text.fit(label, size, rect.width() - 14.0);
+    let lw = text.width(&label, size);
+    text.draw(
+        p,
+        &label,
+        rect.center().x - lw / 2.0,
+        rect.center().y + 4.5 * scale_s(),
+        size,
+        ink,
+    );
 }
 
 /// Word-wrap to at most two lines, ellipsizing overflow, so
@@ -1962,26 +2226,18 @@ fn dialog_close_rect(d: Rect) -> Rect {
 }
 
 /// Paint the visible Close button shared by inspect/preview.
-fn draw_dialog_close(app: &App, text: &Text, p: &mut Painter, d: Rect, pal: &suite::Pal) {
+fn draw_dialog_close(app: &App, text: &Text, p: &mut Painter, d: Rect, ap: &ArchivePalette) {
     let r = dialog_close_rect(d);
-    let (fg, _) = suite::button_surface(
+    pill_button(
         p,
+        text,
+        ap,
         r,
-        suite::Btn::Normal,
-        pal,
-        suite::BtnState {
-            hover: r.contains(app.hover),
-            ..Default::default()
-        },
-    );
-    let lw = text.width("Close", 12.5);
-    text.draw(
-        p,
         "Close",
-        r.center().x - lw / 2.0,
-        r.center().y + 4.5,
+        false,
+        true,
+        r.contains(app.hover),
         12.5,
-        fg,
     );
 }
 
@@ -2152,7 +2408,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
         );
         return;
     }
-    // Command bar, left to right, theme last (as painted).
+    // Command bar, left to right, then the theme segments.
     for (btn, r, label, _) in buttons(w, app) {
         let (id, meta) = match btn {
             Btn::ExtractAll => (
@@ -2186,9 +2442,23 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                 "clear-queue",
                 HitMeta::button(label).disabled(app.queue.items.is_empty()),
             ),
-            Btn::Theme => ("theme", HitMeta::button(label)),
         };
         app.hits.push_semantic(r, id, meta);
+    }
+    // Theme segmented control: three radio segments, each
+    // setting its theme directly (selected = current theme).
+    for (kind, r, label) in theme_segments(w, app) {
+        let id = match kind {
+            ThemeKind::Light => "theme:light",
+            ThemeKind::Dark => "theme:dark",
+            ThemeKind::Glass => "theme:glass",
+        };
+        app.hits.push_semantic(
+            r,
+            id,
+            HitMeta::button(format!("{}: {label}", tr(app.locale, "theme")))
+                .selected(app.theme.kind == kind),
+        );
     }
     // Create-queue remove controls (visible rows only).
     {
@@ -2291,7 +2561,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
     }
     // Status bar: announced, never a Tab stop.
     app.hits.push_semantic(
-        Rect::new(0.0, h - status_h(), w, status_h()),
+        status_pill_rect(w, h),
         "status",
         HitMeta::button(app.status.clone())
             .role(ui::Role::StatusBar)
@@ -2302,99 +2572,174 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
 fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     build_hits(app, w, h);
     let t = &app.theme;
+    // Palette computed once per frame and shared by every
+    // surface below (no per-button/per-row palette rebuilds).
+    let ap = archive_palette(t.kind);
+    // Suite palette only where a suite helper still needs it
+    // (focus ring, semantic danger fills in dialogs).
+    let pal = app.a11y.palette(t.kind);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
-    suite::draw_background(&mut p, w, h, t.kind, &app.a11y.palette(t.kind));
 
-    // Title bar: flat shared chrome + hairline divider.
-    let pal = app.a11y.palette(t.kind);
-    suite::panel(
-        &mut p,
+    // Background: paper (light), teal-tinted navy (dark),
+    // deep teal-navy gradient + teal/coral glow (glass).
+    // Translucent glass surfaces sit over this; no full-pane
+    // blur pass runs per frame.
+    p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, ap.bg_top, ap.bg_bottom);
+    if t.is_glass() {
+        p.circle(
+            Point::new(w * 0.86, h * 0.12),
+            190.0,
+            ap.teal.with_alpha(38),
+        );
+        p.circle(Point::new(w * 0.08, h * 0.92), 140.0, CRAB.with_alpha(24));
+        p.circle(
+            Point::new(w * 0.55, h * 0.98),
+            170.0,
+            ap.teal.with_alpha(20),
+        );
+    } else if t.is_dark() {
+        p.circle(
+            Point::new(w * 0.90, h * 0.08),
+            150.0,
+            ap.teal.with_alpha(15),
+        );
+    }
+
+    // Title chrome: dark teal-navy in every theme, gradient
+    // + teal hairline. Small crab mark, no app-icon tile.
+    p.rounded_rect_gradient(
         Rect::new(0.0, 0.0, w, title_h()),
-        pal.chrome,
-        t.is_glass(),
+        0.0,
+        ap.chrome,
+        ap.chrome_bottom,
     );
-    p.fill_rect(Rect::new(0.0, title_h() - 1.0, w, 1.0), pal.divider);
-    suite::button_surface(
-        &mut p,
-        Rect::new(14.0, 10.0, 32.0 * scale_s(), 32.0 * scale_s()),
-        suite::Btn::Accent,
-        &pal,
-        suite::BtnState::default(),
+    p.fill_rect(
+        Rect::new(0.0, title_h() - 1.0, w, 1.0),
+        ap.teal.with_alpha(90),
     );
     suite::crab_mark(
         &mut p,
-        Point::new(14.0 + 16.0 * scale_s(), 10.0 + 17.0 * scale_s()),
-        9.0 * scale_s(),
-        Color::WHITE,
+        Point::new(26.0 * scale_s(), title_h() / 2.0),
+        9.5 * scale_s(),
+        CRAB,
     );
     text.draw(
         &mut p,
         "Crabby Archive",
-        14.0 + 42.0 * scale_s(),
+        46.0 * scale_s(),
         25.0 * scale_s(),
         16.0,
-        pal.on_chrome,
+        Color::WHITE,
     );
     let sub = format!(
-        "{}  ·  {}  ·  {} files  ·  {}{}",
+        "{}  \u{00b7}  {}  \u{00b7}  {} files  \u{00b7}  {}{}",
         app.doc.display_name,
         app.doc.format.label(),
         app.doc.file_count(),
         format_size(app.doc.archive_size),
-        if app.is_sample { "  ·  SAMPLE" } else { "" }
+        if app.is_sample {
+            "  \u{00b7}  SAMPLE"
+        } else {
+            ""
+        }
     );
+    // Fitted clear of the theme segmented track.
+    let sub_max = (theme_seg_rect(w, 0).x() - 12.0 - 46.0 * scale_s()).max(80.0);
     text.draw(
         &mut p,
-        &text.fit(&sub, 12.0, w - 430.0 * scale_s().sqrt()),
-        14.0 + 42.0 * scale_s(),
+        &text.fit(&sub, 12.0, sub_max),
+        46.0 * scale_s(),
         43.0 * scale_s(),
         12.0,
-        pal.on_chrome_muted,
+        Color::WHITE.with_alpha(178),
     );
 
-    // Command bar buttons.
-    for (_, r, label, primary) in buttons(w, app) {
-        let hov = r.contains(app.hover);
-        let pal = app.a11y.palette(t.kind);
-        let style = if primary {
-            suite::Btn::Accent
-        } else {
-            suite::Btn::Normal
-        };
-        let (fg, _) = suite::button_surface(
-            &mut p,
-            r,
-            style,
-            &pal,
-            suite::BtnState {
-                hover: hov,
-                ..Default::default()
-            },
+    // Theme segmented control: one pill track, coral thumb.
+    {
+        let first = theme_seg_rect(w, 0);
+        let last = theme_seg_rect(w, 2);
+        let track = Rect::new(
+            first.x() - 4.0,
+            first.y() - 4.0,
+            last.right() - first.x() + 8.0,
+            first.height() + 8.0,
         );
-        let label = text.fit(&label, 13.0, r.width() - 8.0);
-        let lw = text.width(&label, 13.0);
-        text.draw(
+        let rad = track.height() / 2.0;
+        p.rounded_rect(track, rad, Color::WHITE.with_alpha(14));
+        p.border(track, rad, 1.0, Color::WHITE.with_alpha(38));
+        for (kind, r, label) in theme_segments(w, app) {
+            let active = t.kind == kind;
+            if active {
+                p.rounded_rect(r, r.height() / 2.0, ap.accent);
+            } else if r.contains(app.hover) {
+                p.rounded_rect(r, r.height() / 2.0, Color::WHITE.with_alpha(24));
+            }
+            let label = text.fit(label, 12.5, r.width() - 8.0);
+            let lw = text.width(&label, 12.5);
+            text.draw(
+                &mut p,
+                &label,
+                r.center().x - lw / 2.0,
+                r.center().y + 4.5 * scale_s(),
+                12.5,
+                if active {
+                    ap.on_accent
+                } else {
+                    Color::WHITE.with_alpha(205)
+                },
+            );
+        }
+    }
+
+    // Command-pill toolbar: group tracks behind the archive
+    // and create action groups, pill buttons inside. Enabled
+    // state mirrors the hit registry's disabled flags.
+    for group in command_group_rects(w, app) {
+        let rad = group.height() / 2.0;
+        p.rounded_rect(group, rad, ap.card);
+        p.border(group, rad, 1.0, ap.line);
+    }
+    for (btn, r, label, primary) in buttons(w, app) {
+        let enabled = match btn {
+            Btn::ExtractSelected => !app.selected.is_empty(),
+            Btn::Convert => !app.doc.entries.is_empty(),
+            Btn::Create => app.queue.ready_count() > 0,
+            Btn::ClearQueue => !app.queue.items.is_empty(),
+            _ => true,
+        };
+        pill_button(
             &mut p,
+            text,
+            &ap,
+            r,
             &label,
-            r.center().x - lw / 2.0,
-            r.center().y + 4.5 * scale_s(),
+            primary,
+            enabled,
+            r.contains(app.hover),
             13.0,
-            fg,
         );
     }
 
     // Sidebar: archive info + create queue.
+    // Sidebar: dark teal-navy glass card in every theme
+    // (Media language), so its ink is the white family.
     let side = sidebar_rect(h);
+    let side_rad = card_radius();
+    p.rounded_rect(
+        Rect::new(side.x(), side.y() + 3.0, side.width(), side.height()),
+        side_rad,
+        ap.shadow,
+    );
     if t.is_glass() {
-        p.glass_panel(side, 12.0, t.surface, 18.0);
+        p.glass_panel(side, side_rad, ap.sidebar, 6.0);
     } else {
-        p.rounded_rect(side, 10.0, t.surface);
-        p.border(side, 10.0, 1.0, t.border);
+        p.rounded_rect_gradient(side, side_rad, ap.sidebar, ap.chrome_bottom);
     }
+    p.border(side, side_rad, 1.0, Color::WHITE.with_alpha(30));
     let sx = side.x() + 16.0;
     let mut sy = side.y() + 30.0 * scale_s();
-    text.draw(&mut p, "Archive", sx, sy, 14.0, t.text);
+    text.draw(&mut p, "Archive", sx, sy, 14.0, Color::WHITE);
     sy += 12.0 * scale_s();
     let info: Vec<(String, String)> = vec![
         ("Format".into(), app.doc.format.label().into()),
@@ -2419,13 +2764,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             12.5,
             (side.width() - 40.0 - text.width(&v, 12.5)).max(40.0),
         );
-        text.draw(&mut p, &label, sx, sy, 12.5, t.text_muted);
-        text.draw_right(&mut p, &v, side.right() - 16.0, sy, 12.5, t.text);
+        text.draw(&mut p, &label, sx, sy, 12.5, Color::WHITE.with_alpha(172));
+        text.draw_right(&mut p, &v, side.right() - 16.0, sy, 12.5, Color::WHITE);
     }
     sy += 34.0 * scale_s();
     p.fill_rect(
         Rect::new(sx, sy - 14.0 * scale_s(), side.width() - 32.0, 1.0),
-        t.border,
+        Color::WHITE.with_alpha(36),
     );
     text.draw(
         &mut p,
@@ -2433,7 +2778,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         sx,
         sy + 8.0 * scale_s(),
         14.0,
-        t.text,
+        Color::WHITE,
     );
     sy += 30.0 * scale_s();
     if app.queue.items.is_empty() {
@@ -2442,21 +2787,50 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         let hint_h =
             (86.0 * scale_s()).min((side.bottom() - 108.0 * scale_s() - 12.0 - sy).max(48.0));
         let hint = Rect::new(sx, sy, side.width() - 32.0, hint_h);
-        p.rounded_rect(hint, 8.0, t.control);
-        p.border(hint, 8.0, 1.0, if app.drag_over { CRAB } else { t.border });
+        p.rounded_rect(hint, 10.0, Color::WHITE.with_alpha(13));
+        p.border(
+            hint,
+            10.0,
+            1.0,
+            if app.drag_over {
+                ap.teal
+            } else {
+                Color::WHITE.with_alpha(36)
+            },
+        );
         // Two lines when the capped hint is too short for
         // three scaled baselines without overlap.
         let hint_lines: [(&str, f32, Color); 3] = if hint_h < 80.0 * scale_s() {
             [
-                ("Drop files here to queue.", 36.0, t.text_muted),
-                ("Drop an archive to open it.", 62.0, t.text_faint),
-                ("", 86.0, t.text_faint),
+                (
+                    "Drop files here to queue.",
+                    36.0,
+                    Color::WHITE.with_alpha(178),
+                ),
+                (
+                    "Drop an archive to open it.",
+                    62.0,
+                    Color::WHITE.with_alpha(140),
+                ),
+                ("", 86.0, Color::WHITE.with_alpha(140)),
             ]
         } else {
             [
-                ("Drop files here to queue", 30.0, t.text_muted),
-                ("them for a new archive.", 50.0, t.text_muted),
-                ("Drop an archive to open it.", 70.0, t.text_faint),
+                (
+                    "Drop files here to queue",
+                    30.0,
+                    Color::WHITE.with_alpha(178),
+                ),
+                (
+                    "them for a new archive.",
+                    50.0,
+                    Color::WHITE.with_alpha(178),
+                ),
+                (
+                    "Drop an archive to open it.",
+                    70.0,
+                    Color::WHITE.with_alpha(140),
+                ),
             ]
         };
         for (line, off, color) in hint_lines {
@@ -2474,19 +2848,19 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     } else {
         for item in app.queue.items.iter().take(9) {
             let (mark, color) = match item.state {
-                QueueState::Ready => ("Ready", t.text_muted),
-                QueueState::Missing => ("Missing", t.danger),
-                QueueState::Duplicate => ("Duplicate name", t.danger),
-                QueueState::Symlink => ("Symlink skipped", t.danger),
-                QueueState::Unsupported => ("Unsupported", t.danger),
+                QueueState::Ready => ("Ready", Color::WHITE.with_alpha(178)),
+                QueueState::Missing => ("Missing", DANGER_ON_DARK),
+                QueueState::Duplicate => ("Duplicate name", DANGER_ON_DARK),
+                QueueState::Symlink => ("Symlink skipped", DANGER_ON_DARK),
+                QueueState::Unsupported => ("Unsupported", DANGER_ON_DARK),
             };
             if item.is_dir {
                 draw_folder(&mut p, sx, sy - 13.0);
             } else {
-                draw_file(&mut p, sx, sy - 14.0, t);
+                draw_file(&mut p, sx, sy - 14.0, &ap);
             }
             let name = text.fit(&item.archive_name, 12.5, side.width() - 150.0);
-            text.draw(&mut p, &name, sx + 28.0, sy, 12.5, t.text);
+            text.draw(&mut p, &name, sx + 28.0, sy, 12.5, Color::WHITE);
             text.draw_right(&mut p, mark, side.right() - 38.0, sy, 11.5, color);
             // Remove control for this queue row.
             let remove = Rect::new(
@@ -2496,7 +2870,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 20.0 * scale_s(),
             );
             if remove.contains(app.hover) {
-                p.rounded_rect(remove, 5.0, t.surface_hover);
+                p.rounded_rect(remove, 10.0, Color::WHITE.with_alpha(28));
             }
             text.draw(
                 &mut p,
@@ -2504,7 +2878,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 remove.x() + 6.0,
                 remove.center().y + 4.0,
                 12.0,
-                t.text_muted,
+                Color::WHITE.with_alpha(178),
             );
             sy += 24.0 * scale_s();
         }
@@ -2515,7 +2889,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 sx + 28.0,
                 sy,
                 12.0,
-                t.text_faint,
+                Color::WHITE.with_alpha(140),
             );
         }
     }
@@ -2530,14 +2904,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             side.width() - 32.0,
             92.0 * scale_s(),
         );
-        p.rounded_rect(card, 10.0, t.control);
-        p.border(card, 10.0, 1.0, t.border);
+        p.rounded_rect(card, card_radius(), Color::WHITE.with_alpha(13));
+        p.border(card, card_radius(), 1.0, Color::WHITE.with_alpha(36));
         p.fill_rect(
             Rect::new(card.x(), card.y() + 10.0, 3.0, card.height() - 20.0),
             if health.is_clean() {
-                Color::rgb(0x1e, 0x9e, 0x63)
+                ap.teal
             } else {
-                t.danger
+                DANGER_ON_DARK
             },
         );
         text.draw(
@@ -2546,7 +2920,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             card.x() + 14.0,
             card.y() + 24.0 * scale_s(),
             11.0,
-            t.text_faint,
+            Color::WHITE.with_alpha(140),
         );
         let verdict = text.fit(&health.summary(), 12.5, card.width() - 28.0);
         text.draw(
@@ -2555,7 +2929,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             card.x() + 14.0,
             card.y() + 46.0 * scale_s(),
             12.5,
-            t.text,
+            Color::WHITE,
         );
         let detail = match health.largest.first() {
             Some((name, size)) => format!(
@@ -2572,7 +2946,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             card.x() + 14.0,
             card.y() + 68.0 * scale_s(),
             11.5,
-            t.text_muted,
+            Color::WHITE.with_alpha(178),
         );
         let queue_line = if app.queue.items.is_empty() {
             if scale_s() > 1.3 {
@@ -2590,19 +2964,34 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             card.x() + 14.0,
             card.y() + 84.0 * scale_s(),
             11.5,
-            t.text_faint,
+            Color::WHITE.with_alpha(140),
         );
     }
 
     // Listing controls: filter / sort / preview / overwrite.
     {
         let (filter, sort_b, preview_b, edit_b, overwrite_b) = listing_controls(w);
-        p.rounded_rect(filter, 8.0, t.content);
+        // Filter as a fully rounded search pill (Media
+        // language): magnifier, teal ring when focused.
+        let frad = filter.height() / 2.0;
+        p.rounded_rect(filter, frad, ap.card);
         p.border(
             filter,
-            8.0,
+            frad,
             if app.filter_focused { 1.5 } else { 1.0 },
-            if app.filter_focused { CRAB } else { t.border },
+            if app.filter_focused { ap.teal } else { ap.line },
+        );
+        p.circle_border(
+            Point::new(filter.x() + 17.0, filter.center().y - 1.0),
+            6.0,
+            1.8,
+            ap.muted,
+        );
+        p.line(
+            Point::new(filter.x() + 21.5, filter.center().y + 3.5),
+            Point::new(filter.x() + 26.0, filter.center().y + 8.0),
+            1.8,
+            ap.muted,
         );
         let shown = if app.filter.is_empty() {
             tr(app.locale, "filter_hint").to_string()
@@ -2610,65 +2999,67 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             format!("{}|", app.filter)
         };
         let color = if app.filter.is_empty() {
-            t.text_faint
+            ap.muted
         } else {
-            t.text
+            ap.ink
         };
         text.draw(
             &mut p,
-            &text.fit(&shown, 13.0, filter.width() - 20.0),
-            filter.x() + 12.0,
+            &text.fit(&shown, 13.0, filter.width() - 48.0),
+            filter.x() + 36.0,
             filter.center().y + 5.0 * scale_s(),
             13.0,
             color,
         );
-        let controls: [(Rect, String, bool); 4] = [
-            (sort_b, format!("Sort: {}", app.sort_label()), false),
-            (preview_b, "Preview".into(), !app.selected.is_empty()),
-            (edit_b, tr(app.locale, "edit").into(), false),
+        // (rect, label, primary, enabled) mirroring the hit
+        // registry's disabled flags.
+        let controls: [(Rect, String, bool, bool); 4] = [
+            (sort_b, format!("Sort: {}", app.sort_label()), false, true),
+            (
+                preview_b,
+                "Preview".into(),
+                !app.selected.is_empty(),
+                !app.selected.is_empty(),
+            ),
+            (
+                edit_b,
+                tr(app.locale, "edit").into(),
+                false,
+                !app.doc.entries.is_empty(),
+            ),
             (
                 overwrite_b,
                 format!("Extract: {}", app.overwrite_label()),
                 false,
+                true,
             ),
         ];
-        for (r, label, active) in controls {
-            let style = if active {
-                suite::Btn::Accent
-            } else {
-                suite::Btn::Normal
-            };
-            let (fg, _) = suite::button_surface(
+        for (r, label, primary, enabled) in controls {
+            pill_button(
                 &mut p,
+                text,
+                &ap,
                 r,
-                style,
-                &pal,
-                suite::BtnState {
-                    hover: r.contains(app.hover),
-                    ..Default::default()
-                },
-            );
-            let label = text.fit(&label, 12.5, r.width() - 14.0);
-            let lw = text.width(&label, 12.5);
-            text.draw(
-                &mut p,
                 &label,
-                r.center().x - lw / 2.0,
-                r.center().y + 4.5 * scale_s(),
+                primary,
+                enabled,
+                r.contains(app.hover),
                 12.5,
-                fg,
             );
         }
     }
 
-    // Contents table.
+    // Contents table: framed rounded content card with a
+    // soft shadow (opaque-enough in Glass, no blur pass).
     let table = table_rect(w, h);
-    if t.is_glass() {
-        p.glass_panel(table, 12.0, t.content, 18.0);
-    } else {
-        p.rounded_rect(table, 10.0, t.content);
-        p.border(table, 10.0, 1.0, t.border);
-    }
+    let table_rad = card_radius();
+    p.rounded_rect(
+        Rect::new(table.x(), table.y() + 3.0, table.width(), table.height()),
+        table_rad,
+        ap.shadow,
+    );
+    p.rounded_rect(table, table_rad, ap.content);
+    p.border(table, table_rad, 1.0, ap.line);
     let cols: [(&str, f32, bool); 6] = [
         ("Name", 0.0, false),
         ("Size", 380.0, true),
@@ -2683,16 +3074,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let header_y = table.y() + 26.0 * scale_s();
     for (label, off, right) in cols {
         if right {
-            text.draw_right(
-                &mut p,
-                label,
-                col_x(off) + 70.0,
-                header_y,
-                12.0,
-                t.text_muted,
-            );
+            text.draw_right(&mut p, label, col_x(off) + 70.0, header_y, 12.0, ap.muted);
         } else {
-            text.draw(&mut p, label, col_x(off), header_y, 12.0, t.text_muted);
+            text.draw(&mut p, label, col_x(off), header_y, 12.0, ap.muted);
         }
     }
     p.fill_rect(
@@ -2702,7 +3086,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             table.width() - 24.0,
             1.0,
         ),
-        t.border,
+        ap.line,
     );
 
     let entries = app.visible();
@@ -2713,7 +3097,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             tx,
             table.y() + 72.0 * scale_s(),
             13.0,
-            t.text_muted,
+            ap.muted,
         );
     }
     let visible = ((table.height() - 48.0 * scale_s()) / row_h())
@@ -2723,21 +3107,20 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     for (vi, entry) in entries.iter().skip(start).take(visible).enumerate() {
         let ry = table.y() + 42.0 * scale_s() + vi as f32 * row_h();
         let row = Rect::new(table.x() + 8.0, ry, table.width() - 16.0, row_h() - 2.0);
-        suite::list_row(
-            &mut p,
-            row,
-            &app.a11y.palette(t.kind),
-            row.contains(app.hover),
-            app.selected.contains(&entry.index),
-        );
+        if app.selected.contains(&entry.index) {
+            p.rounded_rect(row, 8.0, ap.teal_soft);
+            p.border(row, 8.0, 1.0, ap.teal.with_alpha(150));
+        } else if row.contains(app.hover) {
+            p.rounded_rect(row, 8.0, ap.card);
+        }
         let base = ry + 21.0 * scale_s();
         if entry.is_dir {
             draw_folder(&mut p, tx, ry + 7.0);
         } else {
-            draw_file(&mut p, tx, ry + 6.0, t);
+            draw_file(&mut p, tx, ry + 6.0, &ap);
         }
         let name = text.fit(&entry.name, 13.0, col_x(380.0) - tx - 40.0);
-        text.draw(&mut p, &name, tx + 30.0, base, 13.0, t.text);
+        text.draw(&mut p, &name, tx + 30.0, base, 13.0, ap.ink);
         if !entry.is_dir {
             text.draw_right(
                 &mut p,
@@ -2745,46 +3128,25 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 col_x(380.0) + 70.0,
                 base,
                 12.5,
-                t.text_muted,
+                ap.muted,
             );
             let packed = entry
                 .packed_size
                 .map(format_size)
                 .unwrap_or_else(|| "-".into());
-            text.draw_right(
-                &mut p,
-                &packed,
-                col_x(470.0) + 70.0,
-                base,
-                12.5,
-                t.text_muted,
-            );
+            text.draw_right(&mut p, &packed, col_x(470.0) + 70.0, base, 12.5, ap.muted);
             let ratio = entry
                 .ratio_percent()
                 .map(|r| format!("{r:.0}%"))
                 .unwrap_or_else(|| "-".into());
-            text.draw_right(
-                &mut p,
-                &ratio,
-                col_x(530.0) + 70.0,
-                base,
-                12.5,
-                t.text_muted,
-            );
+            text.draw_right(&mut p, &ratio, col_x(530.0) + 70.0, base, 12.5, ap.muted);
         }
-        text.draw(
-            &mut p,
-            &entry.method,
-            col_x(625.0),
-            base,
-            12.5,
-            t.text_muted,
-        );
+        text.draw(&mut p, &entry.method, col_x(625.0), base, 12.5, ap.muted);
         let prot = entry.encryption.label();
         let prot_color = if entry.encryption.is_encrypted() {
-            t.danger
+            ap.accent_ink
         } else {
-            t.text_faint
+            ap.muted
         };
         text.draw(&mut p, prot, col_x(740.0), base, 12.5, prot_color);
     }
@@ -2799,11 +3161,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             table.right() - 16.0,
             table.bottom() - 10.0,
             11.5,
-            t.text_faint,
+            ap.muted,
         );
     }
     if app.drag_over {
-        p.border(Rect::new(4.0, 4.0, w - 8.0, h - 8.0), 12.0, 2.5, CRAB);
+        p.border(Rect::new(4.0, 4.0, w - 8.0, h - 8.0), 12.0, 2.5, ap.teal);
     }
 
     if app.inspect {
@@ -2819,17 +3181,17 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             18.0,
             Color::BLACK.with_alpha(70),
         );
-        p.rounded_rect(d, 16.0, pal.paper);
-        p.border(d, 16.0, 1.0, pal.border);
+        p.rounded_rect(d, 16.0, ap.content);
+        p.border(d, 16.0, 1.0, ap.line);
         text.draw(
             &mut p,
             "Inspect archive",
             d.x() + 24.0,
             d.y() + 38.0 * scale_s(),
             19.0,
-            pal.ink,
+            ap.ink,
         );
-        draw_dialog_close(app, text, &mut p, d, &pal);
+        draw_dialog_close(app, text, &mut p, d, &ap);
         let mut ly = d.y() + 72.0 * scale_s();
         for line in &lines {
             if ly > d.bottom() - 20.0 {
@@ -2841,7 +3203,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 d.x() + 24.0,
                 ly,
                 13.0,
-                pal.ink,
+                ap.ink,
             );
             ly += 24.0 * scale_s();
         }
@@ -2859,18 +3221,23 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             18.0,
             Color::BLACK.with_alpha(70),
         );
-        p.rounded_rect(d, 16.0, pal.paper);
-        p.border(d, 16.0, 1.0, pal.border);
-        p.fill_rect(Rect::new(d.x(), d.y(), d.width(), 4.0), CRAB);
+        p.rounded_rect(d, 16.0, ap.content);
+        p.border(d, 16.0, 1.0, ap.line);
+        p.rounded_rect_gradient(
+            Rect::new(d.x() + 16.0, d.y() + 8.0, d.width() - 32.0, 4.0),
+            2.0,
+            ap.teal,
+            ap.accent,
+        );
         text.draw(
             &mut p,
             &text.fit(&format!("Preview: {name}"), 17.0, dw - 160.0),
             d.x() + 24.0,
             d.y() + 38.0,
             17.0,
-            pal.ink,
+            ap.ink,
         );
-        draw_dialog_close(app, text, &mut p, d, &pal);
+        draw_dialog_close(app, text, &mut p, d, &ap);
         let mut ly = d.y() + 70.0 * scale_s();
         for line in lines {
             if ly > d.bottom() - 18.0 {
@@ -2882,7 +3249,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 d.x() + 24.0,
                 ly,
                 12.5,
-                pal.ink,
+                ap.ink,
             );
             ly += 20.0 * scale_s();
         }
@@ -2901,9 +3268,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             18.0,
             Color::BLACK.with_alpha(70),
         );
-        p.rounded_rect(d, 16.0, pal.paper);
-        p.border(d, 16.0, 1.0, pal.border);
-        p.fill_rect(Rect::new(d.x() + 16.0, d.y(), d.width() - 32.0, 4.0), CRAB);
+        p.rounded_rect(d, 16.0, ap.content);
+        p.border(d, 16.0, 1.0, ap.line);
+        p.rounded_rect_gradient(
+            Rect::new(d.x() + 16.0, d.y() + 8.0, d.width() - 32.0, 4.0),
+            2.0,
+            ap.teal,
+            ap.accent,
+        );
         text.draw(
             &mut p,
             &text.fit(
@@ -2914,7 +3286,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             d.x() + 24.0,
             d.y() + 42.0,
             19.0,
-            pal.ink,
+            ap.ink,
         );
         let mut ly = d.y() + 70.0;
         let lines = [
@@ -2931,7 +3303,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         ];
         for line in &lines {
             for wrapped in wrap_two(text, line, 13.0, d.width() - 48.0) {
-                text.draw(&mut p, &wrapped, d.x() + 24.0, ly, 13.0, pal.ink);
+                text.draw(&mut p, &wrapped, d.x() + 24.0, ly, 13.0, ap.ink);
                 ly += 19.0;
             }
         }
@@ -2951,7 +3323,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 banner.x() + 12.0,
                 banner.center().y + 4.5,
                 12.5,
-                pal.ink,
+                ap.ink,
             );
         }
         let controls: [(Rect, String, bool, bool); 5] = [
@@ -2990,30 +3362,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             ),
         ];
         for (r, label, primary, disabled) in controls {
-            let style = if primary {
-                suite::Btn::Accent
-            } else {
-                suite::Btn::Normal
-            };
-            let (fg, _) = suite::button_surface(
+            pill_button(
                 &mut p,
+                text,
+                &ap,
                 r,
-                style,
-                &pal,
-                suite::BtnState {
-                    hover: r.contains(app.hover) && !disabled,
-                    ..Default::default()
-                },
-            );
-            let label = text.fit(&label, 13.0, r.width() - 14.0);
-            let lw = text.width(&label, 13.0);
-            text.draw(
-                &mut p,
                 &label,
-                r.center().x - lw / 2.0,
-                r.center().y + 4.5,
+                primary,
+                !disabled,
+                r.contains(app.hover),
                 13.0,
-                fg,
             );
         }
         text.draw(
@@ -3022,7 +3380,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             d.x() + 24.0,
             d.bottom() - 34.0,
             11.5,
-            pal.faint,
+            ap.muted,
         );
     }
 
@@ -3039,9 +3397,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             18.0,
             Color::BLACK.with_alpha(70),
         );
-        p.rounded_rect(d, 16.0, pal.paper);
-        p.border(d, 16.0, 1.0, pal.border);
-        p.fill_rect(Rect::new(d.x() + 16.0, d.y(), d.width() - 32.0, 4.0), CRAB);
+        p.rounded_rect(d, 16.0, ap.content);
+        p.border(d, 16.0, 1.0, ap.line);
+        p.rounded_rect_gradient(
+            Rect::new(d.x() + 16.0, d.y() + 8.0, d.width() - 32.0, 4.0),
+            2.0,
+            ap.teal,
+            ap.accent,
+        );
         text.draw(
             &mut p,
             &text.fit(
@@ -3052,7 +3415,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             d.x() + 24.0,
             d.y() + 42.0,
             19.0,
-            pal.ink,
+            ap.ink,
         );
         let selected_name = app
             .selected
@@ -3076,7 +3439,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         ];
         for line in &lines {
             for wrapped in wrap_two(text, line, 13.0, d.width() - 48.0) {
-                text.draw(&mut p, &wrapped, d.x() + 24.0, ly, 13.0, pal.ink);
+                text.draw(&mut p, &wrapped, d.x() + 24.0, ly, 13.0, ap.ink);
                 ly += 19.0;
             }
         }
@@ -3094,12 +3457,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 banner.x() + 12.0,
                 banner.center().y + 4.5,
                 12.5,
-                pal.ink,
+                ap.ink,
             );
         }
         // Rename field.
-        p.rounded_rect(field, 8.0, t.content);
-        p.border(field, 8.0, 1.5, CRAB);
+        p.rounded_rect(field, 8.0, ap.card);
+        p.border(field, 8.0, 1.5, ap.teal);
         let shown = if app.edit_rename.is_empty() {
             "New entry name".to_string()
         } else {
@@ -3112,9 +3475,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             field.center().y + 5.0,
             13.0,
             if app.edit_rename.is_empty() {
-                t.text_faint
+                ap.muted
             } else {
-                t.text
+                ap.ink
             },
         );
         let controls: [(Rect, String, bool, bool); 4] = [
@@ -3139,30 +3502,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             (close_b, "Close".into(), false, false),
         ];
         for (r, label, primary, disabled) in controls {
-            let style = if primary {
-                suite::Btn::Accent
-            } else {
-                suite::Btn::Normal
-            };
-            let (fg, _) = suite::button_surface(
+            pill_button(
                 &mut p,
+                text,
+                &ap,
                 r,
-                style,
-                &pal,
-                suite::BtnState {
-                    hover: r.contains(app.hover) && !disabled,
-                    ..Default::default()
-                },
-            );
-            let label = text.fit(&label, 13.0, r.width() - 14.0);
-            let lw = text.width(&label, 13.0);
-            text.draw(
-                &mut p,
                 &label,
-                r.center().x - lw / 2.0,
-                r.center().y + 4.5,
+                primary,
+                !disabled,
+                r.contains(app.hover),
                 13.0,
-                fg,
             );
         }
         text.draw(
@@ -3171,7 +3520,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             d.x() + 24.0,
             d.bottom() - 34.0,
             11.5,
-            pal.faint,
+            ap.muted,
         );
     }
 
@@ -3188,20 +3537,25 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             22.0,
             Color::BLACK.with_alpha(80),
         );
-        p.rounded_rect(d, 16.0, pal.paper);
-        p.border(d, 16.0, 1.0, pal.border);
-        p.fill_rect(Rect::new(d.x() + 16.0, d.y(), d.width() - 32.0, 4.0), CRAB);
+        p.rounded_rect(d, 16.0, ap.content);
+        p.border(d, 16.0, 1.0, ap.line);
+        p.rounded_rect_gradient(
+            Rect::new(d.x() + 16.0, d.y() + 8.0, d.width() - 32.0, 4.0),
+            2.0,
+            ap.teal,
+            ap.accent,
+        );
         // Lock tile + title.
         let tile = Rect::new(d.x() + 24.0, d.y() + 24.0, 44.0, 44.0);
-        p.rounded_rect(tile, 11.0, pal.accent_soft);
-        draw_lock(&mut p, tile.center().x, tile.center().y + 1.0, CRAB);
+        p.rounded_rect(tile, 11.0, ap.teal_soft);
+        draw_lock(&mut p, tile.center().x, tile.center().y + 1.0, ap.teal);
         text.draw(
             &mut p,
             &text.fit(&prompt.title, 19.0, d.width() - 190.0),
             d.x() + 84.0,
             d.y() + 46.0,
             19.0,
-            pal.ink,
+            ap.ink,
         );
         text.draw(
             &mut p,
@@ -3209,27 +3563,27 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             d.x() + 84.0,
             d.y() + 66.0,
             12.0,
-            pal.muted,
+            ap.muted,
         );
         if prompt.attempts() > 0 {
             let chip_label = format!("Attempt {}", prompt.attempts() + 1);
             let chip_w = text.width(&chip_label, 11.5) + 20.0;
             let chip = Rect::new(d.right() - 24.0 - chip_w, d.y() + 28.0, chip_w, 24.0);
-            p.rounded_rect(chip, 12.0, pal.chip);
-            p.border(chip, 12.0, 1.0, pal.border);
+            p.rounded_rect(chip, 12.0, ap.card);
+            p.border(chip, 12.0, 1.0, ap.line);
             text.draw(
                 &mut p,
                 &chip_label,
                 chip.x() + 10.0,
                 chip.center().y + 4.0,
                 11.5,
-                pal.muted,
+                ap.muted,
             );
         }
         // What is protected / what will happen (never the password).
         let mut ly = d.y() + 98.0;
         for line in wrap_two(text, &prompt.detail, 13.0, d.width() - 48.0) {
-            text.draw(&mut p, &line, d.x() + 24.0, ly, 13.0, pal.ink);
+            text.draw(&mut p, &line, d.x() + 24.0, ly, 13.0, ap.ink);
             ly += 20.0;
         }
         text.draw(
@@ -3238,11 +3592,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             d.x() + 24.0,
             d.y() + 146.0,
             12.0,
-            pal.muted,
+            ap.muted,
         );
         // Masked field: bullets only, tail shown when long.
-        p.rounded_rect(field, 9.0, pal.field);
-        p.border(field, 9.0, 1.5, CRAB);
+        p.rounded_rect(field, 9.0, ap.card);
+        p.border(field, 9.0, 1.5, ap.teal);
         if prompt.is_empty() {
             text.draw(
                 &mut p,
@@ -3250,11 +3604,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 field.x() + 22.0,
                 field.center().y + 5.0,
                 13.5,
-                pal.faint,
+                ap.muted,
             );
             p.fill_rect(
                 Rect::new(field.x() + 14.0, field.center().y - 9.0, 1.6, 18.0),
-                CRAB,
+                ap.teal,
             );
         } else {
             let bullet_w = text.width("\u{2022}", 15.0).max(6.0);
@@ -3267,10 +3621,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 field.x() + 14.0,
                 field.center().y + 5.5,
                 15.0,
-                pal.ink,
+                ap.ink,
             );
             let caret_x = field.x() + 16.0 + text.width(&masked, 15.0);
-            p.fill_rect(Rect::new(caret_x, field.center().y - 9.0, 1.6, 18.0), CRAB);
+            p.fill_rect(
+                Rect::new(caret_x, field.center().y - 9.0, 1.6, 18.0),
+                ap.teal,
+            );
         }
         // Wrong-password error banner with retry guidance.
         let mut note_y = d.y() + 220.0;
@@ -3293,7 +3650,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             );
             let mut ey = banner.y() + 19.0;
             for line in wrap_two(text, error, 12.5, banner.width() - 52.0) {
-                text.draw(&mut p, &line, banner.x() + 38.0, ey, 12.5, pal.ink);
+                text.draw(&mut p, &line, banner.x() + 38.0, ey, 12.5, ap.ink);
                 ey += 17.0;
             }
             note_y = d.y() + 272.0;
@@ -3304,33 +3661,20 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             d.x() + 24.0,
             note_y,
             11.5,
-            pal.faint,
+            ap.muted,
         );
         // Cancel / Unlock (Enter), Esc cancels.
         for (r, label, primary) in [(cancel, "Cancel", false), (unlock, "Unlock", true)] {
-            let style = if primary {
-                suite::Btn::Accent
-            } else {
-                suite::Btn::Normal
-            };
-            let (fg, _) = suite::button_surface(
+            pill_button(
                 &mut p,
+                text,
+                &ap,
                 r,
-                style,
-                &pal,
-                suite::BtnState {
-                    hover: r.contains(app.hover),
-                    ..Default::default()
-                },
-            );
-            let lw = text.width(label, 13.5);
-            text.draw(
-                &mut p,
                 label,
-                r.center().x - lw / 2.0,
-                r.center().y + 5.0,
+                primary,
+                true,
+                r.contains(app.hover),
                 13.5,
-                fg,
             );
         }
         text.draw(
@@ -3339,36 +3683,45 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             d.x() + 24.0,
             d.bottom() - 34.0,
             11.5,
-            pal.faint,
+            ap.muted,
         );
     }
 
-    // Status bar: flat chrome matching the title band.
-    let pal = app.a11y.palette(t.kind);
-    p.fill_rect(Rect::new(0.0, h - status_h(), w, status_h()), pal.chrome);
-    p.fill_rect(Rect::new(0.0, h - status_h(), w, 1.0), pal.divider);
+    // Floating status pill: dark teal-navy chrome gradient,
+    // shadow, teal dot; status left, key hints right. It
+    // floats in the reserved status band, so no layout moves.
+    let pill = status_pill_rect(w, h);
+    let pill_rad = pill.height() / 2.0;
+    p.rounded_rect(
+        Rect::new(pill.x(), pill.y() + 2.0, pill.width(), pill.height()),
+        pill_rad,
+        ap.shadow,
+    );
+    p.rounded_rect_gradient(pill, pill_rad, ap.chrome_bottom, ap.chrome);
+    p.border(pill, pill_rad, 1.0, ap.teal.with_alpha(80));
+    p.circle(Point::new(pill.x() + 16.0, pill.center().y), 3.5, ap.teal);
     let keys = if scale_s() > 1.3 {
-        "Tab · E extract · T test · I inspect · P preview · C convert · D edit"
+        "Tab \u{00b7} E extract \u{00b7} T test \u{00b7} I inspect \u{00b7} P preview \u{00b7} C convert \u{00b7} D edit"
     } else {
-        "Tab focus  ·  E extract  ·  T test  ·  I inspect  ·  P preview  ·  C convert  ·  D edit  ·  Ctrl+F filter"
+        "Tab focus  \u{00b7}  E extract  \u{00b7}  T test  \u{00b7}  I inspect  \u{00b7}  P preview  \u{00b7}  C convert  \u{00b7}  D edit  \u{00b7}  Ctrl+F filter"
     };
     let keys_w = text.width(keys, 12.0);
-    let status = text.fit(&app.status, 12.0, (w - keys_w - 42.0).max(80.0));
+    let status = text.fit(&app.status, 12.0, (pill.width() - keys_w - 64.0).max(80.0));
     text.draw(
         &mut p,
         &status,
-        14.0,
-        h - 10.0 * scale_s(),
+        pill.x() + 28.0,
+        pill.center().y + 4.5 * scale_s(),
         12.0,
-        pal.on_chrome,
+        Color::WHITE,
     );
     text.draw_right(
         &mut p,
         keys,
-        w - 14.0,
-        h - 10.0 * scale_s(),
+        pill.right() - 16.0,
+        pill.center().y + 4.5 * scale_s(),
         12.0,
-        pal.on_chrome_muted,
+        Color::WHITE.with_alpha(178),
     );
     // One registry for pointer, keyboard and AT: sync this
     // frame's controls, fix modal/return focus, paint the ring
@@ -3794,12 +4147,27 @@ fn main() {
     );
 
     if let Ok(path) = std::env::var("CRABBY_ARCHIVE_RENDER") {
-        // Logical window is always 1280x800; the framebuffer
-        // grows with the UI/display scale (CRABBY_UI_SCALE),
-        // like a HiDPI window, so scale QA shots carry real
-        // physical pixels instead of an upscaled 100% render.
+        // Logical window defaults to 1280x800 and is set by
+        // CRABBY_ARCHIVE_RENDER_SIZE (strict parse, refused
+        // rather than guessed); the framebuffer grows with
+        // the UI/display scale (CRABBY_UI_SCALE), like a
+        // HiDPI window, so scale QA shots carry real physical
+        // pixels instead of an upscaled 100% render.
+        let logical = match std::env::var("CRABBY_ARCHIVE_RENDER_SIZE") {
+            Ok(v) => match parse_render_size(&v) {
+                Some(size) => size,
+                None => {
+                    eprintln!(
+                        "crabby-archive: CRABBY_ARCHIVE_RENDER_SIZE must be <w>x<h> (640-5120 x 480-2880), got {v:?}"
+                    );
+                    std::process::exit(2);
+                }
+            },
+            Err(_) => (1280, 800),
+        };
         let (w, h, render_scale) =
-            render_dimensions(crabby_suite_ui::current_density().ui_scale_pct);
+            render_dimensions_for(logical, crabby_suite_ui::current_density().ui_scale_pct);
+        let (lw, lh) = (logical.0 as f32, logical.1 as f32);
         let mut fb = Framebuffer::new(w, h);
         if std::env::var("CRABBY_ARCHIVE_RENDER_STATE").as_deref() == Ok("a11y-focus") {
             app.inspect = false;
@@ -3807,7 +4175,7 @@ fn main() {
                 "Keyboard focus on Extract All. Tab moves, Enter or Space activates.".into();
             // Warm draw registers the controls; Tab to Extract
             // All so the focus ring is visible in the shot.
-            draw(&mut app, &text, &mut fb, 1280.0, 800.0, render_scale);
+            draw(&mut app, &text, &mut fb, lw, lh, render_scale);
             for _ in 0..24 {
                 if app.a11y.focused_id() == Some("extract-all") {
                     break;
@@ -3815,16 +4183,28 @@ fn main() {
                 app.handle_key(Key::Tab, Modifiers::NONE);
             }
         }
-        draw(&mut app, &text, &mut fb, 1280.0, 800.0, render_scale);
-        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
-        for px in fb.pixels() {
-            ppm.extend_from_slice(&[
-                ((px >> 16) & 0xff) as u8,
-                ((px >> 8) & 0xff) as u8,
-                (px & 0xff) as u8,
-            ]);
+        draw(&mut app, &text, &mut fb, lw, lh, render_scale);
+        // A `.png` path writes PNG (suite encoder), anything
+        // else the historical PPM.
+        let bytes = if path.to_ascii_lowercase().ends_with(".png") {
+            crabby_suite_ui::encode_png_argb(fb.pixels(), w, h)
+        } else {
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for px in fb.pixels() {
+                ppm.extend_from_slice(&[
+                    ((px >> 16) & 0xff) as u8,
+                    ((px >> 8) & 0xff) as u8,
+                    (px & 0xff) as u8,
+                ]);
+            }
+            ppm
+        };
+        if let Some(parent) = PathBuf::from(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
         }
-        std::fs::write(&path, ppm).expect("write render");
+        std::fs::write(&path, bytes).expect("write render");
         println!("rendered {path}");
         return;
     }
@@ -4581,5 +4961,171 @@ mod gui_wiring_tests {
         assert!(!apply_render_state(&mut app, Some("queue-problem")));
         assert!(app.queue.items.is_empty());
         assert!(!app.drag_over);
+    }
+
+    #[test]
+    fn archive_palette_contrast_holds_in_all_themes() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let ap = archive_palette(kind);
+            // Chrome/sidebar are dark teal-navy in every theme:
+            // white ink reads on both (glass alphas composited
+            // over the dark background stay near these solids).
+            let chrome = if kind == ThemeKind::Glass {
+                Color::rgb(0x0a, 0x2b, 0x38)
+            } else {
+                ap.chrome_bottom
+            };
+            assert!(
+                contrast_ratio(Color::WHITE, chrome) >= 7.0,
+                "{kind:?} chrome"
+            );
+            let sidebar = if kind == ThemeKind::Glass {
+                Color::rgb(0x0a, 0x2a, 0x38)
+            } else {
+                ap.sidebar
+            };
+            assert!(
+                contrast_ratio(Color::WHITE, sidebar) >= 7.0,
+                "{kind:?} sidebar"
+            );
+            // Coral primary carries its on-accent ink (AA).
+            assert!(
+                contrast_ratio(ap.on_accent, ap.accent) >= 4.5,
+                "{kind:?} accent"
+            );
+            // Content ink/muted (glass content is opaque-enough
+            // by design; test against its solid equivalent).
+            let content = if kind == ThemeKind::Glass {
+                Color::rgb(0x0d, 0x24, 0x31)
+            } else {
+                ap.content
+            };
+            assert!(contrast_ratio(ap.ink, content) >= 7.0, "{kind:?} ink");
+            assert!(
+                contrast_ratio(ap.muted, content) >= 4.5,
+                "{kind:?} muted {}",
+                contrast_ratio(ap.muted, content)
+            );
+            // Teal secondary reads on the content surface.
+            assert!(
+                contrast_ratio(ap.teal, content) >= 3.0,
+                "{kind:?} teal {}",
+                contrast_ratio(ap.teal, content)
+            );
+            // Accent ink (encrypted-entry label) reads as text.
+            assert!(
+                contrast_ratio(ap.accent_ink, content) >= 4.5,
+                "{kind:?} accent_ink {}",
+                contrast_ratio(ap.accent_ink, content)
+            );
+        }
+    }
+
+    #[test]
+    fn render_size_parse_is_strict() {
+        assert_eq!(parse_render_size("1280x800"), Some((1280, 800)));
+        assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("640x480"), Some((640, 480)));
+        assert_eq!(parse_render_size("5120x2880"), Some((5120, 2880)));
+        for bad in [
+            "",
+            "1280",
+            "x800",
+            "1280x",
+            "1280X800",
+            " 1280x800",
+            "1280x800 ",
+            "1280 x 800",
+            "+1280x800",
+            "-1280x800",
+            "01280x800",
+            "1280x0800",
+            "639x800",
+            "5121x800",
+            "1280x479",
+            "1280x2881",
+            "1280x800x1",
+            "99999999999x800",
+        ] {
+            assert_eq!(parse_render_size(bad), None, "{bad:?}");
+        }
+        // Physical framebuffer scales the logical render size.
+        assert_eq!(render_dimensions_for((2560, 1440), 100), (2560, 1440, 1.0));
+        assert_eq!(render_dimensions_for((1366, 768), 125), (1708, 960, 1.25));
+    }
+
+    #[test]
+    fn toolbar_segments_and_panels_do_not_overlap() {
+        let app = App::new(suite::theme_for(ThemeKind::Light));
+        for (w, h) in [(1280.0f32, 800.0f32), (1366.0, 768.0), (2560.0, 1440.0)] {
+            let mut rects: Vec<Rect> = buttons(w, &app).iter().map(|(_, r, _, _)| *r).collect();
+            rects.extend(theme_segments(w, &app).iter().map(|(_, r, _)| *r));
+            let (filter, sort_b, preview_b, edit_b, overwrite_b) = listing_controls(w);
+            rects.extend([filter, sort_b, preview_b, edit_b, overwrite_b]);
+            for (i, a) in rects.iter().enumerate() {
+                assert!(
+                    a.x() >= 0.0 && a.y() >= 0.0 && a.right() <= w && a.bottom() <= h,
+                    "{w}x{h} rect {a:?}"
+                );
+                for b in &rects[i + 1..] {
+                    let overlap = a.x() < b.right()
+                        && b.x() < a.right()
+                        && a.y() < b.bottom()
+                        && b.y() < a.bottom();
+                    assert!(!overlap, "{w}x{h} {a:?} vs {b:?}");
+                }
+            }
+            // Command-pill group tracks enclose their buttons
+            // and stay in-window without overlapping each other.
+            let groups = command_group_rects(w, &app);
+            assert_eq!(groups.len(), 2);
+            for g in &groups {
+                assert!(g.x() >= 0.0 && g.right() <= w, "{w}x{h} group {g:?}");
+            }
+            assert!(groups[0].right() <= groups[1].x(), "{w}x{h} groups");
+            // Theme segments are ordered, adjacent, right-pinned.
+            let segs: Vec<Rect> = (0..3).map(|i| theme_seg_rect(w, i)).collect();
+            assert_eq!(segs[0].right(), segs[1].x());
+            assert_eq!(segs[1].right(), segs[2].x());
+            assert_eq!(segs[2].right(), w - 14.0);
+            // Sidebar, table and floating status pill are
+            // disjoint and in-window.
+            let side = sidebar_rect(h);
+            let table = table_rect(w, h);
+            let pill = status_pill_rect(w, h);
+            assert!(side.right() <= table.x(), "{w}x{h} side/table");
+            assert!(side.bottom() <= pill.y(), "{w}x{h} side/pill");
+            assert!(table.bottom() <= pill.y(), "{w}x{h} table/pill");
+            assert!(pill.right() <= w && pill.bottom() <= h, "{w}x{h} pill");
+        }
+    }
+
+    #[test]
+    fn theme_segments_set_theme_via_registry_ids() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.activate("theme:dark");
+        assert_eq!(app.theme.kind, ThemeKind::Dark);
+        app.activate("theme:glass");
+        assert_eq!(app.theme.kind, ThemeKind::Glass);
+        app.activate("theme:light");
+        assert_eq!(app.theme.kind, ThemeKind::Light);
+        // Registry carries the three radio segments, selected
+        // marking the current theme, and no cycle button.
+        build_hits(&mut app, 1280.0, 800.0);
+        for id in ["theme:light", "theme:dark", "theme:glass"] {
+            assert!(
+                app.hits.entries().any(|(_, hid, _)| hid == id),
+                "missing {id}"
+            );
+        }
+        assert!(!app.hits.entries().any(|(_, hid, _)| hid == "theme"));
+        let selected: Vec<&str> = app
+            .hits
+            .entries()
+            .filter(|(_, id, meta)| id.starts_with("theme:") && meta.selected)
+            .map(|(_, id, _)| id)
+            .collect();
+        assert_eq!(selected, ["theme:light"]);
     }
 }
