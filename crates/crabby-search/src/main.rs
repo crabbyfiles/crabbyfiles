@@ -50,8 +50,8 @@
 
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::{
-    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke, wash_alpha,
-    HoverFades,
+    elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, sidebar_token,
+    wash_alpha, HoverFades,
 };
 
 use std::path::PathBuf;
@@ -238,7 +238,7 @@ fn env_render_size(raw: Option<std::ffi::OsString>) -> Result<Option<(u32, u32)>
 }
 
 /// Frame geometry shared by draw and tests: deep navy sidebar
-/// (264) on wide windows, collapsing to a category chip row
+/// (sidebar_token(264), 264 at 100% density) on wide windows, collapsing to a category chip row
 /// below 980px; content capped at 1720 and centred on
 /// desktop widths, full-frame on laptop widths.
 struct Layout {
@@ -253,11 +253,20 @@ struct Layout {
 }
 
 fn layout_content(w: f32, h: f32) -> Layout {
-    let sidebar_w = if w >= 980.0 { 264.0 } else { 0.0 };
+    let sidebar_w = if w >= 980.0 {
+        sidebar_token(264.0)
+    } else {
+        0.0
+    };
     let sidebar = (sidebar_w > 0.0).then(|| Rect::new(0.0, 0.0, sidebar_w, h));
     let mut nav = [Rect::ZERO; 8];
     for (i, r) in nav.iter_mut().enumerate() {
-        *r = Rect::new(16.0, 124.0 + i as f32 * 48.0, 232.0, 42.0);
+        *r = Rect::new(
+            16.0,
+            124.0 + i as f32 * 48.0,
+            (sidebar_w - 32.0).max(0.0),
+            42.0,
+        );
     }
     let avail = (w - sidebar_w - 48.0).max(320.0);
     let content_w = avail.min(1720.0);
@@ -928,14 +937,14 @@ fn category_icon(p: &mut Painter, cat: Category, c: Point, color: Color) {
             );
         }
         Category::Setting => {
-            p.circle_border(c, 7.5, stroke::CHECK, color);
+            p.circle_border(c, 7.5, 2.4, color);
             p.circle(c, 2.6, color);
             for i in 0..4 {
                 let a = i as f32 * std::f32::consts::FRAC_PI_2 + 0.4;
                 p.line(
                     Point::new(x + a.cos() * 7.0, y + a.sin() * 7.0),
                     Point::new(x + a.cos() * 10.0, y + a.sin() * 10.0),
-                    stroke::CHECK,
+                    2.4,
                     color,
                 );
             }
@@ -954,16 +963,11 @@ fn category_icon(p: &mut Painter, cat: Category, c: Point, color: Color) {
             );
         }
         Category::Calculator => {
-            p.border(
-                Rect::new(x - 7.0, y - 9.0, 14.0, 18.0),
-                2.0,
-                stroke::FOCUS,
-                color,
-            );
+            p.border(Rect::new(x - 7.0, y - 9.0, 14.0, 18.0), 2.0, 2.0, color);
             p.line(
                 Point::new(x - 4.0, y - 5.0),
                 Point::new(x + 4.0, y - 5.0),
-                stroke::FOCUS,
+                2.0,
                 color,
             );
             for (dx, dy) in [
@@ -978,23 +982,18 @@ fn category_icon(p: &mut Painter, cat: Category, c: Point, color: Color) {
             }
         }
         Category::Clipboard => {
-            p.border(
-                Rect::new(x - 7.0, y - 8.0, 14.0, 17.0),
-                2.0,
-                stroke::FOCUS,
-                color,
-            );
+            p.border(Rect::new(x - 7.0, y - 8.0, 14.0, 17.0), 2.0, 2.0, color);
             p.rounded_rect(Rect::new(x - 3.5, y - 11.0, 7.0, 5.0), 1.5, color);
             p.line(
                 Point::new(x - 4.0, y - 1.0),
                 Point::new(x + 4.0, y - 1.0),
-                stroke::EMPHASIS,
+                1.8,
                 color,
             );
             p.line(
                 Point::new(x - 4.0, y + 4.0),
                 Point::new(x + 2.0, y + 4.0),
-                stroke::EMPHASIS,
+                1.8,
                 color,
             );
         }
@@ -1015,16 +1014,11 @@ fn category_icon(p: &mut Painter, cat: Category, c: Point, color: Color) {
 }
 
 fn search_icon(p: &mut Painter, c: Point, color: Color) {
-    p.circle_border(
-        Point::new(c.x - 2.0, c.y - 2.0),
-        8.0,
-        stroke::GLYPH_HEAVY,
-        color,
-    );
+    p.circle_border(Point::new(c.x - 2.0, c.y - 2.0), 8.0, 2.6, color);
     p.line(
         Point::new(c.x + 4.0, c.y + 4.0),
         Point::new(c.x + 10.0, c.y + 10.0),
-        stroke::HANDLE,
+        2.8,
         color,
     );
 }
@@ -1159,7 +1153,7 @@ fn draw_clipped(
         );
         p.rounded_rect(field, radius_token(16.0), app_pal.content.with_alpha(255));
     }
-    p.border(field, radius_token(16.0), stroke::EMPHASIS, pal.accent);
+    p.border(field, radius_token(16.0), 1.8, pal.accent);
     search_icon(&mut p, Point::new(x + 34.0, y + 31.0), pal.accent_ink);
     // Name-entry mode (Ctrl+S) edits the saved-search name
     // in the same field; the query stays aside and the
@@ -1198,12 +1192,7 @@ fn draw_clipped(
     }
     let badge_r = Rect::new(x + width - badge_w - 14.0, y + 19.0, badge_w, 24.0);
     p.rounded_rect(badge_r, radius_token(12.0), pal.accent_soft);
-    p.border(
-        badge_r,
-        radius_token(12.0),
-        stroke::HAIRLINE,
-        pal.accent.with_alpha(160),
-    );
+    p.border(badge_r, radius_token(12.0), 1.0, pal.accent.with_alpha(160));
     text.draw_center(
         &mut p,
         badge,
@@ -1245,7 +1234,7 @@ fn draw_clipped(
                 p.rounded_rect(r, radius_token(16.0), accent_fill(app));
             } else {
                 p.rounded_rect(r, radius_token(16.0), pal.chip);
-                p.border(r, radius_token(16.0), stroke::HAIRLINE, pal.border);
+                p.border(r, radius_token(16.0), 1.0, pal.border);
             }
             text.draw_center(
                 &mut p,
@@ -1478,9 +1467,9 @@ fn draw_command_bar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         44.0,
     );
     p.rounded_rect(pill_r, radius_token(22.0), app_pal.content.with_alpha(255));
-    p.border(pill_r, radius_token(22.0), stroke::HAIRLINE, app_pal.line);
+    p.border(pill_r, radius_token(22.0), 1.0, app_pal.line);
     p.circle(l.accent_btn.center(), 10.0, accent_fill(app));
-    p.circle_border(l.accent_btn.center(), 10.0, stroke::RING, app_pal.line);
+    p.circle_border(l.accent_btn.center(), 10.0, 1.5, app_pal.line);
     app.hits.push(l.accent_btn, "accent");
     for (i, name) in ["Light", "Dark", "Glass"].into_iter().enumerate() {
         let r = l.theme_btns[i];
@@ -1536,12 +1525,7 @@ fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pa
         radius_token(18.0),
         app_pal.content.with_alpha(255),
     );
-    p.border(
-        l.status_bar,
-        radius_token(18.0),
-        stroke::HAIRLINE,
-        app_pal.line,
-    );
+    p.border(l.status_bar, radius_token(18.0), 1.0, app_pal.line);
     p.circle(
         Point::new(l.status_bar.x() + 20.0, l.status_bar.center().y),
         4.0,
@@ -1583,7 +1567,7 @@ fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let cx = l.content_x + l.content_w / 2.0;
     let card = Rect::new(cx - 300.0, 300.0, 600.0, 220.0);
     p.rounded_rect(card, radius_token(18.0), app_pal.content.with_alpha(255));
-    p.border(card, radius_token(18.0), stroke::HAIRLINE, app_pal.line);
+    p.border(card, radius_token(18.0), 1.0, app_pal.line);
     chrome::crab_mark(
         p,
         Point::new(card.center().x, card.y() + 52.0),
@@ -1662,7 +1646,7 @@ fn draw_confirm_dialog(
     let dh = 260.0;
     let panel = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
     p.rounded_rect(panel, radius_token(18.0), app_pal.content.with_alpha(255));
-    p.border(panel, radius_token(18.0), stroke::HAIRLINE, app_pal.line);
+    p.border(panel, radius_token(18.0), 1.0, app_pal.line);
     let (title, body, verb) = if let Some(name) = &app.pending_delete {
         (
             format!("Delete saved search {name:?}?"),
@@ -1811,9 +1795,9 @@ fn draw_query_chips(
         let r = Rect::new(cx, cy, cw, chip_h);
         let (fill, border, ink) = chip_colors(chip.tone, pal);
         p.rounded_rect(r, chip_h / 2.0, fill);
-        p.border(r, chip_h / 2.0, stroke::HAIRLINE, border);
+        p.border(r, chip_h / 2.0, 1.0, border);
         if chip.action.is_some() && r.contains(app.hover) {
-            p.border(r, chip_h / 2.0, stroke::EMPHASIS, pal.focus);
+            p.border(r, chip_h / 2.0, 1.8, pal.focus);
         }
         text.draw_center(
             p,
@@ -1933,12 +1917,7 @@ fn draw_list(
             // Teal-soft wash + accent edge (shared selection
             // ideology), clipped to the rounded card.
             p.rounded_rect(r, radius_token(12.0), pal.selected);
-            p.border(
-                r,
-                radius_token(12.0),
-                stroke::HAIRLINE,
-                pal.accent.with_alpha(160),
-            );
+            p.border(r, radius_token(12.0), 1.0, pal.accent.with_alpha(160));
             p.rounded_rect(
                 Rect::new(r.x(), r.y() + 8.0, 4.0, r.height() - 16.0),
                 2.0,
@@ -1947,7 +1926,7 @@ fn draw_list(
         } else {
             chrome::card(p, r, pal, glass);
             if r.contains(app.hover) && !app.dialog_open() {
-                p.border(r, radius_token(12.0), stroke::HAIRLINE, pal.border_strong);
+                p.border(r, radius_token(12.0), 1.0, pal.border_strong);
             }
         }
         // Quick-select number for the first nine rows.
@@ -2091,7 +2070,7 @@ fn draw_preview(
             Color::BLACK.with_alpha(shadow_alpha::RAISED),
         );
         p.rounded_rect(panel, radius_token(12.0), pal.paper);
-        p.border(panel, radius_token(12.0), stroke::HAIRLINE, pal.border);
+        p.border(panel, radius_token(12.0), 1.0, pal.border);
     } else {
         chrome::card(p, panel, pal, glass);
     }
@@ -4262,20 +4241,29 @@ mod icon_token_tests {
 }
 
 #[cfg(test)]
-mod stroke_token_tests {
-    use super::stroke;
-
+mod sidebar_token_tests {
     #[test]
-    fn stroke_width_levels_pinned() {
-        // Shared stroke.width.* levels pin the exact nominal
-        // widths this app drew before adoption; the painter
-        // applies UI scale downstream.
-        assert_eq!(stroke::HAIRLINE, 1.0);
-        assert_eq!(stroke::RING, 1.5);
-        assert_eq!(stroke::EMPHASIS, 1.8);
-        assert_eq!(stroke::FOCUS, 2.0);
-        assert_eq!(stroke::CHECK, 2.4);
-        assert_eq!(stroke::GLYPH_HEAVY, 2.6);
-        assert_eq!(stroke::HANDLE, 2.8);
+    fn sidebar_token_preserves_nominal_widths_and_scales() {
+        // Shared sidebar.width.* tokens pin the exact nominal
+        // widths this app drew before adoption; pixel-identical
+        // at default density, sidebar slider scales token+offset.
+        let at = |sidebar_pct: u16| {
+            crabby_suite_ui::UiDensity {
+                sidebar_pct,
+                ..Default::default()
+            }
+            .metrics()
+        };
+        for nominal in [264.0] {
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(100), nominal),
+                nominal
+            );
+            assert_eq!(
+                crabby_suite_ui::sidebar_token_with(at(150), nominal),
+                nominal * 1.5
+            );
+        }
+        assert_eq!(crabby_suite_ui::sidebar_token_with(at(100), f32::NAN), 0.0);
     }
 }
