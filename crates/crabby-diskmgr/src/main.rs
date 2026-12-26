@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use crabby_diskmgr::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    content, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha, stroke,
-    wash_alpha, HoverFades,
+    content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha, shadow_alpha,
+    stroke, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -968,7 +968,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
 }
 
 fn dialog_rect(w: f32, h: f32) -> Rect {
-    let (dw, dh) = (540.0, 360.0);
+    let (dw, dh) = (dialog::DESTRUCTIVE.width, dialog::DESTRUCTIVE.height);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
@@ -3681,16 +3681,15 @@ mod content_token_tests {
 }
 
 #[cfg(test)]
-mod breakpoint_token_tests {
-    use crabby_suite_ui::breakpoint;
+mod dialog_token_tests {
+    use super::dialog;
 
     #[test]
-    fn breakpoint_levels_pinned() {
-        // This app has no layout collapse breakpoint today
-        // (fixed/proportional sidebar); pin the shared
-        // layout.breakpoint.* levels a future collapse
-        // must use instead of a fresh literal.
-        assert_eq!(breakpoint::SIDEBAR_W, 1100.0);
-        assert_eq!(breakpoint::COMPACT_W, 720.0);
+    fn dialog_size_levels_pinned() {
+        // Shared layout.dialog.size.* levels pin the exact
+        // nominal card sizes this app drew before adoption;
+        // density does not scale dialog sizes.
+        assert_eq!(dialog::DESTRUCTIVE.width, 540.0);
+        assert_eq!(dialog::DESTRUCTIVE.height, 360.0);
     }
 }
