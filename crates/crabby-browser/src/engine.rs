@@ -17557,8 +17557,19 @@ fn invalidate_unsafe_response(url: &str, headers: &[(String, String)]) {
 /// (stacked encodings unwound in reverse order, output capped).
 fn decode_response_body(response: &HttpResponse) -> FetchResult<Vec<u8>> {
     let mut body = response.body.clone();
-    if let Some(enc) = response.header("content-encoding") {
-        let encodings: Vec<&str> = enc.split(',').map(|e| e.trim()).collect();
+    // Content-Encoding is list-valued: repeated fields
+    // combine in order exactly as one comma list (RFC 9110
+    // section 5.3), so every field's codings are unwound,
+    // not just the first field's -- first-wins would hand
+    // still-encoded bytes to the renderer as the body.
+    let encodings: Vec<&str> = response
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        .flat_map(|(_, value)| value.split(',').map(|e| e.trim()))
+        .filter(|e| !e.is_empty())
+        .collect();
+    {
         for encoding in encodings.iter().rev() {
             body = crate::gzip::decode_content_encoding(encoding, &body, MAX_DOWNLOAD_BYTES)
                 .map_err(FetchError::Unsupported)?;
@@ -18542,6 +18553,42 @@ fn validated_content_length<'a>(
     Ok(content_length)
 }
 
+/// Singleton response fields whose meaning is one value, not
+/// a list: a second field is not combinable (RFC 9110
+/// section 5.3 -- only list-valued fields combine), so
+/// first-wins here would let this client act on one value
+/// (redirect target, media type, download disposition)
+/// while a cache or intermediary that takes
+/// the last, or joins them, acts on another. That
+/// differential is the smuggling/cache-poisoning shape, so
+/// a duplicate is rejected, never resolved by position.
+/// List-valued fields stay legal in multiples: Set-Cookie
+/// (never combined), Content-Security-Policy (each policy
+/// enforced), Content-Encoding (combined in order by
+/// `decode_response_body`), Cache-Control, Vary, and
+/// friends. Identical
+/// duplicates are rejected too: unlike Content-Length,
+/// no RFC rule blesses deduplicating these, and a server
+/// emitting two Locations is already broken or hostile.
+/// Shared by `parse_http_response` and `response_complete`
+/// so the read loop stops at the head for the rejection.
+fn duplicate_singleton_header<'a>(fields: impl Iterator<Item = &'a str>) -> Option<&'static str> {
+    const SINGLETONS: [&str; 3] = ["location", "content-type", "content-disposition"];
+    let mut seen: Vec<&'static str> = Vec::new();
+    for name in fields {
+        if let Some(singleton) = SINGLETONS
+            .iter()
+            .find(|singleton| name.eq_ignore_ascii_case(singleton))
+        {
+            if seen.contains(singleton) {
+                return Some(singleton);
+            }
+            seen.push(singleton);
+        }
+    }
+    None
+}
+
 /// Is `raw` a complete HTTP response (headers plus a body that
 /// satisfies Content-Length or the chunked terminator)?
 fn response_complete(raw: &[u8]) -> bool {
@@ -18591,6 +18638,12 @@ fn response_complete(raw: &[u8]) -> bool {
             Some(field) => fields.push(field),
             None => return true,
         }
+    }
+    // A duplicate singleton field is decided by the head
+    // alone, like a malformed field line: stop reading so
+    // the parser rejects it instead of waiting for a body.
+    if duplicate_singleton_header(fields.iter().map(|(name, _)| *name)).is_some() {
+        return true;
     }
     // Same Content-Length validation as the parser, even
     // beside chunked Transfer-Encoding or a bodyless
@@ -18709,6 +18762,9 @@ fn parse_http_response_inner(raw: &[u8], allow_short_body: bool) -> FetchResult<
             ))
         })?;
         headers.push((name.to_string(), value.to_string()));
+    }
+    if let Some(name) = duplicate_singleton_header(headers.iter().map(|(name, _)| name.as_str())) {
+        return Err(FetchError::Io(format!("duplicate {name} response header")));
     }
     let mut body = raw[split + 4..].to_vec();
     // Validated even beside chunked Transfer-Encoding:
@@ -20162,6 +20218,57 @@ mod tests {
             let resp = parse_http_response(raw.as_bytes()).unwrap();
             assert_eq!(resp.body, b"hello", "{head}");
         }
+    }
+
+    #[test]
+    fn http_response_rejects_duplicate_singleton_headers() {
+        // Singleton fields are not list-valued: first-wins
+        // would redirect/render/decode/name a download by one
+        // value while another recipient uses the other.
+        for head in [
+            "Location: /a\r\nLocation: /b",
+            "Location: /a\r\nlocation: /a",
+            "Content-Type: text/html\r\nContent-Type: text/plain",
+            "Content-Disposition: attachment\r\nContent-Disposition: inline",
+        ] {
+            let raw = format!("HTTP/1.1 302 Found\r\n{head}\r\nContent-Length: 0\r\n\r\n");
+            assert!(
+                parse_http_response(raw.as_bytes()).is_err(),
+                "{head} must be rejected"
+            );
+            // Decided by the head alone: the read loop stops
+            // for the rejection instead of waiting for a body.
+            let head_only = format!("HTTP/1.1 302 Found\r\n{head}\r\nContent-Length: 5\r\n\r\n");
+            assert!(response_complete(head_only.as_bytes()), "{head}");
+        }
+        // List-valued fields stay legal in multiples:
+        // Set-Cookie is never combined and each CSP policy
+        // is enforced, so neither is a singleton.
+        let raw = b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Security-Policy: default-src 'none'\r\nContent-Security-Policy: script-src 'none'\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
+        let resp = parse_http_response(raw).unwrap();
+        assert_eq!(resp.body, b"hello");
+        assert_eq!(
+            resp.headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+                .count(),
+            2
+        );
+        // Content-Encoding duplicates combine in order:
+        // the second field is unwound too, never ignored.
+        let stacked = parse_http_response(
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Encoding: identity\r\nContent-Length: 5\r\n\r\nhello",
+        )
+        .unwrap();
+        assert_eq!(decode_response_body(&stacked).unwrap(), b"hello");
+        let hidden_gzip = parse_http_response(
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\nContent-Encoding: gzip\r\nContent-Length: 5\r\n\r\nhello",
+        )
+        .unwrap();
+        assert!(
+            decode_response_body(&hidden_gzip).is_err(),
+            "second Content-Encoding field must not be ignored"
+        );
     }
 
     #[test]
