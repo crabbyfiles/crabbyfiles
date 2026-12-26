@@ -1624,6 +1624,13 @@ fn png_zlib_exact(stream: &[u8]) -> Option<Vec<u8>> {
 /// image, so beside it a stated IFD0
 /// SamplesPerPixel states at least that many
 /// samples (more states an extra sample).
+/// R/G/B components likewise state RGB samples,
+/// so beside them a stated IFD0 InterColorProfile
+/// states an RGB data colour space, never GRAY
+/// or CMYK (Y/Cb/Cr components state YCbCr
+/// samples a profile may state in RGB, so they
+/// state no profile space here; a thumbnail or
+/// SubIFD profile states its own image).
 /// ImageWidth/ImageLength state the main
 /// image's stored width and length and
 /// PixelXDimension/PixelYDimension its valid
@@ -7301,6 +7308,22 @@ fn png_exif_exact(data: &[u8]) -> bool {
     if color_space.is_some_and(|space| matches!(space, 1 | 2))
         && main_icc_space.is_some_and(|space| &space != b"RGB ")
     {
+        return false;
+    }
+    // ComponentsConfiguration stating an R, G, or B
+    // component states the primary image's samples
+    // in the RGB colour model, and IFD0's
+    // InterColorProfile states that image's ICC
+    // profile, whose data colour space states its
+    // samples' colour model, so beside R/G/B
+    // components the profile states RGB, never
+    // GRAY or CMYK. Y/Cb/Cr components state YCbCr
+    // samples a profile may state in RGB, so they
+    // state no profile space here and any profile
+    // states beside them; either tag alone states
+    // as before, and a thumbnail or SubIFD profile
+    // states its own image.
+    if components_ycbcr == Some(false) && main_icc_space.is_some_and(|space| &space != b"RGB ") {
         return false;
     }
     // ImageWidth/ImageLength state the main
