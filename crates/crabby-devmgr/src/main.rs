@@ -9,6 +9,12 @@
 //!   crabby-devmgr --once [--json] [--search q] [--category name]
 //! Env equivalents: CRABBY_DEVMGR_THEME, CRABBY_DEVMGR_RENDER.
 //!
+//! CRABBY_DEVMGR_RENDER_SIZE=2560x1440|1366x768 sizes the render
+//! frame; CRABBY_DEVMGR_RENDER_STATE=empty|error|loading forces
+//! that state in-frame (visual QA only, render mode only);
+//! CRABBY_DEVMGR_ACCENT=coral|teal|navy|amber picks the accent
+//! token (command-pill dot cycles it live; GUI/render only).
+//!
 //! Mode matrix (conflicts are usage errors, exit 2; see
 //! `validate_modes`): exactly one of GUI / --render / --once-family
 //! (--once, --json, --export) / --help. --json and --export conflict
@@ -30,14 +36,186 @@ use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
-const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
-/// Density-scaled (was const 54.0 at 100%).
+// ---------- design tokens (unified Crabby: navy / coral / teal) ----------
+// The ONE local token place (chief sequences the final palette
+// decision; swap here only). Values mirror the merged Disk
+// overhaul (`crates/crabby-diskmgr`) so the suite reads as one
+// product. Naming standard: color.surface.* / color.ink.* /
+// color.accent.* / space.* / radius.* / density.* — space, radius
+// and density come from the shared owner
+// (`crabby_suite_ui::density_metrics`, Glint 34fe4f813), never a
+// local fork. CONFLICT FLAG for chief: shared `Pal` Dark/Glass
+// are neutral charcoal, not navy; like Disk, this app follows
+// the navy reference brief locally until Pal moves.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccentChoice {
+    Coral,
+    Teal,
+    Navy,
+    Amber,
+}
+impl AccentChoice {
+    fn parse(v: &str) -> Option<Self> {
+        match v {
+            "coral" => Some(Self::Coral),
+            "teal" => Some(Self::Teal),
+            "navy" => Some(Self::Navy),
+            "amber" => Some(Self::Amber),
+            _ => None,
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Self::Coral => Self::Teal,
+            Self::Teal => Self::Navy,
+            Self::Navy => Self::Amber,
+            Self::Amber => Self::Coral,
+        }
+    }
+}
+
+/// color.* tokens for one theme+accent. Field names carry the
+/// token path: `surface_panel` = color.surface.panel, etc.
+#[derive(Clone, Copy)]
+struct DevmgrTokens {
+    surface_bg_top: Color,    // color.surface.bg-top
+    surface_bg_bottom: Color, // color.surface.bg-bottom
+    surface_chrome: Color,    // color.surface.chrome (command pill)
+    surface_panel: Color,     // color.surface.panel
+    surface_panel2: Color,    // color.surface.panel-2 (cards/chips)
+    ink_primary: Color,       // color.ink.primary
+    ink_muted: Color,         // color.ink.muted
+    ink_faint: Color,         // color.ink.faint
+    border: Color,            // color.border
+    accent: Color,            // color.accent.fill
+    accent_ink: Color,        // color.accent.ink
+    accent_soft: Color,       // color.accent.soft
+    teal: Color,              // color.teal
+    navy: Color,              // color.navy
+    warn: Color,              // color.status.warn
+    danger: Color,            // color.status.danger
+    good: Color,              // color.status.good
+    track: Color,             // color.track
+}
+fn tokens_for(kind: ThemeKind, accent: AccentChoice) -> DevmgrTokens {
+    let (a_fill, a_ink) = match accent {
+        AccentChoice::Coral => (
+            Color::rgb(0xd9, 0x4f, 0x30),
+            if kind == ThemeKind::Light {
+                Color::rgb(0xb9, 0x3f, 0x0c)
+            } else {
+                Color::rgb(0xff, 0x8a, 0x66)
+            },
+        ),
+        AccentChoice::Teal => (
+            Color::rgb(0x0f, 0x76, 0x6e),
+            if kind == ThemeKind::Light {
+                Color::rgb(0x0b, 0x6e, 0x7a)
+            } else {
+                Color::rgb(0x2d, 0xd4, 0xbf)
+            },
+        ),
+        AccentChoice::Navy => (
+            Color::rgb(0x1d, 0x4e, 0x89),
+            if kind == ThemeKind::Light {
+                Color::rgb(0x1d, 0x4e, 0x89)
+            } else {
+                Color::rgb(0x7d, 0xb8, 0xf0)
+            },
+        ),
+        AccentChoice::Amber => (
+            Color::rgb(0xb4, 0x53, 0x09),
+            if kind == ThemeKind::Light {
+                Color::rgb(0x8a, 0x52, 0x00)
+            } else {
+                Color::rgb(0xf5, 0xc2, 0x6b)
+            },
+        ),
+    };
+    match kind {
+        ThemeKind::Light => DevmgrTokens {
+            surface_bg_top: Color::rgb(0xe8, 0xee, 0xf6),
+            surface_bg_bottom: Color::rgb(0xf4, 0xf6, 0xfa),
+            surface_chrome: Color::rgb(0xf7, 0xf9, 0xfc),
+            surface_panel: Color::WHITE,
+            surface_panel2: Color::rgb(0xf0, 0xf4, 0xf9),
+            ink_primary: Color::rgb(0x12, 0x23, 0x3d),
+            ink_muted: Color::rgb(0x4c, 0x60, 0x78),
+            ink_faint: Color::rgb(0x6b, 0x7d, 0x94),
+            border: Color::rgb(0xd5, 0xde, 0xea),
+            accent: a_fill,
+            accent_ink: a_ink,
+            accent_soft: a_fill.with_alpha(28),
+            teal: Color::rgb(0x0b, 0x6e, 0x7a),
+            navy: Color::rgb(0x1d, 0x4e, 0x89),
+            warn: Color::rgb(0x8a, 0x52, 0x00),
+            danger: Color::rgb(0xb3, 0x26, 0x1e),
+            good: Color::rgb(0x14, 0x6c, 0x43),
+            track: Color::rgb(0xdd, 0xe6, 0xf0),
+        },
+        ThemeKind::Dark => DevmgrTokens {
+            surface_bg_top: Color::rgb(0x0a, 0x15, 0x26),
+            surface_bg_bottom: Color::rgb(0x0d, 0x1c, 0x33),
+            surface_chrome: Color::rgb(0x0e, 0x1d, 0x33),
+            surface_panel: Color::rgb(0x12, 0x23, 0x3d),
+            surface_panel2: Color::rgb(0x17, 0x2d, 0x4c),
+            ink_primary: Color::rgb(0xf2, 0xf6, 0xfb),
+            ink_muted: Color::rgb(0xa9, 0xbc, 0xd2),
+            ink_faint: Color::rgb(0x7e, 0x93, 0xae),
+            border: Color::rgb(0x24, 0x40, 0x5f),
+            accent: a_fill,
+            accent_ink: a_ink,
+            accent_soft: a_fill.with_alpha(56),
+            teal: Color::rgb(0x2d, 0xd4, 0xbf),
+            navy: Color::rgb(0x3b, 0x82, 0xc4),
+            warn: Color::rgb(0xf0, 0xb3, 0x5e),
+            danger: Color::rgb(0xf5, 0xa4, 0x9a),
+            good: Color::rgb(0x6c, 0xcb, 0x8f),
+            track: Color::rgb(0x1e, 0x36, 0x56),
+        },
+        ThemeKind::Glass => DevmgrTokens {
+            surface_bg_top: Color::rgb(0x13, 0x2a, 0x4a),
+            surface_bg_bottom: Color::rgb(0x07, 0x12, 0x22),
+            surface_chrome: Color::rgb(0x10, 0x22, 0x3c).with_alpha(190),
+            surface_panel: Color::WHITE.with_alpha(26),
+            surface_panel2: Color::WHITE.with_alpha(38),
+            ink_primary: Color::WHITE,
+            ink_muted: Color::rgb(0xc7, 0xd6, 0xe8),
+            ink_faint: Color::rgb(0x9d, 0xb3, 0xcc),
+            border: Color::WHITE.with_alpha(52),
+            accent: a_fill,
+            accent_ink: a_ink,
+            accent_soft: a_fill.with_alpha(72),
+            teal: Color::rgb(0x5e, 0xea, 0xd4),
+            navy: Color::rgb(0x7d, 0xb8, 0xf0),
+            warn: Color::rgb(0xf5, 0xc2, 0x6b),
+            danger: Color::rgb(0xff, 0xa7, 0x9c),
+            good: Color::rgb(0x7f, 0xd6, 0xa4),
+            track: Color::WHITE.with_alpha(36),
+        },
+    }
+}
+
+/// density.row.device: device card row, shared density metrics.
 fn row_h() -> f32 {
     54.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
 }
-/// Density-scaled (was const 38.0 at 100%).
+/// density.row.category: sidebar row, shared density metrics.
 fn cat_row_h() -> f32 {
     38.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
+fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (a, b) = v.split_once('x')?;
+    let (w, h): (u32, u32) = (a.parse().ok()?, b.parse().ok()?);
+    ((900..=3840).contains(&w) && (600..=2160).contains(&h)).then_some((w, h))
+}
+/// Render-QA forced state (CRABBY_DEVMGR_RENDER_STATE).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DevmgrUiState {
+    Ready,
+    Loading,
+    Empty,
+    Error,
 }
 
 // ---------- safety helpers (pure, unit-tested) ----------
@@ -512,6 +690,17 @@ fn validate_modes(
 struct Text {
     font: Option<Font>,
     cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
+    /// Perf: measured widths keyed by (hash, len, size bits);
+    /// device names repeat every frame, measuring is O(chars).
+    widths: RefCell<HashMap<(u64, u32, u32), f32>>,
+    /// Perf: fitted (ellipsized) strings, same key + max bits.
+    fits: RefCell<HashMap<(u64, u32, u32, u32), String>>,
+}
+fn text_key(s: &str, size: f32) -> (u64, u32, u32) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    (h.finish(), s.len() as u32, size.to_bits())
 }
 impl Text {
     fn load() -> Self {
@@ -531,14 +720,27 @@ impl Text {
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
+            widths: RefCell::new(HashMap::new()),
+            fits: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
         let size = size * crabby_suite_ui::current_density().text();
-        self.font
+        let key = text_key(s, size);
+        if let Some(w) = self.widths.borrow().get(&key) {
+            return *w;
+        }
+        let w = self
+            .font
             .as_ref()
             .map(|f| f.measure(s, size))
-            .unwrap_or(s.len() as f32 * size * 0.55)
+            .unwrap_or(s.len() as f32 * size * 0.55);
+        let mut widths = self.widths.borrow_mut();
+        if widths.len() >= 4096 {
+            widths.clear();
+        }
+        widths.insert(key, w);
+        w
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
         let size = size * crabby_suite_ui::current_density().text();
@@ -581,17 +783,30 @@ impl Text {
         self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, color);
     }
     fn fit(&self, s: &str, size: f32, max: f32) -> String {
-        if self.width(s, size) <= max {
-            return s.into();
+        // Cached: fit() was O(n^2) measure calls per row per frame.
+        let (h, len, sb) = text_key(s, size);
+        let key = (h, len, sb, max.to_bits());
+        if let Some(f) = self.fits.borrow().get(&key) {
+            return f.clone();
         }
-        let mut out = String::new();
-        for ch in s.chars() {
-            if self.width(&out, size) + self.width("…", size) > max {
-                break;
+        let out = if self.width(s, size) <= max {
+            s.to_string()
+        } else {
+            let mut out = String::new();
+            for ch in s.chars() {
+                if self.width(&out, size) + self.width("…", size) > max {
+                    break;
+                }
+                out.push(ch);
             }
-            out.push(ch);
+            out.push('…');
+            out
+        };
+        let mut fits = self.fits.borrow_mut();
+        if fits.len() >= 2048 {
+            fits.clear();
         }
-        out.push('…');
+        fits.insert(key, out.clone());
         out
     }
     /// Greedy word wrap into at most `max_lines` fitted lines.
@@ -644,6 +859,33 @@ struct App {
     permission_note: String,
     locale: Locale,
     problems_only: bool,
+    accent: AccentChoice,
+    /// Render-QA forced state; Ready in the live GUI.
+    ui_state: DevmgrUiState,
+    /// Bumped whenever the device inventory is re-enumerated;
+    /// part of every cache key below.
+    generation: u64,
+    cache: RefCell<DevmgrCache>,
+}
+
+/// Perf cache: filtered/sorted visible rows (as device indices),
+/// category counts and status counts, recomputed only when the
+/// (generation, category, problems, query) key changes — never
+/// per frame, never re-probing hardware.
+#[derive(Default)]
+struct DevmgrCache {
+    key: Option<(u64, Option<Category>, bool, String)>,
+    visible_idx: Vec<usize>,
+    category_counts: Vec<(Category, usize)>,
+    counts: (usize, usize, usize, usize, usize),
+    /// is_problem() count, generation-keyed (diagnose per device
+    /// is far too costly per frame / per keystroke).
+    problems: usize,
+    gen_key: Option<u64>,
+    /// Diagnosis for (generation, selected id): diagnose() builds
+    /// evidence strings, so it must not run per frame.
+    diag_key: Option<(u64, String)>,
+    diag: Option<Diagnosis>,
 }
 
 /// Local permission from the *effective* UID on Linux (the only
@@ -725,9 +967,16 @@ impl App {
             permission_note,
             locale,
             problems_only,
+            accent: AccentChoice::Coral,
+            ui_state: DevmgrUiState::Ready,
+            generation: 0,
+            cache: RefCell::new(DevmgrCache::default()),
         };
         app.select_first_interesting();
         app
+    }
+    fn tk(&self) -> DevmgrTokens {
+        tokens_for(self.theme.kind, self.accent)
     }
     fn visible(&self) -> Vec<&Device> {
         self.mgr
@@ -739,6 +988,73 @@ impl App {
             .into_iter()
             .filter(|d| !self.problems_only || is_problem(d))
             .collect()
+    }
+    /// Fill the perf cache if its key changed. Draw paths read
+    /// indices/counts from here instead of re-filtering.
+    fn ensure_cache(&self) {
+        let key = (
+            self.generation,
+            self.category,
+            self.problems_only,
+            self.query.clone(),
+        );
+        if self.cache.borrow().key.as_ref() == Some(&key)
+            && self.cache.borrow().gen_key == Some(self.generation)
+        {
+            return;
+        }
+        // Same predicate as visible(), by index: duplicate ids
+        // keep both rows, in inventory (sorted) order.
+        let filter = DeviceFilter {
+            category: self.category,
+            status: None,
+            query: self.query.clone(),
+        };
+        let visible_idx: Vec<usize> = self
+            .mgr
+            .devices()
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| filter.accepts(d) && (!self.problems_only || is_problem(d)))
+            .map(|(i, _)| i)
+            .collect();
+        let stale_gen = self.cache.borrow().gen_key != Some(self.generation);
+        let (category_counts, counts, problems) = if stale_gen {
+            (
+                self.mgr.category_counts(),
+                status_counts(self.mgr.devices()),
+                self.mgr.devices().iter().filter(|d| is_problem(d)).count(),
+            )
+        } else {
+            let c = self.cache.borrow();
+            (c.category_counts.clone(), c.counts, c.problems)
+        };
+        let mut cache = self.cache.borrow_mut();
+        cache.visible_idx = visible_idx;
+        cache.category_counts = category_counts;
+        cache.counts = counts;
+        cache.problems = problems;
+        cache.gen_key = Some(self.generation);
+        cache.key = Some(key);
+    }
+    fn cached_diagnosis(&self, dev: &Device) -> Diagnosis {
+        let key = (self.generation, dev.id.clone());
+        {
+            let cache = self.cache.borrow();
+            if cache.diag_key.as_ref() == Some(&key) {
+                if let Some(d) = &cache.diag {
+                    return d.clone();
+                }
+            }
+        }
+        let diag = diagnose(dev);
+        let mut cache = self.cache.borrow_mut();
+        cache.diag_key = Some(key);
+        cache.diag = Some(diag.clone());
+        diag
+    }
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
     /// Any status change disarms a pending undo confirmation: the
     /// warning the user armed against is no longer what is on
@@ -927,6 +1243,7 @@ impl App {
         self.confirm = None;
         self.disarm_undo();
         let n = self.mgr.refresh();
+        self.bump_generation();
         self.reconcile_selection();
         self.set_status(format!("Refreshed: {n} devices. {}", platform_note()));
     }
@@ -1124,6 +1441,7 @@ impl App {
         // current hardware, not the stale cache from dialog open.
         if !state.global {
             self.mgr.refresh();
+            self.bump_generation();
         }
         let current = self.mgr.get_device(&state.snapshot.id).cloned();
         let blocked = !state.global
@@ -1216,6 +1534,7 @@ impl App {
         // Reflect the new hardware state honestly, then reconcile
         // selection against the (possibly filtered) visible list.
         self.mgr.refresh();
+        self.bump_generation();
         self.reconcile_selection();
         self.set_status(status);
     }
@@ -1280,78 +1599,125 @@ impl App {
             Err(e) => e.to_string(),
         };
         self.mgr.refresh();
+        self.bump_generation();
         self.reconcile_selection();
         self.set_status(status);
     }
 }
 
-// ---------- layout (shared by draw + click) ----------
+// ---------- layout (shared by draw + hit) ----------
 struct Layout {
+    command_pill: Rect,
+    locale_btn: Rect,
+    accent_btn: Rect,
     theme_btns: [Rect; 3],
-    search: Rect,
     refresh_btn: Rect,
+    search: Rect,
+    problems_btn: Rect,
     rescan_btn: Rect,
+    cards: [Rect; 4],
     sidebar: Rect,
     list: Rect,
     detail: Rect,
     footer: Rect,
+    state_btn: Rect,
     enable_btn: Rect,
     uninstall_btn: Rect,
     update_btn: Rect,
 }
 
-fn layout(w: f32, h: f32) -> Layout {
-    let pad = 24.0;
-    let theme_w = 64.0 * 3.0;
+/// layout_content: one geometry owner for draw + hit testing.
+/// Content caps at 1680 and centers on desktop; laptop uses the
+/// full frame. space.*/radius.*/density.* from shared metrics.
+fn layout_content(w: f32, h: f32) -> Layout {
+    let m = crabby_suite_ui::density_metrics();
+    let content_w = w.min(1680.0);
+    let ox = (w - content_w) / 2.0;
+    let pad = (content_w * 0.02).clamp(16.0, 32.0);
+    let gap = m.card_gap.max(12.0);
+    // Command pill (header right): locale | accent dot | theme | refresh.
+    let refresh_btn = Rect::new(ox + content_w - pad - 104.0, 14.0, 96.0, 32.0);
+    let tx = refresh_btn.x() - 8.0 - 62.0 * 3.0;
     let theme_btns = [
-        Rect::new(w - pad - theme_w, 20.0, 64.0, 36.0),
-        Rect::new(w - pad - theme_w + 64.0, 20.0, 64.0, 36.0),
-        Rect::new(w - pad - theme_w + 128.0, 20.0, 64.0, 36.0),
+        Rect::new(tx, 14.0, 62.0, 32.0),
+        Rect::new(tx + 62.0, 14.0, 62.0, 32.0),
+        Rect::new(tx + 124.0, 14.0, 62.0, 32.0),
     ];
-    let search = Rect::new(pad, 84.0, 380.0, 38.0);
-    let rescan_btn = Rect::new(w - pad - 196.0, 84.0, 196.0, 38.0);
-    let refresh_btn = Rect::new(rescan_btn.x() - 12.0 - 96.0, 84.0, 96.0, 38.0);
-    let body_y = 138.0;
-    let body_h = h - body_y - 56.0;
-    let sidebar = Rect::new(pad, body_y, 216.0, body_h);
-    let detail_w = 324.0;
-    let detail = Rect::new(w - pad - detail_w, body_y, detail_w, body_h);
+    let accent_btn = Rect::new(tx - 8.0 - 32.0, 14.0, 32.0, 32.0);
+    let locale_btn = Rect::new(accent_btn.x() - 8.0 - 52.0, 14.0, 52.0, 32.0);
+    let command_pill = Rect::new(
+        locale_btn.x() - 8.0,
+        10.0,
+        refresh_btn.right() + 8.0 - (locale_btn.x() - 8.0),
+        40.0,
+    );
+    // Toolbar: search | problems toggle | rescan.
+    let toolbar_y = 64.0;
+    let rescan_btn = Rect::new(ox + content_w - pad - 196.0, toolbar_y, 196.0, 42.0);
+    let problems_btn = Rect::new(rescan_btn.x() - gap - 168.0, toolbar_y, 168.0, 42.0);
+    let search_w = (problems_btn.x() - gap - (ox + pad)).clamp(220.0, 560.0);
+    let search = Rect::new(ox + pad, toolbar_y, search_w, 42.0);
+    // Stat cards.
+    let card_y = toolbar_y + 42.0 + gap;
+    let card_h = 84.0;
+    let card_w = (content_w - pad * 2.0 - gap * 3.0) / 4.0;
+    let cards = [
+        Rect::new(ox + pad, card_y, card_w, card_h),
+        Rect::new(ox + pad + (card_w + gap), card_y, card_w, card_h),
+        Rect::new(ox + pad + (card_w + gap) * 2.0, card_y, card_w, card_h),
+        Rect::new(ox + pad + (card_w + gap) * 3.0, card_y, card_w, card_h),
+    ];
+    // Body: sidebar | device list | detail. Status pill footer.
+    let footer = Rect::new(ox + pad, h - 50.0, content_w - pad * 2.0, 40.0);
+    let body_y = card_y + card_h + gap;
+    let body_h = (footer.y() - gap - body_y).max(200.0);
+    let sidebar_w = (content_w * 0.17).clamp(200.0, 256.0);
+    let detail_w = (content_w * 0.26).clamp(308.0, 392.0);
+    let sidebar = Rect::new(ox + pad, body_y, sidebar_w, body_h);
+    let detail = Rect::new(ox + content_w - pad - detail_w, body_y, detail_w, body_h);
     let list = Rect::new(
-        sidebar.right() + 14.0,
+        sidebar.right() + gap,
         body_y,
-        detail.x() - sidebar.right() - 28.0,
+        (detail.x() - gap - (sidebar.right() + gap)).max(200.0),
         body_h,
     );
-    let footer = Rect::new(pad, h - 44.0, w - pad * 2.0, 32.0);
-    // Detail action buttons pinned to the detail panel bottom.
-    let btn_y = detail.bottom() - 16.0 - 38.0;
-    let enable_btn = Rect::new(detail.x() + 16.0, btn_y, 136.0, 38.0);
-    let uninstall_btn = Rect::new(detail.right() - 16.0 - 136.0, btn_y, 136.0, 38.0);
+    let state_btn = Rect::new(list.center().x - 64.0, list.center().y + 44.0, 128.0, 38.0);
+    let btn_y = detail.bottom() - 16.0 - 40.0;
+    let btn_w = (detail.width() - 32.0 - gap) / 2.0;
+    let enable_btn = Rect::new(detail.x() + 16.0, btn_y, btn_w, 40.0);
+    let uninstall_btn = Rect::new(enable_btn.right() + gap, btn_y, btn_w, 40.0);
     let update_btn = Rect::new(
         detail.x() + 16.0,
-        btn_y - 12.0 - 38.0,
+        btn_y - gap - 40.0,
         detail.width() - 32.0,
-        38.0,
+        40.0,
     );
     Layout {
+        command_pill,
+        locale_btn,
+        accent_btn,
         theme_btns,
-        search,
         refresh_btn,
+        search,
+        problems_btn,
         rescan_btn,
+        cards,
         sidebar,
         list,
         detail,
         footer,
+        state_btn,
         enable_btn,
         uninstall_btn,
         update_btn,
     }
 }
 
+/// List heading band height inside the list panel.
+const LIST_HEAD_H: f32 = 40.0;
 fn page_size(l: &Layout) -> usize {
-    (((l.list.height() - 16.0) / row_h()).floor() as usize).max(1)
+    (((l.list.height() - LIST_HEAD_H - 12.0) / row_h()).floor() as usize).max(1)
 }
-
 fn dialog_rect(w: f32, h: f32) -> Rect {
     Rect::new(w / 2.0 - 240.0, h / 2.0 - 150.0, 480.0, 300.0)
 }
@@ -1371,25 +1737,32 @@ fn dialog_buttons(d: Rect) -> (Rect, Rect) {
     (cancel, confirm)
 }
 
-// ---------- drawing helpers ----------
-fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
-    let t = &app.theme;
-    if t.is_glass() {
+// ---------- drawing helpers (tokens only; no literal palette) ----------
+fn draw_panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
+    let tk = app.tk();
+    if app.theme.is_glass() {
         p.shadow(
             r,
             radius,
             Point::new(0.0, 6.0),
             18.0,
-            Color::BLACK.with_alpha(90),
+            Color::BLACK.with_alpha(80),
         );
-        p.glass_panel(r, radius, t.content, 6.0);
+        p.glass_panel(r, radius, tk.surface_panel, 6.0);
     } else {
-        p.rounded_rect(r, radius, t.content);
+        p.shadow(
+            r,
+            radius,
+            Point::new(0.0, 2.0),
+            8.0,
+            Color::BLACK.with_alpha(28),
+        );
+        p.rounded_rect(r, radius, tk.surface_panel);
     }
-    p.border(r, radius, 1.0, t.border);
+    p.border(r, radius, 1.0, tk.border);
 }
 
-fn button(
+fn draw_button(
     app: &App,
     text: &Text,
     p: &mut Painter,
@@ -1398,11 +1771,10 @@ fn button(
     filled: Option<Color>,
     enabled: bool,
 ) {
-    let t = &app.theme;
+    let tk = app.tk();
+    let rad = (r.height() / 2.0).min(20.0);
     match filled {
         Some(c) => {
-            // Caller-chosen fill (e.g. danger) on the shared radius.
-            let rad = crabby_suite_ui::density_metrics().radius_md;
             p.rounded_rect_gradient(
                 r,
                 rad,
@@ -1412,59 +1784,53 @@ fn button(
             p.border(r, rad, 1.0, c.lerp(Color::BLACK, 0.18));
         }
         None => {
-            let pal = suite::palette(t.kind);
-            let style = if enabled {
-                suite::Btn::Normal
+            let fill = if !enabled {
+                tk.surface_panel2.with_alpha(120)
+            } else if r.contains(app.hover) {
+                tk.surface_panel2
             } else {
-                suite::Btn::Disabled
+                tk.surface_panel
             };
-            suite::button_surface(
-                p,
-                r,
-                style,
-                &pal,
-                suite::BtnState {
-                    hover: enabled && r.contains(app.hover),
-                    ..Default::default()
-                },
-            );
+            p.rounded_rect(r, rad, fill);
+            p.border(r, rad, 1.0, tk.border);
         }
     }
     let col = if filled.is_some() {
         Color::WHITE
     } else if enabled {
-        t.text
+        tk.ink_primary
     } else {
-        t.text_faint
+        tk.ink_faint
     };
-    text.draw_center(p, label, r.center().x, r.center().y + 5.0, 13.5, col);
-}
-
-fn chip_color(app: &App) -> Color {
-    if app.theme.is_glass() {
-        Color::WHITE.with_alpha(30)
-    } else {
-        app.theme.control_hover.with_alpha(170)
-    }
+    text.draw_center(
+        p,
+        &text.fit(label, 13.5, r.width() - 16.0),
+        r.center().x,
+        r.center().y + 5.0,
+        13.5,
+        col,
+    );
 }
 
 fn status_color(app: &App, status: Status) -> Color {
+    let tk = app.tk();
     match status {
-        Status::Working => Color::rgb(0x22, 0xc5, 0x5e),
-        Status::NoDriver => Color::rgb(0xf5, 0x9e, 0x0b),
-        Status::Disabled => app.theme.danger,
-        Status::Unknown => app.theme.text_faint,
+        Status::Working => tk.good,
+        Status::NoDriver => tk.warn,
+        Status::Disabled => tk.danger,
+        Status::Unknown => tk.ink_faint,
     }
 }
 
-fn status_pill(app: &App, text: &Text, p: &mut Painter, right: f32, cy: f32, status: Status) {
+fn draw_status_pill(app: &App, text: &Text, p: &mut Painter, right: f32, cy: f32, status: Status) {
+    let tk = app.tk();
     let label = status.short_label();
     let w = text.width(label, 12.0) + 26.0;
     let r = Rect::new(right - w, cy - 11.0, w, 22.0);
     let c = status_color(app, status);
     p.rounded_rect(r, 11.0, c.with_alpha(36));
     p.circle(Point::new(r.x() + 12.0, cy), 3.5, c);
-    text.draw(p, label, r.x() + 20.0, cy + 4.5, 12.0, app.theme.text);
+    text.draw(p, label, r.x() + 20.0, cy + 4.5, 12.0, tk.ink_primary);
 }
 
 /// Vector category icons (no emojis, no image assets): simple strokes
@@ -1637,78 +2003,226 @@ fn category_icon(p: &mut Painter, cat: Option<Category>, c: Point, color: Color)
 
 // ---------- main draw ----------
 fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let t = &app.theme;
-    let l = layout(w, h);
+    let tk = app.tk();
+    let l = layout_content(w, h);
     let mut p = Painter::new(fb);
     p.set_scale(scale);
+    app.ensure_cache();
+    let (total, working, no_driver, disabled, unknown, problems, visible_n) = {
+        let c = app.cache.borrow();
+        (
+            c.counts.0,
+            c.counts.1,
+            c.counts.2,
+            c.counts.3,
+            c.counts.4,
+            c.problems,
+            c.visible_idx.len(),
+        )
+    };
+    p.rounded_rect_gradient(
+        Rect::new(0.0, 0.0, w, h),
+        0.0,
+        tk.surface_bg_top,
+        tk.surface_bg_bottom,
+    );
+    draw_header(app, text, &mut p, &l, total, working, unknown);
+    draw_toolbar(app, text, &mut p, &l, visible_n, total, problems);
+    draw_cards(app, text, &mut p, &l, (total, working, no_driver, disabled));
+    draw_sidebar(app, text, &mut p, &l);
+    draw_list(app, text, &mut p, &l);
+    draw_detail(app, text, &mut p, &l);
+    draw_status_bar(app, text, &mut p, &l);
+    if app.ui_state != DevmgrUiState::Ready {
+        draw_state(app, text, &mut p, &l);
+    }
+    if let Some(state) = &app.confirm {
+        draw_confirm(app, text, &mut p, w, h, state);
+    }
+}
 
-    suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
-
-    let devices = app.mgr.devices();
-    let (total, working, no_driver, disabled, unknown) = status_counts(devices);
+fn draw_header(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    l: &Layout,
+    total: usize,
+    working: usize,
+    unknown: usize,
+) {
+    let tk = app.tk();
+    let hx = l.cards[0].x();
+    suite::crab_mark(p, Point::new(hx + 9.0, 31.0), 9.0, tk.accent_ink);
+    text.draw(
+        p,
+        &format!("Crabby {}", app.locale.tr("title")),
+        hx + 28.0,
+        30.0,
+        19.0,
+        tk.ink_primary,
+    );
     let sub = format!(
-        "{total} devices  ·  {working} working  ·  {no_driver} no driver  ·  {disabled} disabled  ·  {unknown} unknown  ·  {}",
+        "{total} devices  ·  {working} working  ·  {unknown} unknown  ·  {}",
         app.permission_note
     );
-    // Navy OS header band (shared suite chrome); Refresh/Scan stay
-    // in the toolbar row below, so the band carries no action.
-    suite::draw_os_header_ex(
-        &mut p,
-        w,
-        &format!("Crabby {}", app.locale.tr("title")),
-        &sub,
-        t.kind,
-        &suite::palette(t.kind),
-        l.theme_btns,
-        l.theme_btns[0].x(),
-        None,
-        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
-        &|s, size| text.width(s, size),
+    text.draw(
+        p,
+        &text.fit(&sub, 12.5, (l.command_pill.x() - hx - 44.0).max(40.0)),
+        hx + 28.0,
+        50.0,
+        12.5,
+        tk.ink_muted,
     );
+    // Command pill: locale | accent dot | theme | refresh.
+    p.shadow(
+        l.command_pill,
+        20.0,
+        Point::new(0.0, 3.0),
+        10.0,
+        Color::BLACK.with_alpha(36),
+    );
+    if app.theme.is_glass() {
+        p.glass_panel(l.command_pill, 20.0, tk.surface_chrome, 6.0);
+    } else {
+        p.rounded_rect(l.command_pill, 20.0, tk.surface_chrome);
+    }
+    p.border(l.command_pill, 20.0, 1.0, tk.border);
+    let pill_btn = |p: &mut Painter, r: Rect, label: &str, active: bool| {
+        if active {
+            p.rounded_rect(r, 16.0, tk.accent);
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 16.0, tk.surface_panel2);
+        }
+        text.draw_center(
+            p,
+            label,
+            r.center().x,
+            r.center().y + 4.5,
+            12.5,
+            if active { Color::WHITE } else { tk.ink_primary },
+        );
+    };
+    pill_btn(p, l.locale_btn, &app.locale.code().to_uppercase(), false);
+    p.circle(l.accent_btn.center(), 9.0, tk.accent);
+    p.circle_border(l.accent_btn.center(), 9.0, 1.5, tk.border);
+    for (i, (label, kind)) in [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ]
+    .iter()
+    .enumerate()
+    {
+        pill_btn(p, l.theme_btns[i], label, app.theme.kind == *kind);
+    }
+    pill_btn(p, l.refresh_btn, app.locale.tr("refresh"), false);
+}
 
-    // Search + actions.
+fn draw_toolbar(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    l: &Layout,
+    visible_n: usize,
+    total: usize,
+    problems: usize,
+) {
+    let tk = app.tk();
     let s = l.search;
-    suite::field_surface(&mut p, s, &suite::palette(t.kind), false);
+    let rad = s.height() / 2.0;
+    if app.theme.is_glass() {
+        p.glass_panel(s, rad, tk.surface_panel, 6.0);
+    } else {
+        p.rounded_rect(s, rad, tk.surface_panel);
+    }
+    p.border(s, rad, 1.0, tk.border);
     p.circle_border(
         Point::new(s.x() + 20.0, s.center().y - 2.0),
         6.0,
         1.8,
-        t.text_faint,
+        tk.ink_faint,
     );
     p.line(
         Point::new(s.x() + 24.5, s.center().y + 2.5),
         Point::new(s.x() + 29.0, s.center().y + 7.0),
         1.8,
-        t.text_faint,
+        tk.ink_faint,
     );
     if app.query.is_empty() {
         text.draw(
-            &mut p,
+            p,
             "Search name, driver, vendor or ID…",
             s.x() + 38.0,
             s.center().y + 5.0,
             14.0,
-            t.text_faint,
+            tk.ink_faint,
         );
     } else {
         text.draw(
-            &mut p,
+            p,
             &text.fit(&app.query, 14.0, s.width() - 52.0),
             s.x() + 38.0,
             s.center().y + 5.0,
             14.0,
-            t.text,
+            tk.ink_primary,
         );
     }
-    button(
-        app,
-        text,
-        &mut p,
-        l.refresh_btn,
-        app.locale.tr("refresh"),
-        None,
-        true,
+    let label = count_label(visible_n, total, app.category, app.problems_only);
+    let label_x = s.right() + 16.0;
+    let label_max = l.problems_btn.x() - label_x - 12.0;
+    if label_max > 60.0 {
+        text.draw(
+            p,
+            &text.fit(&label, 13.0, label_max),
+            label_x,
+            s.center().y + 5.0,
+            13.0,
+            tk.ink_muted,
+        );
+    }
+    // Problems toggle chip (Ctrl+P equivalent, now clickable).
+    let pb = l.problems_btn;
+    let prad = pb.height() / 2.0;
+    p.rounded_rect(
+        pb,
+        prad,
+        if app.problems_only {
+            tk.accent_soft
+        } else if pb.contains(app.hover) {
+            tk.surface_panel2
+        } else {
+            tk.surface_panel
+        },
     );
+    p.border(
+        pb,
+        prad,
+        1.0,
+        if app.problems_only {
+            tk.accent
+        } else {
+            tk.border
+        },
+    );
+    p.circle(
+        Point::new(pb.x() + 18.0, pb.center().y),
+        4.0,
+        if problems > 0 { tk.warn } else { tk.good },
+    );
+    text.draw(
+        p,
+        &text.fit(
+            &format!("{} ({problems})", app.locale.tr("problems_only")),
+            13.0,
+            pb.width() - 36.0,
+        ),
+        pb.x() + 30.0,
+        pb.center().y + 5.0,
+        13.0,
+        tk.ink_primary,
+    );
+    // Rescan: enabled state from the same preflight as the action.
+    let devices = app.mgr.devices();
     let rescan_ok = devices
         .first()
         .map(|d| action_block_reason(d, Action::Rescan, app.permission).is_none())
@@ -1731,68 +2245,91 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                 )
                 .is_none()
         });
-    button(
+    draw_button(
         app,
         text,
-        &mut p,
+        p,
         l.rescan_btn,
         app.locale.tr("rescan"),
         None,
         rescan_ok,
     );
-    let vis = app.visible();
-    let count_label = count_label(vis.len(), devices.len(), app.category, app.problems_only);
-    text.draw(
-        &mut p,
-        &text.fit(&count_label, 13.0, l.refresh_btn.x() - s.right() - 24.0),
-        s.right() + 16.0,
-        s.center().y + 5.0,
-        13.0,
-        t.text_muted,
-    );
+}
 
-    draw_sidebar(app, text, &mut p, &l);
-    draw_list(app, text, &mut p, &l, &vis);
-    draw_detail(app, text, &mut p, &l);
-
-    // Footer status / hints.
-    let hint = if app.status.is_empty() {
-        "Type to search · Up/Down select · F5 refresh · Ctrl+P problems · Ctrl+E export · Ctrl+Z undo".to_string()
-    } else {
-        app.status.clone()
+fn draw_cards(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    l: &Layout,
+    counts: (usize, usize, usize, usize),
+) {
+    let tk = app.tk();
+    let (total, working, no_driver, disabled) = counts;
+    let pct = |n: usize| {
+        if total == 0 {
+            "—".to_string()
+        } else {
+            format!("{}% of devices", n * 100 / total)
+        }
     };
-    text.draw(
-        &mut p,
-        &text.fit(&hint, 13.0, l.footer.width()),
-        l.footer.x(),
-        l.footer.center().y + 5.0,
-        13.0,
-        t.text_faint,
-    );
-
-    if let Some(state) = &app.confirm {
-        draw_confirm(app, text, &mut p, w, h, state);
+    let cards: [(&str, usize, String, Color); 4] = [
+        (
+            "TOTAL DEVICES",
+            total,
+            "enumerated this scan".into(),
+            tk.navy,
+        ),
+        ("WORKING", working, pct(working), tk.good),
+        ("NO DRIVER", no_driver, pct(no_driver), tk.warn),
+        ("DISABLED", disabled, pct(disabled), tk.danger),
+    ];
+    for (i, (label, n, sub, color)) in cards.iter().enumerate() {
+        let r = l.cards[i];
+        draw_panel(app, p, r, 16.0);
+        p.rounded_rect(Rect::new(r.x() + 16.0, r.y() - 1.5, 22.0, 3.0), 1.5, *color);
+        text.draw(p, label, r.x() + 16.0, r.y() + 24.0, 11.0, tk.ink_muted);
+        text.draw(
+            p,
+            &n.to_string(),
+            r.x() + 16.0,
+            r.y() + 54.0,
+            26.0,
+            tk.ink_primary,
+        );
+        text.draw(
+            p,
+            &text.fit(sub, 12.0, r.width() - 32.0),
+            r.x() + 16.0,
+            r.y() + 72.0,
+            12.0,
+            tk.ink_faint,
+        );
+        p.circle(Point::new(r.right() - 24.0, r.y() + 24.0), 5.0, *color);
     }
 }
 
 fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let t = &app.theme;
-    panel(app, p, l.sidebar, t.radius_lg);
+    let tk = app.tk();
+    draw_panel(app, p, l.sidebar, 16.0);
     text.draw(
         p,
         "CATEGORIES",
         l.sidebar.x() + 16.0,
         l.sidebar.y() + 28.0,
         12.0,
-        t.text_muted,
+        tk.ink_muted,
     );
-    let counts = app.mgr.category_counts();
-    let total: usize = counts.iter().map(|(_, n)| n).sum();
-    let mut rows: Vec<(Option<Category>, &str, usize)> =
-        vec![(None, app.locale.tr("all_devices"), total)];
-    for (cat, n) in &counts {
-        rows.push((Some(*cat), app.locale.category(*cat), *n));
-    }
+    // Cached counts: no per-frame recount.
+    let (rows, total): (Vec<(Option<Category>, String, usize)>, usize) = {
+        let c = app.cache.borrow();
+        let total: usize = c.category_counts.iter().map(|(_, n)| n).sum();
+        let mut rows = vec![(None, app.locale.tr("all_devices").to_string(), total)];
+        for (cat, n) in &c.category_counts {
+            rows.push((Some(*cat), app.locale.category(*cat).to_string(), *n));
+        }
+        (rows, total)
+    };
+    let _ = total;
     for (i, (cat, label, n)) in rows.iter().enumerate() {
         let r = Rect::new(
             l.sidebar.x() + 8.0,
@@ -1804,51 +2341,75 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             break;
         }
         let selected = app.category == *cat;
-        suite::list_row(
+        if selected {
+            p.rounded_rect(r, 10.0, tk.accent_soft);
+            p.rounded_rect(
+                Rect::new(r.x(), r.y() + 6.0, 3.0, r.height() - 12.0),
+                1.5,
+                tk.accent,
+            );
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 10.0, tk.surface_panel2);
+        }
+        category_icon(
             p,
-            r,
-            &suite::palette(t.kind),
-            r.contains(app.hover),
-            selected,
-        );
-        let icon_col = if selected {
-            if t.is_glass() {
-                BRAND
+            *cat,
+            Point::new(r.x() + 24.0, r.center().y),
+            if selected {
+                tk.accent_ink
             } else {
-                t.accent
-            }
-        } else {
-            t.text_muted
-        };
-        category_icon(p, *cat, Point::new(r.x() + 24.0, r.center().y), icon_col);
+                tk.ink_muted
+            },
+        );
         text.draw(
             p,
             &text.fit(label, 13.5, r.width() - 92.0),
             r.x() + 46.0,
             r.center().y + 5.0,
             13.5,
-            if selected { t.text } else { t.text_muted },
+            if selected {
+                tk.ink_primary
+            } else {
+                tk.ink_muted
+            },
         );
-        // Count pill.
         let label_n = n.to_string();
         let pw = text.width(&label_n, 12.0) + 16.0;
         let pill = Rect::new(r.right() - 10.0 - pw, r.center().y - 11.0, pw, 22.0);
-        p.rounded_rect(pill, 11.0, chip_color(app));
+        p.rounded_rect(pill, 11.0, tk.surface_panel2);
         text.draw_center(
             p,
             &label_n,
             pill.center().x,
             pill.center().y + 4.5,
             12.0,
-            t.text_muted,
+            tk.ink_muted,
         );
     }
 }
 
-fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Device]) {
-    let t = &app.theme;
-    panel(app, p, l.list, t.radius_lg);
-    if vis.is_empty() {
+fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let tk = app.tk();
+    draw_panel(app, p, l.list, 16.0);
+    let visible_idx: Vec<usize> = app.cache.borrow().visible_idx.clone();
+    text.draw(
+        p,
+        "DEVICES",
+        l.list.x() + 16.0,
+        l.list.y() + 26.0,
+        12.0,
+        tk.ink_muted,
+    );
+    let shown = format!("{} shown", visible_idx.len());
+    text.draw(
+        p,
+        &shown,
+        l.list.right() - 16.0 - text.width(&shown, 12.0),
+        l.list.y() + 26.0,
+        12.0,
+        tk.ink_faint,
+    );
+    if visible_idx.is_empty() {
         let msg = if app.mgr.devices().is_empty() {
             platform_note()
         } else {
@@ -1863,9 +2424,9 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Device
                 p,
                 line,
                 l.list.center().x,
-                l.list.y() + 56.0 + i as f32 * 20.0,
+                l.list.y() + LIST_HEAD_H + 40.0 + i as f32 * 20.0,
                 14.0,
-                t.text_muted,
+                tk.ink_muted,
             );
         }
         return;
@@ -1873,49 +2434,56 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Device
     let page = page_size(l);
     p.push_clip(Rect::new(
         l.list.x() + 1.0,
-        l.list.y() + 4.0,
+        l.list.y() + LIST_HEAD_H,
         l.list.width() - 2.0,
-        l.list.height() - 8.0,
+        l.list.height() - LIST_HEAD_H - 4.0,
     ));
-    for (i, dev) in vis.iter().skip(app.scroll).take(page).enumerate() {
+    for (i, &idx) in visible_idx.iter().skip(app.scroll).take(page).enumerate() {
+        let Some(dev) = app.mgr.devices().get(idx) else {
+            continue;
+        };
         let r = Rect::new(
-            l.list.x() + 6.0,
-            l.list.y() + 8.0 + i as f32 * row_h(),
-            l.list.width() - 12.0,
-            row_h() - 4.0,
+            l.list.x() + 8.0,
+            l.list.y() + LIST_HEAD_H + 4.0 + i as f32 * row_h(),
+            l.list.width() - 16.0,
+            row_h() - 6.0,
         );
         let selected = app.selected.as_deref() == Some(dev.id.as_str());
-        suite::list_row(
-            p,
-            r,
-            &suite::palette(t.kind),
-            r.contains(app.hover),
-            selected,
-        );
-        // Icon chip.
+        if selected {
+            p.rounded_rect(r, 12.0, tk.accent_soft);
+            p.border(r, 12.0, 1.0, tk.accent.with_alpha(140));
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 12.0, tk.surface_panel2);
+        }
         let chip = Rect::new(r.x() + 10.0, r.center().y - 18.0, 36.0, 36.0);
-        p.rounded_rect(chip, 9.0, chip_color(app));
+        p.rounded_rect(
+            chip,
+            10.0,
+            if selected {
+                tk.accent_soft
+            } else {
+                tk.surface_panel2
+            },
+        );
         category_icon(
             p,
             Some(dev.category),
             chip.center(),
-            if selected && !t.is_glass() {
-                t.accent
-            } else if selected {
-                BRAND
+            if selected {
+                tk.accent_ink
             } else {
-                t.text_muted
+                tk.ink_muted
             },
         );
         let pill_w = text.width(dev.status.short_label(), 12.0) + 26.0;
-        let name_max = r.width() - 64.0 - pill_w - 18.0;
+        let name_max = (r.width() - 64.0 - pill_w - 18.0).max(40.0);
         text.draw(
             p,
             &text.fit(&dev.name, 14.0, name_max),
             r.x() + 58.0,
             r.y() + 22.0,
             14.0,
-            t.text,
+            tk.ink_primary,
         );
         let sub = match (&dev.manufacturer, &dev.driver) {
             (Some(m), Some(d)) => format!("{m}  ·  driver {d}"),
@@ -1929,21 +2497,21 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Device
             r.x() + 58.0,
             r.y() + 41.0,
             12.0,
-            t.text_muted,
+            tk.ink_muted,
         );
-        status_pill(app, text, p, r.right() - 12.0, r.center().y, dev.status);
+        draw_status_pill(app, text, p, r.right() - 12.0, r.center().y, dev.status);
     }
     p.pop_clip();
-    if vis.len() > page {
+    if visible_idx.len() > page {
         let track = Rect::new(
             l.list.right() - 8.0,
-            l.list.y() + 10.0,
+            l.list.y() + LIST_HEAD_H + 6.0,
             4.0,
-            l.list.height() - 20.0,
+            l.list.height() - LIST_HEAD_H - 16.0,
         );
-        p.rounded_rect(track, 2.0, t.border.with_alpha(90));
-        let thumb_h = (track.height() * page as f32 / vis.len() as f32).max(28.0);
-        let max_scroll = vis.len() - page;
+        p.rounded_rect(track, 2.0, tk.track);
+        let thumb_h = (track.height() * page as f32 / visible_idx.len() as f32).max(28.0);
+        let max_scroll = visible_idx.len() - page;
         let frac = app.scroll.min(max_scroll) as f32 / max_scroll as f32;
         p.rounded_rect(
             Rect::new(
@@ -1953,14 +2521,14 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Device
                 thumb_h,
             ),
             2.0,
-            t.text_faint,
+            tk.ink_faint,
         );
     }
 }
 
 fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
-    let t = &app.theme;
-    panel(app, p, l.detail, t.radius_lg);
+    let tk = app.tk();
+    draw_panel(app, p, l.detail, 16.0);
     let Some(dev) = app.selected_device() else {
         text.draw_center(
             p,
@@ -1968,21 +2536,15 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             l.detail.center().x,
             l.detail.y() + 56.0,
             13.5,
-            t.text_muted,
+            tk.ink_muted,
         );
         return;
     };
     let x = l.detail.x() + 18.0;
     let inner_w = l.detail.width() - 36.0;
-    // Icon + name (up to 2 lines) + category.
     let chip = Rect::new(x, l.detail.y() + 18.0, 44.0, 44.0);
-    p.rounded_rect(chip, 11.0, chip_color(app));
-    category_icon(
-        p,
-        Some(dev.category),
-        chip.center(),
-        if t.is_glass() { BRAND } else { t.accent },
-    );
+    p.rounded_rect_gradient(chip, 12.0, tk.accent.lerp(Color::WHITE, 0.12), tk.accent);
+    category_icon(p, Some(dev.category), chip.center(), Color::WHITE);
     let name_lines = text.wrap(&dev.name, 16.0, inner_w - 58.0, 2);
     for (i, line) in name_lines.iter().enumerate() {
         text.draw(
@@ -1991,12 +2553,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             x + 58.0,
             l.detail.y() + 38.0 + i as f32 * 20.0,
             16.0,
-            t.text,
+            tk.ink_primary,
         );
     }
     let cat_y = l.detail.y() + 38.0 + name_lines.len() as f32 * 20.0;
-    text.draw(p, dev.category.label(), x + 58.0, cat_y, 12.5, t.text_muted);
-    status_pill(
+    text.draw(p, dev.category.label(), x + 58.0, cat_y, 12.5, tk.ink_muted);
+    draw_status_pill(
         app,
         text,
         p,
@@ -2004,9 +2566,8 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         cat_y + 18.0,
         dev.status,
     );
-    text.draw(p, dev.status.label(), x, cat_y + 22.0, 13.0, t.text_muted);
+    text.draw(p, dev.status.label(), x, cat_y + 22.0, 13.0, tk.ink_muted);
 
-    // Property rows.
     let mut rows: Vec<(String, String)> = vec![
         (
             "Manufacturer".into(),
@@ -2022,15 +2583,13 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     rows.extend(dev.properties.iter().cloned());
     let rows_top = cat_y + 44.0;
     let diag_h = 124.0;
-    // 24px between card and Update button carries the disabled-
-    // button reason line.
     let diag_top = l.update_btn.y() - 38.0 - diag_h;
     let rows_bottom = diag_top - 12.0;
     p.push_clip(Rect::new(
         l.detail.x() + 1.0,
         rows_top - 16.0,
         l.detail.width() - 2.0,
-        rows_bottom - rows_top + 16.0,
+        (rows_bottom - rows_top + 16.0).max(0.0),
     ));
     let mut y = rows_top;
     let mut shown_rows = 0usize;
@@ -2039,12 +2598,23 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             break;
         }
         shown_rows += 1;
-        text.draw(p, &text.fit(k, 12.5, 118.0), x, y, 12.5, t.text_muted);
+        text.draw(p, &text.fit(k, 12.5, 118.0), x, y, 12.5, tk.ink_muted);
         let vlines = text.wrap(v, 12.5, inner_w - 128.0, 2);
         for (i, line) in vlines.iter().enumerate() {
-            text.draw(p, line, x + 128.0, y + i as f32 * 16.0, 12.5, t.text);
+            text.draw(
+                p,
+                line,
+                x + 128.0,
+                y + i as f32 * 16.0,
+                12.5,
+                tk.ink_primary,
+            );
         }
         y += 22.0 + (vlines.len().saturating_sub(1) as f32) * 16.0;
+        p.fill_rect(
+            Rect::new(x, y - 6.0, inner_w, 1.0),
+            tk.border.with_alpha(90),
+        );
     }
     if shown_rows < rows.len() {
         text.draw(
@@ -2053,73 +2623,22 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             x,
             rows_bottom,
             12.5,
-            t.text_muted,
+            tk.ink_muted,
         );
     }
     p.pop_clip();
 
-    // Actions.
-    let toggle = if dev.status == Status::Disabled {
-        Action::Enable
-    } else {
-        Action::Disable
-    };
-    let toggle_block = action_block_reason(dev, toggle, app.permission);
-    let toggle_ok = toggle_block.is_none();
-    button(
-        app,
-        text,
-        p,
-        l.enable_btn,
-        toggle.label(),
-        Some(if toggle == Action::Enable {
-            Color::rgb(0x16, 0xa3, 0x4a)
-        } else if t.is_glass() {
-            BRAND
-        } else {
-            t.accent
-        }),
-        toggle_ok,
-    );
-    let uninstall_block = action_block_reason(dev, Action::Uninstall, app.permission);
-    let uninstall_ok = uninstall_block.is_none();
-    // Outlined danger button.
-    let ub = l.uninstall_btn;
-    p.rounded_rect(
-        ub,
-        10.0,
-        if uninstall_ok && ub.contains(app.hover) {
-            t.danger.with_alpha(36)
-        } else {
-            t.control
-        },
-    );
-    p.border(
-        ub,
-        10.0,
-        1.0,
-        t.danger.with_alpha(if uninstall_ok { 255 } else { 90 }),
-    );
-    text.draw_center(
-        p,
-        "Uninstall device",
-        ub.center().x,
-        ub.center().y + 5.0,
-        13.5,
-        t.danger.with_alpha(if uninstall_ok { 255 } else { 120 }),
-    );
-    // Diagnosis card: honest verdict + driver-update reality,
-    // anchored above the actions so properties never overlap it.
-    let diag = diagnose(dev);
+    // Diagnosis card (cached diagnose()).
+    let diag = app.cached_diagnosis(dev);
     let sev_color = match diag.severity {
-        Severity::Ok => Color::rgb(0x16, 0xa3, 0x4a),
-        Severity::Info => t.accent,
-        Severity::Warning => Color::rgb(0xd9, 0x77, 0x06),
-        Severity::Problem => t.danger,
+        Severity::Ok => tk.good,
+        Severity::Info => tk.teal,
+        Severity::Warning => tk.warn,
+        Severity::Problem => tk.danger,
     };
     let card = Rect::new(x, diag_top, inner_w, diag_h);
-    p.rounded_rect(card, 12.0, sev_color.with_alpha(22));
-    p.border(card, 12.0, 1.0, sev_color.with_alpha(140));
+    p.rounded_rect(card, 14.0, sev_color.with_alpha(22));
+    p.border(card, 14.0, 1.0, sev_color.with_alpha(140));
     p.rounded_rect(Rect::new(x, diag_top, 4.0, diag_h), 2.0, sev_color);
     text.draw(p, "DIAGNOSIS", x + 14.0, diag_top + 22.0, 10.5, sev_color);
     text.draw(
@@ -2128,11 +2647,11 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         x + 14.0,
         diag_top + 42.0,
         14.0,
-        t.text,
+        tk.ink_primary,
     );
     let mut dy = diag_top + 60.0;
     for line in text.wrap(&diag.detail, 12.0, inner_w - 28.0, 2) {
-        text.draw(p, &line, x + 14.0, dy, 12.0, t.text_muted);
+        text.draw(p, &line, x + 14.0, dy, 12.0, tk.ink_muted);
         dy += 16.0;
     }
     text.draw(
@@ -2141,12 +2660,57 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         x + 14.0,
         diag_top + diag_h - 14.0,
         11.5,
-        t.text_faint,
+        tk.ink_faint,
     );
-    // Update is always preflight-blocked today (no driver store, or
-    // not applicable); the button is disabled and the reason line
-    // above it says why. Clicking it still surfaces the reason in
-    // the status line via request_action.
+
+    // Actions (preflight reasons shown, never hidden).
+    let toggle = if dev.status == Status::Disabled {
+        Action::Enable
+    } else {
+        Action::Disable
+    };
+    let toggle_block = action_block_reason(dev, toggle, app.permission);
+    draw_button(
+        app,
+        text,
+        p,
+        l.enable_btn,
+        toggle.label(),
+        Some(if toggle == Action::Enable {
+            tk.good
+        } else {
+            tk.accent
+        }),
+        toggle_block.is_none(),
+    );
+    let uninstall_block = action_block_reason(dev, Action::Uninstall, app.permission);
+    let ub = l.uninstall_btn;
+    let urad = (ub.height() / 2.0).min(20.0);
+    p.rounded_rect(
+        ub,
+        urad,
+        if uninstall_block.is_none() && ub.contains(app.hover) {
+            tk.danger.with_alpha(36)
+        } else {
+            tk.surface_panel
+        },
+    );
+    p.border(
+        ub,
+        urad,
+        1.0,
+        tk.danger
+            .with_alpha(if uninstall_block.is_none() { 255 } else { 90 }),
+    );
+    text.draw_center(
+        p,
+        "Uninstall device",
+        ub.center().x,
+        ub.center().y + 5.0,
+        13.5,
+        tk.danger
+            .with_alpha(if uninstall_block.is_none() { 255 } else { 120 }),
+    );
     let update_block = action_block_reason(dev, Action::UpdateDriver, app.permission);
     if let Some(reason) = toggle_block
         .as_ref()
@@ -2159,10 +2723,10 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             x,
             l.update_btn.y() - 10.0,
             11.5,
-            t.text_faint,
+            tk.ink_faint,
         );
     }
-    button(
+    draw_button(
         app,
         text,
         p,
@@ -2173,8 +2737,116 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
 }
 
+fn draw_status_bar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let tk = app.tk();
+    let r = l.footer;
+    let rad = r.height() / 2.0;
+    if app.theme.is_glass() {
+        p.glass_panel(r, rad, tk.surface_chrome, 6.0);
+    } else {
+        p.rounded_rect(r, rad, tk.surface_chrome);
+    }
+    p.border(r, rad, 1.0, tk.border);
+    p.circle(Point::new(r.x() + 20.0, r.center().y), 4.0, tk.teal);
+    let hint = if app.status.is_empty() {
+        "Type to search · Up/Down select".to_string()
+    } else {
+        app.status.clone()
+    };
+    let keys = "F5 Refresh · Ctrl+P Problems · Ctrl+E Export · Ctrl+Z Undo";
+    let keys_w = text.width(keys, 12.0);
+    let show_keys = r.width() > keys_w + 420.0;
+    let max = if show_keys {
+        r.width() - keys_w - 72.0
+    } else {
+        r.width() - 48.0
+    };
+    text.draw(
+        p,
+        &text.fit(&hint, 13.0, max.max(40.0)),
+        r.x() + 34.0,
+        r.center().y + 5.0,
+        13.0,
+        tk.ink_muted,
+    );
+    if show_keys {
+        text.draw(
+            p,
+            keys,
+            r.right() - 20.0 - keys_w,
+            r.center().y + 4.5,
+            12.0,
+            tk.ink_faint,
+        );
+    }
+}
+
+fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let tk = app.tk();
+    let r = l.list;
+    p.rounded_rect(r, 16.0, tk.surface_bg_bottom);
+    p.border(r, 16.0, 1.0, tk.border);
+    let (title, body) = match app.ui_state {
+        DevmgrUiState::Loading => ("Scanning devices…", "Enumerating hardware and drivers."),
+        DevmgrUiState::Empty => (
+            "No devices found",
+            "Attach hardware or check permissions, then Refresh.",
+        ),
+        DevmgrUiState::Error => (
+            "Could not read devices",
+            if app.status.is_empty() {
+                "The device inventory failed. Refresh to retry."
+            } else {
+                &app.status
+            },
+        ),
+        DevmgrUiState::Ready => return,
+    };
+    if app.ui_state == DevmgrUiState::Loading {
+        for i in 0..3 {
+            p.circle(
+                Point::new(r.center().x - 18.0 + i as f32 * 18.0, r.center().y - 44.0),
+                5.0,
+                if i == 1 { tk.accent } else { tk.track },
+            );
+        }
+    } else {
+        category_icon(
+            p,
+            None,
+            Point::new(r.center().x, r.center().y - 44.0),
+            tk.ink_faint,
+        );
+    }
+    text.draw_center(
+        p,
+        title,
+        r.center().x,
+        r.center().y + 2.0,
+        18.0,
+        tk.ink_primary,
+    );
+    text.draw_center(
+        p,
+        &text.fit(body, 13.0, r.width() - 80.0),
+        r.center().x,
+        r.center().y + 26.0,
+        13.0,
+        tk.ink_muted,
+    );
+    draw_button(
+        app,
+        text,
+        p,
+        l.state_btn,
+        app.locale.tr("refresh"),
+        Some(tk.accent),
+        true,
+    );
+}
+
 fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: &ConfirmState) {
-    let t = &app.theme;
+    let tk = app.tk();
     let action = state.action;
     // Dim the chrome; the dialog itself is fully opaque in every theme.
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
@@ -2186,8 +2858,13 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
         28.0,
         Color::BLACK.with_alpha(140),
     );
-    p.rounded_rect(d, 16.0, t.dialog_surface());
-    p.border(d, 16.0, 1.0, t.border);
+    let surface = if app.theme.is_glass() {
+        tk.surface_bg_bottom
+    } else {
+        tk.surface_panel
+    };
+    p.rounded_rect(d, 16.0, surface);
+    p.border(d, 16.0, 1.0, tk.border);
     // Identity comes from the snapshot the confirmation was issued
     // for, sanitized: the dialog must name the exact device (name,
     // id and location), not whatever the list now shows.
@@ -2198,7 +2875,7 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
         d.x() + 24.0,
         d.y() + 42.0,
         19.0,
-        t.text,
+        tk.ink_primary,
     );
     let body = match action {
         Action::Disable => format!(
@@ -2220,7 +2897,7 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
             d.x() + 24.0,
             d.y() + 72.0 + i as f32 * 20.0,
             14.0,
-            t.text_muted,
+            tk.ink_muted,
         );
     }
     // Identity lines wrap (never fit-truncate the distinguishing
@@ -2237,7 +2914,7 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
             d.x() + 24.0,
             d.y() + 148.0 + i as f32 * 16.0,
             12.5,
-            t.text_muted,
+            tk.ink_muted,
         );
     }
     let loc_line = format!(
@@ -2255,7 +2932,7 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
             d.x() + 24.0,
             d.y() + 182.0 + i as f32 * 16.0,
             12.5,
-            t.text_muted,
+            tk.ink_muted,
         );
     }
     if w < DIALOG_MIN_W || h < DIALOG_MIN_H {
@@ -2265,29 +2942,71 @@ fn draw_confirm(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, state: 
             d.x() + 24.0,
             d.y() + 222.0,
             12.5,
-            t.danger,
+            tk.danger,
         );
     }
     let (cancel, confirm) = dialog_buttons(d);
-    button(app, text, p, cancel, "Cancel", None, true);
-    button(
+    draw_button(app, text, p, cancel, "Cancel", None, true);
+    draw_button(
         app,
         text,
         p,
         confirm,
         action.label(),
         Some(if action == Action::Uninstall {
-            Color::rgb(0xdc, 0x26, 0x26)
-        } else if t.is_glass() {
-            BRAND
+            tk.danger
         } else {
-            t.accent
+            tk.accent
         }),
         true,
     );
 }
 
-// ---------- input ----------
+// ---------- input (hit_* region functions) ----------
+/// hit_toolbar: command pill + toolbar + cards. Returns true if consumed.
+fn hit_toolbar(app: &mut App, l: &Layout, pt: Point) -> bool {
+    if l.locale_btn.contains(pt) {
+        app.locale = match app.locale {
+            Locale::En => Locale::Fr,
+            Locale::Fr => Locale::De,
+            Locale::De => Locale::Es,
+            Locale::Es => Locale::En,
+        };
+        app.save_prefs();
+        return true;
+    }
+    if l.accent_btn.contains(pt) {
+        app.accent = app.accent.next();
+        return true;
+    }
+    for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
+        .iter()
+        .enumerate()
+    {
+        if l.theme_btns[i].contains(pt) {
+            if app.theme.kind != *kind {
+                app.theme = suite::theme_for(*kind);
+                app.save_prefs();
+            }
+            return true;
+        }
+    }
+    if l.refresh_btn.contains(pt) {
+        app.ui_state = DevmgrUiState::Ready;
+        app.refresh();
+        return true;
+    }
+    if l.problems_btn.contains(pt) {
+        app.toggle_problems();
+        return true;
+    }
+    if l.rescan_btn.contains(pt) {
+        app.request_action(Action::Rescan);
+        return true;
+    }
+    false
+}
+
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     // Any click is an intervening action for an armed undo.
@@ -2302,37 +3021,28 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
         return;
     }
-    let l = layout(w, h);
+    let l = layout_content(w, h);
     app.page = page_size(&l);
-    for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
-        .iter()
-        .enumerate()
-    {
-        if l.theme_btns[i].contains(pt) {
-            if app.theme.kind != *kind {
-                app.theme = match kind {
-                    ThemeKind::Light => suite::theme_for(ThemeKind::Light),
-                    ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
-                    ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
-                };
-                app.save_prefs();
-            }
-            return;
-        }
+    if hit_toolbar(app, &l, pt) {
+        return;
     }
-    if l.refresh_btn.contains(pt) {
+    // Forced-state overlay: its Refresh button is live.
+    if app.ui_state != DevmgrUiState::Ready && l.state_btn.contains(pt) {
+        app.ui_state = DevmgrUiState::Ready;
         app.refresh();
         return;
     }
-    if l.rescan_btn.contains(pt) {
-        app.request_action(Action::Rescan);
-        return;
-    }
-    // Sidebar categories.
+    // Sidebar categories (cached counts, same rows as drawn).
     if l.sidebar.contains(pt) {
-        let counts = app.mgr.category_counts();
+        app.ensure_cache();
         let mut cats: Vec<Option<Category>> = vec![None];
-        cats.extend(counts.iter().map(|(c, _)| Some(*c)));
+        cats.extend(
+            app.cache
+                .borrow()
+                .category_counts
+                .iter()
+                .map(|(c, _)| Some(*c)),
+        );
         let idx = ((y - l.sidebar.y() - 42.0) / cat_row_h()).floor();
         // Only rows actually drawn are clickable.
         let row_bottom = l.sidebar.y() + 42.0 + (idx + 1.0) * cat_row_h() - 4.0;
@@ -2370,15 +3080,16 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
     }
-    // Device list.
+    // Device list (cached visible indices, same rows as drawn).
     if l.list.contains(pt) {
-        let row = ((y - l.list.y() - 8.0) / row_h()).floor();
+        let row = ((y - l.list.y() - LIST_HEAD_H - 4.0) / row_h()).floor();
         if row < 0.0 || row as usize >= page_size(&l) {
             return;
         }
+        app.ensure_cache();
         let idx = app.scroll + row as usize;
-        let vis = app.visible();
-        if let Some(dev) = vis.get(idx) {
+        let dev_idx = app.cache.borrow().visible_idx.get(idx).copied();
+        if let Some(dev) = dev_idx.and_then(|i| app.mgr.devices().get(i)) {
             app.selected = Some(dev.id.clone());
             app.confirm = None;
             app.disarm_undo();
@@ -2467,8 +3178,38 @@ fn print_once(args: &Args) -> bool {
     print_stdout(&out)
 }
 
-fn render_png(app: &App, text: &Text, path: &str) {
-    let (w, h) = (1240u32, 780u32);
+fn render_png(app: &mut App, text: &Text, path: &str) {
+    // Render-QA env (diskmgr pattern): size + forced state.
+    if let Some(v) = env_var("CRABBY_DEVMGR_RENDER_STATE") {
+        app.ui_state = match v {
+            Ok(v) if v.is_empty() => DevmgrUiState::Ready,
+            Ok(v) if v == "empty" => DevmgrUiState::Empty,
+            Ok(v) if v == "error" => DevmgrUiState::Error,
+            Ok(v) if v == "loading" => DevmgrUiState::Loading,
+            _ => {
+                print_stderr(
+                    "crabby-devmgr: CRABBY_DEVMGR_RENDER_STATE value is not a known state\n",
+                );
+                std::process::exit(2);
+            }
+        };
+        if app.ui_state == DevmgrUiState::Error && app.status.is_empty() {
+            app.status = "inventory read failed (render QA)".into();
+        }
+    }
+    let (w, h) = match env_var("CRABBY_DEVMGR_RENDER_SIZE") {
+        Some(Ok(v)) if !v.is_empty() => parse_render_size(&v).unwrap_or_else(|| {
+            print_stderr(
+                "crabby-devmgr: CRABBY_DEVMGR_RENDER_SIZE must be WxH within 900x600..3840x2160\n",
+            );
+            std::process::exit(2);
+        }),
+        Some(Ok(_)) | None => (1240, 780),
+        Some(Err(())) => {
+            print_stderr("crabby-devmgr: CRABBY_DEVMGR_RENDER_SIZE is not valid UTF-8\n");
+            std::process::exit(2);
+        }
+    };
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
@@ -2544,13 +3285,29 @@ fn main() {
         .or_else(|| parse_theme(&prefs.theme))
         .unwrap_or(ThemeChoice::Glass);
     let locale = args.locale.unwrap_or(prefs.locale);
-    let app = App::with_locale(
+    let mut app = App::with_locale(
         theme_from(choice),
         args.search.clone(),
         args.category.or(prefs.category),
         locale,
         args.problems_only || prefs.problems_only,
     );
+    // Accent token (GUI/render only; validated, never echoed).
+    match env_var("CRABBY_DEVMGR_ACCENT") {
+        None => {}
+        Some(Ok(v)) if v.is_empty() => {}
+        Some(Ok(v)) => match AccentChoice::parse(&v) {
+            Some(a) => app.accent = a,
+            None => {
+                print_stderr("crabby-devmgr: CRABBY_DEVMGR_ACCENT value is not a known accent\n");
+                std::process::exit(2);
+            }
+        },
+        Some(Err(())) => {
+            print_stderr("crabby-devmgr: CRABBY_DEVMGR_ACCENT is not valid UTF-8\n");
+            std::process::exit(2);
+        }
+    }
     let text = if rendering {
         Text::load_hermetic()
     } else {
@@ -2558,7 +3315,7 @@ fn main() {
     };
 
     if let Mode::Render(path) = &resolved.mode {
-        render_png(&app, &text, path);
+        render_png(&mut app, &text, path);
         return;
     }
 
@@ -2578,16 +3335,31 @@ fn main() {
         }
     };
     let (mut w, mut h) = window.size();
-    let mut app = app;
+    // Shared FramePacer (motion.* token) coalesces redraw bursts
+    // (hover/wheel floods) to the display rate; two retained
+    // framebuffers + DamageSet present only changed regions.
+    let mut pacer = suite::motion::frame_pacer();
+    pacer.request_redraw();
+    let mut front = Framebuffer::new(1, 1);
+    let mut back = Framebuffer::new(1, 1);
     loop {
-        let mut dirty = true;
-        app.page = page_size(&layout(w as f32, h as f32));
+        let mut dirty = false;
+        app.page = page_size(&layout_content(w as f32, h as f32));
         // Expiry with no following event must still redraw, or
         // the cancelled dialog stays on screen indefinitely.
         let expired = app.expire_pending(Instant::now());
-        let event = window.next_event(Duration::from_millis(200));
-        if event.is_none() && !expired {
-            dirty = false;
+        if expired {
+            dirty = true;
+        }
+        // Sleep until the next frame is due (capped so confirmation
+        // expiry is still noticed with no following event).
+        let wait = pacer
+            .wait_duration(Instant::now())
+            .unwrap_or(Duration::from_millis(200))
+            .min(Duration::from_millis(200));
+        let event = window.next_event(wait);
+        if event.is_some() {
+            dirty = true;
         }
         match event {
             Some(Event::Close) => break,
@@ -2606,7 +3378,7 @@ fn main() {
             Some(Event::Wheel { delta_y, .. }) => {
                 if app.confirm.is_none() {
                     app.disarm_undo();
-                    let page = page_size(&layout(w as f32, h as f32));
+                    let page = page_size(&layout_content(w as f32, h as f32));
                     let n = app.visible().len();
                     let max_scroll = n.saturating_sub(page);
                     let step = (delta_y * 3.0).round() as i32;
@@ -2623,7 +3395,7 @@ fn main() {
                 pressed: true,
                 modifiers,
             }) => {
-                let page = page_size(&layout(w as f32, h as f32));
+                let page = page_size(&layout_content(w as f32, h as f32));
                 // Confirmation is modal for keyboard too: refresh/
                 // undo/export must not change state under the dialog.
                 // Enter confirms only unmodified (no Ctrl/Alt/Shift/
@@ -2681,11 +3453,28 @@ fn main() {
             _ => {}
         }
         if dirty {
+            pacer.request_redraw();
+        }
+        if pacer.take_due(Instant::now()) {
             let scale = window.scale_factor();
-            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
-            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
-            draw(&app, &text, &mut fb, w as f32, h as f32, scale);
-            window.present(fb.pixels(), pw, ph);
+            let (pw, ph) = (
+                ((w as f32 * scale) as u32).max(1),
+                ((h as f32 * scale) as u32).max(1),
+            );
+            if back.width() != pw || back.height() != ph {
+                back = Framebuffer::new(pw, ph);
+            }
+            draw(&app, &text, &mut back, w as f32, h as f32, scale);
+            // invalidate_region: present only the damaged bounding
+            // region; an identical frame presents nothing.
+            let damage = back.compute_damage(&front);
+            if let Some(region) = damage
+                .bounding_rect()
+                .and_then(|r| r.to_present_region(pw, ph))
+            {
+                window.present_region(back.pixels(), pw, ph, region);
+            }
+            std::mem::swap(&mut front, &mut back);
         }
     }
 }
@@ -3159,5 +3948,82 @@ mod devmgr6_tests {
         assert!(snap.matches(&d));
         d.properties[0].1 = "VID_2".into();
         assert!(!snap.matches(&d));
+    }
+}
+
+#[cfg(test)]
+mod devmgr_ui_tests {
+    use super::*;
+
+    fn overlaps(a: Rect, b: Rect) -> bool {
+        a.x() < b.right() && b.x() < a.right() && a.y() < b.bottom() && b.y() < a.bottom()
+    }
+
+    #[test]
+    fn layout_fits_laptop_and_desktop() {
+        for (w, h) in [
+            (1366.0, 768.0),
+            (2560.0, 1440.0),
+            (1180.0, 740.0),
+            (900.0, 600.0),
+        ] {
+            let l = layout_content(w, h);
+            for r in [
+                l.command_pill,
+                l.search,
+                l.problems_btn,
+                l.rescan_btn,
+                l.sidebar,
+                l.list,
+                l.detail,
+                l.footer,
+            ] {
+                assert!(r.x() >= 0.0 && r.right() <= w + 0.5, "{w}x{h}: {r:?}");
+                assert!(r.y() >= 0.0 && r.bottom() <= h + 0.5, "{w}x{h}: {r:?}");
+            }
+            assert!(!overlaps(l.sidebar, l.list));
+            assert!(!overlaps(l.list, l.detail));
+            assert!(!overlaps(l.search, l.problems_btn));
+            assert!(!overlaps(l.problems_btn, l.rescan_btn));
+            for pair in l.cards.windows(2) {
+                assert!(!overlaps(pair[0], pair[1]));
+            }
+            assert!(page_size(&l) >= 1);
+            // Detail actions stay inside the detail panel.
+            for r in [l.enable_btn, l.uninstall_btn, l.update_btn] {
+                assert!(r.x() >= l.detail.x() && r.right() <= l.detail.right() + 0.5);
+                assert!(r.bottom() <= l.detail.bottom() + 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn tokens_and_accent_cycle() {
+        assert_eq!(AccentChoice::parse("coral"), Some(AccentChoice::Coral));
+        assert_eq!(AccentChoice::parse("teal"), Some(AccentChoice::Teal));
+        assert_eq!(AccentChoice::parse("bogus"), None);
+        let mut a = AccentChoice::Coral;
+        for _ in 0..4 {
+            a = a.next();
+        }
+        assert_eq!(a, AccentChoice::Coral);
+        // Every theme resolves distinct surface/ink tokens and the
+        // accent choice actually changes the accent token.
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let coral = tokens_for(kind, AccentChoice::Coral);
+            let teal = tokens_for(kind, AccentChoice::Teal);
+            assert_ne!(coral.accent, teal.accent);
+            assert_ne!(coral.surface_panel, coral.ink_primary);
+        }
+    }
+
+    #[test]
+    fn render_size_bounds() {
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
+        assert_eq!(parse_render_size("100x100"), None);
+        assert_eq!(parse_render_size("9999x1440"), None);
+        assert_eq!(parse_render_size("wide"), None);
+        assert_eq!(parse_render_size("2560"), None);
     }
 }
