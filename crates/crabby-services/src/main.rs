@@ -28,7 +28,8 @@ use crabby_suite_ui::{
     wash_alpha, AccentChoice,
 };
 use crabby_suite_ui::{
-    content, dialog, elevation, hover_fill, icon_token, radius_token, stroke, HoverFades,
+    content, dialog, elevation, hover_fill, icon_token, panel_size, radius_token, stroke,
+    HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -1121,7 +1122,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
         Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
     ];
     let accent_btn = Rect::new(tx - 48.0, 20.0, 36.0, 36.0);
-    let card_h = 86.0;
+    let card_h = panel_size::STAT_H;
     let card_w = (cw - 36.0) / 4.0;
     let cards = [
         Rect::new(cx, content.y(), card_w, card_h),
@@ -1133,7 +1134,7 @@ fn layout_content(w: f32, h: f32) -> Layout {
     let main_y = search.bottom() + 14.0;
     let status_bar = Rect::new(cx, h - 48.0, cw, 36.0);
     let main_h = (status_bar.y() - 12.0 - main_y).max(80.0);
-    let detail_w = 368.0_f32.min(cw * 0.42);
+    let detail_w = panel_size::DETAIL_W.min(cw * 0.42);
     let table = Rect::new(cx, main_y, (cw - detail_w - 16.0).max(160.0), main_h);
     let detail = Rect::new(table.right() + 16.0, main_y, detail_w, main_h);
     let bw = (detail_w - 36.0) / 2.0;
@@ -1603,7 +1604,12 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 /// error Refresh is the real refresh click target in pill).
 fn draw_state(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let pal = app_palette(app.theme.kind);
-    let card = Rect::new(l.content.center().x - 300.0, 300.0, 600.0, 220.0);
+    let card = Rect::new(
+        l.content.center().x - panel_size::STATE_W / 2.0,
+        300.0,
+        panel_size::STATE_W,
+        panel_size::STATE_H,
+    );
     p.rounded_rect(card, radius_token(18.0), pal.content.with_alpha(255));
     p.border(card, radius_token(18.0), stroke::HAIRLINE, pal.line);
     suite::crab_mark(
@@ -3632,5 +3638,21 @@ mod dialog_token_tests {
         assert_eq!(dialog::CONFIRM_LG.width, 540.0);
         assert_eq!(dialog::CONFIRM_LG.height, 320.0);
         assert_eq!(dialog::EDGE_MARGIN, 48.0);
+    }
+}
+
+#[cfg(test)]
+mod panel_token_tests {
+    use crabby_suite_ui::panel_size;
+
+    #[test]
+    fn panel_levels_pinned() {
+        // layout.panel.size.* levels pin the exact fixed
+        // panel/card dimensions this app drew before
+        // adoption; nominal, not density-scaled.
+        assert_eq!(panel_size::STAT_H, 86.0);
+        assert_eq!(panel_size::DETAIL_W, 368.0);
+        assert_eq!(panel_size::STATE_W, 600.0);
+        assert_eq!(panel_size::STATE_H, 220.0);
     }
 }
