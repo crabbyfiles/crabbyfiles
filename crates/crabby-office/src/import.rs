@@ -3258,6 +3258,19 @@ fn xlsx_sheet(
                     unsupported = true;
                     continue;
                 };
+                // colId is relative to the range start; a
+                // hostile value overflows `col`
+                // (panic in debug, wrap in release) or names
+                // a column outside the filter range. Skip
+                // it with the honest warning.
+                let Some(col) = lo
+                    .col
+                    .checked_add(col_id)
+                    .filter(|c| *c <= hi.col)
+                else {
+                    unsupported = true;
+                    continue;
+                };
                 if let Some(top10) = fc.child("top10") {
                     let count = top10
                         .attr("val")
@@ -3270,7 +3283,7 @@ fn xlsx_sheet(
                         Some(top) => {
                             filter
                                 .criteria
-                                .insert(lo.col + col_id, ColumnFilter::top(top));
+                                .insert(col, ColumnFilter::top(top));
                         }
                         None => unsupported = true,
                     }
@@ -3295,7 +3308,7 @@ fn xlsx_sheet(
                                 _ => dxf_font,
                             };
                             filter.criteria.insert(
-                                lo.col + col_id,
+                                col,
                                 ColumnFilter::colour(ColourFilter { colour, font }),
                             );
                         }
@@ -3318,7 +3331,7 @@ fn xlsx_sheet(
                     match kind {
                         Some(kind) if !kind.needs_reference() || val.is_some() => {
                             filter.criteria.insert(
-                                lo.col + col_id,
+                                col,
                                 ColumnFilter::dynamic(DynamicFilter {
                                     kind,
                                     reference_serial: None,
@@ -3346,7 +3359,7 @@ fn xlsx_sheet(
                         let and = custom.attr("and") == Some("1");
                         filter
                             .criteria
-                            .insert(lo.col + col_id, ColumnFilter::custom(criteria, and));
+                            .insert(col, ColumnFilter::custom(criteria, and));
                     }
                     continue;
                 }
@@ -3359,7 +3372,7 @@ fn xlsx_sheet(
                     let blanks = filters.attr("blank") == Some("1");
                     filter
                         .criteria
-                        .insert(lo.col + col_id, ColumnFilter::values(allowed, blanks));
+                        .insert(col, ColumnFilter::values(allowed, blanks));
                 }
             }
             if unsupported {
@@ -6834,7 +6847,16 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                     }
                 }
                 for (field, conds) in by_field {
-                    let col = lo.col + field;
+                    // Same overflow/out-of-range guard as
+                    // the XLSX colId path.
+                    let Some(col) = lo
+                        .col
+                        .checked_add(field)
+                        .filter(|c| *c <= hi.col)
+                    else {
+                        unsupported = true;
+                        continue;
+                    };
                     // Top/bottom values/percent (Leap-18):
                     // a lone such condition is the column's
                     // whole criterion.
@@ -8066,6 +8088,95 @@ mod tests {
         );
         assert!(
             !report.warnings.iter().any(|w| w.contains("unmerged")),
+            "{:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn xlsx_autofilter_col_id_overflow_is_skipped_not_panicking() {
+        // Hostile small sheet: filter starts at column B
+        // (lo.col = 1), so colId = u32::MAX makes the unchecked
+        // `col` overflow (panic in debug, wrap to
+        // column A in release). An in-range column must still
+        // import; the overflowing and merely out-of-range
+        // columns must be skipped with the honest warning.
+        let workbook = r#"<workbook xmlns="urn:x" xmlns:r="urn:r">
+<sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let rels = r#"<Relationships xmlns="urn:x">
+<Relationship Id="rId1" Type="urn:worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+        let sheet1 = r#"<worksheet xmlns="urn:x"><sheetData>
+<row r="1"><c r="B1" t="inlineStr"><is><t>Region</t></is></c></row>
+</sheetData>
+<autoFilter ref="B1:C3">
+<filterColumn colId="0"><filters><filter val="North"/></filters></filterColumn>
+<filterColumn colId="4294967295"><filters><filter val="Evil"/></filters></filterColumn>
+<filterColumn colId="5"><filters><filter val="Far"/></filters></filterColumn>
+</autoFilter></worksheet>"#;
+        let bytes = zip(&[
+            (
+                "[Content_Types].xml",
+                r#"<Types xmlns="urn:x"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#,
+            ),
+            ("xl/workbook.xml", workbook),
+            ("xl/_rels/workbook.xml.rels", rels),
+            ("xl/worksheets/sheet1.xml", sheet1),
+        ]);
+        let (sheets, report) = import_xlsx_bytes(&bytes).unwrap();
+        let filter = sheets[0].filter.as_ref().expect("filter imported");
+        assert_eq!(
+            filter.criteria.keys().copied().collect::<Vec<_>>(),
+            vec![1],
+            "only the in-range column B criterion survives"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("some AutoFilter criteria were not imported")),
+            "{:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn ods_database_range_field_number_overflow_is_skipped_not_panicking() {
+        // Same unchecked `lo.col + field` shape as the XLSX
+        // colId path: range starts at column B, field-number
+        // is u32::MAX.
+        let content = r#"<?xml version="1.0"?>
+<office:document-content xmlns:office="urn:o" xmlns:text="urn:t"
+  xmlns:table="urn:tb">
+<office:body><office:spreadsheet>
+<table:table table:name="Data">
+<table:table-row>
+<table:table-cell/><table:table-cell office:value-type="string"><text:p>Region</text:p></table:table-cell>
+</table:table-row>
+</table:table>
+<table:database-ranges>
+<table:database-range table:name="DB" table:target-range-address="Data.B1:Data.C3">
+<table:filter><table:filter-and>
+<table:filter-or><table:filter-condition table:field-number="0" table:value="North" table:operator="="/></table:filter-or>
+<table:filter-or><table:filter-condition table:field-number="4294967295" table:value="Evil" table:operator="="/></table:filter-or>
+<table:filter-or><table:filter-condition table:field-number="5" table:value="Far" table:operator="="/></table:filter-or>
+</table:filter-and></table:filter>
+</table:database-range>
+</table:database-ranges>
+</office:spreadsheet></office:body></office:document-content>"#;
+        let bytes = zip(&[("mimetype", ODS_MIME), ("content.xml", content)]);
+        let (sheets, report) = import_ods_bytes(&bytes).unwrap();
+        let filter = sheets[0].filter.as_ref().expect("filter imported");
+        assert_eq!(
+            filter.criteria.keys().copied().collect::<Vec<_>>(),
+            vec![1],
+            "only the in-range column B criterion survives"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("some database-range filter conditions were not imported")),
             "{:?}",
             report.warnings
         );
