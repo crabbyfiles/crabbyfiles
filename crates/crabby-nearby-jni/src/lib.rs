@@ -49,14 +49,26 @@
 //! lockout interval elapses: it clears when Kotlin presents a
 //! *different* PIN (rotation, detected by fingerprint), which
 //! also invalidates every live responder (PIN and token: the
-//! pair rotates together). A rotation candidate whose share is
+//! pair rotates together; initiators survive presentation
+//! rotation, since a new-secret initiator may start before it
+//! commits, but explicit `nativeRotate` invalidates them and
+//! taken token verifies / initiator finishes are epoch-gated
+//! at delivery). A rotation candidate whose share is
 //! malformed, or that is refused for capacity, does *not*
-//! commit the rotation — the old budget and responders stand.
-//! The PIN fingerprint is cleared once the budget is idle
-//! (no failures, exhaustion, in-flight, or pending attempts),
-//! so a deterministic hash of a 6-digit PIN is not retained
-//! indefinitely; re-adopting a fingerprint after an idle clear
-//! displaces nothing. Expiry
+//! commit the rotation — the old budget and responders stand,
+//! including under concurrent presentation races: the
+//! committing reserve is epoch-conditional, and concurrent
+//! rotation-candidate share validation is capped. Rotating
+//! back to a recently exhausted PIN does not recycle its
+//! budget (only explicit `nativeRotate` clears that memory),
+//! and a stale verify from an older generation (A→B→A
+//! included) neither delivers a PSK nor spends/clears the
+//! current budget. The PIN fingerprint is keyed per process
+//! and cleared once the budget is idle (no failures,
+//! exhaustion, in-flight, pending attempts, or live token
+//! responders), so it is not retained indefinitely;
+//! re-adopting a fingerprint after an idle clear displaces
+//! nothing. Expiry
 //! is lazy — pruned on every export, not by a timer — so Kotlin
 //! must still `close` states it abandons and wipe its own
 //! secret/PSK `ByteArray`s; Rust can only wipe the copies it
@@ -114,6 +126,12 @@ struct Entry {
     /// generation neither blocks nor decrements the new
     /// generation's pending count (A→B→A included).
     pin_generation: u64,
+    /// Explicit-rotation epoch at reserve time. Presentation
+    /// rotation displaces responders only and must not kill
+    /// a new-secret initiator started before it commits, so
+    /// initiator finish is gated on this epoch (bumped only
+    /// by `nativeRotate`), not the PIN generation.
+    rotate_epoch: u64,
     /// `None` while the slot is reserved and the PAKE crypto
     /// is still running outside the lock. Boxed so registry
     /// moves copy a pointer, not inline secret scalars.
@@ -147,6 +165,18 @@ struct Registry {
     /// to. Only ever compared for equality; the PIN itself is
     /// not stored.
     pin_fingerprint: Option<u64>,
+    /// Rotation candidates currently validating their share
+    /// before reserving (crypto outside the lock). Capped so
+    /// a concurrent rotation-candidate flood cannot burn
+    /// unbounded PAKE arithmetic bypassing the slot caps.
+    rotation_precompute: u32,
+    rotate_epoch: u64,
+    /// Recently exhausted PIN fingerprints (ring): rotating
+    /// away and back must not recycle a fresh guessing
+    /// budget for the same PIN. Cleared only by explicit
+    /// `nativeRotate`, which asserts a genuine pair rotation.
+    exhausted_fingerprints: [Option<u64>; 4],
+    exhausted_next: usize,
 }
 
 impl Registry {
@@ -159,6 +189,10 @@ impl Registry {
             pin_generation: 0,
             pin_exhausted: false,
             pin_fingerprint: None,
+            rotation_precompute: 0,
+            rotate_epoch: 0,
+            exhausted_fingerprints: [None; 4],
+            exhausted_next: 0,
         }
     }
     fn occupied(&self) -> usize {
@@ -180,10 +214,21 @@ impl Registry {
     /// holds the lock. Re-adoption after a clear is not
     /// rotation (see `reserve`).
     fn maybe_clear_pin_fingerprint_locked(&mut self) {
+        // Not while a token responder is live: clearing would
+        // make a later real PIN change mere adoption, and the
+        // old-token responder would survive it undisplaced.
+        // Retaining the (keyed) fingerprint lets that change
+        // be detected as rotation; re-presenting the same PIN
+        // is not rotation and the token still survives.
         if self.pin_failures == 0
             && !self.pin_exhausted
             && self.pin_pending == 0
             && self.pin_in_flight() == 0
+            && !self
+                .slots
+                .iter()
+                .flatten()
+                .any(|e| e.role == Role::Responder && !e.pin_responder)
         {
             self.pin_fingerprint = None;
         }
@@ -203,6 +248,12 @@ impl Registry {
         if self.pin_failures >= MAX_PIN_ATTEMPTS && !self.pin_exhausted {
             self.pin_exhausted = true;
             self.pin_locked_until = now.checked_add(PIN_LOCKOUT);
+            if let Some(fingerprint) = self.pin_fingerprint {
+                if !self.exhausted_fingerprints.contains(&Some(fingerprint)) {
+                    self.exhausted_fingerprints[self.exhausted_next] = Some(fingerprint);
+                    self.exhausted_next = (self.exhausted_next + 1) % 4;
+                }
+            }
         }
     }
 }
@@ -285,6 +336,7 @@ fn prune_locked(registry: &mut Registry, now: std::time::Instant) -> [Option<Ent
     let mut next = 0;
     let mut budget_spent = 0u32;
     let current_fingerprint = registry.pin_fingerprint;
+    let current_generation = registry.pin_generation;
     for slot in registry.slots.iter_mut() {
         let stale = matches!(
             slot,
@@ -298,7 +350,8 @@ fn prune_locked(registry: &mut Registry, now: std::time::Instant) -> [Option<Ent
                 Some(entry)
                     if entry.pin_responder && entry.state.is_some()
             ) && entry.as_ref().map(|e| e.pin_fingerprint)
-                == Some(current_fingerprint);
+                == Some(current_fingerprint)
+                && entry.as_ref().map(|e| e.pin_generation) == Some(current_generation);
             if spends_budget {
                 budget_spent = budget_spent.saturating_add(1);
             }
@@ -415,12 +468,14 @@ fn lock_states() -> std::sync::MutexGuard<'static, Registry> {
                 let mut cleared: [Option<Entry>; MAX_STATES] = [const { None }; MAX_STATES];
                 let mut budget_spent = 0u32;
                 let current_fingerprint = guard.pin_fingerprint;
+                let current_generation = guard.pin_generation;
                 for (dst, slot) in cleared.iter_mut().zip(guard.slots.iter_mut()) {
                     *dst = slot.take();
                     if matches!(
                         dst,
                         Some(entry) if entry.pin_responder && entry.state.is_some()
                     ) && dst.as_ref().map(|e| e.pin_fingerprint) == Some(current_fingerprint)
+                        && dst.as_ref().map(|e| e.pin_generation) == Some(current_generation)
                     {
                         budget_spent = budget_spent.saturating_add(1);
                     }
@@ -540,18 +595,34 @@ fn reserve_refused(
         }
     }
     if pin_responder {
+        if rotation
+            && pin_fingerprint.is_some()
+            && registry.exhausted_fingerprints.contains(&pin_fingerprint)
+        {
+            // Rotating back to a recently exhausted PIN does
+            // not re-arm its guessing budget.
+            return true;
+        }
         // Rotation displaces every live responder before the
         // slot is taken, so they do not count against the
         // candidate: otherwise a token flood plus old-PIN
         // responders at the role/total cap would fast-path
         // refuse the very rotation that clears them.
+        // Initiators survive presentation rotation: a
+        // new-secret initiator may legitimately start before
+        // the responder rotation commits.
         let displaced = if rotation {
             registry.responder_occupied()
         } else {
             0
         };
+        let displaced_role = if role == Role::Responder {
+            displaced
+        } else {
+            0
+        };
         registry.occupied() - displaced >= MAX_STATES
-            || registry.role_occupied(role) - displaced >= MAX_ROLE_STATES
+            || registry.role_occupied(role) - displaced_role >= MAX_ROLE_STATES
     } else {
         // Preserve PIN slots: non-PIN starts stop short of the
         // total, and token responders stop short of the role
@@ -567,6 +638,39 @@ fn reserve_refused(
 }
 
 fn reserve(role: Role, pin_responder: bool, pin_fingerprint: Option<u64>) -> Option<i64> {
+    reserve_epoch(role, pin_responder, pin_fingerprint, None, false)
+}
+
+/// Reserve, optionally conditional on the PIN epoch
+/// `(generation, fingerprint)` still being current: a
+/// rotation candidate validated its share outside the lock,
+/// and if a rotation (explicit or presentation-detected)
+/// committed meanwhile, the stale candidate must not
+/// resurrect the rotated-away PIN or rotate the new
+/// generation back. The caller may retry as a fresh start.
+fn reserve_epoch(
+    role: Role,
+    pin_responder: bool,
+    pin_fingerprint: Option<u64>,
+    expected_epoch: Option<(u64, Option<u64>)>,
+    strict_epoch: bool,
+) -> Option<i64> {
+    // Epoch refusal: strict for prevalidated rotation
+    // candidates (any epoch change refuses). Non-strict for
+    // ordinary PIN starts, whose share is validated only
+    // after reserve: refuse only if the epoch changed *and*
+    // this reserve would now commit a rotation, so a
+    // malformed share can never commit rotation through a
+    // check-then-reserve race, while concurrent same-PIN
+    // starts and adoption races still proceed.
+    let epoch_refused = |registry: &Registry| {
+        expected_epoch.is_some_and(|epoch| {
+            epoch != (registry.pin_generation, registry.pin_fingerprint)
+                && (strict_epoch
+                    || (registry.pin_fingerprint.is_some()
+                        && pin_fingerprint != registry.pin_fingerprint))
+        })
+    };
     // Fast refusal without drawing a handle.
     {
         let (refused, expired) = {
@@ -574,7 +678,8 @@ fn reserve(role: Role, pin_responder: bool, pin_fingerprint: Option<u64>) -> Opt
             let now = std::time::Instant::now();
             let expired = prune_locked(&mut registry, now);
             (
-                reserve_refused(&registry, role, pin_responder, pin_fingerprint, now),
+                epoch_refused(&registry)
+                    || reserve_refused(&registry, role, pin_responder, pin_fingerprint, now),
                 expired,
             )
         };
@@ -612,7 +717,8 @@ fn reserve(role: Role, pin_responder: bool, pin_fingerprint: Option<u64>) -> Opt
             // rotation side effect: a refused or colliding
             // candidate must not reset the budget or displace
             // live responders it never replaces.
-            let refused = reserve_refused(&registry, role, pin_responder, pin_fingerprint, now);
+            let refused = epoch_refused(&registry)
+                || reserve_refused(&registry, role, pin_responder, pin_fingerprint, now);
             let collision = registry
                 .slots
                 .iter()
@@ -630,7 +736,8 @@ fn reserve(role: Role, pin_responder: bool, pin_fingerprint: Option<u64>) -> Opt
                     // The pair rotates together: displace every
                     // live responder, PIN and token alike, so
                     // an old-token responder cannot deliver a
-                    // PSK after rotation. This is the only
+                    // PSK after rotation. Initiators survive
+                    // (see reserve_refused). This is the only
                     // presentation path that clears exhaustion.
                     let mut next = 0;
                     for slot in registry.slots.iter_mut() {
@@ -650,6 +757,7 @@ fn reserve(role: Role, pin_responder: bool, pin_fingerprint: Option<u64>) -> Opt
                     registry.pin_fingerprint = pin_fingerprint;
                 }
                 let generation = registry.pin_generation;
+                let rotate_epoch = registry.rotate_epoch;
                 match registry.slots.iter_mut().find(|s| s.is_none()) {
                     Some(slot) => {
                         *slot = Some(Entry {
@@ -658,6 +766,7 @@ fn reserve(role: Role, pin_responder: bool, pin_fingerprint: Option<u64>) -> Opt
                             pin_responder,
                             pin_fingerprint,
                             pin_generation: generation,
+                            rotate_epoch,
                             state: None,
                             created: now,
                         });
@@ -681,11 +790,59 @@ fn reserve(role: Role, pin_responder: bool, pin_fingerprint: Option<u64>) -> Opt
     None
 }
 
-/// Current PIN budget fingerprint, for deciding whether a
-/// responder start is a rotation candidate (whose share is
-/// validated before the rotation commits).
-fn current_pin_fingerprint() -> Option<u64> {
-    lock_states().pin_fingerprint
+/// Current PIN epoch `(generation, fingerprint)`, captured
+/// before rotation-candidate precompute so the reserve that
+/// commits the rotation can be made conditional on it.
+fn current_pin_epoch() -> (u64, Option<u64>) {
+    let registry = lock_states();
+    (registry.pin_generation, registry.pin_fingerprint)
+}
+
+/// Whether `generation` is still the registry generation:
+/// delivery gate for taken states (token verify, initiator
+/// finish) whose outcome is not recorded through
+/// `record_pin_result`.
+fn generation_current(generation: u64) -> bool {
+    lock_states().pin_generation == generation
+}
+
+fn rotate_epoch_current(epoch: u64) -> bool {
+    lock_states().rotate_epoch == epoch
+}
+
+/// Whether a just-filled start entry is still registered:
+/// a concurrent rotation may have displaced it between fill
+/// and delivery, in which case its handle/reply must not be
+/// handed out (the reply would test a guess against a
+/// budget that has already reset).
+fn entry_registered(handle: i64) -> bool {
+    lock_states()
+        .slots
+        .iter()
+        .flatten()
+        .any(|entry| entry.handle == handle && entry.state.is_some())
+}
+
+/// Cap on concurrent rotation-candidate share validation.
+/// Released on drop, including unwind.
+struct RotationPrecomputeGuard;
+
+impl RotationPrecomputeGuard {
+    fn acquire() -> Option<RotationPrecomputeGuard> {
+        let mut registry = lock_states();
+        if registry.rotation_precompute >= MAX_PIN_ATTEMPTS {
+            return None;
+        }
+        registry.rotation_precompute = registry.rotation_precompute.saturating_add(1);
+        Some(RotationPrecomputeGuard)
+    }
+}
+
+impl Drop for RotationPrecomputeGuard {
+    fn drop(&mut self) {
+        let mut registry = lock_states();
+        registry.rotation_precompute = registry.rotation_precompute.saturating_sub(1);
+    }
 }
 
 /// Explicit rotation (`nativeRotate`): invalidate every live
@@ -707,6 +864,9 @@ fn rotate_all() {
         registry.pin_generation = registry.pin_generation.wrapping_add(1);
         registry.pin_exhausted = false;
         registry.pin_fingerprint = None;
+        registry.rotate_epoch = registry.rotate_epoch.wrapping_add(1);
+        registry.exhausted_fingerprints = [None; 4];
+        registry.exhausted_next = 0;
         cleared
     };
     drop(cleared);
@@ -808,6 +968,7 @@ fn remove_entry(handle: i64, count_pin_failure: bool) -> Option<Entry> {
                 Some(entry) if entry.pin_responder && entry.state.is_some()
             )
             && removed.as_ref().map(|e| e.pin_fingerprint) == Some(registry.pin_fingerprint)
+            && removed.as_ref().map(|e| e.pin_generation) == Some(registry.pin_generation)
         {
             registry.record_pin_failure_locked(now);
         }
@@ -860,7 +1021,7 @@ fn abandon_undelivered(handle: i64) {
 /// finishable. Taking a PIN responder increments `pin_pending`
 /// under the same lock, so its budget slot stays occupied
 /// until `record_pin_result` completes the attempt.
-fn take_role(handle: i64, role: Role) -> Option<(Box<PakeState>, bool, Option<u64>, u64)> {
+fn take_role(handle: i64, role: Role) -> Option<(Box<PakeState>, bool, Option<u64>, u64, u64)> {
     let (taken, expired) = {
         let mut registry = lock_states();
         let expired = prune_locked(&mut registry, std::time::Instant::now());
@@ -886,7 +1047,7 @@ fn take_role(handle: i64, role: Role) -> Option<(Box<PakeState>, bool, Option<u6
             if matches_role {
                 if let Some(entry) = slot.take() {
                     wipe_slot(slot);
-                    if entry.pin_responder {
+                    if entry.pin_responder && entry.pin_generation == registry.pin_generation {
                         registry.pin_pending = registry.pin_pending.saturating_add(1);
                     }
                     taken = entry.state.map(|state| {
@@ -895,6 +1056,7 @@ fn take_role(handle: i64, role: Role) -> Option<(Box<PakeState>, bool, Option<u6
                             entry.pin_responder,
                             entry.pin_fingerprint,
                             entry.pin_generation,
+                            entry.rotate_epoch,
                         )
                     });
                 }
@@ -932,10 +1094,10 @@ fn take_boxed_wiped<T>(boxed: Box<T>) -> T {
     }
 }
 
-fn take_initiator(handle: i64) -> Option<PakeInitiator> {
+fn take_initiator(handle: i64) -> Option<(PakeInitiator, u64)> {
     match take_role(handle, Role::Initiator) {
-        Some((state, _, _, _)) => match take_boxed_wiped(state) {
-            PakeState::Initiator(state) => Some(state),
+        Some((state, _, _, _, rotate_epoch)) => match take_boxed_wiped(state) {
+            PakeState::Initiator(state) => Some((state, rotate_epoch)),
             PakeState::Responder(_) => None,
         },
         None => None,
@@ -946,7 +1108,7 @@ fn take_initiator(handle: i64) -> Option<PakeInitiator> {
 /// move-out copy of its PSK/expected tag is made at all.
 fn take_responder(handle: i64) -> Option<(Box<PakeState>, bool, Option<u64>, u64)> {
     match take_role(handle, Role::Responder) {
-        Some((state, pin_responder, fingerprint, generation)) => {
+        Some((state, pin_responder, fingerprint, generation, _rotate_epoch)) => {
             if matches!(&*state, PakeState::Responder(_)) {
                 Some((state, pin_responder, fingerprint, generation))
             } else {
@@ -981,6 +1143,15 @@ fn record_pin_result(succeeded: bool, fingerprint: Option<u64>, generation: u64)
     // generation's pending slot.
     if generation == registry.pin_generation {
         registry.pin_pending = registry.pin_pending.saturating_sub(1);
+    } else {
+        // Stale generation: fingerprint equality alone must
+        // not resurrect it. After A→B→A the fingerprint
+        // matches again, but this verify was taken under the
+        // first A generation — its success must not deliver
+        // a PSK and its failure must not charge (or its
+        // success clear) the new A generation's budget.
+        registry.maybe_clear_pin_fingerprint_locked();
+        return false;
     }
     if fingerprint != registry.pin_fingerprint {
         registry.maybe_clear_pin_fingerprint_locked();
@@ -1053,13 +1224,25 @@ fn secret_string(bytes: &[u8]) -> Option<(&str, u8)> {
             && hex
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            // Sparse/default-ish tokens refused: a generated
-            // 128-bit token has a zero top half with
-            // probability 2^-64, while an uninitialized or
-            // sequential Kotlin value (ct1_000...001) lands
-            // here — and token responders have no attempt
-            // budget, so a guessable token is fatal.
-            && hex.bytes().take(16).any(|b| b != b'0')
+            // Sparse/patterned tokens refused: a generated
+            // 128-bit token has ~30 nonzero nibbles and ~14
+            // distinct nibble values, so these floors reject
+            // a legitimate token with negligible probability,
+            // while uninitialized/sequential/repeating Kotlin
+            // values (ct1_000...001, ct1_111..., ct1_1212...)
+            // land here — and token responders have no
+            // attempt budget, so a guessable token is fatal.
+            && hex.bytes().filter(|b| *b != b'0').count() >= 16
+            && {
+                let mut seen = [false; 16];
+                for b in hex.bytes() {
+                    seen[match b {
+                        b'0'..=b'9' => b - b'0',
+                        _ => b - b'a' + 10,
+                    } as usize] = true;
+                }
+                seen.iter().filter(|v| **v).count() >= 8
+            }
     });
     if pin {
         Some((text, SECRET_KIND_PIN))
@@ -1077,7 +1260,23 @@ fn secret_string(bytes: &[u8]) -> Option<(&str, u8)> {
 /// and is never exposed outside the registry.)
 fn pin_fingerprint(secret: &str) -> u64 {
     use std::hash::{Hash, Hasher};
+    // Per-process key: a retained fingerprint (failures /
+    // exhaustion keep it) must not be an offline brute-force
+    // oracle for the 6-digit PIN if it ever leaks. Equality
+    // within the process is all the registry needs. RNG
+    // failure falls back to the unkeyed tag rather than
+    // failing pairing; the fingerprint is never exposed.
+    static KEY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let key = *KEY.get_or_init(|| {
+        let mut bytes = [0u8; 8];
+        if os_random(&mut bytes) {
+            u64::from_be_bytes(bytes)
+        } else {
+            0
+        }
+    });
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
     secret.hash(&mut hasher);
     hasher.finish()
 }
@@ -1111,6 +1310,11 @@ fn initiator_start(secret: &[u8]) -> Option<SecretVec> {
     let mut out = Vec::with_capacity(8 + payload.len());
     out.extend_from_slice(&handle.to_be_bytes());
     out.extend_from_slice(&payload);
+    if !entry_registered(handle) {
+        // Displaced by a concurrent rotation between fill
+        // and delivery: do not hand out the handle/share.
+        return None;
+    }
     abandon.armed = false;
     Some(SecretVec(out))
 }
@@ -1122,8 +1326,15 @@ fn initiator_finish(handle: i64, payload: &[u8]) -> Option<SecretVec> {
     if payload.len() != 64 {
         return None;
     }
-    let state = take_initiator(handle)?;
+    let (state, rotate_epoch) = take_initiator(handle)?;
     let (mut psk, mut c_a) = state.finish(payload).ok()?;
+    if !rotate_epoch_current(rotate_epoch) {
+        // Explicit rotation committed while finish ran: the
+        // old secret's PSK must not be delivered.
+        wipe(&mut psk);
+        wipe(&mut c_a);
+        return None;
+    }
     // Exact capacity: `psk.to_vec()` + extend would reallocate
     // and free an unwiped PSK copy.
     let mut out = Vec::with_capacity(64);
@@ -1158,8 +1369,19 @@ fn responder_start(secret: &[u8], payload: &[u8]) -> Option<SecretVec> {
     // a constant local PIN takes the reserve-first path.
     // Same-generation and token starts reserve first, so a
     // full registry or exhausted budget burns no crypto.
-    let rotation_candidate = pin_responder
-        && current_pin_fingerprint().is_some_and(|current| Some(current) != fingerprint);
+    let epoch = current_pin_epoch();
+    let rotation_candidate =
+        pin_responder && epoch.1.is_some_and(|current| Some(current) != fingerprint);
+    // Cap concurrent precompute and tie the committing
+    // reserve to the epoch observed before crypto: if a
+    // rotation commits meanwhile, this stale candidate
+    // refuses instead of resurrecting the old PIN or
+    // rotating the new generation back (A→B→A included).
+    let _precompute_guard = if rotation_candidate {
+        Some(RotationPrecomputeGuard::acquire()?)
+    } else {
+        None
+    };
     let pre_started = if rotation_candidate {
         match PakeResponder::start(secret, payload) {
             Ok(pair) if pair.1.len() == 64 => Some(pair),
@@ -1168,7 +1390,13 @@ fn responder_start(secret: &[u8], payload: &[u8]) -> Option<SecretVec> {
     } else {
         None
     };
-    let handle = reserve(Role::Responder, pin_responder, fingerprint)?;
+    let handle = reserve_epoch(
+        Role::Responder,
+        pin_responder,
+        fingerprint,
+        pin_responder.then_some(epoch),
+        rotation_candidate,
+    )?;
     let started = match pre_started {
         Some(pair) => Ok(pair),
         None => PakeResponder::start(secret, payload),
@@ -1191,6 +1419,9 @@ fn responder_start(secret: &[u8], payload: &[u8]) -> Option<SecretVec> {
     let mut out = Vec::with_capacity(8 + reply.len());
     out.extend_from_slice(&handle.to_be_bytes());
     out.extend_from_slice(&reply);
+    if !entry_registered(handle) {
+        return None;
+    }
     abandon.armed = false;
     Some(SecretVec(out))
 }
@@ -1223,7 +1454,14 @@ fn responder_verify(handle: i64, c_a: &[u8]) -> Option<SecretVec> {
             out.extend_from_slice(&psk);
             wipe(&mut psk);
             let out = SecretVec(out);
-            let recorded = !pin_responder || record_pin_result(true, fingerprint, generation);
+            // Token verifies record no budget, but rotation
+            // still invalidates them: a token verify taken
+            // before nativeRotate must not deliver after it.
+            let recorded = if pin_responder {
+                record_pin_result(true, fingerprint, generation)
+            } else {
+                generation_current(generation)
+            };
             pending_guard.armed = false;
             if !recorded {
                 // Exhausted or rotated-away generation: refuse
@@ -1406,10 +1644,28 @@ unsafe fn read_byte_array(env: JNIEnv, array: JByteArray, max_len: JSize) -> Opt
 /// Deleting the ref alone leaves the bytes in the unreachable
 /// heap array until GC.
 ///
+/// True when no exception is pending after clearing any that
+/// was: `clear_pending_exception` alone cannot distinguish
+/// "was pending, now cleared" from "still pending", so a
+/// second check decides. Fails closed when the exception
+/// cannot be cleared or ruled out.
+///
 /// # Safety
-/// `env`/`array` must come from the VM; no exception pending.
+/// `env` must be a valid JNI interface pointer from the VM.
+unsafe fn ensure_no_pending_exception(env: JNIEnv) -> bool {
+    !clear_pending_exception(env) || !clear_pending_exception(env)
+}
+
+/// # Safety
+/// `env`/`array` must come from the VM. Enforces the
+/// no-pending-exception precondition itself, like the
+/// read/write helpers: SetByteArrayRegion is not legal with
+/// an exception pending.
 unsafe fn zero_byte_array(env: JNIEnv, array: JByteArray, len: JSize) {
     static ZEROS: [u8; 72] = [0u8; 72];
+    if !ensure_no_pending_exception(env) {
+        return;
+    }
     let Some(set_region) = vtable_fn::<
         unsafe extern "system" fn(JNIEnv, JByteArray, JSize, JSize, *const u8),
     >(env, IDX_SET_BYTE_ARRAY_REGION) else {
@@ -1418,9 +1674,20 @@ unsafe fn zero_byte_array(env: JNIEnv, array: JByteArray, len: JSize) {
     let mut offset = 0;
     while offset < len {
         let chunk = (len - offset).min(ZEROS.len() as JSize);
-        set_region(env, array, offset, chunk, ZEROS.as_ptr());
-        if clear_pending_exception(env) {
-            return;
+        // One bounded retry per chunk: a throw that was
+        // cleared must not leave the rest of the secret
+        // residue unzeroed, and a persistently throwing VM
+        // must not spin here.
+        let mut attempts = 0;
+        loop {
+            set_region(env, array, offset, chunk, ZEROS.as_ptr());
+            if !clear_pending_exception(env) {
+                break;
+            }
+            attempts += 1;
+            if attempts >= 2 || !ensure_no_pending_exception(env) {
+                return;
+            }
         }
         offset += chunk;
     }
@@ -1771,6 +2038,9 @@ mod tests {
         registry.pin_pending = 0;
         registry.pin_exhausted = false;
         registry.pin_fingerprint = None;
+        registry.rotation_precompute = 0;
+        registry.exhausted_fingerprints = [None; 4];
+        registry.exhausted_next = 0;
     }
 
     /// Backdate an entry past the TTL; false if the monotonic
@@ -2747,6 +3017,192 @@ mod tests {
         }
         abandon_undelivered(handle_of(&init));
         abandon_undelivered(handle_of(&init2));
+    }
+
+    #[test]
+    fn nearby6_aba_old_generation_record_refused() {
+        let _serial = serial();
+        let _flags = FakeFlags;
+        reset_pin_guard();
+        // Verify taken under PIN A, then rotation A→B→A while
+        // it is in the take→record window. The fingerprint
+        // matches again, but the generation does not: the
+        // stale success must not deliver (record returns
+        // false, so responder_verify withholds the PSK) or
+        // clear the new budget, and the stale failure must
+        // not charge it.
+        let init = initiator_start(b"123456").unwrap();
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        let (_state, pin, fingerprint, generation) =
+            take_responder(handle_of(&resp)).expect("take old A");
+        assert!(pin);
+        let init_b = initiator_start(b"654321").unwrap();
+        let resp_b = responder_start(b"654321", &init_b[8..]).expect("rotate to B");
+        let init_a2 = initiator_start(b"123456").unwrap();
+        let resp_a2 = responder_start(b"123456", &init_a2[8..]).expect("rotate back to A");
+        assert_eq!(
+            lock_states().pin_fingerprint,
+            Some(pin_fingerprint("123456")),
+            "fingerprint matches again after A-B-A"
+        );
+        lock_states().pin_failures = 2;
+        assert!(
+            !record_pin_result(true, fingerprint, generation),
+            "stale A success refused after A-B-A"
+        );
+        assert_eq!(
+            lock_states().pin_failures,
+            2,
+            "stale success clears nothing"
+        );
+        assert!(
+            !record_pin_result(false, fingerprint, generation),
+            "stale A failure refused after A-B-A"
+        );
+        assert_eq!(
+            lock_states().pin_failures,
+            2,
+            "stale failure charges nothing"
+        );
+        assert_eq!(lock_states().pin_pending, 0, "new pending untouched");
+        abandon_undelivered(handle_of(&resp_b));
+        abandon_undelivered(handle_of(&resp_a2));
+        abandon_undelivered(handle_of(&init));
+        abandon_undelivered(handle_of(&init_b));
+        abandon_undelivered(handle_of(&init_a2));
+        // Same via explicit rotate + re-adoption of the same PIN.
+        reset_pin_guard();
+        let init = initiator_start(b"123456").unwrap();
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        let (_state, _pin, fingerprint, generation) =
+            take_responder(handle_of(&resp)).expect("take before rotate");
+        rotate_all();
+        let init2 = initiator_start(b"123456").unwrap();
+        let resp2 = responder_start(b"123456", &init2[8..]).expect("re-adopt A");
+        assert!(!record_pin_result(true, fingerprint, generation));
+        assert!(!record_pin_result(false, fingerprint, generation));
+        assert_eq!(lock_states().pin_failures, 0);
+        abandon_undelivered(handle_of(&resp2));
+        abandon_undelivered(handle_of(&init));
+        abandon_undelivered(handle_of(&init2));
+    }
+
+    #[test]
+    fn nearby6_epoch_reserve_precompute_cap_and_displacement() {
+        let _serial = serial();
+        let _flags = FakeFlags;
+        reset_pin_guard();
+        // Stale rotation candidate: epoch captured under A,
+        // rotation to B commits first, conditional reserve
+        // for A refuses and B's budget/fingerprint stand.
+        let init = initiator_start(b"123456").unwrap();
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        let stale_epoch = current_pin_epoch();
+        let init_b = initiator_start(b"654321").unwrap();
+        let resp_b = responder_start(b"654321", &init_b[8..]).expect("rotate to B");
+        assert!(
+            reserve_epoch(
+                Role::Responder,
+                true,
+                Some(pin_fingerprint("123456")),
+                Some(stale_epoch),
+                true,
+            )
+            .is_none(),
+            "stale epoch candidate refused"
+        );
+        assert_eq!(
+            lock_states().pin_fingerprint,
+            Some(pin_fingerprint("654321"))
+        );
+        // Presentation rotation displaces responders only;
+        // initiators survive it (a new-secret initiator may
+        // start before the rotation commits).
+        assert!(close_state(handle_of(&init)), "initiator survives rotation");
+        assert!(!close_state(handle_of(&resp)), "old responder displaced");
+        abandon_undelivered(handle_of(&resp_b));
+        abandon_undelivered(handle_of(&init_b));
+        // Precompute cap: MAX_PIN_ATTEMPTS concurrent, then
+        // refusal; a released slot can be re-acquired.
+        let mut guards = Vec::new();
+        for _ in 0..MAX_PIN_ATTEMPTS {
+            guards.push(RotationPrecomputeGuard::acquire().expect("precompute slot"));
+        }
+        assert!(RotationPrecomputeGuard::acquire().is_none());
+        guards.pop();
+        assert!(RotationPrecomputeGuard::acquire().is_some());
+        drop(guards);
+        assert_eq!(lock_states().rotation_precompute, 0);
+        // Patterned tokens refused both roles.
+        for token in [
+            &b"ct1_10000000000000000000000000000000"[..],
+            b"ct1_11111111111111111111111111111111",
+            b"ct1_12121212121212121212121212121212",
+            b"ct1_00000000000000010000000000000000",
+        ] {
+            assert!(initiator_start(token).is_none(), "patterned token refused");
+        }
+    }
+
+    #[test]
+    fn nearby6_exhausted_pin_not_recycled_and_token_retains_fingerprint() {
+        let _serial = serial();
+        let _flags = FakeFlags;
+        reset_pin_guard();
+        // Exhaust A, rotate to B, rotating back to A refuses
+        // instead of recycling a fresh guessing budget.
+        let init = initiator_start(b"123456").unwrap();
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        lock_states().pin_failures = MAX_PIN_ATTEMPTS - 1;
+        assert!(responder_verify(handle_of(&resp), &[0u8; 32]).is_none());
+        assert!(lock_states().pin_exhausted);
+        let init_b = initiator_start(b"654321").unwrap();
+        let resp_b = responder_start(b"654321", &init_b[8..]).expect("rotate to B");
+        let init_a = initiator_start(b"123456").unwrap();
+        assert!(
+            responder_start(b"123456", &init_a[8..]).is_none(),
+            "exhausted PIN not recycled by A-B-A"
+        );
+        assert_eq!(
+            lock_states().pin_fingerprint,
+            Some(pin_fingerprint("654321")),
+            "refused recycle leaves B standing"
+        );
+        abandon_undelivered(handle_of(&init_a));
+        // Explicit rotate clears the exhausted memory.
+        rotate_all();
+        let init_a = initiator_start(b"123456").unwrap();
+        let resp_a = responder_start(b"123456", &init_a[8..]).expect("explicit rotate re-arms");
+        abandon_undelivered(handle_of(&resp_a));
+        abandon_undelivered(handle_of(&resp_b));
+        abandon_undelivered(handle_of(&init));
+        abandon_undelivered(handle_of(&init_b));
+        abandon_undelivered(handle_of(&init_a));
+        // Token responder live during a successful PIN verify
+        // retains the fingerprint, so a later PIN change is
+        // rotation and displaces the old token.
+        reset_pin_guard();
+        let token_init = initiator_start(b"ct1_0123456789abcdef0123456789abcdef").unwrap();
+        let token_resp =
+            responder_start(b"ct1_0123456789abcdef0123456789abcdef", &token_init[8..]).unwrap();
+        let init = initiator_start(b"123456").unwrap();
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        let finished = initiator_finish(handle_of(&init), &resp[8..]).unwrap();
+        assert!(responder_verify(handle_of(&resp), &finished[32..]).is_some());
+        assert_eq!(
+            lock_states().pin_fingerprint,
+            Some(pin_fingerprint("123456")),
+            "fingerprint retained while token live"
+        );
+        let init_b = initiator_start(b"654321").unwrap();
+        let resp_b = responder_start(b"654321", &init_b[8..]).expect("PIN change rotates");
+        assert!(
+            !close_state(handle_of(&token_resp)),
+            "old token displaced by detected rotation"
+        );
+        abandon_undelivered(handle_of(&token_init));
+        abandon_undelivered(handle_of(&resp_b));
+        abandon_undelivered(handle_of(&init_b));
     }
 
     #[test]
