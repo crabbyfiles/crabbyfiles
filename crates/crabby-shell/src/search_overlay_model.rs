@@ -289,7 +289,10 @@ fn tokens(query: &str) -> Vec<String> {
     // MAX_TOKENS distinct tokens returns no tokens, so the
     // search is empty instead of silently broader. Duplicate
     // tokens dedupe so they cannot inflate scores.
-    if query.chars().count() > MAX_QUERY_CHARS {
+    // Byte-length pre-check first (4 bytes/char is the UTF-8
+    // maximum): counting chars over a megabyte query is an
+    // unbounded scan despite the cap. Same refusal either way.
+    if query.len() > MAX_QUERY_CHARS * 4 || query.chars().count() > MAX_QUERY_CHARS {
         return Vec::new();
     }
     let mut toks: Vec<String> = Vec::new();
@@ -422,12 +425,26 @@ pub fn frecency_boost(opens: u32, last_opened_unix: i64, now_unix: i64) -> u32 {
 
 fn clean(s: &str, max: usize) -> Option<String> {
     // Spoof chars strip (proof34); a spoof-only string cleans
-    // to nothing and refuses like a blank one.
-    let s: String = s
-        .chars()
-        .filter(|c| !crate::notification_center_model::is_spoof_char(*c))
-        .collect();
-    let s = s.trim();
+    // to nothing and refuses like a blank one. Bounded scan:
+    // collecting the filtered string whole made a megabyte
+    // installed-app/recent label an unbounded scan+clone
+    // before the length cap below could refuse it. Input
+    // past the scan budget (megabytes of spoof/whitespace
+    // padding around a short label) refuses like over-long
+    // input, never truncates into a different label.
+    let budget = max.saturating_mul(4).saturating_add(1_024);
+    let mut cleaned = String::new();
+    let mut scanned = 0usize;
+    for c in s.chars() {
+        scanned += 1;
+        if scanned > budget {
+            return None;
+        }
+        if !crate::notification_center_model::is_spoof_char(c) {
+            cleaned.push(c);
+        }
+    }
+    let s = cleaned.trim();
     let ok = !s.is_empty() && s.chars().count() <= max && !s.chars().any(|c| c.is_control());
     ok.then(|| s.to_string())
 }
@@ -446,7 +463,11 @@ fn valid_app_id(id: &str) -> bool {
 /// dotted tokens (proof34): no path traversal, spaces, or
 /// scheme smuggling into `settings://` links.
 fn valid_row_id(id: &str) -> bool {
+    // Byte-length pre-check: valid row ids are ASCII, so a
+    // longer byte string is invalid either way and must not
+    // be walked whole to find out.
     !id.is_empty()
+        && id.len() <= 256
         && id.chars().count() <= 256
         && !id.starts_with('.')
         && id
@@ -660,7 +681,15 @@ pub fn search(
             }
         }
     }
-    let pinned_refs: Vec<&str> = corpus.pinned_ids.iter().map(String::as_str).collect();
+    // Capped like the federation adapter's pinned index:
+    // collecting refs for an uncapped host pin list is an
+    // unbounded allocation per keystroke.
+    let pinned_refs: Vec<&str> = corpus
+        .pinned_ids
+        .iter()
+        .take(crate::start_search_federation::MAX_FED_CANDIDATES)
+        .map(String::as_str)
+        .collect();
     let candidates =
         crate::start_search_federation::candidates_from_corpus(corpus, &[], &pinned_refs);
     let policy = crate::start_search_federation::PrivacyPolicy {
@@ -2056,5 +2085,28 @@ mod chief1541_lane5_tests {
             groups.iter().any(|g| !g.results.is_empty()),
             "decomposed title must be findable: {groups:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod federation_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn overlay_bounds_pre_cap_scans_and_clones() {
+        // clean() refuses megabyte spoof/whitespace padding
+        // instead of collecting it whole before the cap, while
+        // ordinary spoof stripping still works.
+        assert_eq!(clean("Fire\u{202e}fox", 128).as_deref(), Some("Firefox"));
+        assert_eq!(clean(&"\u{202e}".repeat(1_000_000), 128), None);
+        assert_eq!(
+            clean(&format!("{}Firefox", " ".repeat(1_000_000)), 128),
+            None
+        );
+        // Over-long query / row id refused on the byte-length
+        // pre-check, same outcome as the char-count cap.
+        assert!(tokens(&"x".repeat(1_000_000)).is_empty());
+        assert!(!valid_row_id(&"x".repeat(1_000_000)));
+        assert!(valid_row_id("display.brightness"));
     }
 }
