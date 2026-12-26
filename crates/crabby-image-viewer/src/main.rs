@@ -20,9 +20,13 @@
 //!   crabby-image-viewer --list folder        (print gallery, exit)
 //!
 //! Headless screenshot QA (same pattern as crabby-shell):
-//!   CRABBY_IMAGE_RENDER=/path/out.ppm CRABBY_IMAGE_VIEW=viewer|gallery|exif|zoom|zoom-pan|empty|error|slideshow
+//!   CRABBY_IMAGE_RENDER=/path/out.png CRABBY_IMAGE_VIEW=viewer|gallery|exif|zoom|zoom-pan|empty|error|slideshow
 //!   CRABBY_IMAGE_THEME=light|dark|glass (or --theme)
-//!   crabby-image-viewer --demo --render out.ppm --view exif
+//!   CRABBY_IMAGE_RENDER_SIZE=1280x800 (strict: 640-5120 x
+//!     480-2880, junk exits with a message; --size stays the
+//!     lenient compat flag and overrides it)
+//!   Render output is PNG when the path ends in .png, else PPM.
+//!   crabby-image-viewer --demo --render out.png --view exif
 //!   CRABBY_UI_SCALE=125|150 --demo --render out.ppm
 //! Display scale: the logical size stays fixed (1280x800 by
 //! default) while the framebuffer and painter scale follow
@@ -239,6 +243,47 @@ fn contrast_ratio(a: Color, b: Color) -> f32 {
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
     (hi + 0.05) / (lo + 0.05)
 }
+/// Strict `CRABBY_IMAGE_RENDER_SIZE` parse: exactly
+/// `<digits>x<digits>`, no spaces/signs/leading zeros, within
+/// sane window bounds. Anything else is refused, never
+/// guessed (mirrors PDF). `--size` stays lenient compat.
+fn parse_render_size(v: &str) -> Option<(u32, u32)> {
+    let (w, h) = v.split_once('x')?;
+    let parse = |t: &str| -> Option<u32> {
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if t.len() > 1 && t.starts_with('0') {
+            return None;
+        }
+        t.parse().ok()
+    };
+    let (w, h) = (parse(w)?, parse(h)?);
+    ((640..=5120).contains(&w) && (480..=2880).contains(&h)).then_some((w, h))
+}
+
+/// Headless render bytes: PNG when the path ends in `.png`
+/// (shared suite-ui encoder), else binary PPM (P6).
+fn render_bytes(path: &std::path::Path, pixels: &[u32], w: u32, h: u32) -> Vec<u8> {
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+    {
+        crabby_suite_ui::encode_png_argb(pixels, w, h)
+    } else {
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        ppm.reserve(pixels.len() * 3);
+        for px in pixels {
+            ppm.extend_from_slice(&[
+                ((px >> 16) & 0xff) as u8,
+                ((px >> 8) & 0xff) as u8,
+                (px & 0xff) as u8,
+            ]);
+        }
+        ppm
+    }
+}
+
 /// Density-scaled (was const 54.0 at 100%).
 fn top_h() -> f32 {
     54.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
@@ -6364,7 +6409,18 @@ fn parse_args() -> Args {
         },
         render: std::env::var("CRABBY_IMAGE_RENDER").ok().map(PathBuf::from),
         view: std::env::var("CRABBY_IMAGE_VIEW").unwrap_or_else(|_| "viewer".into()),
-        size: (1280, 800),
+        size: match std::env::var("CRABBY_IMAGE_RENDER_SIZE") {
+            Ok(v) => match parse_render_size(&v) {
+                Some(size) => size,
+                None => {
+                    eprintln!(
+                        "crabby-image-viewer: CRABBY_IMAGE_RENDER_SIZE must be <w>x<h> (640-5120 x 480-2880), got {v:?}"
+                    );
+                    std::process::exit(2);
+                }
+            },
+            Err(_) => (1280, 800),
+        },
         info: None,
         audit: None,
         list: None,
@@ -7142,15 +7198,7 @@ fn main() {
             key(&mut app, Key::Down, false, vp);
             draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
         }
-        let mut ppm = format!("P6\n{pw} {ph}\n255\n").into_bytes();
-        for px in fb.pixels() {
-            ppm.extend_from_slice(&[
-                ((px >> 16) & 0xff) as u8,
-                ((px >> 8) & 0xff) as u8,
-                (px & 0xff) as u8,
-            ]);
-        }
-        std::fs::write(path, ppm).expect("write render");
+        std::fs::write(path, render_bytes(path, fb.pixels(), pw, ph)).expect("write render");
         println!("rendered {}", path.display());
         return;
     }
@@ -8548,6 +8596,130 @@ mod gui_wiring_tests {
         assert_eq!(app.theme_kind, ThemeKind::Light);
         key(&mut app, Key::Char('t'), false, vp);
         assert_eq!(app.theme_kind, ThemeKind::Glass);
+    }
+
+    #[test]
+    fn image_palette_contrast_and_neutral_canvas() {
+        let a11y = SuiteA11y::default();
+        let mut canvases = Vec::new();
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let ip = image_palette(&a11y, kind);
+            // Composite translucent surfaces over the window
+            // background, as drawn (Glass content/chrome).
+            let over = |c: Color| {
+                if c.a == 255 {
+                    c
+                } else {
+                    c.blend_over(ip.bg_bottom)
+                }
+            };
+            let content = over(ip.content);
+            assert!(contrast_ratio(ip.ink, content) >= 7.0, "{kind:?} ink");
+            assert!(
+                contrast_ratio(ip.muted, content) >= 4.5,
+                "{kind:?} muted {}",
+                contrast_ratio(ip.muted, content)
+            );
+            assert!(
+                contrast_ratio(ip.faint, content) >= 3.0,
+                "{kind:?} faint {}",
+                contrast_ratio(ip.faint, content)
+            );
+            assert!(contrast_ratio(ip.teal, content) >= 3.0, "{kind:?} teal");
+            assert!(
+                contrast_ratio(ip.accent_ink, content) >= 3.0,
+                "{kind:?} accent_ink"
+            );
+            assert!(
+                contrast_ratio(ip.on_accent, ip.accent) >= 4.5,
+                "{kind:?} on_accent"
+            );
+            // Chrome is dark teal-navy in every theme.
+            let chrome = over(ip.chrome_bottom);
+            assert!(
+                contrast_ratio(ip.chrome_ink, chrome) >= 7.0,
+                "{kind:?} chrome ink"
+            );
+            assert!(
+                contrast_ratio(ip.chrome_muted, chrome) >= 4.5,
+                "{kind:?} chrome muted {}",
+                contrast_ratio(ip.chrome_muted, chrome)
+            );
+            // Neutral photo canvas: identical literal surround
+            // in every theme, pill ink readable on it.
+            canvases.push((ip.canvas, ip.checker_a, ip.checker_b, ip.error_card));
+            assert_ne!(ip.checker_a, ip.checker_b);
+            let pill = ip.pill.blend_over(ip.canvas);
+            assert!(contrast_ratio(ip.on_pill, pill) >= 7.0, "{kind:?} pill");
+            assert!(
+                contrast_ratio(ip.on_pill, ip.error_card) >= 7.0,
+                "{kind:?} error card"
+            );
+        }
+        assert!(canvases.windows(2).all(|w| w[0] == w[1]), "canvas tinted");
+    }
+
+    #[test]
+    fn image_palette_high_contrast_derives_from_a11y() {
+        // app_palette has no HC variant: the wrapper must take
+        // the a11y AAA tokens, keep the neutral canvas, and
+        // not lose the chosen (Glass) kind.
+        let settings = ui::AccessibilitySettings {
+            contrast: ui::ContrastMode::Theme(ui::HighContrastTheme::NightSky),
+            ..Default::default()
+        };
+        let a11y = SuiteA11y::new(settings, ui::SystemPreferences::default());
+        let ip = image_palette(&a11y, ThemeKind::Glass);
+        let pal = a11y.palette(ThemeKind::Glass);
+        assert_eq!(ip.ink, pal.ink);
+        assert_eq!(ip.accent, pal.accent);
+        assert_eq!(ip.on_accent, pal.on_accent);
+        assert_eq!(ip.chrome_ink, pal.on_chrome);
+        assert_eq!(ip.canvas, Color::rgb(0x10, 0x10, 0x13));
+        assert!(contrast_ratio(ip.ink, ip.content) >= 7.0);
+    }
+
+    #[test]
+    fn render_size_parse_is_strict() {
+        assert_eq!(parse_render_size("1280x800"), Some((1280, 800)));
+        assert_eq!(parse_render_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_render_size("1366x768"), Some((1366, 768)));
+        assert_eq!(parse_render_size("640x480"), Some((640, 480)));
+        assert_eq!(parse_render_size("5120x2880"), Some((5120, 2880)));
+        for bad in [
+            "",
+            "1280",
+            "1280x",
+            "x800",
+            "1280X800",
+            " 1280x800",
+            "1280x800 ",
+            "01280x800",
+            "1280x0800",
+            "-1280x800",
+            "+1280x800",
+            "1280.5x800",
+            "639x800",
+            "5121x800",
+            "1280x479",
+            "1280x2881",
+            "1280x800x1",
+            "99999999999x800",
+        ] {
+            assert_eq!(parse_render_size(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn render_bytes_png_magic_and_ppm_fallback() {
+        let px = vec![0xff10_2030u32; 4];
+        let png = render_bytes(std::path::Path::new("out.png"), &px, 2, 2);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let png_upper = render_bytes(std::path::Path::new("out.PNG"), &px, 2, 2);
+        assert_eq!(&png_upper[..8], b"\x89PNG\r\n\x1a\n");
+        let ppm = render_bytes(std::path::Path::new("out.ppm"), &px, 2, 2);
+        assert!(ppm.starts_with(b"P6\n2 2\n255\n"));
+        assert_eq!(ppm.len(), "P6\n2 2\n255\n".len() + 12);
     }
 
     #[test]
