@@ -27592,10 +27592,10 @@ fn main() {
     shell.refresh_agenda();
     if let Ok(path) = std::env::var("CRABBY_SHELL_RENDER") {
         let (w, h) = match std::env::var("CRABBY_SHELL_RENDER_SIZE") {
-            Ok(v) => match theme::parse_render_size(&v) {
+            Ok(v) => match chrome::parse_render_size(&v) {
                 Some(size) => size,
                 None => {
-                    eprintln!("CRABBY_SHELL_RENDER_SIZE must be WxH digits");
+                    eprintln!("CRABBY_SHELL_RENDER_SIZE must be WxH within 640x480..5120x2880");
                     std::process::exit(2);
                 }
             },
