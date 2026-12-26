@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use crabby_firewall::*;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{
-    breakpoint, content, dialog, elevation, hover_fill, icon_token, radius_token, scrim_alpha,
+    breakpoint, content, elevation, hover_fill, icon_token, panel_size, radius_token, scrim_alpha,
     shadow_alpha, stroke, wash_alpha, HoverFades,
 };
 use crabby_text::{AlphaBitmap, Font};
@@ -1199,9 +1199,9 @@ fn layout_content(w: f32, h: f32) -> Layout {
         Rect::new(tx + 124.0, 24.0, 62.0, 36.0),
     ];
     let accent_btn = Rect::new(tx - 8.0 - 36.0, 24.0, 36.0, 36.0);
-    let hero = Rect::new(content.x(), 86.0, content.width(), 132.0);
+    let hero = Rect::new(content.x(), 86.0, content.width(), panel_size::HERO_H);
     let card_y = hero.bottom() + 16.0;
-    let card_h = 118.0;
+    let card_h = panel_size::PROFILE_CARD_H;
     let card_w = (content.width() - 16.0) / 2.0;
     let cards = [
         Rect::new(content.x(), card_y, card_w, card_h),
@@ -1285,13 +1285,8 @@ fn visible_count(l: &Layout) -> usize {
 
 /// Dialog geometry (opaque modal, centered).
 fn dialog_rect(w: f32, h: f32, tall: bool) -> Rect {
-    let dw = dialog::CONFIRM_TALL.width.min(w - dialog::EDGE_MARGIN);
-    let dh = (if tall {
-        dialog::FORM_TALL.height
-    } else {
-        dialog::CONFIRM_TALL.height
-    })
-    .min(h - dialog::EDGE_MARGIN);
+    let dw = 560.0_f32.min(w - 48.0);
+    let dh = (if tall { 560.0f32 } else { 340.0f32 }).min(h - 48.0);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
@@ -4044,17 +4039,15 @@ mod breakpoint_token_tests {
 }
 
 #[cfg(test)]
-mod dialog_token_tests {
-    use super::dialog;
+mod panel_token_tests {
+    use crabby_suite_ui::panel_size;
 
     #[test]
-    fn dialog_size_levels_pinned() {
-        // Shared layout.dialog.size.* levels pin the exact
-        // nominal card sizes this app drew before adoption;
-        // density does not scale dialog sizes.
-        assert_eq!(dialog::CONFIRM_TALL.width, 560.0);
-        assert_eq!(dialog::CONFIRM_TALL.height, 340.0);
-        assert_eq!(dialog::FORM_TALL.height, 560.0);
-        assert_eq!(dialog::EDGE_MARGIN, 48.0);
+    fn panel_levels_pinned() {
+        // layout.panel.size.* levels pin the exact fixed
+        // panel/card dimensions this app drew before
+        // adoption; nominal, not density-scaled.
+        assert_eq!(panel_size::HERO_H, 132.0);
+        assert_eq!(panel_size::PROFILE_CARD_H, 118.0);
     }
 }
