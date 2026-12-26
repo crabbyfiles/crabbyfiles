@@ -10303,3 +10303,171 @@ mod proof33_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proof35_tests {
+    use super::*;
+    fn set(key: &str, value: &str) -> PanelAction {
+        PanelAction::Set {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+    fn remove(value: &str) -> PanelAction {
+        PanelAction::Remove {
+            value: value.into(),
+        }
+    }
+    #[test]
+    fn proof35_agent_cannot_hide_lock_or_remove_session_entries() {
+        let mut s = PanelSurface::in_memory(PanelKind::SessionPower);
+        assert!(
+            !s.apply(set("visibility:lock", "hidden"), false).is_applied(),
+            "agent hid the lock action"
+        );
+        assert!(
+            !s.apply(remove("sign-out"), false).is_applied(),
+            "agent removed sign-out entry"
+        );
+        assert!(
+            !s.apply(remove("user-primary"), false).is_applied(),
+            "agent removed primary user entry"
+        );
+        assert!(
+            s.apply(remove("restore-files"), false).is_applied(),
+            "agent could not clear a restore entry"
+        );
+    }
+    #[test]
+    fn proof35_sessionpower_parse_coherence() {
+        for text in [
+            "panel=sessionpower\nentry=lock:Lock:action:shown:no:false\nentry=restore-bank:Banking:restore:shown:yes:true\n",
+            "panel=sessionpower\nsession_restore=false\nrestore_sensitive_apps=true\nentry=lock:Lock:action:shown:no:false\n",
+            "panel=sessionpower\nsession_restore=false\nrestore_on_signin=true\nentry=lock:Lock:action:shown:no:false\n",
+            "panel=sessionpower\nfast_user_switching=false\nshow_switch_user=true\nentry=lock:Lock:action:shown:no:false\n",
+            "panel=sessionpower\nconfirm_shutdown=true\nentry=shutdown:Shut down:action:shown:no:false\n",
+            "panel=sessionpower\nfast_user_switching=false\nentry=switch-user:Switch user:action:shown:no:false\n",
+        ] {
+            assert!(
+                PanelState::parse_checked(PanelKind::SessionPower, text).is_err(),
+                "incoherent session/power state parsed ready: {text:?}"
+            );
+        }
+    }
+    #[test]
+    fn proof35_sessionpower_cascades_keep_state_coherent() {
+        let mut s = PanelSurface::in_memory(PanelKind::SessionPower);
+        assert!(s.apply(set("restore_sensitive_apps", "true"), true).is_applied());
+        assert!(s.apply(set("restore_on_signin", "true"), true).is_applied());
+        assert!(s.apply(set("session_restore", "false"), false).is_applied());
+        assert_eq!(s.state.pref("restore_sensitive_apps"), "false");
+        assert_eq!(s.state.pref("restore_on_signin"), "false");
+        assert!(s.apply(set("fast_user_switching", "false"), false).is_applied());
+        assert_eq!(s.state.pref("show_switch_user"), "false");
+        assert!(
+            s.state
+                .items
+                .iter()
+                .any(|i| i.starts_with("switch-user:") && i.contains(":hidden:")),
+            "switch-user stayed shown with fast switching off: {:?}",
+            s.state.items
+        );
+        // Stored state must reload.
+        assert!(PanelState::parse_checked(
+            PanelKind::SessionPower,
+            &s.state.to_text_for(PanelKind::SessionPower)
+        )
+        .is_ok());
+    }
+    #[test]
+    fn proof35_greeter_parse_requires_signin_option_and_admin() {
+        for text in [
+            "panel=greeter\npassword_option=false\nuser=user1:Primary user:admin:0\n",
+            "panel=greeter\npassword_option=false\nbiometric_option=true\nsmartcard_option=true\nuser=user1:Primary user:admin:0\n",
+            "panel=greeter\nuser=user1:Primary user:standard:0\nuser=user2:Guest user:guest:3\n",
+        ] {
+            assert!(
+                PanelState::parse_checked(PanelKind::Greeter, text).is_err(),
+                "greeter state with no way in / no admin parsed ready: {text:?}"
+            );
+        }
+    }
+    #[test]
+    fn proof35_greeter_cannot_disable_last_knowledge_option() {
+        let mut g = PanelSurface::in_memory(PanelKind::Greeter);
+        assert!(
+            !g.apply(set("password_option", "false"), true).is_applied(),
+            "last knowledge sign-in option disabled"
+        );
+        assert_eq!(g.state.pref("password_option"), "true");
+        assert!(g.apply(set("pin_option", "true"), true).is_applied());
+        assert!(g.apply(set("password_option", "false"), true).is_applied());
+        assert!(
+            !g.apply(set("pin_option", "false"), true).is_applied(),
+            "PIN disabled leaving hardware-only/no sign-in"
+        );
+    }
+    #[test]
+    fn proof35_guest_parse_coherence() {
+        for text in [
+            "panel=guestsession\nguest_sessions=true\nisolate_state=false\naccount=primary:Primary user:admin:isolated:active\n",
+            "panel=guestsession\naccount=guest:Guest:guest:isolated:active\n",
+            "panel=guestsession\nguest_network=allow\naccount=primary:Primary user:admin:isolated:active\n",
+            "panel=guestsession\nshared_device=false\naccount=shared:Shared kiosk user:shared:shared:available\n",
+        ] {
+            assert!(
+                PanelState::parse_checked(PanelKind::GuestSession, text).is_err(),
+                "incoherent guest state parsed ready: {text:?}"
+            );
+        }
+    }
+    #[test]
+    fn proof35_guest_disable_cascades_network_and_account() {
+        let mut g = PanelSurface::in_memory(PanelKind::GuestSession);
+        assert!(g.apply(set("guest_sessions", "true"), true).is_applied());
+        assert!(g.apply(set("guest_network", "allow"), true).is_applied());
+        for item in g.state.items.iter_mut() {
+            if item.starts_with("guest:") {
+                *item = "guest:Guest:guest:isolated:active".into();
+            }
+        }
+        assert!(g.apply(set("guest_sessions", "false"), false).is_applied());
+        assert_eq!(g.state.pref("guest_network"), "deny");
+        assert!(
+            g.state
+                .items
+                .iter()
+                .any(|i| i.starts_with("guest:") && i.ends_with(":disabled")),
+            "guest account stayed active with guest sessions off: {:?}",
+            g.state.items
+        );
+        assert!(PanelState::parse_checked(
+            PanelKind::GuestSession,
+            &g.state.to_text_for(PanelKind::GuestSession)
+        )
+        .is_ok());
+    }
+    #[test]
+    fn proof35_session_identity_spoof_refused() {
+        assert!(PanelState::parse_checked(
+            PanelKind::SessionPower,
+            "panel=sessionpower\nentry= lock:Lock:action:shown:no:false\n"
+        )
+        .is_err());
+        assert!(PanelState::parse_checked(
+            PanelKind::SessionPower,
+            "panel=sessionpower\nentry=lock:Lock\u{202e}:action:shown:no:false\n"
+        )
+        .is_err());
+        assert!(PanelState::parse_checked(
+            PanelKind::Greeter,
+            "panel=greeter\nuser=user1:Primary\u{200b} user:admin:0\n"
+        )
+        .is_err());
+        assert!(PanelState::parse_checked(
+            PanelKind::GuestSession,
+            "panel=guestsession\naccount=gu est:Guest:guest:isolated:disabled\n"
+        )
+        .is_err());
+    }
+}

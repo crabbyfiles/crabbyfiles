@@ -21552,3 +21552,81 @@ mod proof34_tests {
         assert_eq!(groups[0].unread, 1);
     }
 }
+
+#[cfg(test)]
+mod proof35_tests {
+    use super::*;
+    #[test]
+    fn proof35_agent_cannot_enable_lock_media_or_widgets() {
+        let mut s = LockSurface::in_memory();
+        assert!(
+            !s.apply(LockAction::SetWidgets { on: true }, false)
+                .is_applied(),
+            "agent enabled lock-screen widgets"
+        );
+        assert!(!s.policy.widgets_on_lock);
+        assert!(s.apply(LockAction::SetMediaControls { on: false }, true).is_applied());
+        assert!(
+            !s.apply(LockAction::SetMediaControls { on: true }, false)
+                .is_applied(),
+            "agent re-enabled lock-screen media controls"
+        );
+        assert!(!s.policy.media_controls_on_lock);
+        // Turning exposure off stays allowed for agents.
+        s.policy.widgets_on_lock = true;
+        assert!(s.apply(LockAction::SetWidgets { on: false }, false).is_applied());
+    }
+    #[test]
+    fn proof35_idle_timeout_over_max_refused_not_clamped() {
+        let mut s = LockSurface::in_memory();
+        let over = crate::lock_screen_policy::MAX_IDLE_TIMEOUT_SECS + 1;
+        assert!(
+            !s.apply(LockAction::SetIdleTimeout { secs: over }, true)
+                .is_applied(),
+            "over-max idle timeout silently clamped"
+        );
+        assert_eq!(s.policy.idle_timeout_secs, 900);
+        assert!(
+            !s.apply(LockAction::SetIdleTimeout { secs: i64::MAX }, false)
+                .is_applied(),
+            "agent over-max idle timeout clamped into a tightening"
+        );
+    }
+    #[test]
+    fn proof35_lock_persist_failure_rolls_back() {
+        let file = std::env::temp_dir().join(format!(
+            "crabby-proof35-lockfile-{}",
+            std::process::id()
+        ));
+        std::fs::write(&file, "not a directory").unwrap();
+        let mut s = LockSurface::load(&file);
+        let before = s.policy.clone();
+        let out = s.apply(LockAction::SetPreviewMode {
+            mode: crate::lock_screen_policy::PreviewMode::ShowAll,
+        }, true);
+        assert!(!out.is_applied(), "persist failure reported applied");
+        assert_eq!(s.policy, before, "policy mutated despite persist failure");
+        let _ = std::fs::remove_file(&file);
+    }
+    #[test]
+    fn proof35_dynamic_lock_enable_refuses_forged_proximity() {
+        let mut s = LockSurface::in_memory();
+        s.policy.dynamic_lock_rssi_dbm = 0;
+        s.policy.dynamic_lock_grace_secs = 99_999;
+        assert!(
+            !s.apply(LockAction::SetDynamicLock { on: true }, true)
+                .is_applied(),
+            "dynamic lock enabled with out-of-range proximity settings"
+        );
+        assert!(!s.policy.dynamic_lock);
+    }
+    #[test]
+    fn proof35_lock_surface_sender_preview_strips_spoof() {
+        let mut s = LockSurface::in_memory();
+        s.policy.preview_mode = crate::lock_screen_policy::PreviewMode::ShowSenderOnly;
+        let (title, _) = s.redact("Bank\u{202e}\nAlerts", "t", "b");
+        assert_eq!(title, "BankAlerts");
+        let (title, _) = s.redact("\u{200b} ", "t", "b");
+        assert_eq!(title, "Notification");
+    }
+}

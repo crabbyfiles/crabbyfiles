@@ -933,3 +933,86 @@ mod proof23_tests {
         assert!(validate_category(Some("games\u{202e}")).is_err());
     }
 }
+
+#[cfg(test)]
+mod proof35_tests {
+    use super::*;
+    #[test]
+    fn proof35_gate_category_mismatch_refused() {
+        let d = FamilyLaunchDecision::CategoryBlocked("games".into());
+        assert!(
+            render_family_gate_launch_stamped(
+                "Kid",
+                "2026-12-18",
+                12,
+                &d,
+                Some("school"),
+                Some("Paint"),
+                1,
+                1_000_000
+            )
+            .is_err(),
+            "category mismatch silently rendered the decision's category"
+        );
+    }
+    #[test]
+    fn proof35_gate_padded_sentinel_and_identity_refused() {
+        let d = FamilyLaunchDecision::Allowed {
+            remaining_mins: Some(30),
+        };
+        for (child, app) in [("Kid", Some(" none")), ("Kid", Some("None")), (" Kid ", Some("Paint"))] {
+            assert!(
+                render_family_gate_launch_stamped(
+                    child,
+                    "2026-12-18",
+                    12,
+                    &d,
+                    None,
+                    app,
+                    1,
+                    1_000_000
+                )
+                .is_err(),
+                "padded/sentinel identity rendered: {child:?} {app:?}"
+            );
+        }
+        assert!(
+            render_family_gate_launch_stamped(
+                "Kid\u{2028}Evil",
+                "2026-12-18",
+                12,
+                &d,
+                None,
+                Some("Paint"),
+                1,
+                1_000_000
+            )
+            .is_err(),
+            "line-separator identity rendered"
+        );
+    }
+    #[test]
+    fn proof35_gate_allowed_with_zero_remaining_refused() {
+        let d = FamilyDecision::Allowed {
+            remaining_mins: Some(0),
+        };
+        assert!(
+            render_family_gate_stamped("Kid", "2026-12-18", 12, &d, None, 1, 1_000_000).is_err(),
+            "allowed with zero minutes remaining rendered as ready"
+        );
+        let d = FamilyLaunchDecision::Allowed {
+            remaining_mins: Some(0),
+        };
+        assert!(render_family_gate_launch_stamped(
+            "Kid",
+            "2026-12-18",
+            12,
+            &d,
+            None,
+            Some("Paint"),
+            1,
+            1_000_000
+        )
+        .is_err());
+    }
+}
