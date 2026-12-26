@@ -13,8 +13,9 @@
 //! tolerance is not. A vertical asymptote also changes
 //! sign; candidate roots whose refined value is not near zero
 //! are rejected, but a very steep genuine root can look the
-//! same. Integrals are adaptive Simpson estimates and can be
-//! wrong for functions with spikes narrower than the sampling.
+//! same. Integrals and arc lengths partition the interval
+//! into a 512-cell grid before adapting, so a spike narrower
+//! than a grid cell can still be missed or underpriced.
 //! Crossings narrower than a grid cell can be missed, and a
 //! function that is zero across most of the range reports no
 //! roots (it is coincident with the axis, not a list of points).
@@ -826,47 +827,151 @@ fn integrate_inner(
     let fb = if force_hi_singular { None } else { f(expr, hi) };
     let fm = f(expr, lerp(lo, hi, 0.5));
     match (fa, fb, fm) {
-        (Some(a), Some(b), Some(m)) => {
-            let whole = simpson_segment(lo, hi, a, m, b);
-            // Absolute 1e-10 would subdivide a large integral to the
-            // depth cap everywhere; scale with the integrand size so
-            // the accuracy asked for is relative. No absolute floor:
-            // a 1.0 term in the scale accepted a 1e-150 integrand at
-            // the first subdivision however wrong it was relatively.
-            // (A zero scale means every sample is zero; eps is then
-            // zero and any nonzero delta subdivides.)
-            let width = ScaledFloat::from_f64(hi).sub(ScaledFloat::from_f64(lo));
-            let max_f = a.abs().max(m.abs()).max(b.abs());
-            let scale = [whole.abs(), width.mul_f64(max_f)]
-                .into_iter()
-                .max_by(|x, y| x.cmp_abs(*y))
-                .unwrap_or_else(ScaledFloat::zero);
-            // 5e-13 relative scale (was 1e-10): exp(10x) read
-            // 3.1e-13 relative off and sqrt(x) 1.2e-11 (proof33).
-            // The delta/15 extrapolation makes the delivered
-            // error far smaller than the acceptance scale on
-            // smooth integrands; depth 30 lets the segment
-            // beside an endpoint derivative singularity
-            // (sqrt(x) at 0) shrink until its own error is
-            // negligible, and the budget still refuses wildly
-            // oscillatory integrands rather than fake a value.
-            let eps = scale.mul_f64(5e-13);
-            let mut budget = 400_000usize;
-            match adapt(
-                expr,
-                lo,
-                hi,
-                a,
-                m,
-                b,
-                whole,
-                eps,
-                eps,
-                scale,
-                max_f,
-                30,
-                &mut budget,
-            ) {
+        (Some(a), Some(b), Some(_m)) => {
+            // Partition into a grid of cells before adapting,
+            // and take the tolerance scale from the grid, not
+            // from the three root samples f(lo), f(mid), f(hi):
+            // when those happen to sit on zeros (abs(sin(2x))
+            // on [0, pi]) the scale collapsed to ~1e-16 and
+            // Simpson subdivided against an unreachable eps
+            // until the budget refused a plain integral, and
+            // when a narrow bump sat between them (a Gaussian
+            // of width 0.001) both delta and scale were zero
+            // and the bump was accepted as exactly 0
+            // (proof36). The grid matches the resolution the
+            // root/extremum scans already promise; a feature
+            // narrower than a cell can still be found by the
+            // per-cell adaptation (its quarter samples) and
+            // priced by the density acceptance in `adapt`,
+            // even when the grid estimate missed it.
+            const CELLS: usize = 512;
+            let mut grid: Vec<f64> = Vec::with_capacity(CELLS + 1);
+            grid.push(a);
+            let mut undefined_at = None;
+            for i in 1..CELLS {
+                match f(expr, grid_x(lo, hi, i, CELLS)) {
+                    Some(v) => grid.push(v),
+                    None => {
+                        undefined_at = Some(grid_x(lo, hi, i, CELLS));
+                        break;
+                    }
+                }
+            }
+            let result = match undefined_at {
+                Some(x) => Err(AdaptFail::Undefined(x)),
+                None => {
+                    grid.push(b);
+                    // Composite Simpson estimate and its
+                    // absolute-value (L1) twin over the grid:
+                    // the scale the eps is relative to. No
+                    // absolute floor: a 1.0 term in the scale
+                    // accepted a 1e-150 integrand at the first
+                    // subdivision however wrong it was
+                    // relatively. (A zero scale means every
+                    // grid sample is zero; eps is then zero
+                    // and any nonzero delta subdivides, with
+                    // the density acceptance pricing whatever
+                    // the cells discover.)
+                    let width = ScaledFloat::from_f64(hi).sub(ScaledFloat::from_f64(lo));
+                    let (mut est, mut l1) = (ScaledFloat::zero(), ScaledFloat::zero());
+                    let mut grid_max = 0.0f64;
+                    for (i, v) in grid.iter().enumerate() {
+                        let w = if i == 0 || i == CELLS {
+                            1.0
+                        } else if i % 2 == 1 {
+                            4.0
+                        } else {
+                            2.0
+                        };
+                        est = est.add(ScaledFloat::from_f64(*v).mul_f64(w));
+                        l1 = l1.add(ScaledFloat::from_f64(v.abs()).mul_f64(w));
+                        grid_max = grid_max.max(v.abs());
+                    }
+                    let norm = width.div_f64(3.0 * CELLS as f64);
+                    let scale = [est.mul(norm).abs(), l1.mul(norm)]
+                        .into_iter()
+                        .max_by(|x, y| x.cmp_abs(*y))
+                        .unwrap_or_else(ScaledFloat::zero);
+                    // 5e-13 relative scale (was 1e-10):
+                    // exp(10x) read 3.1e-13 relative off and
+                    // sqrt(x) 1.2e-11 (proof33). The delta/15
+                    // extrapolation makes the delivered error
+                    // far smaller than the acceptance scale on
+                    // smooth integrands; per-cell depth 21
+                    // (512 cells, so the same absolute segment
+                    // width as the old root depth 30) lets the
+                    // segment beside a derivative singularity
+                    // shrink until its own error is negligible,
+                    // and the shared budget still refuses
+                    // wildly oscillatory integrands rather than
+                    // fake a value.
+                    let eps = scale.mul_f64(5e-13);
+                    let cell_eps = eps.div_f64(CELLS as f64);
+                    let mut budget = 400_000usize;
+                    let mut parts: Vec<ScaledFloat> = Vec::with_capacity(CELLS);
+                    let mut outcome = Ok(());
+                    for i in 0..CELLS {
+                        let (ca, cb) = (grid_x(lo, hi, i, CELLS), grid_x(lo, hi, i + 1, CELLS));
+                        let (fa_c, fb_c) = (grid[i], grid[i + 1]);
+                        let cm = lerp(ca, cb, 0.5);
+                        let Some(fm_c) = f(expr, cm) else {
+                            outcome = Err(AdaptFail::Undefined(cm));
+                            break;
+                        };
+                        let cell_max = grid_max.max(fa_c.abs()).max(fm_c.abs()).max(fb_c.abs());
+                        // Depth-cap scale for this cell: the
+                        // global scale, or the cell's own
+                        // width-times-height when the grid
+                        // estimate collapsed but the cell
+                        // discovered a feature (a narrow
+                        // triangle the grid samples missed).
+                        let cell_width = ScaledFloat::from_f64(cb).sub(ScaledFloat::from_f64(ca));
+                        let cap_scale = [scale, cell_width.mul_f64(cell_max)]
+                            .into_iter()
+                            .max_by(|x, y| x.cmp_abs(*y))
+                            .unwrap_or_else(ScaledFloat::zero);
+                        match adapt(
+                            expr,
+                            ca,
+                            cb,
+                            fa_c,
+                            fm_c,
+                            fb_c,
+                            simpson_segment(ca, cb, fa_c, fm_c, fb_c),
+                            cell_eps,
+                            eps,
+                            cap_scale,
+                            cell_max,
+                            21,
+                            &mut budget,
+                        ) {
+                            Ok(v) => parts.push(v),
+                            Err(e) => {
+                                outcome = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                    outcome.map(|()| {
+                        // Pairwise summation: sequential adding
+                        // of 512 cell values rounds at every
+                        // step against the growing total.
+                        while parts.len() > 1 {
+                            let mut next = Vec::with_capacity(parts.len() / 2 + 1);
+                            let mut it = parts.into_iter();
+                            while let Some(x) = it.next() {
+                                next.push(match it.next() {
+                                    Some(y) => x.add(y),
+                                    None => x,
+                                });
+                            }
+                            parts = next;
+                        }
+                        parts.pop().unwrap_or_else(ScaledFloat::zero)
+                    })
+                }
+            };
+            match result {
                 Ok(v) => Some(v),
                 // An interior singularity the Simpson rule was
                 // circling: split there so each half is an
@@ -1420,8 +1525,47 @@ fn adapt(
     let left = simpson_segment(a, m, fa, flm, fm);
     let right = simpson_segment(m, b, fm, frm, fb);
     let delta = left.add(right).sub(whole);
-    if delta.cmp_abs(eps.mul_f64(15.0)) != std::cmp::Ordering::Greater {
-        return Ok(left.add(right).add(delta.div_f64(15.0)));
+    // Density acceptance beside the eps budget: a segment
+    // may also accept when its delta is negligible against
+    // its own width-times-height, so the total error stays
+    // relative to the integral of |f| however the
+    // subdivision distributes. This prices a feature the
+    // grid estimate missed entirely (a Gaussian narrower
+    // than a grid cell: eps ~ 0 from the collapsed scale,
+    // but the cell's quarter samples find the bump and
+    // its segments accept at a 1e-13 density instead of
+    // subdividing to the budget; proof36). Beside a
+    // singularity the delta dwarfs the density term
+    // (delta ~ the segment integral, density ~
+    // width * height ~ sqrt(width) for 1/sqrt), so those
+    // segments still split or refuse.
+    let seg_max = fa
+        .abs()
+        .max(fm.abs())
+        .max(fb.abs())
+        .max(flm.abs())
+        .max(frm.abs());
+    let density = ScaledFloat::from_f64(b)
+        .sub(ScaledFloat::from_f64(a))
+        .mul_f64(seg_max * 1e-13);
+    let accept = if density.cmp_abs(eps) == std::cmp::Ordering::Greater {
+        density
+    } else {
+        eps
+    };
+    if delta.cmp_abs(accept.mul_f64(15.0)) != std::cmp::Ordering::Greater {
+        let refined = left.add(right);
+        // A delta at rounding level is arithmetic noise,
+        // not truncation: extrapolating it per cell summed
+        // a systematic 3e-15 relative error into a huge
+        // constant integral over 512 identical cells
+        // (proof36). The plain refined sum's own error
+        // there is delta/15, a few ulps.
+        if delta.cmp_abs(refined.abs().mul_f64(64.0 * f64::EPSILON)) != std::cmp::Ordering::Greater
+        {
+            return Ok(refined);
+        }
+        return Ok(refined.add(delta.div_f64(15.0)));
     }
     if depth == 0 {
         // Depth cap: accept only when the segment's whole
@@ -1449,12 +1593,6 @@ fn adapt(
         // segment f ~ -18 against root max ~1.2;
         // 1/sqrt(abs(x-0.3)) segment f ~ 1e4), so those
         // still split or refuse.
-        let seg_max = fa
-            .abs()
-            .max(fm.abs())
-            .max(fb.abs())
-            .max(flm.abs())
-            .max(frm.abs());
         if seg_max <= 10.0 * root_max_f
             && delta.cmp_abs(root_scale.mul_f64(1e-10)) != std::cmp::Ordering::Greater
         {
@@ -1983,23 +2121,68 @@ pub fn arc_length(expr: &str, lo: f64, hi: f64) -> Option<f64> {
     if !coarse.is_finite() {
         return None;
     }
+    // Partition into a grid of cells and take the length
+    // scale from the grid polyline, not the endpoint chord:
+    // sin(100x) on [0, 1] has chord ~1.1 but arc ~63.5, so
+    // a chord-scaled tolerance was ~60x too tight and the
+    // budget refused a plain arc, while a peak narrower
+    // than the first midpoints was stepped over and read
+    // as the flat chord (proof36). One forced split per
+    // cell samples at quarter-cell spacing, matching the
+    // integral's discovery resolution.
+    const CELLS: usize = 512;
+    let mut grid: Vec<f64> = Vec::with_capacity(CELLS + 1);
+    grid.push(flo);
+    for i in 1..CELLS {
+        grid.push(f(expr, grid_x(lo, hi, i, CELLS))?);
+    }
+    grid.push(fhi);
+    let mut polyline = 0.0f64;
+    for i in 0..CELLS {
+        let dx = grid_x(lo, hi, i + 1, CELLS) - grid_x(lo, hi, i, CELLS);
+        polyline += dx.hypot(grid[i + 1] - grid[i]);
+    }
+    if !polyline.is_finite() {
+        return None;
+    }
+    // Relative to the arc's own length, no absolute floor:
+    // a 1e-12-scale arc needs 1e-12-scale tolerance, not
+    // acceptance of its first chord sum. The density
+    // bounds the chord-sum gap; the Richardson
+    // extrapolation in arc_rec then delivers far
+    // better than the gap on smooth arcs (proof33).
+    let tol = 1e-9 * coarse.max(polyline) / (hi - lo);
     let mut budget = 400_000usize;
-    arc_rec(
-        expr,
-        lo,
-        flo,
-        hi,
-        fhi,
-        40,
-        // Relative to the coarse length, no absolute floor:
-        // a 1e-12-scale arc needs 1e-12-scale tolerance, not
-        // acceptance of its first chord sum. The density
-        // bounds the chord-sum gap; the Richardson
-        // extrapolation in arc_rec then delivers far
-        // better than the gap on smooth arcs (proof33).
-        1e-9 * coarse / (hi - lo),
-        &mut budget,
-    )
+    let mut parts: Vec<f64> = Vec::with_capacity(CELLS);
+    for i in 0..CELLS {
+        parts.push(arc_rec(
+            expr,
+            grid_x(lo, hi, i, CELLS),
+            grid[i],
+            grid_x(lo, hi, i + 1, CELLS),
+            grid[i + 1],
+            // Same absolute segment width at the cap as the
+            // old whole-interval depth 40 (512 cells).
+            31,
+            1,
+            tol,
+            &mut budget,
+        )?);
+    }
+    // Pairwise summation, as in `integrate`.
+    while parts.len() > 1 {
+        let mut next = Vec::with_capacity(parts.len() / 2 + 1);
+        let mut it = parts.into_iter();
+        while let Some(x) = it.next() {
+            next.push(match it.next() {
+                Some(y) => x + y,
+                None => x,
+            });
+        }
+        parts = next;
+    }
+    let total = parts.pop().unwrap_or(0.0);
+    total.is_finite().then_some(total)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2010,6 +2193,7 @@ fn arc_rec(
     b: f64,
     fb: f64,
     depth: u32,
+    force: u32,
     tol: f64,
     budget: &mut usize,
 ) -> Option<f64> {
@@ -2032,9 +2216,9 @@ fn arc_rec(
     // Tolerance is a density: a segment may contribute
     // error in proportion to its width, so the total stays
     // bounded however the subdivision distributes. The
-    // first levels always split: a midpoint that happens
-    // to land on the chord (sin over a full period) must
-    // not accept the chord sum for the whole arc.
+    // first `force` levels always split: a midpoint that
+    // happens to land on the chord (sin over a full
+    // period) must not accept the chord sum unseen.
     // Accepted segments report the Richardson extrapolation
     // refined + (refined - chord)/3: chord error expands
     // as c*w^3, so the two half-chords carry a quarter of
@@ -2061,8 +2245,7 @@ fn arc_rec(
     // any scale, so it keeps splitting however small
     // the gap looks.
     let deviation = (fm - (fa / 2.0 + fb / 2.0)).abs();
-    if depth == 0 || (depth <= 34 && refined - chord <= tol * (b - a) && deviation <= 0.02 * chord)
-    {
+    if depth == 0 || (force == 0 && refined - chord <= tol * (b - a) && deviation <= 0.02 * chord) {
         return Some(refined + (refined - chord) / 3.0);
     }
     // A midpoint beyond both endpoints is a dip or peak
@@ -2084,16 +2267,54 @@ fn arc_rec(
                 let more_extreme = if dip { f_star < fm } else { f_star > fm };
                 if more_extreme {
                     return Some(
-                        arc_rec(expr, a, fa, x_star, f_star, depth - 1, tol, budget)?
-                            + arc_rec(expr, x_star, f_star, b, fb, depth - 1, tol, budget)?,
+                        arc_rec(
+                            expr,
+                            a,
+                            fa,
+                            x_star,
+                            f_star,
+                            depth - 1,
+                            force.saturating_sub(1),
+                            tol,
+                            budget,
+                        )? + arc_rec(
+                            expr,
+                            x_star,
+                            f_star,
+                            b,
+                            fb,
+                            depth - 1,
+                            force.saturating_sub(1),
+                            tol,
+                            budget,
+                        )?,
                     );
                 }
             }
         }
     }
     Some(
-        arc_rec(expr, a, fa, m, fm, depth - 1, tol, budget)?
-            + arc_rec(expr, m, fm, b, fb, depth - 1, tol, budget)?,
+        arc_rec(
+            expr,
+            a,
+            fa,
+            m,
+            fm,
+            depth - 1,
+            force.saturating_sub(1),
+            tol,
+            budget,
+        )? + arc_rec(
+            expr,
+            m,
+            fm,
+            b,
+            fb,
+            depth - 1,
+            force.saturating_sub(1),
+            tol,
+            budget,
+        )?,
     )
 }
 
@@ -2309,7 +2530,24 @@ pub fn find_inflections(expr: &str, lo: f64, hi: f64) -> Vec<(f64, f64)> {
         }
     }
     out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    out
+    // An inflection exactly on a grid point is found by
+    // both scans above (the exact-zero scan, and the
+    // sign-change scan across the excluded zero), and the
+    // in-scan dedup only compares against the last point
+    // pushed, which the exact-zero scan may have pushed
+    // long before: sin(x) on [-10, 10] reported 0.0 twice
+    // (proof36). Dedup the sorted list at grid resolution.
+    let mut deduped: Vec<(f64, f64)> = Vec::with_capacity(out.len());
+    for pt in out {
+        if deduped
+            .last()
+            .map(|(px, _)| (pt.0 - px).abs() > step * 0.5)
+            .unwrap_or(true)
+        {
+            deduped.push(pt);
+        }
+    }
+    deduped
 }
 
 /// Value table: `rows + 1` (x, y) pairs across `[lo, hi]`
