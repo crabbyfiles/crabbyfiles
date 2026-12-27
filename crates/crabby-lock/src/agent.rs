@@ -72,12 +72,11 @@ pub const MAX_AGENT_DIAGNOSTICS: usize = 256;
 
 // ---------- secret-shape redaction (redact before cap) ----------
 //
-// The canonical redactor lives in `crate::shell`
-// (`redact_secrets` / `sanitize_redacted`) so the shell tree,
-// the physical lock screen and this agent facade all apply
-// exactly the same secret-shape rules; a weaker shell copy
-// previously leaked compound/header/userinfo shapes the
-// agent copy caught. Every agent-bound string goes through
+// The canonical redactor is the shared `crabby-redact`
+// foundation, reached through `crate::shell` wrappers so
+// the shell tree, the physical lock screen and this agent
+// facade all apply exactly the same secret-shape rules.
+// Every agent-bound string goes through
 // `redact_and_cap`: sanitise a wide window, redact secret
 // shapes in that window, and only then apply the display cap.
 
@@ -1687,7 +1686,7 @@ mod lock_depth2_tests {
         }
         assert_eq!(
             redact_secrets("password is hunter2"),
-            "password is <redacted>"
+            "password is [redacted]"
         );
     }
 
