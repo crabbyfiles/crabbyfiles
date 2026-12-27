@@ -803,6 +803,7 @@ dependencies = [
 name = "crabby-services"
 version = "0.2.0"
 dependencies = [
+ "crabby-redact",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
