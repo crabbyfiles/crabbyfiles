@@ -860,6 +860,30 @@ fn marker_context_hits(
         "x-api-key",
         "nonce",
         "opaque",
+        "sid",
+        "csrf",
+        "xsrf",
+        "code",
+        "pass",
+        "pwd",
+        "pin",
+        "otp",
+        "totp",
+        "phpsessid",
+        "jsessionid",
+        "backupcode",
+        "--sid",
+        "--csrf",
+        "--xsrf",
+        "--code",
+        "--pass",
+        "--pwd",
+        "--pin",
+        "--otp",
+        "--totp",
+        "--phpsessid",
+        "--jsessionid",
+        "--backupcode",
         "-p",
         "-u",
         "--user",
@@ -1041,6 +1065,14 @@ fn probe_reasons(text: &str) -> ProbeReasons {
         "api-key",
         "api_key",
         "jwt",
+        "sid",
+        "csrf",
+        "xsrf",
+        "code",
+        "pass",
+        "phpsessid",
+        "backupcode",
+        "totp",
         "eyj",
         "ghp_",
         "github_pat_",
@@ -1188,48 +1220,126 @@ fn repair_once(current: &str, reasons: &ProbeReasons) -> Option<String> {
 /// dirt is repaired token-targeted; anything unrepairable
 /// collapses to the whole-field marker rather than leak.
 fn verify_candidate_planted(candidate: &str, _original: &ProbeReasons, planted: bool) -> String {
-    // Foundation candidate: context-only dirt with no planted
-    // marker provenance is benign tail; accept.
+    let mut current = candidate.to_string();
     if planted {
-        // Planted marker shielding a following token: repair it.
+        // Planted marker shielding a following token: repair
+        // it, in one O(tokens) pass. This is the closure of
+        // the old repair-and-recurse loop (which rescanned
+        // and walked back over marker runs, O(tokens^2)):
+        // a marker in credential position repairs the next
+        // bare token; when the credential source is the
+        // preceding non-marker token (`foo= [redacted] a b`,
+        // `sid [redacted] a b`) the repaired token is itself
+        // a marker in that same context, so the chain
+        // continues, while a marker whose only credential
+        // signal is its own separator (`token=[redacted] a`)
+        // repairs exactly one token. A non-alphanumeric
+        // token or a fresh non-marker token resets the
+        // context, exactly as the recursive form judged it.
+        // Bare short keys (`sid`, `csrf`, `code`, `pass`,
+        // `phpsessid`, `backupcode`, ...) are credential
+        // position too, matched by segment so `--sid` and
+        // `connect.sid` count but a substring does not.
+        let cred_prev = |t: &str| {
+            // Long credential words keep the old substring
+            // judgement; short keys match by segment below.
+            let lower = t.to_ascii_lowercase();
+            t.contains(['=', ':'])
+                || [
+                    "bearer",
+                    "basic",
+                    "digest",
+                    "token",
+                    "password",
+                    "secret",
+                    "authorization",
+                    "cookie",
+                    "session",
+                    "credential",
+                    "passphrase",
+                    "phpsessid",
+                    "backupcode",
+                ]
+                .iter()
+                .any(|w| lower.contains(w))
+                || lower
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|seg| {
+                        matches!(
+                            seg,
+                            "bearer"
+                                | "basic"
+                                | "digest"
+                                | "token"
+                                | "password"
+                                | "passwd"
+                                | "passphrase"
+                                | "secret"
+                                | "authorization"
+                                | "cookie"
+                                | "session"
+                                | "credential"
+                                | "auth"
+                                | "api"
+                                | "key"
+                                | "nonce"
+                                | "opaque"
+                                | "sid"
+                                | "csrf"
+                                | "xsrf"
+                                | "code"
+                                | "pass"
+                                | "pwd"
+                                | "pin"
+                                | "otp"
+                                | "totp"
+                                | "phpsessid"
+                                | "jsessionid"
+                                | "backupcode"
+                                | "jwt"
+                                | "private"
+                                | "user"
+                        )
+                    })
+        };
         let toks: Vec<&str> = candidate.split_whitespace().collect();
         let mut repaired: Vec<String> = toks.iter().map(|s| s.to_string()).collect();
         let mut changed = false;
-        for idx in 0..toks.len() {
-            let cred_pos = toks[idx].contains(['=', ':'])
-                || (idx > 0
-                    && (toks[idx - 1].ends_with(['=', ':']) || toks[idx - 1].contains(['=', ':'])))
-                || (idx > 0
-                    && [
-                        "bearer",
-                        "basic",
-                        "digest",
-                        "token",
-                        "password",
-                        "secret",
-                        "authorization",
-                        "cookie",
-                    ]
-                    .iter()
-                    .any(|w| toks[idx - 1].to_ascii_lowercase().contains(w)));
-            if toks[idx].contains(REDACTED_MARKER) && cred_pos {
-                if let Some(next) = toks.get(idx + 1) {
-                    if next.chars().any(|c| c.is_alphanumeric()) && !next.contains(REDACTED_MARKER)
-                    {
-                        repaired[idx + 1] = REDACTED_MARKER.to_string();
-                        changed = true;
+        let mut last_non_marker: Option<&str> = None;
+        // Whether the next bare token is shielded, and
+        // whether repairing it keeps the chain alive.
+        let mut trigger: Option<bool> = None;
+        for (idx, tok) in toks.iter().enumerate() {
+            if tok.contains(REDACTED_MARKER) {
+                let prev_cred = last_non_marker.is_some_and(cred_prev);
+                trigger = if prev_cred || tok.contains(['=', ':']) {
+                    Some(prev_cred)
+                } else {
+                    None
+                };
+                continue;
+            }
+            if let Some(continuing) = trigger.take() {
+                if tok.chars().any(|c| c.is_alphanumeric()) {
+                    repaired[idx] = REDACTED_MARKER.to_string();
+                    changed = true;
+                    if continuing {
+                        trigger = Some(true);
                     }
+                    continue;
                 }
             }
+            last_non_marker = Some(tok);
         }
         if changed {
-            // Re-probe the repaired candidate: one repair
-            // must not shield a second planted marker.
-            return verify_candidate_planted(&repaired.join(" "), _original, planted);
+            current = repaired.join(" ");
         }
     }
     if !planted {
         let r = probe_reasons(candidate);
+        // Consumed waiver only when the original itself
+        // consumed live material (marker is ours), never
+        // for planted input (planted branch above).
         if !r.residue
             && (!r.consumed || _original.consumed)
             && !r.shield
@@ -1239,7 +1349,6 @@ fn verify_candidate_planted(candidate: &str, _original: &ProbeReasons, planted: 
             return candidate.to_string();
         }
     }
-    let mut current = candidate.to_string();
     for _ in 0..8 {
         let reasons = probe_reasons(&current);
         if !reasons.any() {
@@ -1271,9 +1380,16 @@ fn verify_candidate_planted(candidate: &str, _original: &ProbeReasons, planted: 
 /// otherwise the candidate is verified with provenance and
 /// repaired token-targeted where a shield, planted marker
 /// or spaced Cookie assignment left live material behind.
+/// Input is bounded fail-closed: retained callers cap at
+/// 4096 chars, so a field past a generous 16384-char bound
+/// collapses to the marker rather than probing unbounded
+/// hand-built input.
 pub(crate) fn redact_retained(retained: &str) -> String {
     if retained.is_empty() {
         return String::new();
+    }
+    if retained.char_indices().nth(16384).is_some() {
+        return REDACTED_MARKER.into();
     }
     let original = probe_reasons(retained);
     if !original.any() {
@@ -2701,6 +2817,7 @@ mod remy_1910_bundle_tests {
     fn planted_marker_verify_all_pins() {
         for shape in [
             "foo= [redacted] hunter2",
+            "foo= [redacted] [redacted] hunter2",
             "token=[redacted] hunter2 foo= [redacted] hunter3",
         ] {
             let out = redact_display_text(shape, 512);
@@ -2711,5 +2828,42 @@ mod remy_1910_bundle_tests {
             redact_display_text("the [redacted] file", 512),
             "the [redacted] file"
         );
+    }
+
+    #[test]
+    fn remy_1923_planted_bare_short_key_pins() {
+        for shape in [
+            "sid [redacted] hunter2",
+            "csrf [redacted] hunter2",
+            "code [redacted] hunter2",
+            "pass [redacted] hunter2",
+            "phpsessid [redacted] hunter2",
+            "backupcode [redacted] hunter2",
+            "--sid [redacted] hunter2",
+            "foo= [redacted] hunter2 hunter3",
+            "pass == hunter2",
+            "sid := hunter2",
+            "pass => hunter2",
+            "connect.sid [redacted] hunter2",
+            "token == hunter2",
+        ] {
+            let out = redact_display_text(shape, 512);
+            assert!(
+                !out.contains("hunter2") && !out.contains("hunter3"),
+                "{shape:?} -> {out:?}"
+            );
+            let out = redact_retained(shape);
+            assert!(
+                !out.contains("hunter2") && !out.contains("hunter3"),
+                "retained {shape:?} -> {out:?}"
+            );
+        }
+        assert_eq!(
+            redact_display_text("the [redacted] file", 512),
+            "the [redacted] file"
+        );
+        // Retained input is bounded fail-closed.
+        let huge = "word ".repeat(5000);
+        assert_eq!(redact_retained(&huge), REDACTED_MARKER);
     }
 }

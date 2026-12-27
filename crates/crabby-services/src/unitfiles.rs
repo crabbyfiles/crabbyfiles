@@ -366,6 +366,16 @@ pub(crate) fn redact_exec(exec: &str) -> String {
 }
 
 pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
+    // Bound the scan input: the output is capped at `cap`,
+    // so scan a window `cap + 8192` chars (the display
+    // pipeline's scan-extra margin) rather than unbounded
+    // hand-built input. Probe callers pass a cap scaled to
+    // the input length, so their whole-text scan is intact.
+    let scan_limit = cap.saturating_add(8192);
+    let exec = match exec.char_indices().nth(scan_limit) {
+        Some((idx, _)) => &exec[..idx],
+        None => exec,
+    };
     // Hold benign trailing prose after a credential token so
     // the foundation does not consume it as list continuation.
     if !exec.contains("[redacted]") {
@@ -401,11 +411,65 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                 let tail = &toks[i..];
                 // Decision: alphabetic prose tail held only
                 // when no tail word is credential-shaped.
-                if tail.iter().all(|t| {
-                    t.chars()
-                        .all(|c| c.is_ascii_alphabetic() || matches!(c, '.' | ','))
-                        && !crabby_redact::contains_secret(t)
-                }) {
+                // Judge the tail as pairs and refuse any
+                // secret-word tail token: singly, `password`
+                // and `hunter` (or `csrf` and `hunter`) each
+                // look benign, together they are key + value
+                // and holding them verbatim leaks the value.
+                let tail_secret = tail.iter().any(|t| {
+                    matches!(
+                        t.trim_matches(|c| matches!(c, '.' | ','))
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "password"
+                            | "passwd"
+                            | "passphrase"
+                            | "passcode"
+                            | "token"
+                            | "secret"
+                            | "credential"
+                            | "auth"
+                            | "cookie"
+                            | "session"
+                            | "api"
+                            | "key"
+                            | "pin"
+                            | "otp"
+                            | "psk"
+                            | "private"
+                            | "nonce"
+                            | "opaque"
+                            | "bearer"
+                            | "digest"
+                            | "signature"
+                            | "cert"
+                            | "jwt"
+                            | "pwd"
+                            | "sid"
+                            | "csrf"
+                            | "xsrf"
+                            | "code"
+                            | "pass"
+                            | "pw"
+                            | "sig"
+                            | "mfa"
+                            | "refresh"
+                            | "pincode"
+                            | "totp"
+                            | "phpsessid"
+                            | "jsessionid"
+                            | "backupcode"
+                    )
+                }) || tail.windows(2).any(|pair| {
+                    crabby_redact::contains_secret(&format!("{} {}", pair[0], pair[1]))
+                });
+                if !tail_secret
+                    && tail.iter().all(|t| {
+                        t.chars()
+                            .all(|c| c.is_ascii_alphabetic() || matches!(c, '.' | ','))
+                            && !crabby_redact::contains_secret(t)
+                    })
+                {
                     let head = toks[..i].join(" ");
                     let out = redact_exec_capped(&head, cap);
                     return format!("{} {}", out.trim_end(), tail.join(" "))
@@ -532,6 +596,9 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             "connect.sid",
             "pincode",
             "totp",
+            "phpsessid",
+            "jsessionid",
+            "backupcode",
         ]
         .iter()
         .any(|w| {
@@ -545,6 +612,22 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                 k.contains(w)
             }
         })
+    };
+    // Glued compounds of the short keys (`mysid`, `dbpass`,
+    // `appcode`, `mySid`): a segment ending in sid/pass/code
+    // is a credential key even though the short-key rule in
+    // `secret_word` only matches segment prefixes. Scoped to
+    // assignment/query key judgement so a path or flag that
+    // merely ends in those letters is not reclassified.
+    let glued_secret_key = |k: &str| {
+        let lower = k.trim_start_matches('-').to_ascii_lowercase();
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|seg| {
+                ["sid", "pass", "code"]
+                    .iter()
+                    .any(|w| seg.len() > w.len() && seg.ends_with(w))
+            })
     };
     let benign = |tok: &str| -> bool {
         let core = tok.trim_matches(|c: char| {
@@ -592,6 +675,10 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     || (seg.starts_with('=') && seg[1..].chars().all(|c| c.is_ascii_alphanumeric()))
             })
             && core.contains('=')
+            && !core
+                .split([';', ',', '|', '='])
+                .any(|seg| secret_word(seg) || glued_secret_key(seg))
+            && !crabby_redact::contains_secret(core)
         {
             return true;
         }
@@ -599,16 +686,32 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         // not only the local key list: any assignment / URL /
         // flag-shaped token the foundation calls secret is
         // never placeholder-protected.
+        // Colon shapes join the guard (`token:123456` must
+        // not ride the host:port protection below), but a
+        // URL scheme, a drive-letter path, a path colon, or
+        // a genuine host:port with a non-secret host is not
+        // a credential colon.
+        let host_port_benign = core.rsplit_once(':').is_some_and(|(host, port)| {
+            !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit())
+                && !secret_word(host)
+                && !glued_secret_key(host)
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']'))
+        });
+        let colon_shape = core.split_once(':').is_some_and(|(k, v)| {
+            !k.is_empty()
+                && !k.contains(['/', '\\'])
+                && !v.starts_with("//")
+                && !v.starts_with('\\')
+                && !host_port_benign
+        });
         if core
-            .split(['=', '?', '&'])
+            .split(['=', '?', '&', ':'])
             .next()
             .is_some_and(|k| k.chars().any(|c| c.is_ascii_alphanumeric()))
-            && core.contains(['=', '?', '&'])
-            && !(core.contains("://")
-                && core.split_once('?').is_some_and(|(_, q)| {
-                    q.split(['&', ';'])
-                        .all(|pair| pair.split_once('=').is_none_or(|(k, _)| !secret_word(k)))
-                }))
+            && (core.contains(['=', '?', '&']) || colon_shape)
             && crabby_redact::contains_secret(core)
         {
             return false;
@@ -636,7 +739,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             for seg in dec.split([',', ';', '&']) {
                 if let Some((k, _)) = seg.split_once('=') {
                     let key = k.rsplit(['?', '/']).next().unwrap_or(k);
-                    if secret_word(key) {
+                    if secret_word(key) || glued_secret_key(key) {
                         return false;
                     }
                 }
@@ -657,7 +760,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             if let Some((_, query)) = core.split_once('?') {
                 for pair in query.split(['&', ';']) {
                     if let Some((k, _)) = pair.split_once('=') {
-                        if secret_word(k) {
+                        if secret_word(k) || glued_secret_key(k) {
                             return false;
                         }
                     }
@@ -683,6 +786,8 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         if let Some((host, port)) = core.rsplit_once(':') {
             if !port.is_empty()
                 && port.chars().all(|c| c.is_ascii_digit())
+                && !secret_word(host)
+                && !glued_secret_key(host)
                 && host
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']'))
@@ -716,13 +821,14 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             }
             return !dec.is_empty()
                 && !secret_word(&dec)
+                && !glued_secret_key(&dec)
                 && dec
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
         }
         if core.to_ascii_lowercase().contains("%3d") {
             let key = core.split("%3").next().unwrap_or("");
-            if !secret_word(key) {
+            if !secret_word(key) && !glued_secret_key(key) {
                 return true;
             }
         }
@@ -786,7 +892,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                 continue;
             }
         }
-        if matches!(tok, "=" | ":") && secret_word(&prev_token) {
+        if matches!(tok, "=" | ":" | "==" | ":=" | "=>") && secret_word(&prev_token) {
             staged.push_str(tok);
             prev_token = format!("{prev_token}{tok}");
             continue;
@@ -804,9 +910,31 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             || (secret_word(&prev_token) && prev_token.ends_with('\\'))
             || matches!(
                 prev_token.to_ascii_lowercase().as_str(),
-                "bearer" | "basic" | "token" | "password:" | "token:" | "secret:"
+                "bearer"
+                    | "basic"
+                    | "token"
+                    | "password"
+                    | "passwd"
+                    | "passphrase"
+                    | "secret"
+                    | "sid"
+                    | "csrf"
+                    | "xsrf"
+                    | "code"
+                    | "pass"
+                    | "pwd"
+                    | "pin"
+                    | "otp"
+                    | "totp"
+                    | "phpsessid"
+                    | "jsessionid"
+                    | "backupcode"
+                    | "password:"
+                    | "token:"
+                    | "secret:"
             )
-            || (secret_word(&prev_token) && prev_token.ends_with(['=', ':']))
+            || (secret_word(&prev_token)
+                && (prev_token.ends_with(['=', ':']) || prev_token.ends_with("=>")))
         {
             staged.push_str("[redacted]");
         } else if benign(tok) {
@@ -866,7 +994,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     .map(|part| {
                         if let Some((k, _)) = part.split_once('=') {
                             let key = k.rsplit(['?', '/']).next().unwrap_or(k);
-                            if secret_word(key) {
+                            if secret_word(key) || glued_secret_key(key) {
                                 format!("{k}=[redacted]")
                             } else {
                                 part.to_string()
@@ -880,7 +1008,97 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             } else {
                 folded
             };
-            if folded.contains('=')
+            // Glued-compound assignment (`mysid=`, `dbpass=`,
+            // `appcode=`, query/percent/colon forms): the
+            // foundation does not know these keys, so repair
+            // the value here. Only the glued segment is
+            // placeholder-protected; surrounding segments
+            // stay staged for the foundation to judge, so a
+            // second credential in the same token cannot
+            // ride through inside the protected segment.
+            let glued_pieces = {
+                let lower = folded.to_ascii_lowercase();
+                let mut pieces = String::new();
+                let mut plain_start = 0usize;
+                let mut scan = 0usize;
+                let mut any = false;
+                while scan < folded.len() {
+                    let mut best: Option<(usize, usize)> = None;
+                    for (pat, len) in [("=", 1usize), (":", 1), ("%3d", 3)] {
+                        if let Some(rel) = lower[scan..].find(pat) {
+                            let pos = scan + rel;
+                            if best.is_none_or(|(b, _)| pos < b) {
+                                best = Some((pos, len));
+                            }
+                        }
+                    }
+                    let Some((sep_pos, sep_len)) = best else {
+                        break;
+                    };
+                    let prefix = &folded[plain_start..sep_pos];
+                    let trimmed = prefix.trim_end_matches([';', ',', '|', '&']);
+                    let key_seg = trimmed
+                        .rsplit(|c: char| {
+                            matches!(
+                                c,
+                                '?' | '&'
+                                    | ';'
+                                    | ','
+                                    | '|'
+                                    | '/'
+                                    | '('
+                                    | ')'
+                                    | '['
+                                    | ']'
+                                    | '{'
+                                    | '}'
+                                    | '"'
+                                    | '\''
+                                    | '='
+                                    | ':'
+                            )
+                        })
+                        .next()
+                        .unwrap_or(trimmed);
+                    if !glued_secret_key(key_seg) {
+                        scan = sep_pos + sep_len;
+                        continue;
+                    }
+                    let seg_rel = trimmed.rfind(['&', ';', ',', '|']).map_or(0, |p| p + 1);
+                    let seg_start = plain_start + seg_rel;
+                    pieces.push_str(&folded[plain_start..seg_start]);
+                    let after = &folded[sep_pos + sep_len..];
+                    let value_len = if let Some(quote) =
+                        after.chars().next().filter(|c| matches!(c, '"' | '\''))
+                    {
+                        after[1..].find(quote).map_or(after.len(), |end| end + 2)
+                    } else {
+                        after
+                            .find(|c: char| {
+                                matches!(c, ',' | ';' | '&' | '|' | ')' | ']' | '}' | '"' | '\'')
+                                    || (sep_len == 1
+                                        && folded[sep_pos..].starts_with(':')
+                                        && matches!(c, '@' | '/'))
+                            })
+                            .unwrap_or(after.len())
+                    };
+                    let repaired_seg =
+                        format!("{}[redacted]", &folded[seg_start..sep_pos + sep_len]);
+                    pieces.push_str(&protect(&repaired_seg, &mut protected));
+                    any = true;
+                    plain_start = sep_pos + sep_len + value_len;
+                    scan = plain_start;
+                }
+                if any {
+                    pieces.push_str(&folded[plain_start..]);
+                    Some(pieces)
+                } else {
+                    None
+                }
+            };
+            if let Some(pieces) = glued_pieces {
+                staged.push_str(&pieces);
+            } else if folded.contains('=')
                 && folded
                     .split_once('=')
                     .is_some_and(|(k, _)| k.chars().any(|c| !c.is_ascii()))
@@ -913,13 +1131,33 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         staged.push_str(&flag);
     }
     let redacted = crabby_redact::Redactor::with_extra_keys(&[
-        "nonce", "opaque", "pincode", "totp", "private", "jwt", "sid", "csrf", "xsrf", "code",
-        "pass", "sig", "mfa", "refresh",
+        // Extra keys under 4 chars are dropped by the
+        // foundation; short keys rely on its built-ins
+        // plus local secret_word judgement.
+        "nonce",
+        "opaque",
+        "pincode",
+        "totp",
+        "private",
+        "jwt",
+        "csrf",
+        "xsrf",
+        "code",
+        "pass",
+        "refresh",
+        "phpsessid",
+        "backupcode",
     ])
     .redact(&staged);
-    let mut out = redacted;
-    for (i, orig) in protected.iter().enumerate().rev() {
-        let mut n = i;
+    // Restore placeholders in one pass over the output:
+    // replacing per protected token rescanned the whole
+    // output each time (O(protected x output)). The suffix
+    // is the little-endian base-26 index encoding from
+    // `protect`; only a canonical encoding of an in-range
+    // index is restored, longest first so a placeholder
+    // glued to following letters still resolves, and the
+    // suffix examined is bounded by the widest encoding.
+    let encode_suffix = |mut n: usize| {
         let mut suffix = String::new();
         loop {
             suffix.push((b'a' + (n % 26) as u8) as char);
@@ -928,7 +1166,49 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                 break;
             }
         }
-        out = out.replace(&format!("example{ph_base}{suffix}"), orig);
+        suffix
+    };
+    let mut out = String::with_capacity(redacted.len());
+    if protected.is_empty() {
+        out = redacted;
+    } else {
+        let needle = format!("example{ph_base}");
+        let max_suffix = encode_suffix(protected.len() - 1).len();
+        let mut rest = redacted.as_str();
+        while let Some(pos) = rest.find(&needle) {
+            out.push_str(&rest[..pos]);
+            let after = &rest[pos + needle.len()..];
+            let suffix_len = after
+                .bytes()
+                .take(max_suffix)
+                .take_while(|b| b.is_ascii_lowercase())
+                .count();
+            let mut matched = None;
+            for len in (1..=suffix_len).rev() {
+                let cand = &after[..len];
+                let mut idx = 0usize;
+                let mut place = 1usize;
+                for b in cand.bytes() {
+                    idx += (b - b'a') as usize * place;
+                    place *= 26;
+                }
+                if idx < protected.len() && encode_suffix(idx) == cand {
+                    matched = Some((len, idx));
+                    break;
+                }
+            }
+            match matched {
+                Some((len, idx)) => {
+                    out.push_str(&protected[idx]);
+                    rest = &after[len..];
+                }
+                None => {
+                    out.push_str(&needle);
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
     }
     let mut out = out
         .replace("[redacted]]", "[redacted]")
@@ -938,10 +1218,12 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
     let orig: Vec<&str> = exec.split_whitespace().collect();
     for pair in orig.windows(2) {
         let (flag, val) = (pair[0], pair[1]);
-        let innocent = (flag.starts_with('-')
+        let innocent = ((flag.starts_with('-')
             && !secret_word(flag)
             && !(flag.starts_with('-') && !flag.starts_with("--") && flag.ends_with('p')))
-            || matches!(flag, "--user" | "-u" | "--username" | "--proxy-user");
+            || matches!(flag, "--user" | "-u" | "--username" | "--proxy-user"))
+            && !crabby_redact::contains_secret(&format!("{flag}={val}"))
+            && !crabby_redact::contains_secret(&format!("{flag} {val}"));
         if innocent
             && val
                 .chars()
@@ -5074,19 +5356,68 @@ mod remy_1910_unitfiles_tests {
             "/bin/x x%3dy,access_token%3Dhunter2",
             "/bin/x x%3dy;password%3Dhunter2",
             "/bin/x %\u{20ac}=hunter2",
+            "/bin/x https://host/x?phpsessid=hunter2",
+            "/bin/x https://host/x?backupcode=hunter2",
+            "/bin/x --phpsessid hunter2",
+            "/bin/x --backupcode hunter2",
+            "/bin/x password;=hunter2",
+            "/bin/x token,=hunter2",
+            "/bin/x sid;=hunter2",
         ] {
             let out = redact_exec(exec);
             assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
         }
         // >26 benign tokens + literal placeholder-shaped token.
-        let mut exec = "/bin/x examplea".to_string();
+        let mut exec = "/bin/x examplezxqa".to_string();
         for i in 0..30 {
             exec.push_str(&format!(" --opt{i}=value{i}"));
         }
         let out = redact_exec_capped(&exec, 4096);
-        assert!(out.contains("examplea"), "{out}");
+        assert!(out.contains("examplezxqa"), "{out}");
         for i in 0..30 {
             assert!(out.contains(&format!("value{i}")), "{i}: {out}");
         }
+    }
+
+    #[test]
+    fn remy_1923_tail_benign_separator_pins() {
+        for exec in [
+            "/bin/x token=abc123 password hunter",
+            "bearer abc123 csrf hunter",
+            "/bin/x bearer abc123 csrf hunter",
+            "/bin/x token:123456",
+            "/bin/x sid:123456",
+            "/bin/x password:123456",
+            "/bin/x mysid=hunter2",
+            "/bin/x dbpass=hunter2",
+            "/bin/x appcode=hunter2",
+            "/bin/x https://host/x?mysid=hunter2",
+            "/bin/x mysid;=hunter2",
+            "/bin/x mysid%3Dhunter2",
+            "/bin/x mySid=hunter2",
+            "/bin/x pass == hunter2",
+            "/bin/x sid := hunter2",
+            "/bin/x pass => hunter2",
+            "/bin/x mysid:123456",
+            "/bin/x https://host/x?mysid=hunter2&theme=dark",
+            "/bin/x mysid=hunter2;password=hunter3",
+        ] {
+            let out = redact_exec(exec);
+            assert!(
+                !out.contains("hunter") && !out.contains("123456"),
+                "{exec:?} -> {out:?}"
+            );
+        }
+        // Benign neighbours survive.
+        let out = redact_exec("/bin/x token=abc123 friendly words");
+        assert!(out.contains("friendly"), "{out}");
+        let out = redact_exec("/bin/x example.com:8080");
+        assert!(out.contains("example.com:8080"), "{out}");
+        let out = redact_exec("/bin/x https://[::1]:8080/path");
+        assert!(out.contains("[::1]:8080"), "{out}");
+        let out = redact_exec(r"C:\Windows\System32\spoolsv.exe");
+        assert!(out.contains("spoolsv.exe"), "{out}");
+        let out = redact_exec("/bin/x =cmd");
+        assert!(out.contains("=cmd"), "{out}");
     }
 }
