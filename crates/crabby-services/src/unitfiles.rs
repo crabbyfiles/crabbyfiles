@@ -398,6 +398,177 @@ pub fn glued_secret_key(k: &str) -> bool {
         })
 }
 
+/// One percent-decode pass for separator judgement. Invalid
+/// or truncated escapes stay literal; decoded bytes land as
+/// Latin-1 chars, which is enough for the ASCII separator /
+/// key judgement this feeds (never for display).
+pub fn percent_decode_once(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            let h: String = chars.by_ref().take(2).collect();
+            if h.len() == 2 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if let Ok(n) = u8::from_str_radix(&h, 16) {
+                    out.push(n as char);
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(&h);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Credential key in separator position (`key/value`,
+/// `key\value`, `key%3Avalue`, `key%252Fvalue`): glued
+/// compounds plus the exact credential keys, judged on the
+/// twice-decoded form so a double-encoded separator or key
+/// letter cannot launder the key (`mys%2569d%252F…` is
+/// `mysid/…`). Exact match only on the last segment -- a
+/// path segment like `password-reset` or `code-review` is
+/// prose, not a key, and must not eat the following segment.
+/// This is the one list every surface (exec repair, benign
+/// judgement, planted-marker context, contains-secret)
+/// judges through, so the surfaces cannot diverge.
+pub fn separator_secret_key(k: &str) -> bool {
+    let dec = percent_decode_once(&percent_decode_once(k)).to_ascii_lowercase();
+    if glued_secret_key(&dec) {
+        return true;
+    }
+    let seg = dec
+        .rsplit(|c: char| {
+            matches!(
+                c,
+                '/' | '\\' | ':' | '=' | '?' | '#' | '&' | ';' | ',' | '|'
+            )
+        })
+        .next()
+        .unwrap_or(&dec)
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))
+        .trim_start_matches('-');
+    matches!(
+        seg,
+        "password"
+            | "passwd"
+            | "passphrase"
+            | "passcode"
+            | "token"
+            | "secret"
+            | "credential"
+            | "auth"
+            | "cookie"
+            | "session"
+            | "api"
+            | "api-key"
+            | "x-api-key"
+            | "key"
+            | "pin"
+            | "otp"
+            | "psk"
+            | "private"
+            | "nonce"
+            | "opaque"
+            | "bearer"
+            | "digest"
+            | "signature"
+            | "cert"
+            | "jwt"
+            | "pwd"
+            | "user"
+            | "sid"
+            | "csrf"
+            | "xsrf"
+            | "code"
+            | "pass"
+            | "pw"
+            | "sig"
+            | "mfa"
+            | "refresh"
+            | "pincode"
+            | "totp"
+            | "phpsessid"
+            | "jsessionid"
+            | "backupcode"
+    )
+}
+
+/// Does twice-decoded `text` carry a separator credential
+/// pair -- an exact/glued key segment, a credential
+/// separator (`/`, `\`, `:`, `=`), and an alphanumeric
+/// follower segment? The separator must be the one joining
+/// key to follower: `user@host`, `api docs` and
+/// `theme=dark,docs/guide` are not pairs, while
+/// `theme=dark,mysid/hunter2` is (the `/` joins `mysid` to
+/// its value). Shared by benign-token judgement and
+/// contains-secret so both agree with the repair scan.
+pub fn separator_pair_secret(decoded: &str) -> bool {
+    let mut segs: Vec<(&str, Option<char>)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, c) in decoded.char_indices() {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            segs.push((&decoded[s..idx], Some(c)));
+        }
+    }
+    if let Some(s) = start {
+        segs.push((&decoded[s..], None));
+    }
+    segs.iter().enumerate().any(|(idx, (seg, sep))| {
+        matches!(sep, Some('/' | '\\' | ':' | '='))
+            && separator_secret_key(seg)
+            && segs[idx + 1..]
+                .iter()
+                .find(|(next, _)| !next.is_empty())
+                .is_some_and(|(next, _)| next.chars().any(|c| c.is_ascii_alphanumeric()))
+    })
+}
+
+/// Is `prefix` (the part of a token before a planted
+/// `[redacted]` marker) a credential key behind a separator,
+/// so the marker sits in value position and a following bare
+/// word may be the shielded live value? Covers literal
+/// `/`/`\` and percent / double-encoded separators with
+/// exact keys too (`sid/[redacted]`, `sid%3A[redacted]`,
+/// `api%252F[redacted]`), not only glued compounds
+/// (`mysid/[redacted]`). A benign path prefix
+/// (`theme/[redacted]`) is not credential position.
+pub(crate) fn planted_marker_cred_prefix(prefix: &str) -> bool {
+    let lower = prefix.to_ascii_lowercase();
+    let has_sep = prefix.contains(['/', '\\'])
+        || ["%3a", "%2f", "%5c", "%252f", "%253a", "%255c"]
+            .iter()
+            .any(|sep| lower.contains(sep));
+    if !has_sep {
+        return false;
+    }
+    // Strip trailing separator spellings so the key segment
+    // is last (`sid%3A` -> `sid`, `host/sid/` -> `host/sid`).
+    let mut key = prefix;
+    loop {
+        let trimmed = key.trim_end_matches(['/', '\\']);
+        let lower_trimmed = trimmed.to_ascii_lowercase();
+        let mut stripped = trimmed;
+        for sep in ["%252f", "%253a", "%255c", "%2f", "%3a", "%5c"] {
+            if lower_trimmed.ends_with(sep) {
+                stripped = &trimmed[..trimmed.len() - sep.len()];
+                break;
+            }
+        }
+        if stripped.len() == key.len() {
+            break;
+        }
+        key = stripped;
+    }
+    separator_secret_key(key)
+}
+
 /// Redact credential-looking ExecStart arguments before display.
 /// Delegated to the shared `crabby-redact` foundation (which
 /// harvested this crate's exec semantics); local engine deleted.
@@ -656,85 +827,12 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             }
         })
     };
-    // Slash / percent-encoded separators (`mysid/hunter2`,
-    // `mysid%3Ahunter2`, `mysid%2Fhunter2`) carry key + value
-    // with no literal `=`/`:` for the foundation to judge, so
-    // the key segment itself is judged here: glued compounds
-    // plus exact credential keys. Exact match only -- a path
-    // segment like `password-reset` or `code-review` is prose,
-    // not a key, and must not eat the following segment.
-    let slash_secret_key = |k: &str| {
-        if glued_secret_key(k) {
-            return true;
-        }
-        let lower = k
-            .trim_start_matches('-')
-            .trim_end_matches([':', '='])
-            .to_ascii_lowercase();
-        // Percent-encoded key letters judge decoded, as in
-        // `glued_secret_key` (`s%69d` is `sid`).
-        let mut dec = String::with_capacity(lower.len());
-        let mut chars = lower.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '%' {
-                let h: String = chars.by_ref().take(2).collect();
-                if h.len() == 2 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    if let Ok(n) = u8::from_str_radix(&h, 16) {
-                        dec.push(n as char);
-                        continue;
-                    }
-                }
-                dec.push('%');
-                dec.push_str(&h);
-            } else {
-                dec.push(c);
-            }
-        }
-        matches!(
-            dec.as_str(),
-            "password"
-                | "passwd"
-                | "passphrase"
-                | "passcode"
-                | "token"
-                | "secret"
-                | "credential"
-                | "auth"
-                | "cookie"
-                | "session"
-                | "api"
-                | "api-key"
-                | "x-api-key"
-                | "key"
-                | "pin"
-                | "otp"
-                | "psk"
-                | "private"
-                | "nonce"
-                | "opaque"
-                | "bearer"
-                | "digest"
-                | "signature"
-                | "cert"
-                | "jwt"
-                | "pwd"
-                | "user"
-                | "sid"
-                | "csrf"
-                | "xsrf"
-                | "code"
-                | "pass"
-                | "pw"
-                | "sig"
-                | "mfa"
-                | "refresh"
-                | "pincode"
-                | "totp"
-                | "phpsessid"
-                | "jsessionid"
-                | "backupcode"
-        )
-    };
+    // Slash / backslash / percent-encoded separators
+    // (`mysid/hunter2`, `mysid%3Ahunter2`, `mysid%252Fhunter2`)
+    // carry key + value with no literal `=`/`:` for the
+    // foundation to judge, so the key segment itself is
+    // judged here through the shared `separator_secret_key`.
+    let slash_secret_key = separator_secret_key;
     let benign = |tok: &str| -> bool {
         let core = tok.trim_matches(|c: char| {
             matches!(
@@ -761,6 +859,19 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         .iter()
         .any(|p| core.to_ascii_lowercase().contains(p))
         {
+            return false;
+        }
+        // Embedded separator credential anywhere in the token,
+        // judged on the twice-decoded form segment by segment:
+        // a benign first assignment must not placeholder-shield
+        // a slash/backslash credential behind a list separator
+        // (`theme=dark,mysid/hunter2`, also `&`/`|` joiners),
+        // and backslash / `%5C` / double-encoded `%252F`
+        // separators judge like `/`. Benign pairs survive
+        // (`theme/dark`, `docs/guide`, `password-reset/guide`,
+        // `theme=dark,docs/guide`): only an exact/glued key
+        // segment with an alphanumeric follower refuses.
+        if separator_pair_secret(&percent_decode_once(&percent_decode_once(core))) {
             return false;
         }
         // Nested assignment / query: secret word anywhere past
@@ -828,30 +939,23 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         // `mysid%2Fhunter2`): `%3D` was judged, `%3A` staged
         // verbatim to a foundation with no glued suffix rule.
         let core_lower = core.to_ascii_lowercase();
-        if core_lower.contains("%3d") || core_lower.contains("%3a") || core_lower.contains("%2f") {
-            let mut dec = String::new();
-            let mut chars = core.chars().peekable();
-            while let Some(c) = chars.next() {
-                if c == '%' {
-                    let h: String = chars.by_ref().take(2).collect();
-                    if h.len() == 2 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        if let Ok(n) = u8::from_str_radix(&h, 16) {
-                            dec.push(n as char);
-                            continue;
-                        }
-                    }
-                    dec.push('%');
-                    dec.push_str(&h);
-                } else {
-                    dec.push(c);
-                }
-            }
+        if [
+            "%3d", "%3a", "%2f", "%5c", "%252f", "%253a", "%253d", "%255c",
+        ]
+        .iter()
+        .any(|sep| core_lower.contains(sep))
+        {
+            // Twice-decoded: a double-encoded separator
+            // (`%252F`) judges as the separator it encodes.
+            let dec = percent_decode_once(&percent_decode_once(core));
             // Judge the decoded form segment by segment:
             // assignment/colon keys inside a segment, and
             // slash-joined key + value segment pairs (the
             // decoded `%2F` form). Benign encoded neighbours
             // (`a%3Ab`, `theme%2Fdark`) judge clean.
-            let segs: Vec<&str> = dec.split(['/', '?', '#', '&', ';', ',']).collect();
+            let segs: Vec<&str> = dec
+                .split(['/', '\\', '?', '#', '&', ';', ',', '|'])
+                .collect();
             for (idx, seg) in segs.iter().enumerate() {
                 if let Some(pos) = seg.find(['=', ':']) {
                     let key = &seg[..pos];
@@ -875,7 +979,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         if core.contains("://") {
             // URL without userinfo is benign; with userinfo handled below.
             let after = core.split("://").nth(1).unwrap_or("");
-            if after.split('/').next().unwrap_or("").contains('@')
+            if after.split(['/', '\\']).next().unwrap_or("").contains('@')
                 || core.to_ascii_lowercase().contains("user%3a")
             {
                 return false;
@@ -885,7 +989,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             // (`#mysid=...`) and path (`/mysid=...`) alike --
             // protecting the whole URL on query-only
             // judgement leaked the other two verbatim.
-            for pair in core.split(['&', ';', '#', '?', '/']) {
+            for pair in core.split(['&', ';', '#', '?', '/', '\\', '|']) {
                 if let Some((k, _)) = pair.split_once('=') {
                     if secret_word(k) || glued_secret_key(k) {
                         return false;
@@ -897,8 +1001,12 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             // judgement placeholder-protected the whole URL
             // verbatim. Judge segment pairs past the
             // authority; benign paths (`/theme/dark`) survive.
-            let rest = after.find(['/', '?', '#']).map_or("", |pos| &after[pos..]);
-            let segs: Vec<&str> = rest.split(['/', '?', '#', '&', ';', ',']).collect();
+            let rest = after
+                .find(['/', '\\', '?', '#'])
+                .map_or("", |pos| &after[pos..]);
+            let segs: Vec<&str> = rest
+                .split(['/', '\\', '?', '#', '&', ';', ',', '|'])
+                .collect();
             for (idx, seg) in segs.iter().enumerate() {
                 if slash_secret_key(seg)
                     && segs[idx + 1..]
@@ -975,14 +1083,16 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         }
         {
             let lower = core.to_ascii_lowercase();
-            if let Some(pos) = ["%3d", "%3a", "%2f"]
-                .iter()
-                .filter_map(|sep| lower.find(sep))
-                .min()
+            if let Some(pos) = [
+                "%3d", "%3a", "%2f", "%5c", "%252f", "%253a", "%253d", "%255c",
+            ]
+            .iter()
+            .filter_map(|sep| lower.find(sep))
+            .min()
             {
                 let key = &core[..pos];
                 let key = key
-                    .rsplit(['?', '/', '#', '&', ';', ','])
+                    .rsplit(['?', '/', '\\', '#', '&', ';', ',', '|'])
                     .next()
                     .unwrap_or(key);
                 if !secret_word(key) && !slash_secret_key(key) {
@@ -1033,7 +1143,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
         // URL userinfo: keep scheme + host.
         if let Some(scheme_end) = tok.find("://") {
             let after = &tok[scheme_end + 3..];
-            let authority = after.split('/').next().unwrap_or("");
+            let authority = after.split(['/', '\\']).next().unwrap_or("");
             if authority.contains('@') {
                 let host = authority.rsplit('@').next().unwrap_or("");
                 let tail = &after[authority.len()..];
@@ -1101,6 +1211,16 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     | "secret:"
             )
             || (glued_secret_key(&prev_token) && !prev_token.contains('='))
+            // Planted marker in separator value position
+            // (`sid/[redacted] hunter2`, `sid%3A[redacted]
+            // hunter2`): exact keys included, not only glued.
+            || ["[redacted]", "[redacted],", "[redacted];", "[redacted])"]
+                .iter()
+                .any(|suffix| {
+                    prev_token
+                        .strip_suffix(suffix)
+                        .is_some_and(planted_marker_cred_prefix)
+                })
             || ((secret_word(&prev_token) || glued_secret_key(&prev_token))
                 && (prev_token.ends_with(['=', ':']) || prev_token.ends_with("=>")))
         {
@@ -1199,22 +1319,40 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                 // O(N^2) in token length).
                 let bytes = folded.as_bytes();
                 while scan < folded.len() {
-                    // (position, length, kind): literal `=`/`:`/`/`,
-                    // or percent separator kind `d`/`a`/`f` for
-                    // `%3D`/`%3A`/`%2F`.
+                    // (position, length, kind): literal
+                    // `=`/`:`/`/`/`\`, percent separator kind
+                    // `d`/`a`/`f`/`c` for `%3D`/`%3A`/`%2F`/`%5C`,
+                    // or the double-encoded spellings
+                    // (`%253D`/`%253A`/`%252F`/`%255C`, length 5)
+                    // with the same kind.
                     let mut best: Option<(usize, usize, u8)> = None;
                     let mut i = scan;
                     while i < bytes.len() {
                         match bytes[i] {
-                            b'=' | b':' | b'/' => {
+                            b'=' | b':' | b'/' | b'\\' => {
                                 best = Some((i, 1, bytes[i]));
+                                break;
+                            }
+                            b'%' if i + 4 < bytes.len()
+                                && bytes[i + 1] == b'2'
+                                && bytes[i + 2] == b'5'
+                                && ((bytes[i + 3] == b'3'
+                                    && matches!(bytes[i + 4], b'd' | b'D' | b'a' | b'A'))
+                                    || (bytes[i + 3] == b'2'
+                                        && matches!(bytes[i + 4], b'f' | b'F'))
+                                    || (bytes[i + 3] == b'5'
+                                        && matches!(bytes[i + 4], b'c' | b'C'))) =>
+                            {
+                                best = Some((i, 5, bytes[i + 4].to_ascii_lowercase()));
                                 break;
                             }
                             b'%' if i + 2 < bytes.len()
                                 && ((bytes[i + 1] == b'3'
                                     && matches!(bytes[i + 2], b'd' | b'D' | b'a' | b'A'))
                                     || (bytes[i + 1] == b'2'
-                                        && matches!(bytes[i + 2], b'f' | b'F'))) =>
+                                        && matches!(bytes[i + 2], b'f' | b'F'))
+                                    || (bytes[i + 1] == b'5'
+                                        && matches!(bytes[i + 2], b'c' | b'C'))) =>
                             {
                                 best = Some((i, 3, bytes[i + 2].to_ascii_lowercase()));
                                 break;
@@ -1237,6 +1375,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                                     | ','
                                     | '|'
                                     | '/'
+                                    | '\\'
                                     | '('
                                     | ')'
                                     | '['
@@ -1265,7 +1404,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                         continue;
                     }
                     let seg_rel = trimmed
-                        .rfind(['&', ';', ',', '|', '#', '?', '/'])
+                        .rfind(['&', ';', ',', '|', '#', '?', '/', '\\'])
                         .map_or(0, |p| p + 1);
                     let seg_start = plain_start + seg_rel;
                     pieces.push_str(&folded[plain_start..seg_start]);
@@ -1279,9 +1418,9 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                             .find(|c: char| {
                                 matches!(c, ',' | ';' | '&' | '|' | ')' | ']' | '}' | '"' | '\'')
                                     || (matches!(sep_kind, b':' | b'a')
-                                        && matches!(c, '@' | '/' | '?' | '#'))
-                                    || (matches!(sep_kind, b'/' | b'f')
-                                        && matches!(c, '/' | '?' | '#'))
+                                        && matches!(c, '@' | '/' | '\\' | '?' | '#'))
+                                    || (matches!(sep_kind, b'/' | b'f' | b'\\' | b'c')
+                                        && matches!(c, '/' | '\\' | '?' | '#'))
                             })
                             .unwrap_or(after.len())
                     };
@@ -1289,17 +1428,21 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     // (`mysid//hunter2`, `mysid%2F%2Fhunter2`)
                     // must not strand the value past the repair.
                     let mut value_len = value_len;
-                    if value_len == 0 && matches!(sep_kind, b'/' | b'f' | b':' | b'a') {
+                    if value_len == 0
+                        && matches!(sep_kind, b'/' | b'f' | b'\\' | b'c' | b':' | b'a')
+                    {
                         let mut total = 0usize;
                         let mut r = after;
                         loop {
-                            if let Some(stripped) = r.strip_prefix('/') {
+                            if let Some(stripped) = r.strip_prefix(['/', '\\']) {
                                 total += 1;
                                 r = stripped;
                             } else if r.len() >= 3
                                 && r.as_bytes()[0] == b'%'
-                                && r.as_bytes()[1] == b'2'
-                                && matches!(r.as_bytes()[2], b'f' | b'F')
+                                && ((r.as_bytes()[1] == b'2'
+                                    && matches!(r.as_bytes()[2], b'f' | b'F'))
+                                    || (r.as_bytes()[1] == b'5'
+                                        && matches!(r.as_bytes()[2], b'c' | b'C')))
                             {
                                 total += 3;
                                 r = &r[3..];
@@ -1320,6 +1463,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                                         | '"'
                                         | '\''
                                         | '/'
+                                        | '\\'
                                         | '?'
                                         | '#'
                                         | '@'
@@ -5765,6 +5909,57 @@ mod remy_1910_unitfiles_tests {
             ("/bin/x https://host/a%3Ab/@me?x%3Dy", "a%3Ab"),
             ("/bin/x https://host/docs/guide", "docs/guide"),
             ("/bin/x example.com:8080", "example.com:8080"),
+        ] {
+            let out = redact_exec(exec);
+            assert!(out.contains(keep), "{exec:?} -> {out:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod remy_1952_unitfiles_tests {
+    use super::*;
+    #[test]
+    fn remy_1952_separator_shield_backslash_marker_double_encoded_pins() {
+        for exec in [
+            // Benign assignment must not shield a slash
+            // credential behind a list separator.
+            "/bin/x theme=dark,mysid/hunter2",
+            "/bin/x theme=dark&mysid/hunter2",
+            "/bin/x theme=dark|mysid/hunter2",
+            "/bin/x theme=dark,api/hunter2",
+            // Backslash separator, literal and percent form.
+            "/bin/x mysid\\hunter2",
+            "/bin/x api\\hunter2",
+            "/bin/x sid\\hunter2",
+            "/bin/x https://host\\mysid\\hunter2",
+            "/bin/x mysid%5Chunter2",
+            "/bin/x api%5Chunter2",
+            // Planted marker behind an exact slash/percent key
+            // must not shield the following word.
+            "/bin/x sid/[redacted] hunter2",
+            "/bin/x password/[redacted] hunter2",
+            "/bin/x token/[redacted] hunter2",
+            "/bin/x sid%3A[redacted] hunter2",
+            "/bin/x sid%2F[redacted] hunter2",
+            // Double-encoded slash separator.
+            "/bin/x mysid%252Fhunter2",
+            "/bin/x api%252Fhunter2",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+        }
+        // Benign neighbours survive every separator form.
+        for (exec, keep) in [
+            ("/bin/x theme/dark", "theme/dark"),
+            ("/bin/x docs/guide", "docs/guide"),
+            ("/bin/x password-reset/guide", "password-reset/guide"),
+            ("/bin/x theme\\dark", "theme\\dark"),
+            ("/bin/x docs\\guide", "docs\\guide"),
+            ("/bin/x theme%5Cdark", "theme%5Cdark"),
+            ("/bin/x theme%252Fdark", "theme%252Fdark"),
+            ("/bin/x theme=dark,docs/guide", "docs/guide"),
+            ("/bin/x theme=dark,theme/dark", "theme/dark"),
         ] {
             let out = redact_exec(exec);
             assert!(out.contains(keep), "{exec:?} -> {out:?}");

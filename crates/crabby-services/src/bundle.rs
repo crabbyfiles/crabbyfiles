@@ -922,11 +922,13 @@ fn marker_context_hits(
             continue;
         };
         let prefix = &tok[..marker_at];
+        // Separator value position with an exact key too
+        // (`sid%3A[redacted]`, `api%2F[redacted]`, backslash
+        // form), not only glued compounds:
+        // judging glued-only let the planted marker shield
+        // the following word for every exact key.
         let assignment_value = (prefix.contains(['=', ':'])
-            || ((prefix.contains('/')
-                || prefix.to_ascii_lowercase().contains("%3a")
-                || prefix.to_ascii_lowercase().contains("%2f"))
-                && crate::unitfiles::glued_secret_key(prefix)))
+            || crate::unitfiles::planted_marker_cred_prefix(prefix))
             && prefix.chars().any(|c| c.is_ascii_alphabetic());
         let attached_p = prefix.len() >= 2
             && prefix.len() <= 4
@@ -1339,16 +1341,17 @@ fn verify_candidate_planted(candidate: &str, _original: &ProbeReasons, planted: 
         for (idx, tok) in toks.iter().enumerate() {
             if tok.contains(REDACTED_MARKER) {
                 let prev_cred = last_non_marker.is_some_and(cred_prev);
-                // Slash / percent separator before the marker
-                // (`mysid/[redacted] hunter2`,
-                // `mysid%3A[redacted] hunter2`) is credential
-                // position too; a benign path prefix
-                // (`theme/[redacted] news`) is not.
+                // Slash / backslash / percent separator before
+                // the marker (`mysid/[redacted] hunter2`,
+                // `sid%3A[redacted] hunter2`,
+                // `api%252F[redacted] hunter2`) is credential
+                // position too, exact keys included -- not only
+                // glued compounds, or the candidate collapses
+                // to a bare marker and the follower leaks. A
+                // benign path prefix (`theme/[redacted] news`)
+                // is not.
                 let prefix = tok.split(REDACTED_MARKER).next().unwrap_or("");
-                let slash_cred = (prefix.contains('/')
-                    || prefix.to_ascii_lowercase().contains("%3a")
-                    || prefix.to_ascii_lowercase().contains("%2f"))
-                    && crate::unitfiles::glued_secret_key(prefix);
+                let slash_cred = crate::unitfiles::planted_marker_cred_prefix(prefix);
                 trigger = if prev_cred || tok.contains(['=', ':']) || slash_cred {
                     Some(prev_cred)
                 } else {
@@ -2957,5 +2960,54 @@ mod remy_1910_bundle_tests {
             redact_display_text("the [redacted] file", 512),
             "the [redacted] file"
         );
+    }
+}
+
+#[cfg(test)]
+mod remy_1952_bundle_tests {
+    use super::*;
+    #[test]
+    fn remy_1952_display_retained_separator_pins() {
+        for shape in [
+            // Benign assignment shielding a slash credential.
+            "theme=dark,mysid/hunter2",
+            "theme=dark&mysid/hunter2",
+            "theme=dark|mysid/hunter2",
+            // Backslash separator, literal and percent form.
+            "mysid\\hunter2",
+            "api\\hunter2",
+            "https://host\\mysid\\hunter2",
+            "mysid%5Chunter2",
+            // Planted marker + exact key on a percent/slash
+            // separator shielding the follower.
+            "sid%3A[redacted] hunter2",
+            "password%3A[redacted] hunter2",
+            "api%3A[redacted] hunter2",
+            "sid%2F[redacted] hunter2",
+            "sid/[redacted] hunter2",
+            "password/[redacted] hunter2",
+            "token/[redacted] hunter2",
+            // Double-encoded slash separator.
+            "mysid%252Fhunter2",
+            "api%252Fhunter2",
+        ] {
+            let out = redact_display_text(shape, 512);
+            assert!(!out.contains("hunter2"), "{shape:?} -> {out:?}");
+            let out = redact_retained(shape);
+            assert!(!out.contains("hunter2"), "retained {shape:?} -> {out:?}");
+        }
+        // Benign neighbours survive.
+        for keep in [
+            "theme/dark",
+            "docs/guide",
+            "password-reset/guide",
+            "the [redacted] file",
+            "theme/[redacted] news",
+        ] {
+            assert_eq!(redact_display_text(keep, 512), keep, "{keep:?}");
+            assert_eq!(redact_retained(keep), keep, "retained {keep:?}");
+        }
+        let out = redact_display_text("theme=dark,docs/guide", 512);
+        assert!(out.contains("docs/guide"), "{out:?}");
     }
 }

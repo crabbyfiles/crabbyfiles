@@ -899,6 +899,30 @@ fn redact_secrets_prefix(text: &str, max_chars: usize) -> (String, bool) {
 }
 
 fn contains_secret(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    // Percent-encoded separators / key letters judge decoded
+    // (`mysid%3Ahunter2`, `mys%69d%2Fhunter2`), twice so a
+    // double-encoded separator (`mysid%252Fhunter2`) judges
+    // as the separator it encodes: the loops below need a
+    // literal separator, and the encoded form returned false
+    // before asking them.
+    let decoded = crabby_services::unitfiles::percent_decode_once(
+        &crabby_services::unitfiles::percent_decode_once(&lower),
+    );
+    // Separator key + value segment pairs judge through the
+    // redactor's own exact/glued key list, so this gate
+    // cannot diverge from what redaction removes
+    // (`api/hunter2`, `user/hunter2`, `auth/hunter2`,
+    // `session/hunter2`, `key/hunter2`, `refresh/hunter2`,
+    // `private/hunter2`, `bearer/hunter2`, `cookie/hunter2`,
+    // `nonce/hunter2` all redact; backslash, `%5C` and
+    // double-encoded forms likewise, and a benign assignment
+    // cannot shield the pair behind `,`/`&`/`|`). Benign
+    // pairs (`theme/dark`, `docs/guide`,
+    // `password-reset/guide`) judge clean.
+    if crabby_services::unitfiles::separator_pair_secret(&decoded) {
+        return true;
+    }
     // Valid service/launchd identity keys are not secrets.
     if !text.contains(['=', '@', ' '])
         && text
@@ -943,31 +967,6 @@ fn contains_secret(text: &str) -> bool {
     if crabby_redact::contains_secret(text) {
         return true;
     }
-    let lower = text.to_ascii_lowercase();
-    // Percent-encoded separators / key letters judge decoded
-    // (`mysid%3Ahunter2`, `mys%69d%2Fhunter2`): the loops
-    // below need a literal separator, and the encoded form
-    // returned false before asking them.
-    let decoded = {
-        let mut dec = String::with_capacity(lower.len());
-        let mut chars = lower.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '%' {
-                let h: String = chars.by_ref().take(2).collect();
-                if h.len() == 2 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    if let Ok(n) = u8::from_str_radix(&h, 16) {
-                        dec.push(n as char);
-                        continue;
-                    }
-                }
-                dec.push('%');
-                dec.push_str(&h);
-            } else {
-                dec.push(c);
-            }
-        }
-        dec
-    };
     // Bare short-key shapes the identity early-return above
     // must not wave through and the foundation may judge as
     // identity/path (`backupcode:hunter2`, `pass:hunter2`,
@@ -6326,7 +6325,10 @@ mod remy_1910_main_tests {
         // No panic; exact output is another stage's fail-closed
         // call, so only pin survival + prefix.
         assert!(redact_secrets("ééééa=").starts_with("ééééa="));
-        assert_eq!(redact_secrets("éé password=\"hunter2\""), "éé password=[redacted]");
+        assert_eq!(
+            redact_secrets("éé password=\"hunter2\""),
+            "éé password=[redacted]"
+        );
     }
 
     #[test]
@@ -6376,5 +6378,66 @@ mod remy_1910_main_tests {
         assert!(out.len() <= big.len() + 64, "{}", out.len());
         let out = redact_secrets("password=\"hunter two\" token='hunter three'");
         assert!(!out.contains("hunter"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod remy_1952_main_tests {
+    use super::*;
+    #[test]
+    fn remy_1952_contains_secret_exact_slash_keys_and_separator_pins() {
+        // Exact-key slash forms the redactor already redacts
+        // must also judge secret here (no divergence).
+        for input in [
+            "api/hunter2",
+            "user/hunter2",
+            "auth/hunter2",
+            "session/hunter2",
+            "key/hunter2",
+            "refresh/hunter2",
+            "private/hunter2",
+            "bearer/hunter2",
+            "cookie/hunter2",
+            "nonce/hunter2",
+            // Backslash / percent / double-encoded separators.
+            "mysid\\hunter2",
+            "api\\hunter2",
+            "https://host\\mysid\\hunter2",
+            "mysid%5Chunter2",
+            "mysid%252Fhunter2",
+            "api%252Fhunter2",
+            // Benign assignment shielding a slash credential.
+            "theme=dark,mysid/hunter2",
+            "theme=dark&mysid/hunter2",
+            "theme=dark|mysid/hunter2",
+        ] {
+            assert!(contains_secret(input), "{input}");
+            let out = redact_secrets(input);
+            assert!(!out.contains("hunter2"), "{input:?} -> {out:?}");
+        }
+        // Planted marker + exact key shielding the follower.
+        for input in [
+            "sid%3A[redacted] hunter2",
+            "password%3A[redacted] hunter2",
+            "api%3A[redacted] hunter2",
+            "sid%2F[redacted] hunter2",
+            "sid/[redacted] hunter2",
+            "password/[redacted] hunter2",
+            "token/[redacted] hunter2",
+        ] {
+            let out = redact_secrets(input);
+            assert!(!out.contains("hunter2"), "{input:?} -> {out:?}");
+        }
+        // Benign neighbours survive and judge clean.
+        for input in [
+            "theme/dark",
+            "docs/guide",
+            "password-reset/guide",
+            "theme\\dark",
+            "theme%252Fdark",
+        ] {
+            assert!(!contains_secret(input), "{input}");
+            assert!(redact_secrets(input).contains(input), "{input}");
+        }
     }
 }
