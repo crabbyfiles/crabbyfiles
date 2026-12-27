@@ -1007,234 +1007,232 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
 //
 // Display/export text (log raw lines, backend warnings/detail,
 // rule names/app paths, finding messages, Debug output) is
-// untrusted and may carry a pasted credential (`token=...`,
-// `password: ...`, `Authorization: Bearer ...`, URL userinfo).
-// Redaction must run BEFORE any length cap: capping first can
-// leave the first half of a secret that straddles the cap, and
-// a redactor that then sees only the capped text may no longer
-// recognise the truncated value as a secret at all. Callers
-// therefore redact a bounded head that is several times the
-// output cap (see `redact_before_cap`) and only then sanitize
-// and cap; a secret starting inside the output region has its
-// whole (possibly truncated-in-the-head) value replaced, and
-// text beyond the head never reaches the output.
+// untrusted and may carry a pasted credential. The canonical
+// engine is the shared `crabby-redact` foundation crate; the
+// divergent local token engine that lived here was deleted in
+// the migration (Remy rounds kept finding shapes one crate's
+// copy caught and another leaked: AKIA/JWT shapes, multibyte
+// slicing, entity/escape spellings, concatenated compounds).
+//
+// What remains consumer-side is only what the foundation
+// deliberately does not decide for firewall sinks:
+//  * extra keys (session/basic glued compounds, Digest
+//    parameters, code-family keys) via `with_extra_keys`;
+//  * a supplement for slash/backslash/percent-separator and
+//    bare-key spaced values, where the foundation's implicit
+//    value judgement leaves a value prefix standing
+//    (`mysid/SECRET…` -> `mysid/SECRET[redacted]`);
+//  * protection of plain e-mail / plain-userinfo URL tokens,
+//    which the foundation redacts whole but firewall rule
+//    names legitimately carry (`user@example.com`);
+//  * redact-before-cap windowing with a tail guard, so a
+//    secret straddling the output cap never shows a prefix
+//    and shrinkage cannot pull an unmatched fragment in.
+//
+// Honest limits: redaction is heuristic (see crabby-redact).
+// Foundation passphrase continuation over-redacts prose after
+// a password-shaped key on the same line, and slash-key
+// judgement over-redacts ordinary paths whose segment is a
+// credential word (`api/v1`, `auth/login`, `user/profile`);
+// both are fail-closed by design, flagged for a chief call.
 
-/// Fold fullwidth ASCII (`ｐａｓｓｗｏｒｄ`, `Ｂｅａｒｅｒ`,
-/// `＝`) to plain ASCII for matching. The original token text
-/// is preserved in output wherever possible; only the
-/// comparison is folded.
-fn fold_fullwidth(c: char) -> char {
-    match c {
-        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
-        '\u{3000}' => ' ',
-        _ => c,
-    }
+/// Firewall-specific extra keys for the foundation engine.
+/// Short keys (<4 chars: sid/pass/code/pw/sig/mfa) are
+/// foundation built-ins or supplement-judged; `code` is NOT
+/// an extra key, so the innocent `code=200` status stands.
+const REDACT_EXTRA_KEYS: &[&str] = &[
+    "session",
+    "basic",
+    "response",
+    "clientid",
+    "authcode",
+    "oauthcode",
+    "passcode",
+    "verificationcode",
+    "securitycode",
+    "accesscode",
+    "resetcode",
+    "backupcode",
+    "phpsessid",
+    "jsessionid",
+    "connectsid",
+    "nonce",
+    "cnonce",
+    "opaque",
+    "nextnonce",
+    "rspauth",
+    "pincode",
+    "totp",
+    "csrf",
+    "xsrf",
+    "credential",
+    "credentials",
+];
+
+fn foundation_redactor() -> crabby_redact::Redactor {
+    crabby_redact::Redactor::with_extra_keys(REDACT_EXTRA_KEYS)
 }
 
-/// Last `max_bytes` of `s` on a char boundary. Key candidates
-/// are bounded through this before any matching, so a hostile
-/// token cannot make matching scan an unbounded prefix for
-/// every separator/delimiter it contains (quadratic blowup).
-fn tail_bounded(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut start = s.len() - max_bytes;
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1;
-    }
-    &s[start..]
+/// Strip control/format chars joining split keys
+/// (`pass<ESC>word=`), preserving whitespace separators.
+/// Bounded by the foundation scan bound; callers that need a
+/// cap use `redact_before_cap` for the window discipline.
+fn strip_join_clean(text: &str) -> String {
+    text.chars()
+        .take(crabby_redact::MAX_SCAN_CHARS)
+        .filter(|c| c.is_whitespace() || (!c.is_control() && !crate::is_identity_format_char(*c)))
+        .collect()
 }
 
-/// First `max_bytes` of `s` on a char boundary.
-fn head_bounded(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+/// Bounded text with format/control joiners preserved for
+/// supplement judgement: stripping them first joins a glued
+/// key to its value (`mysid<ZWSP>SECRET` ->
+/// `mysidhunter...`), a shape neither supplement nor
+/// foundation then judges. The supplement treats the format
+/// char as the joiner it is; its output is strip-joined
+/// before the foundation pass, so innocent format text
+/// still displays (and contains-judges) exactly as before.
+fn format_preserving_bounded(text: &str) -> String {
+    text.chars()
+        .take(crabby_redact::MAX_SCAN_CHARS)
+        .map(|c| {
+            if c.is_control() && !c.is_whitespace() {
+                '\u{200b}'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
-/// Parse an HTML entity at the start of `s` (`&#119;`,
-/// `&#x77`, `&#0000061;`, `&equals`, `&colon;`): numeric
-/// decimal/hex with optional semicolon and leading zeros, and
-/// the named separator/quote entities. Returns the decoded
-/// char and bytes consumed. Digit runs are capped so a
-/// hostile entity cannot overflow or scan unboundedly.
-fn parse_entity_at(s: &str) -> Option<(char, usize)> {
-    let rest = s.strip_prefix('&')?;
-    if let Some(num) = rest.strip_prefix('#') {
-        let (digits, hex) = match num.strip_prefix(['x', 'X']) {
-            Some(hex_digits) => (hex_digits, true),
-            None => (num, false),
-        };
-        let digit_len = digits
-            .bytes()
-            .take_while(|b| {
-                if hex {
-                    b.is_ascii_hexdigit()
-                } else {
-                    b.is_ascii_digit()
+/// Percent-decode key material in bounded rounds (char-safe:
+/// a `%€` sequence is never sliced by bytes). Only ASCII
+/// graphic decodings count, matching the old key judgement.
+/// Percent-encoded UTF-8 sequence at the head of `rest`
+/// (`%c2%a0`, `%e2%80%83`, `%f0%9f%94%92`): decoded char
+/// and consumed length. A lone high byte that starts no
+/// valid sequence is the Latin-1 char (`%a0` NBSP,
+/// `%85` NEL, `%e9` e-acute). ASCII bytes return `None`
+/// for the caller's graphic/control judgement.
+fn percent_utf8_at(rest: &str) -> Option<(char, usize)> {
+    let bytes = rest.as_bytes();
+    let hex_byte = |at: usize| -> Option<u8> {
+        if bytes.get(at) == Some(&b'%')
+            && bytes.get(at + 1).is_some_and(|b| b.is_ascii_hexdigit())
+            && bytes.get(at + 2).is_some_and(|b| b.is_ascii_hexdigit())
+        {
+            u8::from_str_radix(&rest[at + 1..at + 3], 16).ok()
+        } else {
+            None
+        }
+    };
+    let first = hex_byte(0)?;
+    if first < 0x80 {
+        return None;
+    }
+    let want = match first {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => 1,
+    };
+    if want > 1 {
+        let mut buf = [0u8; 4];
+        buf[0] = first;
+        let mut got = 1usize;
+        while got < want {
+            match hex_byte(got * 3) {
+                Some(b) => {
+                    buf[got] = b;
+                    got += 1;
                 }
-            })
-            .count();
-        if digit_len == 0 || digit_len > 12 {
-            return None;
-        }
-        let value = u32::from_str_radix(&digits[..digit_len], if hex { 16 } else { 10 }).ok()?;
-        let decoded = char::from_u32(value)?;
-        let mut consumed = s.len() - digits.len() + digit_len;
-        if s[consumed..].starts_with(';') {
-            consumed += 1;
-        }
-        return Some((decoded, consumed));
-    }
-    for (name, decoded) in [
-        ("equals", '='),
-        ("colon", ':'),
-        ("quot", '"'),
-        ("apos", '\''),
-        ("amp", '&'),
-        ("lt", '<'),
-        ("gt", '>'),
-    ] {
-        if let Some(after) = rest.strip_prefix(name) {
-            let mut consumed = 1 + name.len();
-            if after.starts_with(';') {
-                consumed += 1;
+                None => break,
             }
-            return Some((decoded, consumed));
         }
-    }
-    None
-}
-
-/// Parse a `\uXXXX` / `\u{XXXX}` / `\xXX` escape at the start
-/// of `s` (`pass\u0077ord`, `password\x3d...`).
-fn parse_escape_at(s: &str) -> Option<(char, usize)> {
-    let rest = s.strip_prefix('\\')?;
-    if let Some(hex) = rest.strip_prefix('u') {
-        if let Some(braced) = hex.strip_prefix('{') {
-            let digit_len = braced.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
-            if digit_len == 0 || digit_len > 6 || !braced[digit_len..].starts_with('}') {
-                return None;
-            }
-            let value = u32::from_str_radix(&braced[..digit_len], 16).ok()?;
-            return Some((char::from_u32(value)?, 2 + 1 + digit_len + 1));
-        }
-        if hex.len() < 4 || !hex[..4].bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let value = u32::from_str_radix(&hex[..4], 16).ok()?;
-        return Some((char::from_u32(value)?, 2 + 4));
-    }
-    if let Some(hex) = rest.strip_prefix('x') {
-        if hex.len() < 2 || !hex[..2].bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let value = u32::from_str_radix(&hex[..2], 16).ok()?;
-        return Some((char::from_u32(value)?, 2 + 2));
-    }
-    None
-}
-
-/// Decode every entity/escape in `raw` in one bounded pass.
-/// Used for key matching only: the original spelling stays in
-/// the output, so innocent entity text is not rewritten.
-fn decode_escapes_all(raw: &str) -> String {
-    if !raw.contains(['&', '\\']) {
-        return raw.to_string();
-    }
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while !rest.is_empty() {
-        let parsed = match rest.as_bytes()[0] {
-            b'&' => parse_entity_at(rest),
-            b'\\' => parse_escape_at(rest),
-            _ => None,
-        };
-        match parsed {
-            Some((decoded, consumed)) => {
-                // A decoded control/format char is a segment
-                // boundary, never key material.
-                if decoded.is_control() {
-                    out.push(' ');
-                } else {
-                    out.push(decoded);
+        if got == want {
+            if let Ok(s) = std::str::from_utf8(&buf[..want]) {
+                if let Some(c) = s.chars().next() {
+                    return Some((c, want * 3));
                 }
-                rest = &rest[consumed..];
-            }
-            None => {
-                let ch_len = rest.chars().next().map_or(1, char::len_utf8);
-                out.push_str(&rest[..ch_len]);
-                rest = &rest[ch_len..];
             }
         }
     }
-    out
-}
-
-/// Normalise encoded separators in free text in one bounded
-/// pass: entity/escape/fullwidth spellings of `=` and `:`
-/// (`password&#61SECRET`, `password&equalsSECRET`,
-/// `password\x3dSECRET`, `password＝SECRET`) become the plain
-/// separator a downstream decoder would see. Only sequences
-/// decoding to a separator are rewritten; letter entities are
-/// decoded for key matching only (see `key_segments`), so
-/// innocent text keeps its spelling.
-fn normalize_separator_escapes(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while !rest.is_empty() {
-        let c = rest.chars().next().unwrap_or('\0');
-        let folded = fold_fullwidth(c);
-        if folded != c && matches!(folded, '=' | ':') {
-            out.push(folded);
-            rest = &rest[c.len_utf8()..];
-            continue;
-        }
-        let parsed = match rest.as_bytes()[0] {
-            b'&' => parse_entity_at(rest),
-            b'\\' => parse_escape_at(rest),
-            _ => None,
-        };
-        match parsed {
-            Some((decoded, consumed)) if matches!(fold_fullwidth(decoded), '=' | ':') => {
-                out.push(fold_fullwidth(decoded));
-                rest = &rest[consumed..];
-            }
-            _ => {
-                out.push(c);
-                rest = &rest[c.len_utf8()..];
-            }
-        }
-    }
-    out
+    char::from_u32(u32::from(first)).map(|c| (c, 3))
 }
 
 fn percent_decode_key(raw: &str) -> String {
-    // Bounded repeated decoding: `pass%77ord`, `%70assword`, and
-    // double-encoded spellings must match the plain key, while a
-    // hostile key cannot make decoding unbounded.
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
     let mut cur = raw.to_string();
     for _ in 0..3 {
         let bytes = cur.as_bytes();
         let mut out = String::with_capacity(cur.len());
-        let mut i = 0;
+        let mut i = 0usize;
         let mut changed = false;
         while i < bytes.len() {
+            // `%u002f` spelling (spaced separator token
+            // `mysid %u002f SECRET`): decode like `\u002f`.
+            if bytes[i] == b'%'
+                && i + 5 < bytes.len()
+                && matches!(bytes[i + 1], b'u' | b'U')
+                && bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_hexdigit())
+            {
+                if let Ok(v) = u32::from_str_radix(&cur[i + 2..i + 6], 16) {
+                    if let Some(c) = char::from_u32(v) {
+                        out.push(if c.is_control() { ' ' } else { c });
+                        i += 6;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            // Percent-encoded UTF-8 (`%c2%a0` NBSP,
+            // `%e2%80%83` em space, `%e2%80%8b` ZWSP):
+            // decode the sequence to the char it spells,
+            // whitespace/format to the space separator, so
+            // key/subsegment judgement sees the separator
+            // the foundation sees. A lone high byte is the
+            // Latin-1 char (`%a0`, `%e9`).
             if bytes[i] == b'%'
                 && i + 2 < bytes.len()
                 && bytes[i + 1].is_ascii_hexdigit()
                 && bytes[i + 2].is_ascii_hexdigit()
             {
-                let hex = &cur[i + 1..i + 3];
-                if let Ok(v) = u8::from_str_radix(hex, 16) {
-                    if v.is_ascii_graphic() {
+                if let Some((c, consumed)) = percent_utf8_at(&cur[i..]) {
+                    out.push(
+                        if c.is_whitespace() || c.is_control() || crate::is_identity_format_char(c)
+                        {
+                            ' '
+                        } else {
+                            c
+                        },
+                    );
+                    i += consumed;
+                    changed = true;
+                    continue;
+                }
+            }
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit()
+            {
+                if let Ok(v) = u8::from_str_radix(&cur[i + 1..i + 3], 16) {
+                    // `%20` is a separator the foundation
+                    // sees (`foo%20redacted` shields its
+                    // follower if never decoded), and so are
+                    // the encoded whitespace/control spellings
+                    // (`foo%09redacted`, `mysid%0aSECRET`):
+                    // decode controls to the space separator.
+                    if v.is_ascii_graphic() || v == b' ' {
                         out.push(v as char);
+                        i += 3;
+                        changed = true;
+                        continue;
+                    }
+                    if v < 0x20 || v == 0x7f {
+                        out.push(' ');
                         i += 3;
                         changed = true;
                         continue;
@@ -1253,74 +1251,166 @@ fn percent_decode_key(raw: &str) -> String {
     cur
 }
 
-/// Bounded decoded spelling of a key candidate: tail-bound
-/// first (matching only ever needs the tail — suffix keys,
-/// last compound segment — and an unbounded raw made
-/// per-separator matching quadratic), then percent, entity
-/// and escape spellings decode in bounded rounds so
-/// `pass&#119;ord` and `pass\u0077ord` match the plain key.
-fn decoded_key_text(raw: &str) -> String {
-    let mut decoded = tail_bounded(raw, 512).to_string();
+/// Decode HTML entities / `\uXXXX` / `\xXX` escapes in key
+/// material for judgement only (`pass&#119;ord`,
+/// `pass\u0077ord`); bounded, char-safe, never rewrites
+/// innocent text (the original spelling stays in output).
+fn decode_key_escapes(raw: &str) -> String {
+    if !raw.contains(['&', '\\']) {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let decoded: Option<(char, usize)> = if rest.starts_with('&') {
+            // One entity vocabulary (`entity_at`), numeric
+            // and named whitespace/format included, so key
+            // judgement and separator judgement cannot drift.
+            entity_at(rest)
+        } else if let Some(hex) = rest.strip_prefix("\\u") {
+            if let Some(braced) = hex.strip_prefix('{') {
+                let digit_len = braced.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+                if digit_len == 0 || digit_len > 6 || !braced[digit_len..].starts_with('}') {
+                    None
+                } else {
+                    u32::from_str_radix(&braced[..digit_len], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .map(|c| (c, 3 + digit_len + 1))
+                }
+            } else if hex
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|b| b.iter().all(|b| b.is_ascii_hexdigit()))
+            {
+                u32::from_str_radix(&hex[..4], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| (c, 6))
+            } else {
+                None
+            }
+        } else if let Some(hex) = rest.strip_prefix("\\x") {
+            if hex
+                .as_bytes()
+                .get(..2)
+                .is_some_and(|b| b.iter().all(|b| b.is_ascii_hexdigit()))
+            {
+                u32::from_str_radix(&hex[..2], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| (c, 4))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match decoded {
+            Some((c, consumed)) => {
+                out.push(if c.is_control() { ' ' } else { c });
+                rest = &rest[consumed..];
+            }
+            None => {
+                let ch_len = rest.chars().next().map_or(1, char::len_utf8);
+                out.push_str(&rest[..ch_len]);
+                rest = &rest[ch_len..];
+            }
+        }
+    }
+    out
+}
+
+/// Normalised key segments: percent/entity/escape decoded,
+/// homoglyph/fullwidth folded, split on non-alphanumerics
+/// and camelCase humps, plural/digit suffixes normalised
+/// (`passwords`, `token2`, `apiKeys` are the same keys).
+fn key_segments(raw: &str) -> Vec<String> {
+    key_segments_bounded(raw, true)
+}
+
+/// Full-token segments for subsegment judgement: a marker
+/// early in a long protected token (`/home/foo.redacted`
+/// plus a long path) is invisible to the 512-byte tail
+/// bound, yet still shields its follower. Linear in the
+/// token, which the scan bound already caps.
+fn key_segments_full(raw: &str) -> Vec<String> {
+    key_segments_bounded(raw, false)
+}
+
+fn key_segments_bounded(raw: &str, tail_bound: bool) -> Vec<String> {
+    // Tail-bound first: matching only needs the tail, and an
+    // unbounded candidate made per-separator matching
+    // quadratic on hostile tokens.
+    let tail = if tail_bound && raw.len() > 512 {
+        let mut start = raw.len() - 512;
+        while start < raw.len() && !raw.is_char_boundary(start) {
+            start += 1;
+        }
+        &raw[start..]
+    } else {
+        raw
+    };
+    let mut decoded = tail.to_string();
     for _ in 0..3 {
-        let next = decode_escapes_all(&percent_decode_key(&decoded));
+        if !decoded.contains(['%', '&', '\\']) {
+            break;
+        }
+        let next = decode_key_escapes(&percent_decode_key(&decoded));
         if next == decoded {
             break;
         }
         decoded = next;
     }
-    decoded
-}
-
-fn key_segments(raw: &str) -> Vec<String> {
-    let decoded = decoded_key_text(raw);
-    let trimmed = decoded.trim_matches(|c: char| {
-        matches!(
-            fold_fullwidth(c),
-            '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
-        )
-    });
-    let mut segments: Vec<String> = Vec::new();
-    // Normalise plural/digit suffixes per segment:
-    // `passwords`, `token2`, `password123`, `apiKeys` are the
-    // same secret keys, not new vocabulary.
     let normalize = |seg: &str| -> String {
-        let lower = seg.to_ascii_lowercase();
-        let trimmed = lower.trim_end_matches(|c: char| c.is_ascii_digit());
-        let trimmed = if trimmed.ends_with('s')
-            && matches!(
-                &trimmed[..trimmed.len() - 1],
-                "password"
-                    | "token"
-                    | "key"
-                    | "credential"
-                    | "secret"
-                    | "session"
-                    | "cookie"
-                    | "auth"
-                    | "passwd"
-                    | "passphrase"
-                    | "signature"
-                    | "code"
-            ) {
-            &trimmed[..trimmed.len() - 1]
-        } else {
-            trimmed
-        };
-        trimmed.to_string()
+        let lower: String = seg.chars().map(crabby_redact::fold_char).collect();
+        // Plural/digit residue spellings are the same
+        // keys/markers (`maskeds`, `masked1s`, `sid1s`,
+        // `mysid1s`, `tokens`, `token2s`): strip digit and
+        // plural suffixes in any order when the result is a
+        // known key/marker or glued compound.
+        let known = |s: &str| is_secret_segment(s) || is_marker_word(s) || glued_key_segment(s);
+        let mut cur = lower.as_str();
+        loop {
+            let trimmed = cur.trim_end_matches(|c: char| c.is_ascii_digit());
+            if trimmed != cur && known(trimmed) {
+                cur = trimmed;
+                continue;
+            }
+            if let Some(singular) = trimmed
+                .strip_suffix("es")
+                .filter(|s| known(s))
+                .or_else(|| trimmed.strip_suffix('s').filter(|s| known(s)))
+            {
+                cur = singular;
+                continue;
+            }
+            // Digit residue behind a plural (`masked1s`
+            // judged above as `masked1`): one more digit
+            // strip when that lands on a known spelling.
+            let digit_stripped = trimmed
+                .strip_suffix('s')
+                .map(|s| s.trim_end_matches(|c: char| c.is_ascii_digit()))
+                .filter(|s| known(s));
+            if let Some(s) = digit_stripped {
+                cur = s;
+                continue;
+            }
+            return trimmed.to_string();
+        }
     };
+    let mut segments: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut prev_lower = false;
-    for c in trimmed.chars() {
-        let c = fold_fullwidth(c);
-        if c.is_ascii_alphanumeric() {
-            // CamelCase compound keys (`passwordHash`,
-            // `apiKeyId`) segment like `password_hash`.
+    for c in decoded.chars() {
+        let folded = crabby_redact::fold_char(c);
+        if folded.is_ascii_alphanumeric() {
             if c.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
                 segments.push(normalize(&cur));
                 cur = String::new();
             }
             prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
-            cur.push(c);
+            cur.push(folded);
         } else {
             if !cur.is_empty() {
                 segments.push(normalize(&cur));
@@ -1335,12 +1425,19 @@ fn key_segments(raw: &str) -> Vec<String> {
     segments
 }
 
-const SECRET_KEYS: &[&str] = &[
+/// Credential segment vocabulary for supplement judgement.
+/// Includes the short keys the foundation suffix rule lacks
+/// (sid/pass/code) and the slash-form keys services parity
+/// requires (api/user/auth/session/key/refresh/private/
+/// bearer/cookie/nonce), so `contains_secret` and the
+/// redactor judge the same shapes.
+const SECRET_SEGMENTS: &[&str] = &[
     "password",
     "passwd",
     "passphrase",
     "pwd",
     "pass",
+    "pw",
     "token",
     "secret",
     "apikey",
@@ -1360,6 +1457,8 @@ const SECRET_KEYS: &[&str] = &[
     "sessionid",
     "cookie",
     "bearer",
+    "basic",
+    "digest",
     "response",
     "otp",
     "pin",
@@ -1368,6 +1467,7 @@ const SECRET_KEYS: &[&str] = &[
     "sig",
     "sid",
     "jwt",
+    "code",
     "authcode",
     "oauthcode",
     "passcode",
@@ -1375,1094 +1475,1856 @@ const SECRET_KEYS: &[&str] = &[
     "securitycode",
     "accesscode",
     "resetcode",
-];
-
-/// Qualifier vocabulary that may follow a secret segment in a
-/// compound key name (`token_value`, `x-api-key`,
-/// `password_hash`, `authorization_header`): the compound is
-/// a bare key whose value is the next token, not a glued
-/// secret. A remainder that is only qualifiers is never
-/// treated as the secret value itself.
-const KEY_QUALIFIERS: &[&str] = &[
-    "value",
-    "hash",
-    "id",
-    "pem",
-    "code",
-    "key",
-    "token",
-    "secret",
-    "auth",
-    "credential",
-    "credentials",
-    "session",
-    "cookie",
-    "bearer",
-    "basic",
-    "digest",
-    "response",
-    "access",
-    "refresh",
-    "client",
-    "private",
-    "public",
-    "api",
-    "x",
-    "aws",
+    "backupcode",
+    "phpsessid",
+    "jsessionid",
     "csrf",
-    "proxy",
-    "set",
-    "signature",
-    "sig",
-    "sid",
-    "jwt",
-    "oauth",
-    "ssh",
-    "signing",
-    "encryption",
-    "master",
-    "primary",
-    "header",
-    "type",
-    "name",
-    "field",
-    "data",
-    "text",
-    "info",
-    "expiry",
-    "expires",
-    "ttl",
-    "enabled",
-    "required",
-    "policy",
-    "provider",
-    "issuer",
-    "audience",
-    "scope",
-    "algorithm",
-    "alg",
-    "version",
-    "status",
-    "state",
-    "count",
-    "length",
-    "size",
-    "format",
-    "path",
-    "file",
-    "dir",
-    "url",
-    "host",
-    "user",
-    "username",
-    "account",
-    "tenant",
-    "region",
-    "env",
-    "mode",
-    "level",
-    "group",
-    "role",
-    "permission",
-    "permissions",
-    "settings",
-    "config",
-    "options",
-    "option",
-    "setting",
-    "flag",
-    "flags",
-    "check",
-    "valid",
-    "validation",
-    "verification",
-    "reset",
-    "change",
-    "update",
-    "create",
-    "login",
-    "logout",
-    "register",
-    "recovery",
-    "forgot",
-    "confirm",
-    "confirmation",
-    "current",
-    "new",
-    "old",
-    "previous",
-    "temporary",
-    "temp",
-    "one",
-    "time",
-    "once",
-    "otp",
-    "pin",
-    "question",
-    "answer",
-    "hint",
-    "strength",
-    "quality",
-    "entropy",
-    "age",
-    "attempt",
-    "attempts",
-    "limit",
-    "maximum",
-    "minimum",
-    "min",
-    "max",
-    "rule",
-    "rules",
-    "complexity",
-    "rotation",
-    "rotate",
-    "revoked",
-    "revoke",
-    "active",
-    "inactive",
-    "exists",
-    "present",
-    "missing",
-    "empty",
-    "match",
-    "matches",
-    "salt",
+    "xsrf",
+    "mfa",
+    "totp",
+    "cert",
     "nonce",
-    "challenge",
-    "grant",
-    "flow",
-    "endpoint",
-    "redirect",
-    "callback",
-    "return",
-    "next",
+    "opaque",
+    "api",
+    "user",
+    "refresh",
+    "private",
+    "key",
+    // Credential-adjacent segments: weak judgement (below)
+    // in spaced/identity spelling (`login page`,
+    // `login@example.com` stand), credential judgement in
+    // assignment and marker-assignment follower position
+    // (`login=hunterx`, `hidden:1 login hunterx`), where a
+    // finite segment list shielded the credential.
+    "login",
+    "account",
+    "access",
+    "client",
+    "master",
+    "accountid",
 ];
 
-/// Whether a contiguous segment run spells a secret key:
-/// `token_value`, `password_hash`, `api_key_id`,
-/// `private_key_pem`, `auth_code` / `oauth_code` (bare `code`
-/// alone is a status code, not a secret), any compound whose
-/// last segment is `key` (`ssh_key`, `signing_key`,
-/// `primary_key` — fail-closed), and exact `key`. Segment
-/// boundaries keep `monkey`/`hotkey`/`author`/`secretary`
-/// (single segments merely containing a key) innocent. Runs
-/// are capped at 4 segments / 32 joined chars so matching a
-/// many-segment candidate stays linear in the candidate.
-fn segment_run_secret(segments: &[String]) -> bool {
-    if segments.len() >= 2 && segments.last().is_some_and(|seg| seg == "key") {
+/// Exact secret segment, gated by length and the
+/// two-char prefix set before the vocabulary scan:
+/// per-window scans made alternating floods quadratic
+/// in effect.
+fn is_secret_segment(segment: &str) -> bool {
+    segment.len() >= 2
+        && segment.len() <= 16
+        && matches!(
+            &segment[..2],
+            "pa" | "pw"
+                | "to"
+                | "se"
+                | "ap"
+                | "au"
+                | "cr"
+                | "pr"
+                | "ac"
+                | "ss"
+                | "si"
+                | "en"
+                | "ma"
+                | "co"
+                | "be"
+                | "ba"
+                | "di"
+                | "re"
+                | "ot"
+                | "pi"
+                | "cl"
+                | "jw"
+                | "oa"
+                | "ve"
+                | "ph"
+                | "js"
+                | "cs"
+                | "xs"
+                | "mf"
+                | "ce"
+                | "no"
+                | "op"
+                | "us"
+                | "ke"
+                | "lo"
+        )
+        && SECRET_SEGMENTS.contains(&segment)
+}
+
+/// Innocent compounds whose spelling starts or ends with
+/// a secret segment (`keynote`, `author`, `signal`,
+/// `certificate`, `passing`, `secretary`, `monkey`,
+/// `hotkey`, `keyboard`, `basically`): whole-word
+/// exemptions only. A finite remainder/suffix vocabulary
+/// leaked every neighbour it had not named
+/// (`authpayload`, `keypayload`, `sidraw`, `myotp`,
+/// `mypin`, `myapi`), so compound judgement below is
+/// generative over the whole secret-segment vocabulary
+/// and these documented innocents are the exception, not
+/// the rule. Benign words merely ending in a secret
+/// segment (`compass`, `encode`, `concert`) over-redact:
+/// fail-closed, documented.
+const INNOCENT_COMPOUNDS: &[&str] = &[
+    "keynote",
+    "keyboard",
+    "keyword",
+    "keystone",
+    "author",
+    "authors",
+    "authority",
+    "authentic",
+    "signal",
+    "signals",
+    "signage",
+    "significant",
+    "certificate",
+    "certificates",
+    "certain",
+    "passing",
+    "passage",
+    "passages",
+    "passenger",
+    "passengers",
+    "passion",
+    "passive",
+    "passport",
+    "secretary",
+    "secretaries",
+    "secretive",
+    "tokenize",
+    "tokenizes",
+    "tokenizer",
+    "passwordless",
+    "basically",
+    "digestible",
+    "responsive",
+    "privately",
+    "refreshing",
+    "refreshed",
+    "codebase",
+    "pineapple",
+    "pinned",
+    "pinterest",
+    "pinpoint",
+    "pinnacle",
+    "sidebar",
+    "sidecar",
+    "monkey",
+    "hotkey",
+    "donkey",
+    "turkey",
+    "hockey",
+    "jockey",
+    "obsession",
+    "possession",
+];
+
+/// Glued-compound segment: a segment merely ENDING in any
+/// secret segment is a credential key (`mysid`, `dbpass`,
+/// `appcode`, `mypw`, `myjwt`, `mysig`, `mymfa`, `mycert`,
+/// `myotp`, `mypin`, `mysessionid`, `myapi`, `myuser`,
+/// `myrefresh`, `myprivate`). The suffix vocabulary is
+/// the whole secret-segment list, not a finite subset
+/// that leaked every suffix it had not named.
+fn glued_key_segment(segment: &str) -> bool {
+    // Fast gates before vocabulary scans: joined-window
+    // judgement over alternating floods (`a&a&...`) calls
+    // this per window, and a full scan per window made
+    // the flood quadratic in effect. Innocent compounds
+    // are 6..=12 chars; secret suffixes end in a small
+    // two-char set.
+    segment.len() >= 3
+        && matches!(
+            &segment[segment.len() - 2..],
+            "rd" | "wd"
+                | "se"
+                | "ss"
+                | "pw"
+                | "en"
+                | "et"
+                | "ey"
+                | "on"
+                | "th"
+                | "al"
+                | "ls"
+                | "id"
+                | "ie"
+                | "er"
+                | "ic"
+                | "st"
+                | "tp"
+                | "in"
+                | "re"
+                | "ig"
+                | "wt"
+                | "de"
+                | "sf"
+                | "fa"
+                | "rt"
+                | "ce"
+                | "ue"
+                | "pi"
+                | "sh"
+                | "te"
+                | "nt"
+        )
+        && !(segment.len() >= 6 && segment.len() <= 12 && INNOCENT_COMPOUNDS.contains(&segment))
+        && SECRET_SEGMENTS
+            .iter()
+            .any(|suf| segment.len() > suf.len() && segment.ends_with(suf))
+}
+
+/// Concatenated compound key (`tokenvalue`, `authvalue`,
+/// `authpayload`, `keypayload`, `sidraw`, `pwbody`,
+/// `authvaluex`, `authvalue1s`): a secret segment plus
+/// ANY remainder is a credential key, judged generatively
+/// over the whole secret-segment vocabulary. A finite
+/// credential-noun remainder list (`value`/`hash`/`data`)
+/// leaked every noun it had not named (`payload`, `body`,
+/// `input`, `item`, `stuff`, `raw`, `plain`, `actual`,
+/// `full`, `param`, `arg`), and a finite prefix list
+/// leaked every segment it had not named. Innocent
+/// compounds stand by whole-word exemption above only
+/// (`passwordless`, `tokenize`, `secretary` exact). A
+/// generative less/ize/ise/ary suffix exemption leaked
+/// every compound it covered (`tokenless`, `authless`,
+/// `tokenise`, `secretaryx`, `keyary` in assignment and
+/// as a marker-assignment follower), so residue beyond
+/// the exact innocent spelling is a credential key.
+fn concatenated_key(joined: &str) -> bool {
+    // Fast gates as in `glued_key_segment`: secret
+    // prefixes start with a small two-char set, innocent
+    // compounds are 6..=12 chars.
+    joined.len() >= 3
+        && matches!(
+            &joined[..2],
+            "pa" | "pw"
+                | "to"
+                | "se"
+                | "ap"
+                | "au"
+                | "cr"
+                | "pr"
+                | "ac"
+                | "ss"
+                | "si"
+                | "en"
+                | "ma"
+                | "co"
+                | "be"
+                | "ba"
+                | "di"
+                | "re"
+                | "ot"
+                | "pi"
+                | "cl"
+                | "jw"
+                | "oa"
+                | "ve"
+                | "ph"
+                | "js"
+                | "cs"
+                | "xs"
+                | "mf"
+                | "ce"
+                | "no"
+                | "op"
+                | "us"
+                | "ke"
+                | "lo"
+        )
+        && !(joined.len() >= 6 && joined.len() <= 12 && INNOCENT_COMPOUNDS.contains(&joined))
+        && SECRET_SEGMENTS.iter().any(|prefix| {
+            joined
+                .strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && !matches!(rest, "s" | "es"))
+        })
+}
+
+/// Key-shaped spelling ignoring whole-word innocence
+/// (`author`, `secretary`, `passwordless`, `keynote`):
+/// in marker-assignment follower position such a token
+/// is eaten as the assignment tail and shields the
+/// credential behind it (`hidden:1 author hunterx`), so
+/// there it chains like the key spelling it resembles.
+/// Standalone prose keeps the innocent judgement.
+fn key_shaped_spelling(token: &str) -> bool {
+    key_segments(token).iter().any(|seg| {
+        SECRET_SEGMENTS.iter().any(|prefix| {
+            seg.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && !matches!(rest, "s" | "es"))
+        }) || SECRET_SEGMENTS
+            .iter()
+            .any(|suffix| seg.len() > suffix.len() && seg.ends_with(suffix))
+    })
+}
+
+/// Whether a key candidate (the segment run before a
+/// separator, or a bare token) spells a credential key.
+/// Segment boundaries keep `monkey`/`hotkey`/`author`/
+/// `secretary`/`passwordless`/`tokenize` innocent.
+/// Weak segments: credential-shaped only with a
+/// credential-shaped value. Spaced/path forms are ordinary
+/// prose and paths (`user/profile`, `/home/user/app`,
+/// `/private/tmp/A.app`, `code=200`), so weak judgement
+/// alone never refuses an identity or eats a neighbour.
+const WEAK_SEGMENTS: &[&str] = &[
+    "api", "user", "refresh", "private", "code", "login", "account", "access", "client", "master",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyStrength {
+    None,
+    Weak,
+    Strong,
+}
+
+fn secret_key_strength(raw: &str) -> KeyStrength {
+    let segments = key_segments(raw);
+    if segments.is_empty() {
+        return KeyStrength::None;
+    }
+    // Joined compound (`tokenvalue`, `passwordhash`,
+    // `authorizationheader`, `sshkey`): prefix judgement on
+    // the joined spelling.
+    let joined: String = segments.concat();
+    let mut weak = false;
+    for seg in &segments {
+        if is_secret_segment(seg) {
+            if WEAK_SEGMENTS.contains(&seg.as_str()) {
+                weak = true;
+            } else {
+                return KeyStrength::Strong;
+            }
+        }
+        if glued_key_segment(seg) {
+            return KeyStrength::Strong;
+        }
+    }
+    if concatenated_key(&joined) {
+        return KeyStrength::Strong;
+    }
+    if weak {
+        KeyStrength::Weak
+    } else {
+        KeyStrength::None
+    }
+}
+
+/// Credential-shaped value segment for weak-key judgement:
+/// a digit-bearing token (`hunter2`, `SECRETVALUE123`) or a
+/// long opaque run, never a plain path word (`profile`,
+/// `login`, `app`, `tmp`, `v1`).
+fn credential_shaped_value(value: &str) -> bool {
+    let seg = value
+        .split(['/', '\\', '?', '#', '&', ';', ',', '|'])
+        .next()
+        .unwrap_or(value);
+    seg.len() >= 20
+        || (seg.len() >= 10 && seg.bytes().all(|b| b.is_ascii_uppercase()))
+        || (seg.len() >= 6
+            && seg.bytes().any(|b| b.is_ascii_digit())
+            && seg.bytes().any(|b| b.is_ascii_alphabetic()))
+}
+
+/// Whether a bare token is a credential key / scheme word
+/// whose following token is the value. `code` alone is not
+/// a bare key (`code 200` is a status), and neither are the
+/// slash-only segments (`api`, `user`, `refresh`, `private`)
+/// whose spaced form is ordinary prose.
+fn bare_secret_key(token: &str) -> bool {
+    let core = token
+        .trim_start_matches('-')
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | '[' | '{' | '<' | ',' | ';'));
+    let core = core.trim_end_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',' | ';' | ':' | '=' | '.'
+        )
+    });
+    if core.is_empty() {
+        return false;
+    }
+    secret_key_strength(core) == KeyStrength::Strong
+}
+
+/// Bare key that chains in value position (`hidden/true
+/// sid SECRET`): any credential-key spelling, judged by
+/// the same segment vocabulary as every other sink, not a
+/// single-segment whitelist. Multi-segment keys
+/// (`api-key`, `sid-value`, `mfa-code`, `x-api-key`,
+/// `client-secret`), exact short keys (`pw`), glued
+/// compounds (`mysid`), and concatenated known compounds
+/// (`tokenvalue`, `passwordvalue`, `sessionvalue`) all
+/// chain; a marker assignment in front of them (any
+/// separator spelling) must not eat the key as its tail.
+/// A concatenated value (`SECRETVALUE123`) is not a key:
+/// the concatenated-compound judgement requires the plain
+/// lowercase spelling with a known key remainder, so an
+/// uppercase/digit-bearing opaque value is consumed as
+/// the value it is.
+fn bare_key_chains(token: &str) -> bool {
+    let segments = key_segments(token);
+    if segments.is_empty() {
+        return false;
+    }
+    if segments
+        .iter()
+        .any(|seg| is_secret_segment(seg) || glued_key_segment(seg))
+    {
         return true;
     }
-    if segments.len() == 1 && segments[0] == "key" {
+    // Joined compound (`client-id`, `api-key` spelled
+    // with any separator, `tokenvalue`): the joined
+    // spelling is a known key, or a glued prefix with a
+    // known remainder in plain lowercase spelling. An
+    // uppercase/digit-bearing opaque value
+    // (`SECRETVALUE123`) is not a key spelling.
+    let joined: String = segments.concat();
+    if is_secret_segment(&joined) {
         return true;
     }
-    if segments.windows(2).any(|pair| {
-        pair[1] == "code"
-            && matches!(
-                pair[0].as_str(),
-                "auth"
-                    | "oauth"
-                    | "pass"
-                    | "verification"
-                    | "security"
-                    | "access"
-                    | "reset"
-                    | "confirmation"
-                    | "otp"
-                    | "mfa"
+    let core = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    joined.len() >= 5
+        && core.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+        && concatenated_key(&joined)
+}
+
+/// Visibility segment (`visible`, `public`, `protected`,
+/// `concealed`, `omitted`, `nonsecret`): the marker
+/// vocabulary's other side. An assignment on one shields
+/// a following compound key exactly like `hidden=…`, so
+/// it judges the same; a finite boolean-value list leaked
+/// every non-boolean spelling (`hidden:1`, `hidden=maybe`,
+/// `masked=1_0`, `visible=1`).
+fn is_visibility_word(segment: &str) -> bool {
+    matches!(
+        segment,
+        "visible"
+            | "invisible"
+            | "public"
+            | "protected"
+            | "unprotected"
+            | "concealed"
+            | "omitted"
+            | "nonsecret"
+            | "shown"
+            | "displayed"
+            | "exposed"
+            | "obscured"
+            | "censored"
+            | "blurred"
+            | "anonymized"
+            | "anonymised"
+            | "unhidden"
+            | "unmasked"
+            | "unredacted"
+    )
+}
+
+/// Marker assignment token (`hidden=true`,
+/// `hidden/true`, `masked/false`, `foo.hidden/true`,
+/// `hidden%3dtrue`, `hidden&#61;true`, `hidden:1`,
+/// `hidden=maybe`, `masked=1_0`, `visible=1`): a marker/
+/// visibility segment carrying ANY value in-token,
+/// whatever the separator or value spelling. It neither
+/// eats its follower as a marker tail nor shields a
+/// following key: the follower is judged in key position
+/// (a key spelling chains to its credential, prose
+/// stands). A trailing marker (`hidden=true/redacted
+/// SECRET`, `hidden=redacted SECRET`) or a trailing key
+/// (`visible=tokenvalue SECRET`) is not an assignment
+/// token: the embedded marker/key chains instead.
+fn marker_assignment_segments(token: &str, all_segments: &[String]) -> bool {
+    let segments: Vec<&String> = all_segments.iter().filter(|seg| !seg.is_empty()).collect();
+    let Some(last) = segments.last() else {
+        return false;
+    };
+    // Trailing marker/key chains as embedded segment,
+    // never as an assignment whose follower is prose.
+    // Digit-only values normalise away (`hidden:1`,
+    // `masked=1_0` leave one marker segment plus
+    // separator/digit residue): that is an assignment
+    // carrying its value, not a trailing marker.
+    let digit_value = segments.len() == 1
+        && token
+            .chars()
+            .filter(|c| crabby_redact::fold_char(*c).is_ascii_alphanumeric())
+            .count()
+            > segments[0].len();
+    if !digit_value
+        && (is_marker_word(last)
+            || segment_is_marker_residue(last)
+            || bare_key_chains(last)
+            || secret_key_strength(last) == KeyStrength::Strong)
+    {
+        return false;
+    }
+    // A separator spelling in-token (`=`, `/`, `:`, `%3d`,
+    // entity, digit value): a bare residue word
+    // (`maskedabcd`) is a planted marker, not assignment.
+    let has_separator = token
+        .chars()
+        .any(|c| !crabby_redact::fold_char(c).is_ascii_alphanumeric());
+    has_separator
+        && segments
+            .iter()
+            .any(|seg| {
+                is_marker_word(seg)
+                    || segment_is_marker_residue(seg)
+                    || is_visibility_word(seg)
+            })
+        // Extra material beyond the marker segment itself
+        // is the value, digit-only values included
+        // (`hidden:1`, `masked=1_0` normalise to one
+        // segment plus separator/digit residue).
+        && (segments.len() >= 2
+            || token
+                .chars()
+                .filter(|c| crabby_redact::fold_char(*c).is_ascii_alphanumeric())
+                .count()
+                > segments[0].len())
+}
+
+/// Planted-marker spellings, mirroring the foundation
+/// placeholder vocabulary: a marker in credential position
+/// chains to its follower whatever its spelling
+/// (`sid *** SECRET`, `sid [masked] SECRET`,
+/// `sid REDACTED SECRET`, `sid [redacted]. SECRET`).
+fn is_marker_word(segment: &str) -> bool {
+    matches!(
+        segment,
+        "redacted" | "masked" | "hidden" | "xxx" | "redacteds" | "maskeds" | "hiddens" | "xxxs"
+    )
+}
+
+/// Marker word plus residue (`masked1s`, `masked1x`,
+/// `maskedabcd`, `redacted2024`): subsegment judgement must
+/// see the same residue the credential-position marker
+/// judgement chains on, or identity protection shields the
+/// follower. `hiddenvalley` is the documented innocent
+/// compound and stands as prose/identity.
+fn segment_is_marker_residue(segment: &str) -> bool {
+    segment != "hiddenvalley"
+        && matches!(segment.as_bytes().first(), Some(b'r' | b'm' | b'h' | b'x'))
+        && ["redacted", "masked", "hidden", "xxx"]
+            .iter()
+            .any(|marker| {
+                segment
+                    .strip_prefix(marker)
+                    .is_some_and(|rest| !rest.is_empty())
+            })
+}
+
+/// Masking glyph: a symbol/punctuation char that is not
+/// alphanumeric, whitespace, control, or a format char.
+/// Judged by property, not a finite star list: the
+/// dingbat/bullet/geometric/emoji neighbours of `*`
+/// (`\u{273e}`, `\u{2022}`, `\u{25cf}`, `\u{2605}`,
+/// `\u{d7}`, `\u{b7}`) are the same placeholder spelling
+/// with residue, and a list leaked every neighbour it had
+/// not named.
+fn is_masking_glyph(c: char) -> bool {
+    !c.is_alphanumeric()
+        && !c.is_whitespace()
+        && !c.is_control()
+        && !crate::is_identity_format_char(c)
+}
+
+/// Symbol-block glyph (`\u{2022}`, `\u{25cf}`,
+/// `\u{2605}`, `\u{273e}`, `\u{d7}`, `\u{b7}`, emoji):
+/// a single one embedded in a token is a masking
+/// placeholder segment, unlike an ordinary non-ASCII
+/// separator (em dash, curly quote) in prose/identity
+/// spelling. Ranges are the Unicode symbol blocks
+/// (currency, letterlike, arrows/math/technical,
+/// geometric, misc symbols, dingbats, supplemental
+/// symbols, emoji) plus bullet/middot/multiplication.
+fn is_symbol_glyph(c: char) -> bool {
+    matches!(
+        c,
+        '\u{b7}'
+            | '\u{d7}'
+            | '\u{f7}'
+            | '\u{2022}'..='\u{2027}'
+            | '\u{2030}'..='\u{203a}'
+            | '\u{2042}'
+            | '\u{2044}'
+            | '\u{204e}'
+            | '\u{2052}'
+            | '\u{20a0}'..='\u{20bf}'
+            | '\u{2100}'..='\u{2bff}'
+            | '\u{1f000}'..='\u{1faff}'
+    ) || is_asterisk(c)
+}
+
+/// Placeholder glyph: masking glyph that is not a
+/// bracket/quote pair head. Bracketed/quoted values
+/// (`sid=)hunter SECRET(`, `sid=(hunter SECRET)`) carry
+/// their tail by bracket state, not by marker chaining;
+/// judging the bracket a planted marker kept the value
+/// head standing.
+fn is_placeholder_glyph(c: char) -> bool {
+    (is_masking_glyph(c) || crate::is_identity_format_char(c) || c.is_control())
+        && bracket_close(c).is_none()
+}
+
+fn is_asterisk(c: char) -> bool {
+    c == '*' || crabby_redact::fold_char(c) == '*'
+}
+
+/// Masking-marker run embedded in a token
+/// (`/home/***abcd`, `foo.\u{2022}\u{2022}abcd@example.com`,
+/// `foo.\u{2605}abcd@example.com`): a run of at least two
+/// masking glyphs, or a single symbol-block glyph, shields
+/// its follower behind identity protection, so the token
+/// is never plain and an embedded marker chains. Ordinary
+/// structural separator runs in identities (`://`, `--`,
+/// `..`, `__`) are not masking runs.
+fn has_masking_marker(raw: &str) -> bool {
+    let mut run = 0usize;
+    let mut prev: Option<char> = None;
+    for c in raw.chars() {
+        if is_symbol_glyph(c) {
+            return true;
+        }
+        if is_masking_glyph(c) && !matches!(c, '/' | '\\' | '.' | '-' | '_' | ':' | ';' | ',') {
+            run = if prev == Some(c) { run + 1 } else { 1 };
+            if run >= 2 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+        prev = Some(c);
+    }
+    false
+}
+
+/// Standalone masking-marker token (`***abcd`,
+/// `\u{2022}\u{2022}abcd`, `##abcd`, `\u{2605}abcd`):
+/// masking glyphs before the residue and none after it,
+/// unlike markdown emphasis (`**bold**`), which stands
+/// as prose, and unlike a CLI flag (`--verbose`), whose
+/// structural glyphs are not masking glyphs here.
+fn masking_marker_token(raw: &str) -> bool {
+    let mut seen_glyph = false;
+    for (idx, c) in raw.char_indices() {
+        if is_masking_glyph(c)
+            && !matches!(
+                c,
+                '-' | '='
+                    | '/'
+                    | '\\'
+                    | '.'
+                    | '_'
+                    | ':'
+                    | ';'
+                    | ','
+                    | '('
+                    | '['
+                    | '{'
+                    | '<'
+                    | '"'
+                    | '\''
+                    | '`'
             )
+        {
+            seen_glyph = true;
+        } else if crabby_redact::fold_char(c).is_ascii_alphanumeric() {
+            return seen_glyph
+                && !raw[idx..]
+                    .chars()
+                    .any(|c| is_placeholder_glyph(c) && !matches!(c, '.' | '-' | '_'));
+        } else {
+            // Structural wrapper before the residue
+            // (`[***]abcd`): keep scanning.
+            continue;
+        }
+    }
+    // A bare glyph run alone is an operator/marker in
+    // prose (`a * b`), not a residue marker token.
+    false
+}
+
+fn is_planted_marker(raw: &str) -> bool {
+    // Wrappers / trailing delimiters are normalised away:
+    // `[masked]:`, `[masked])`, `[masked]/`, `([masked])`,
+    // `[masked]!`, `![masked]`, `**[masked]**`,
+    // `__[masked]__`, curly/fullwidth-quoted spellings all
+    // chain to their follower like the bare spelling (the
+    // supplement must not destroy the marker before the
+    // foundation can judge its tail).
+    // Compact alphanumeric spelling: wrappers of any
+    // punctuation vocabulary (`\u{2022}masked\u{2022}`,
+    // `\u{2014}masked\u{2014}`, `\u{3010}masked\u{3011}`,
+    // `\u{a1}masked!`, `masked\u{2026}`) and internal
+    // punctuation (`mas.ked`, `red-acted`) collapse to the
+    // marker word; residue of any length (`[masked]1`,
+    // `masked123`, `masked1234`, `maskedabcd`,
+    // `redacted2024`, fullwidth/circled-digit residue)
+    // still chains in credential position: consuming it as
+    // the value leaves the follower standing. Standalone
+    // prose (`hiddenvalley trail`) never reaches this
+    // judgement as a bare token.
+    let compact: String = raw
+        .chars()
+        .map(crabby_redact::fold_char)
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let compact = compact.trim_start_matches(|c: char| c.is_ascii_digit());
+    is_marker_word(compact)
+        || ["redacted", "masked", "hidden", "xxx"]
+            .iter()
+            .any(|marker| {
+                compact
+                    .strip_prefix(marker)
+                    .is_some_and(|rest| !rest.is_empty())
+            })
+        || masking_residue(raw)
+}
+
+/// Credential token wearing a masking wrapper
+/// (`SECRET\u{2020}\u{2020}`, `\u{2020}\u{2020}SECRET\u{2020}\u{2020}`):
+/// planted-marker judgement chains its follower but must
+/// not let the credential itself stand as the marker.
+/// Marker-word spellings (`masked1234`, `[masked]`) are
+/// markers, not credentials, however digit-bearing.
+fn credential_masking_token(token: &str) -> bool {
+    if !is_planted_marker(token) || !credential_shaped_value(token) {
+        return false;
+    }
+    let compact: String = token
+        .chars()
+        .map(crabby_redact::fold_char)
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    !["redacted", "masked", "hidden", "xxx"]
+        .iter()
+        .any(|marker| compact.starts_with(marker))
+}
+
+/// Quoted credential head in value position
+/// (`sid \u{2020}hunterx SECRET\u{2020}`,
+/// `sid <ZWSP>hunterx SECRET<ZWSP>`): a symmetric-quote
+/// glyph wrapping a plain credential is the value, not a
+/// planted marker standing in front of it. Marker-word
+/// cores (`"[masked] hunter SECRET"`) stand as markers
+/// and carry quote state instead. Returns the closing
+/// glyph to carry.
+fn quoted_credential_token(token: &str) -> Option<char> {
+    let close = unclosed_quote(token)?;
+    let compact: String = token
+        .chars()
+        .map(crabby_redact::fold_char)
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if compact.is_empty()
+        || ["redacted", "masked", "hidden", "xxx"]
+            .iter()
+            .any(|marker| compact.starts_with(marker))
+    {
+        return None;
+    }
+    Some(close)
+}
+
+/// Masking-glyph residue in credential position
+/// (`sid \u{273e}\u{273e}abcd SECRET`,
+/// `sid \u{2022}\u{2022}abcd SECRET`, `sid ##abcd SECRET`,
+/// `sid --abcd SECRET`, `sid ==abcd SECRET`): consuming
+/// the glyph spelling as the value leaves the follower
+/// standing, exactly like `masked1234` residue. Judged
+/// generatively: a glyph run, a symbol-block glyph
+/// anywhere, or a glyph wrapper at either end of the
+/// residue chains. An ordinary internal separator in a
+/// plain value (`abcd-efgh`, `user@example.com`) does not.
+fn masking_residue(raw: &str) -> bool {
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.iter().any(|c| is_symbol_glyph(*c)) {
+        return true;
+    }
+    // A run of the same glyph (`\u{2057}\u{2057}abcd`,
+    // `abcd<<`, `\u{302e}\u{302e}abcd`) is a masking
+    // spelling even when the glyph is a quote/bracket
+    // head; structural bracket runs (`((abcd))`) carry
+    // their tail by bracket state instead.
+    let mut run = 0usize;
+    let mut prev: Option<char> = None;
+    for c in &chars {
+        if (is_masking_glyph(*c) || crate::is_identity_format_char(*c))
+            && !matches!(c, '(' | ')' | '[' | ']' | '{' | '}')
+        {
+            run = if prev == Some(*c) { run + 1 } else { 1 };
+            if run >= 2 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+        prev = Some(*c);
+    }
+    let first_alnum = chars
+        .iter()
+        .position(|c| crabby_redact::fold_char(*c).is_ascii_alphanumeric());
+    let last_alnum = chars
+        .iter()
+        .rposition(|c| crabby_redact::fold_char(*c).is_ascii_alphanumeric());
+    match (first_alnum, last_alnum) {
+        (Some(first), Some(last)) => {
+            chars[..first].iter().any(|c| is_placeholder_glyph(*c))
+                || chars[last + 1..].iter().any(|c| is_placeholder_glyph(*c))
+        }
+        _ => false,
+    }
+}
+
+/// Whether any subsegment of `text` (`/foo.redacted`,
+/// `redacted-foo`, `redacted%2f`, `example.password`,
+/// `/foo.redacted/theme`, `redacted.example.com`) is a
+/// bare key / planted marker, split on `.`/`_`/`-` and
+/// encoded separators, domain labels included. Such a
+/// token shields its follower behind identity protection,
+/// so it is never plain; unprotected, an embedded marker
+/// segment chains to that follower.
+fn any_subsegment_is_marker_or_key(text: &str) -> bool {
+    any_subsegment_segments(text, &key_segments_full(text))
+}
+
+fn any_subsegment_segments(text: &str, segments: &[String]) -> bool {
+    if has_masking_marker(text) {
+        return true;
+    }
+    // Inline strength on the already-normalised segment:
+    // re-segmenting every segment made alternating floods
+    // (`a&a&...`, 8k segments) quadratic in effect.
+    if segments.iter().any(|seg| {
+        is_marker_word(seg)
+            || segment_is_marker_residue(seg)
+            || (seg.len() <= 16 && is_secret_segment(seg) && !WEAK_SEGMENTS.contains(&seg.as_str()))
+            || glued_key_segment(seg)
+            || concatenated_key(seg)
     }) {
         return true;
     }
-    for i in 0..segments.len() {
-        let mut joined = String::new();
-        for seg in segments.iter().skip(i).take(4) {
-            if joined.len() + seg.len() > 32 {
-                break;
-            }
+    // Marker/key split across subsegments (`foo.mas.ked`,
+    // `red-acted`, `foo.mas.kedabcd`): joined windows judge
+    // the same, residue included. Split key (`mys.id`,
+    // `tok.enpayload`, `au.thpayload`, `my.api`):
+    // generative glued/concatenated judgement on the
+    // joined spelling, unless the first segment already
+    // explains the window as an innocent identity
+    // extended by its neighbour (`user.example`,
+    // `author.example`, `secretary.example`,
+    // `keynote.example`, `https.user`, `home.user` are
+    // identities/paths, not split keys; the first segment
+    // there is a secret segment, an innocent compound, or
+    // a scheme/path head). First-segment judgement is
+    // precomputed per start and the joined buffer reused:
+    // per-window vocabulary scans made alternating floods
+    // (`a&a&...`, 8k segments) quadratic in effect.
+    let mut joined = String::with_capacity(80);
+    for start in 0..segments.len() {
+        let first = segments[start].as_str();
+        let first_explained = (first.len() <= 16 && is_secret_segment(first))
+            || (first.len() >= 6 && first.len() <= 12 && INNOCENT_COMPOUNDS.contains(&first))
+            || matches!(
+                first,
+                "https" | "http" | "www" | "ftp" | "home" | "example" | "theme" | "docs"
+            );
+        joined.clear();
+        for (offset, seg) in segments[start..].iter().enumerate() {
             joined.push_str(seg);
-            if SECRET_KEYS.contains(&joined.as_str()) {
+            if offset > 0
+                && ((joined.len() <= 8 && is_marker_word(&joined))
+                    || segment_is_marker_residue(&joined)
+                    || (joined.len() <= 16 && is_secret_segment(&joined))
+                    || (!first_explained
+                        && (glued_key_segment(&joined) || concatenated_key(&joined))))
+            {
                 return true;
+            }
+            // Split spellings complete within 20 segments
+            // (longest secret segment 16 chars plus prefix
+            // segment); longer windows only repeat the
+            // judgement on alternating floods.
+            if joined.len() > 64 || offset >= 20 {
+                break;
             }
         }
     }
     false
 }
 
-fn secret_key_name(raw: &str) -> bool {
-    if raw.len() < 3 {
-        return false;
+/// Closing bracket/quote for a pair head, judged
+/// generatively by Unicode category rather than a finite
+/// pair table: every Ps/Pi opener pairs with the Pe/Pf
+/// closer one codepoint above it, and every Pe/Pf char
+/// used as a reversed opener (`»…«`, `›…‹`) pairs with
+/// the Ps/Pi char one below. The ranges below are the
+/// Ps/Pi (resp. Pe/Pf) codepoints with that adjacency,
+/// compressed by parity; the handful of category members
+/// without an adjacent partner (`[`, `{`, `«`, low-9
+/// quotes, fullwidth brackets, ornate parentheses) and
+/// the symmetric prime/quote chars are spelled out.
+/// A finite table leaked every pair it had not listed
+/// (Tibetan, Ogham, ceiling/floor, small/vertical forms).
+fn bracket_close(open: char) -> Option<char> {
+    // (low, high, low-is-even) runs stepping by two.
+    const OPENERS: &[(u32, u32)] = &[
+        (0x28, 0x28),
+        (0xf3a, 0xf3c),
+        (0x169b, 0x169b),
+        (0x2018, 0x2018),
+        (0x201c, 0x201c),
+        (0x2039, 0x2039),
+        (0x2045, 0x2045),
+        (0x207d, 0x207d),
+        (0x208d, 0x208d),
+        (0x2308, 0x230a),
+        (0x2329, 0x2329),
+        // Ornamental quotation marks (So, not Ps).
+        (0x275b, 0x275f),
+        (0x2762, 0x2762),
+        (0x2768, 0x2774),
+        (0x27c5, 0x27c5),
+        (0x27e6, 0x27ee),
+        (0x2983, 0x2997),
+        (0x29d8, 0x29da),
+        (0x29fc, 0x29fc),
+        (0x2e02, 0x2e04),
+        (0x2e09, 0x2e09),
+        (0x2e0c, 0x2e0c),
+        (0x2e1c, 0x2e1c),
+        (0x2e20, 0x2e28),
+        (0x2e55, 0x2e5b),
+        (0x3008, 0x3010),
+        (0x3014, 0x301a),
+        (0x301d, 0x301d),
+        (0xfe17, 0xfe17),
+        (0xfe35, 0xfe43),
+        (0xfe47, 0xfe47),
+        (0xfe59, 0xfe5d),
+        (0xff08, 0xff08),
+        (0xff5f, 0xff5f),
+        (0xff62, 0xff62),
+    ];
+    const CLOSERS: &[(u32, u32)] = &[
+        (0x29, 0x29),
+        (0xf3b, 0xf3d),
+        (0x169c, 0x169c),
+        (0x2019, 0x2019),
+        (0x201d, 0x201d),
+        (0x203a, 0x203a),
+        (0x2046, 0x2046),
+        (0x207e, 0x207e),
+        (0x208e, 0x208e),
+        (0x2309, 0x230b),
+        (0x232a, 0x232a),
+        (0x275c, 0x2760),
+        (0x2763, 0x2763),
+        (0x2769, 0x2775),
+        (0x27c6, 0x27c6),
+        (0x27e7, 0x27ef),
+        (0x2984, 0x2998),
+        (0x29d9, 0x29db),
+        (0x29fd, 0x29fd),
+        (0x2e03, 0x2e05),
+        (0x2e0a, 0x2e0a),
+        (0x2e0d, 0x2e0d),
+        (0x2e1d, 0x2e1d),
+        (0x2e21, 0x2e29),
+        (0x2e56, 0x2e5c),
+        (0x3009, 0x3011),
+        (0x3015, 0x301b),
+        (0x301e, 0x301e),
+        (0xfe18, 0xfe18),
+        (0xfe36, 0xfe44),
+        (0xfe48, 0xfe48),
+        (0xfe5a, 0xfe5e),
+        (0xff09, 0xff09),
+        (0xff60, 0xff60),
+        (0xff63, 0xff63),
+    ];
+    let cp = open as u32;
+    let in_runs = |runs: &[(u32, u32)]| {
+        runs.iter()
+            .any(|(lo, hi)| cp >= *lo && cp <= *hi && (cp - lo) % 2 == 0)
+    };
+    match open {
+        // Symmetric quotes/primes: the same char closes.
+        '"'
+        | '\''
+        | '`'
+        | '\u{ff02}'
+        | '\u{ff07}'
+        | '\u{ff40}'
+        | '\u{b4}'
+        | '\u{2b9}'..='\u{2be}'
+        | '\u{2c8}'
+        | '\u{5f3}'
+        | '\u{5f4}'
+        | '\u{2032}'..='\u{2037}'
+        | '\u{2057}' => Some(open),
+        // Category members without an adjacent partner.
+        '[' => Some(']'),
+        ']' => Some('['),
+        '{' => Some('}'),
+        '}' => Some('{'),
+        '<' => Some('>'),
+        '>' => Some('<'),
+        '\u{ff3b}' => Some('\u{ff3d}'),
+        '\u{ff3d}' => Some('\u{ff3b}'),
+        '\u{ff5b}' => Some('\u{ff5d}'),
+        '\u{ff5d}' => Some('\u{ff5b}'),
+        '\u{ff1c}' => Some('\u{ff1e}'),
+        '\u{ff1e}' => Some('\u{ff1c}'),
+        '\u{fe64}' => Some('\u{fe65}'),
+        '\u{fe65}' => Some('\u{fe64}'),
+        '\u{ab}' => Some('\u{bb}'),
+        '\u{bb}' => Some('\u{ab}'),
+        // Low-9 / high-reversed-9 quotes close high.
+        '\u{201a}' | '\u{201b}' => Some('\u{2019}'),
+        '\u{201e}' | '\u{201f}' | '\u{2e42}' => Some('\u{201d}'),
+        // Ornate parentheses: categories are RTL-swapped.
+        '\u{fd3e}' => Some('\u{fd3f}'),
+        '\u{fd3f}' => Some('\u{fd3e}'),
+        '\u{301f}' => Some('\u{301d}'),
+        _ if in_runs(OPENERS) => char::from_u32(cp + 1),
+        _ if in_runs(CLOSERS) => char::from_u32(cp - 1),
+        // Symmetric quote/modifier vocabulary, judged by
+        // block rather than a finite list: modifier
+        // letters (`\u{2dd}`, `\u{2ca}`, `\u{2ee}`,
+        // `\u{2f4}`), Armenian/Hebrew apostrophes,
+        // supplemental punctuation (`\u{2e32}`,
+        // `\u{2e41}`), modifier tone letters, and
+        // ornamental dingbat quotes (`\u{1f676}`) close
+        // with themselves. Paired brackets above keep
+        // their real partner.
+        _ if matches!(
+            cp,
+            // Sk spacing accents and symbol neighbours
+            // (`¨`, `¯`, `¸`, `΄`, `＾`, `￣`, `^`, `꞉`):
+            // symmetric quotes exactly like `´`.
+            0x5e
+                | 0xa6..=0xbf
+                | 0x375
+                | 0x384..=0x385
+                | 0x1fbd
+                | 0x1fbf..=0x1fc1
+                | 0x1fcd..=0x1fcf
+                | 0x1fdd..=0x1fdf
+                | 0x1fed..=0x1fef
+                | 0x1ffd..=0x1ffe
+                | 0x2016
+                | 0x2030..=0x2031
+                | 0x2038..=0x203a
+                | 0x2053
+                | 0x3003
+                | 0x3005
+                | 0x3031..=0x3035
+                | 0x303b
+                | 0x309e..=0x309f
+                | 0x30a0
+                | 0x30fc
+                | 0xff3e
+                | 0xffe3
+                | 0xa789
+                | 0x300..=0x36f
+                | 0x483..=0x489
+                | 0x591..=0x5c7
+                | 0x610..=0x61a
+                | 0x64b..=0x65f
+                | 0x670
+                | 0x6d6..=0x6ed
+                | 0x2b0..=0x2ff
+                | 0x55a
+                | 0x5f3..=0x5f4
+                | 0x2e00..=0x2e7f
+                | 0x302e..=0x302f
+                | 0x309b..=0x309c
+                | 0x1ab0..=0x1aff
+                | 0x1dc0..=0x1dff
+                | 0x20d0..=0x20ff
+                | 0xfe20..=0xfe2f
+                | 0xa700..=0xa71f
+                | 0xa788
+                | 0xa78b
+                | 0xab5c..=0xab5f
+                | 0x1f650..=0x1f67f
+        ) =>
+        {
+            Some(open)
+        }
+        _ => None,
     }
-    // Fast reject: every secret key spelling contains one of
-    // these cores once decoded, so a decoded candidate with
-    // none of them (the common case in separator/delimiter
-    // floods) needs no segmenting. Non-ASCII (fullwidth)
-    // candidates take the full path.
-    let decoded = decoded_key_text(raw);
-    if decoded.is_ascii() {
-        let lower = decoded.to_ascii_lowercase();
-        const CORES: &[&str] = &[
-            "pass",
-            "pwd",
-            "token",
-            "secret",
-            "key",
-            "auth",
-            "credential",
-            "session",
-            "cookie",
-            "bearer",
-            "response",
-            "otp",
-            "pin",
-            "client",
-            "sig",
-            "sid",
-            "jwt",
-            "code",
-        ];
-        if !CORES.iter().any(|core| lower.contains(core)) {
-            return false;
+}
+
+/// Closing quote for an unclosed quoted value at the head
+/// of `value` (`"hunter`, `\u{201c}[masked] hunter`,
+/// `\u{ab}[masked] hunter`, fullwidth-quoted spellings),
+/// so quote state carries through marker chains and
+/// multiword tails whatever the quote vocabulary.
+fn unclosed_quote(value: &str) -> Option<char> {
+    // The opening char itself is the pair head: plain
+    // bracketed values (`sid=(hunter SECRET)`,
+    // `sid=[hunter SECRET]`, fullwidth brackets) carry
+    // bracket state exactly like quoted values, and a
+    // nested marker bracket (`sid=[[masked] hunter
+    // SECRET]`) is unclosed by depth, not by presence.
+    let open = value.chars().next()?;
+    // Symmetric-quote judgement is generative, not a
+    // finite Po/So/Sk range list: any punctuation/symbol
+    // head (`\u{2020}`, `\u{2021}`, `\u{2026}`,
+    // `\u{203e}`, `\u{2047}`, `\u{a720}`, `\u{16ed}`,
+    // `\u{2605}`, `\u{25cf}`, `!`, `?`, `#`, `$`, `@`,
+    // `~`, `|`) closes with itself, exactly like the
+    // prime/modifier/spacing-accent spellings in
+    // `bracket_close`. A range list leaked every category
+    // neighbour it had not named. Paired brackets keep
+    // their real partner above; a punctuation-prefixed
+    // value whose tail never repeats the glyph
+    // over-redacts its follower: fail-closed.
+    // Control/format heads are symmetric quotes too
+    // (`sid=<DEL>hunterx SECRET<DEL>`, ZWSP/bidi-control
+    // spellings): excluding Cc/Cf from the generative
+    // judgement leaked the tail behind every such head.
+    // Assignment-class heads are quotes only with a
+    // core behind them (`sid=:[masked] hunter SECRET:`,
+    // `sid=:hunterx SECRET:`): a separator-only value
+    // (`pass:= = hunterx`) setting quote state consumed
+    // the next separator as the quoted tail and left
+    // the credential standing.
+    let assignment_head =
+        matches!(open, '=' | ':') || matches!(unicode_joiner(open), Some('=' | ':'));
+    let close = bracket_close(open).or_else(|| {
+        (!open.is_alphanumeric()
+            && !open.is_whitespace()
+            && (!assignment_head
+                || value[open.len_utf8()..]
+                    .chars()
+                    .any(|c| c.is_alphanumeric())))
+        .then_some(open)
+    })?;
+    if open == close {
+        if value[open.len_utf8()..].contains(close) {
+            None
+        } else {
+            Some(close)
+        }
+    } else {
+        // Depth, not presence: `[[masked]` and `((hunter`
+        // are unclosed even though a closer appears.
+        let opens = value.chars().filter(|c| *c == open).count();
+        let closes = value.chars().filter(|c| *c == close).count();
+        if opens > closes {
+            Some(close)
+        } else {
+            None
         }
     }
-    let segments = key_segments(raw);
-    let key: String = segments.concat();
-    // Suffix matching: `x-api-key`, `auth_token`, `csrf-token`,
-    // `aws_secret_access_key`, `proxy-authorization` are the
-    // same secret keys with a prefix, not new vocabulary.
-    // (`key` is deliberately not in `SECRET_KEYS`: suffix
-    // matching it would redact `monkey=`/`hotkey=`; compound
-    // and exact `key` are handled segment-wise instead.)
-    if SECRET_KEYS.iter().any(|k| key == *k || key.ends_with(k)) {
-        return true;
-    }
-    segment_run_secret(&segments)
 }
 
-fn scheme_word(token: &str) -> bool {
-    if token.len() > 64 {
-        return false;
-    }
-    if token.is_ascii() {
-        // Longest scheme word is 16 chars; compare in place
-        // instead of allocating per token.
-        let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ':'));
-        return trimmed.len() <= 16
-            && [
-                "bearer",
-                "basic",
-                "digest",
-                "negotiate",
-                "ntlm",
-                "token",
-                "apikey",
-                "api-key",
-                "oauth",
-                "hoba",
-                "mutual",
-                "aws4-hmac-sha256",
-            ]
-            .iter()
-            .any(|word| trimmed.eq_ignore_ascii_case(word));
-    }
-    let folded: String = token.chars().map(fold_fullwidth).collect();
-    matches!(
-        folded
-            .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ':'))
-            .to_ascii_lowercase()
-            .as_str(),
-        "bearer"
-            | "basic"
-            | "digest"
-            | "negotiate"
-            | "ntlm"
-            | "token"
-            | "apikey"
-            | "api-key"
-            | "oauth"
-            | "hoba"
-            | "mutual"
-            | "aws4-hmac-sha256"
-    )
-}
-
-/// Position of the first unescaped `q` in `s` (a backslash-escaped
-/// quote is value content, not the closing quote).
-fn unescaped_quote_pos(s: &str, q: char) -> Option<usize> {
-    let mut escaped = false;
-    for (i, c) in s.char_indices() {
-        if escaped {
-            escaped = false;
-        } else if c == '\\' {
-            escaped = true;
-        } else if c == q {
-            return Some(i);
+/// Entity at the head of `rest` (`&#47;`, `&#47`,
+/// `&#0000047;`, `&equals`, `&sol;`): decoded char and
+/// consumed length. Semicolon optional, leading zeros
+/// allowed, matching foundation depth.
+fn entity_at(rest: &str) -> Option<(char, usize)> {
+    if let Some(num) = rest.strip_prefix("&#") {
+        let (digits, hex) = match num.strip_prefix(['x', 'X']) {
+            Some(h) => (h, true),
+            None => (num, false),
+        };
+        let digit_len = digits
+            .bytes()
+            .take_while(|b| {
+                if hex {
+                    b.is_ascii_hexdigit()
+                } else {
+                    b.is_ascii_digit()
+                }
+            })
+            .count();
+        if digit_len == 0 || digit_len > 12 {
+            return None;
         }
+        let c = u32::from_str_radix(&digits[..digit_len], if hex { 16 } else { 10 })
+            .ok()
+            .and_then(char::from_u32)?;
+        let mut consumed = rest.len() - digits.len() + digit_len;
+        if rest[consumed..].starts_with(';') {
+            consumed += 1;
+        }
+        return Some((c, consumed));
     }
-    None
+    [
+        ("&equals", '='),
+        ("&Tab", '\t'),
+        ("&NewLine", '\n'),
+        ("&nbsp", '\u{a0}'),
+        // Named whitespace/format entities are the space
+        // class exactly like their literal chars
+        // (`pass&ensp;SECRET`, `cert&thinsp;SECRET`): a
+        // finite punctuation-only list leaked them.
+        ("&ensp", '\u{2002}'),
+        ("&emsp", '\u{2003}'),
+        ("&thinsp", '\u{2009}'),
+        ("&hairsp", '\u{200a}'),
+        ("&puncsp", '\u{2008}'),
+        ("&numsp", '\u{2007}'),
+        ("&zwnj", '\u{200c}'),
+        ("&zwj", '\u{200d}'),
+        ("&lrm", '\u{200e}'),
+        ("&rlm", '\u{200f}'),
+        ("&shy", '\u{ad}'),
+        ("&ZeroWidthSpace", '\u{200b}'),
+        ("&NoBreak", '\u{2060}'),
+        ("&VeryThinSpace", '\u{200a}'),
+        ("&ThinSpace", '\u{2009}'),
+        ("&ThickSpace", '\u{2005}'),
+        ("&MediumSpace", '\u{205f}'),
+        ("&FourPerEmSpace", '\u{2005}'),
+        ("&ThreePerEmSpace", '\u{2004}'),
+        ("&SixPerEmSpace", '\u{2006}'),
+        ("&InvisibleTimes", '\u{2062}'),
+        ("&InvisibleComma", '\u{2063}'),
+        ("&ApplyFunction", '\u{2061}'),
+        ("&InvisibleSeparator", '\u{2063}'),
+        ("&colon", ':'),
+        ("&sol", '/'),
+        ("&bsol", '\\'),
+        ("&tilde", '~'),
+        ("&num", '#'),
+        ("&semi", ';'),
+        ("&comma", ','),
+        ("&commat", '@'),
+        ("&plus", '+'),
+        ("&vert", '|'),
+        ("&lt", '<'),
+        ("&gt", '>'),
+        ("&lowbar", '_'),
+        ("&period", '.'),
+        ("&hyphen", '-'),
+        ("&excl", '!'),
+        ("&dollar", '$'),
+        ("&percnt", '%'),
+        ("&amp", '&'),
+        ("&ast", '*'),
+        ("&quest", '?'),
+        ("&lpar", '('),
+        ("&rpar", ')'),
+        ("&lsqb", '['),
+        ("&rsqb", ']'),
+        ("&lcub", '{'),
+        ("&rcub", '}'),
+        ("&quot", '"'),
+        ("&apos", '\''),
+        ("&grave", '`'),
+        ("&hat", '^'),
+    ]
+    .iter()
+    // Prune by the name's first letter: scanning the whole
+    // vocabulary at every `&` made entity/alternating
+    // floods (`a&` x8k, `&bull;` x4k) quadratic in effect.
+    .filter(|(name, _)| name.as_bytes().get(1) == rest.as_bytes().get(1))
+    .find_map(|(name, c)| {
+        rest.strip_prefix(name)
+            .map(|after| (*c, name.len() + usize::from(after.starts_with(';'))))
+    })
+    .or_else(|| {
+        // Unknown named entity (`&bull;`, `&middot;`,
+        // `&copy;`, `&reg;`, `&deg;`, `&star;`, `&sect;`,
+        // `&para;`, `&dagger;`, `&hellip;`, `&laquo;`, and
+        // case variants `&ENSP;`/`&BULL;`): a finite
+        // named-entity vocabulary leaked every spelling it
+        // had not named, so any `&name;` spelling judges
+        // generatively as the generic joiner it is in
+        // separator position. Known whitespace/format
+        // entities above keep their space class.
+        let bytes = rest.as_bytes();
+        if bytes.first() != Some(&b'&') || !bytes.get(1).is_some_and(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        let name_len = rest[1..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+        if name_len >= 2 && rest[1 + name_len..].starts_with(';') {
+            Some(('~', name_len + 2))
+        } else {
+            None
+        }
+    })
 }
 
-/// A token that is exactly a secret key (optionally punctuated,
-/// e.g. `password:` or `"token"`): its value is the next token.
-fn bare_secret_key(token: &str) -> bool {
-    // Segmented compound keys count (`x-api-key`, `auth_token`,
-    // `aws_secret_access_key`, `token_value`, `ssh_key`, exact
-    // `key`): their value is the next token just like a bare
-    // `password`. Arbitrary suffix matching does not: a value
-    // merely ending in `secret` (`mysecret`) is one segment,
-    // not a key, and treating it as one would keep it verbatim
-    // while redacting the following token. `monkey`/`hotkey`
-    // are single segments and stay innocent. Fullwidth and
-    // entity/escape spellings segment like the plain key, so a
-    // bare fullwidth key chains to the next token.
-    let t = token.trim_end_matches([':', '=', '\u{ff1a}', '\u{ff1d}']);
-    if t.contains('=') || t.contains('\u{ff1d}') {
-        return false;
+/// Separator at byte `scan` in `token`: literal punctuation,
+/// percent-encoded joiners at any encoding depth
+/// (`%7E`, `%25252F`), entities (`&#47`, `&equals`), and
+/// `\uXXXX` / `\xXX` escapes, all judged by their decoded
+/// char. Returns (consumed length, decoded separator).
+/// Encoded letters (`%69`, `&#105;`) are not separators.
+/// Unicode joiner judgement: the foundation treats
+/// essentially any non-alphanumeric as a separator, so a
+/// glued key behind an em dash / bullet / ideographic
+/// comma / small-form / modifier letter (`mysid\u{2014}SECRET`,
+/// `mysid\u{2022}SECRET`, `mysid\u{3001}SECRET`) must judge
+/// the same. Ordinary letters folding to ASCII (`\u{e9}`,
+/// homoglyphs) are key material, not joiners; but circled /
+/// superscript / mathematical / fullwidth alphanumerics
+/// (`mysid\u{24b6}SECRET`, `mysid\u{2460}SECRET`,
+/// `mysid\u{b9}SECRET`, `mysid\u{1d400}SECRET`,
+/// `mysid\u{ff21}SECRET`) fold to ASCII alphanumeric in
+/// the foundation, so treating them as key material here
+/// extends the glued segment past its suffix and leaks.
+/// In separator position they are joiners. Format chars
+/// (`mysid<ZWSP>SECRET`) likewise join key to value.
+/// Returns the ASCII separator spelling to judge by:
+/// slash/colon/equals/backslash lookalikes keep their
+/// class, whitespace/format joiners are the space class
+/// (`' '`: spaced bare-key judgement, so an exact short
+/// key behind encoded whitespace — `sid%20SECRET` —
+/// judges like `sid SECRET`, not like a punctuation
+/// joiner that only glued keys survive), everything
+/// else is a generic joiner (`~`).
+fn unicode_joiner(c: char) -> Option<char> {
+    if crate::is_identity_format_char(c) || c.is_whitespace() || c.is_control() {
+        return Some(' ');
     }
-    let segments = key_segments(t);
-    if segments.is_empty() {
-        return false;
+    let folded = crabby_redact::fold_char(c);
+    if folded == '+' {
+        // Fullwidth/small plus is the form-space class
+        // exactly like ASCII `+` (`pass＋SECRET`).
+        return Some(' ');
     }
-    let joined: String = segments.concat();
+    if folded.is_ascii_punctuation() {
+        return Some(folded);
+    }
     if matches!(
-        joined.as_str(),
-        "accesstoken"
-            | "refreshtoken"
-            | "idtoken"
-            | "clientsecret"
-            | "proxyauthorization"
-            | "setcookie"
+        c,
+        '\u{00aa}' | '\u{00ba}' | '\u{00b9}' | '\u{00b2}' | '\u{00b3}'
+            | '\u{00bc}'..='\u{00be}'
+            | '\u{2070}'..='\u{209f}'
+            | '\u{2100}'..='\u{214f}'
+            | '\u{2150}'..='\u{218f}'
+            | '\u{2460}'..='\u{24ff}'
+            | '\u{2776}'..='\u{2793}'
+            | '\u{3200}'..='\u{33ff}'
+            | '\u{ff10}'..='\u{ff19}'
+            | '\u{ff21}'..='\u{ff3a}'
+            | '\u{ff41}'..='\u{ff5a}'
+            | '\u{1d400}'..='\u{1d7ff}'
+            | '\u{1f100}'..='\u{1f1ff}'
     ) {
-        return true;
+        return Some('~');
     }
-    if segment_run_secret(&segments) {
-        return true;
+    if folded.is_ascii_alphanumeric() {
+        return None;
     }
-    // Concatenated compound key name (`tokenvalue`,
-    // `authorizationheader`): no segment boundary for the
-    // run check, but the qualifier remainder still makes it
-    // a bare key whose value is the next token.
-    prefix_glued_component(t) == PrefixGlued::BareKey
+    Some(match c {
+        '\u{2044}' | '\u{2215}' | '\u{29f8}' | '\u{2571}' => '/',
+        '\u{29f5}' => '\\',
+        '\u{2236}' | '\u{02f8}' | '\u{a789}' | '\u{fe55}' => ':',
+        // Assignment/relation and arrow glyphs judge by
+        // block, not a finite lookalike list: math
+        // operators (`\u{2254}`, `\u{2255}`, `\u{2261}`,
+        // `\u{2a74}`, `\u{2a75}`) are the assignment class
+        // and arrows (`\u{2192}`, `\u{21d2}`) the arrow
+        // class, exactly like `=`/`->` in separator
+        // position and as a spaced separator token
+        // (`api \u{2254} hunterx`).
+        '\u{2200}'..='\u{22ff}' | '\u{2a00}'..='\u{2aff}' => '=',
+        '\u{2190}'..='\u{21ff}'
+        | '\u{27f0}'..='\u{27ff}'
+        | '\u{2900}'..='\u{297f}'
+        | '\u{2b00}'..='\u{2bff}' => '>',
+        _ => '~',
+    })
 }
 
-/// Key prefixes that may be glued directly to a secret value
-/// with no delimiter at all (`passwordSECRET`,
-/// `AuthorizationBearerSECRET`). Longest first so
-/// `authorization`/`sessionid` win over shorter prefixes.
-const GLUED_KEY_PREFIXES: &[&str] = &[
-    "proxy-authorization",
-    "proxy_authorization",
-    "proxyauthorization",
-    "authorization",
-    "encryptionkey",
-    "encryption-key",
-    "encryption_key",
-    "verificationcode",
-    "accesstoken",
-    "access-token",
-    "access_token",
-    "refreshtoken",
-    "refresh-token",
-    "refresh_token",
-    "clientsecret",
-    "client-secret",
-    "client_secret",
-    "privatekey",
-    "private-key",
-    "private_key",
-    "passphrase",
-    "credential",
-    "credentials",
-    "signature",
-    "signingkey",
-    "signing-key",
-    "signing_key",
-    "masterkey",
-    "master-key",
-    "master_key",
-    "sessionid",
-    "session-id",
-    "session_id",
-    "secretkey",
-    "secret-key",
-    "secret_key",
-    "authtoken",
-    "auth-token",
-    "auth_token",
-    "oauthcode",
-    "oauth-code",
-    "oauth_code",
-    "password",
-    "passwd",
-    "passcode",
-    "apikey",
-    "api-key",
-    "api_key",
-    "sshkey",
-    "ssh-key",
-    "ssh_key",
-    "idtoken",
-    "session",
-    "cookie",
-    "bearer",
-    "secret",
-    "token",
-    "digest",
-    "basic",
-    "jwt",
-    "sig",
-    "sid",
-];
-
-/// How a component starting with a secret-key prefix reads:
-/// glued directly to its value (`passwordSECRET`), a bare
-/// compound key name (`tokenvalue`, `passwordhash`,
-/// `authorizationheader` — value is the next token), or
-/// innocent (`passwordless`, `tokenize`, `secretary`,
-/// `passwords` alone). A glued remainder must look like a
-/// value (at least 4 chars with a digit/uppercase/non-
-/// alphanumeric, or at least 10 chars) and must not be
-/// qualifier/plural vocabulary. A remainder starting with
-/// punctuation is the glued-delimiter case, handled
-/// separately.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PrefixGlued {
-    Secret,
-    BareKey,
-    Innocent,
+/// Judge a decoded separator char: form `+` is the space
+/// class (`pass+SECRET` is `pass SECRET` form-encoded,
+/// like `sid%20SECRET`; `code+200` / `user+profile` stay
+/// weak-key prose), whitespace/control/format is the
+/// space class, ASCII punctuation keeps its class, other
+/// unicode joiners judge by `unicode_joiner`, and a
+/// decoded letter is key material (`None`: skip the whole
+/// spelling, never re-judge its tail as a separator).
+fn judge_decoded_separator(c: char) -> Option<char> {
+    if c == '+' || c.is_whitespace() || c.is_control() || crate::is_identity_format_char(c) {
+        Some(' ')
+    } else if c.is_ascii_punctuation() {
+        Some(c)
+    } else {
+        unicode_joiner(c)
+    }
 }
 
-fn prefix_glued_component(component: &str) -> PrefixGlued {
-    let stripped = component.trim_start_matches(|c: char| {
-        !fold_fullwidth(c).is_ascii_alphanumeric() && c != '&' && c != '\\' && c != '%'
-    });
-    // Shortest glued form is a 3-char prefix plus a 4-char
-    // remainder; encoded spellings are longer, never shorter.
-    if stripped.len() < 7 {
-        return PrefixGlued::Innocent;
+/// Percent-encoded byte at the head of `rest`, at any
+/// encoding depth, mixed layers included (`%a0`,
+/// `%25a0`, `%2525a0` all spell byte `a0`): each layer
+/// replaces `%` with `%25`, so peeling a `%25` head and
+/// re-judging the remainder as a percent unit is the
+/// whole judgement. A bare `%25` with no unit behind it
+/// is the literal percent byte. Returns (byte, consumed).
+fn parse_percent_byte(rest: &str) -> Option<(u8, usize)> {
+    fn inner(rest: &str, depth: usize) -> Option<(u8, usize)> {
+        let bytes = rest.as_bytes();
+        if bytes.len() < 3
+            || bytes[0] != b'%'
+            || !bytes[1].is_ascii_hexdigit()
+            || !bytes[2].is_ascii_hexdigit()
+        {
+            return None;
+        }
+        let value = u8::from_str_radix(&rest[1..3], 16).ok()?;
+        if value == b'%' && depth < 8 {
+            let virtual_unit = format!("%{}", &rest[3..]);
+            if let Some((byte, consumed)) = inner(&virtual_unit, depth + 1) {
+                return Some((byte, consumed + 2));
+            }
+        }
+        Some((value, 3))
     }
-    let head = head_bounded(stripped, 256);
-    let mut decoded = head.to_string();
+    inner(rest, 0)
+}
+
+fn separator_at(token: &str, scan: usize) -> Option<(usize, Option<char>)> {
+    // Byte scan may sit inside a multibyte char: only
+    // punctuation can start a separator, never slice first.
+    // Fullwidth/curly punctuation folds to its ASCII
+    // spelling (`mysid\u{ff0f}SECRET`, `mysid\u{ff0c}SECRET`)
+    // like the foundation judgement. `None` separator with
+    // a consumed length is decoded key material to skip.
+    let byte = *token.as_bytes().get(scan)?;
+    if !byte.is_ascii() {
+        if !token.is_char_boundary(scan) {
+            return None;
+        }
+        let c = token[scan..].chars().next()?;
+        if matches!(c, '\u{ab}' | '\u{bb}' | '\u{2039}' | '\u{203a}') {
+            return Some((c.len_utf8(), Some('"')));
+        }
+        return unicode_joiner(c).map(|sep| (c.len_utf8(), Some(sep)));
+    }
+    if byte.is_ascii_control() {
+        // Literal control joiner (`mysid<0x01>SECRET`):
+        // whitespace class, like its encoded spellings.
+        return Some((1, Some(' ')));
+    }
+    if !byte.is_ascii_punctuation() {
+        return None;
+    }
+    let rest = &token[scan..];
+    match byte {
+        b'&' => match entity_at(rest) {
+            Some((c, len)) => Some((len, judge_decoded_separator(c))),
+            None => Some((1, Some('&'))),
+        },
+        b'%' => {
+            // `%uXXXX` spelling (`sid%u0020SECRET`,
+            // `mysid%u002fSECRET`): judge the decoded char
+            // like an entity/escape spelling.
+            if rest.len() >= 6
+                && matches!(rest.as_bytes()[1], b'u' | b'U')
+                && rest.as_bytes()[2..6].iter().all(|b| b.is_ascii_hexdigit())
+            {
+                if let Some(c) = u32::from_str_radix(&rest[2..6], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                {
+                    return Some((6, judge_decoded_separator(c)));
+                }
+            }
+            // Percent-encoded UTF-8 whitespace/symbol
+            // (`mysid%c2%a0SECRET`, `pass%a0SECRET`,
+            // `cert%e2%80%83SECRET`, mixed layers
+            // `pass%2525c2%2525a0SECRET`,
+            // `mysid%c2%25a0SECRET`): decode the byte
+            // sequence at any layer depth and judge the
+            // char it spells; a lone high byte is Latin-1.
+            let Some((value, len)) = parse_percent_byte(rest) else {
+                // Bare `%` joiner (`mysid%SECRET`).
+                return Some((1, Some('%')));
+            };
+            if value >= 0x80 {
+                // Layer-encoded UTF-8 (`%25c2%25a0`): the
+                // peeled byte starts a sequence whose
+                // continuation bytes are percent units
+                // (`%a0` or layer-encoded `%25a0`).
+                let want = match value {
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf4 => 4,
+                    _ => 1,
+                };
+                let mut buf = [0u8; 4];
+                buf[0] = value;
+                let mut got = 1usize;
+                let mut consumed = len;
+                while got < want {
+                    let tail = &rest[consumed..];
+                    // Continuation unit at any mixed
+                    // layer depth (`%a0`, `%25a0`,
+                    // `%2525a0` behind `%2525c2`).
+                    let unit = parse_percent_byte(tail);
+                    match unit {
+                        Some((b, unit_len)) => {
+                            buf[got] = b;
+                            got += 1;
+                            consumed += unit_len;
+                        }
+                        None => break,
+                    }
+                }
+                if got == want && want > 1 {
+                    if let Ok(s) = std::str::from_utf8(&buf[..want]) {
+                        if let Some(c) = s.chars().next() {
+                            return Some((consumed, judge_decoded_separator(c)));
+                        }
+                    }
+                }
+                let c = char::from_u32(u32::from(value)).unwrap_or('\u{fffd}');
+                return Some((len, judge_decoded_separator(c)));
+            }
+            let c = value as char;
+            Some((len, judge_decoded_separator(c)))
+        }
+        b'\\' => {
+            // `\u002f` / `\x2f` escape separators; an escape
+            // spelling a letter is key material, not a
+            // separator; a bare backslash separates.
+            let head_len = rest.len().min(10);
+            let mut head_end = head_len;
+            while head_end > 0 && !rest.is_char_boundary(head_end) {
+                head_end -= 1;
+            }
+            let head = &rest[..head_end];
+            let decoded = decode_key_escapes(head);
+            if decoded != head {
+                // Escape consumed some prefix; recover its
+                // length from the spelling.
+                let esc_len = if rest.starts_with("\\u{") {
+                    rest.find('}').map(|i| i + 1)
+                } else if rest.starts_with("\\u") {
+                    Some(6)
+                } else if rest.starts_with("\\x") {
+                    Some(4)
+                } else {
+                    None
+                };
+                if let Some(esc_len) = esc_len {
+                    if esc_len <= rest.len() {
+                        let c = decoded.chars().next()?;
+                        return Some((esc_len, judge_decoded_separator(c)));
+                    }
+                }
+            }
+            Some((1, Some('\\')))
+        }
+        _ if byte.is_ascii_punctuation() => Some((1, judge_decoded_separator(byte as char))),
+        _ => None,
+    }
+}
+
+/// Last key segment before a separator, judged on decoded
+/// segments so encoded key letters (`mys%69d`, `mys&#105;d`)
+/// and benign-shielded prefixes (`theme=dark,mysid`) judge
+/// by the segment that actually precedes the separator.
+/// Returns (strength, is-glued, is-exact-short-key,
+/// is-weak-assignment-key, is-exact-strong-key).
+fn last_segment_strength(before: &str) -> (KeyStrength, bool, bool, bool, bool) {
+    // Only the last segment judges, so extract its raw
+    // spelling by scanning backwards over segment material
+    // (folded alphanumerics plus encoded-spelling chars:
+    // `mys%69d`, `mys&#105;d`, `pass\u0077ord`) instead
+    // of segmenting the whole 512-byte window at every
+    // separator: a separator flood (`@`/`/` runs) then
+    // costs O(1) per separator, not a window segmentation
+    // with allocations. Camel humps inside the raw segment
+    // (`apiKey`) still split in `key_segments`.
+    // Cap the raw segment spelling: only the last decoded
+    // segment judges, and re-segmenting a 512-byte window
+    // at every separator made separator/entity/percent
+    // floods (`&`/`%`/`#`/`;` runs, `a&`/`a%` alternating)
+    // quadratic. The supplement caches this judgement by
+    // the bounded before-window on long tokens.
+    let raw_start = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| {
+            crabby_redact::fold_char(*c).is_ascii_alphanumeric()
+                || matches!(c, '%' | '&' | '\\' | ';' | '{' | '}' | '#')
+        })
+        .take(160)
+        .last()
+        .map(|(idx, _)| idx)
+        .unwrap_or(before.len());
+    let raw = &before[raw_start..];
+    if raw.is_empty() {
+        return (KeyStrength::None, false, false, false, false);
+    }
+    // Segment longer than the raw cap: its head spelling
+    // still judges as a concatenated/glued compound
+    // (`auth` + long remainder), judged on a bounded head
+    // decode instead of the whole segment.
+    let head_key = raw_start > 0
+        && before[..raw_start].chars().last().is_some_and(|c| {
+            crabby_redact::fold_char(c).is_ascii_alphanumeric()
+                || matches!(c, '%' | '&' | '\\' | ';' | '{' | '}' | '#')
+        })
+        && {
+            let seg_start = before[..raw_start]
+                .char_indices()
+                .rev()
+                .take_while(|(_, c)| {
+                    crabby_redact::fold_char(*c).is_ascii_alphanumeric()
+                        || matches!(c, '%' | '&' | '\\' | ';' | '{' | '}' | '#')
+                })
+                .last()
+                .map(|(idx, _)| idx)
+                .unwrap_or(raw_start);
+            let mut head_end = (seg_start + 64).min(before.len());
+            while head_end > seg_start && !before.is_char_boundary(head_end) {
+                head_end -= 1;
+            }
+            key_segments(&before[seg_start..head_end])
+                .first()
+                .is_some_and(|seg| {
+                    is_secret_segment(seg) || glued_key_segment(seg) || concatenated_key(seg)
+                })
+        };
+    let segments = key_segments(raw);
+    let Some(last) = segments.last() else {
+        return if head_key {
+            (KeyStrength::Strong, false, false, false, false)
+        } else {
+            (KeyStrength::None, false, false, false, false)
+        };
+    };
+    let glued = glued_key_segment(last);
+    if glued {
+        return (KeyStrength::Strong, true, false, false, false);
+    }
+    if is_secret_segment(last) {
+        return if WEAK_SEGMENTS.contains(&last.as_str()) {
+            (
+                KeyStrength::Weak,
+                false,
+                false,
+                matches!(
+                    last.as_str(),
+                    "api"
+                        | "refresh"
+                        | "private"
+                        | "login"
+                        | "account"
+                        | "access"
+                        | "client"
+                        | "master"
+                ),
+                false,
+            )
+        } else {
+            (
+                KeyStrength::Strong,
+                false,
+                matches!(
+                    last.as_str(),
+                    "pass"
+                        | "cert"
+                        | "sid"
+                        | "pw"
+                        | "auth"
+                        | "key"
+                        | "sig"
+                        | "mfa"
+                        | "jwt"
+                        | "otp"
+                        | "pin"
+                ),
+                false,
+                true,
+            )
+        };
+    }
+    // Concatenated compound (`tokenvalue`, `authvalue`,
+    // `passwordhash`): generative over secret segments.
+    if concatenated_key(last) || head_key {
+        return (KeyStrength::Strong, false, false, false, false);
+    }
+    (KeyStrength::None, false, false, false, false)
+}
+
+/// Separator spelled as its own token (`=`, `:=`, `=>`,
+/// `==`, `/`, `%3A`, `&equals;`): pure punctuation after
+/// decoding, never the credential value itself. Returns
+/// (is-separator-only, is-assignment-spelling).
+fn separator_only_token(token: &str) -> (bool, bool) {
+    let mut decoded = token.to_string();
     for _ in 0..3 {
-        let next = decode_escapes_all(&percent_decode_key(&decoded));
+        if !decoded.contains(['%', '&', '\\']) {
+            break;
+        }
+        let next = decode_key_escapes(&percent_decode_key(&decoded));
         if next == decoded {
             break;
         }
         decoded = next;
     }
-    let folded: String = decoded.chars().map(fold_fullwidth).collect();
-    let lower = folded.to_ascii_lowercase();
-    for prefix in GLUED_KEY_PREFIXES {
-        let Some(remainder) = lower.strip_prefix(prefix) else {
-            continue;
-        };
-        if remainder.is_empty()
-            || !remainder
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric())
-        {
-            return PrefixGlued::Innocent;
-        }
-        let remainder_folded = &folded[prefix.len()..];
-        // Qualifier/plural remainder is a compound key name,
-        // not a glued value (`tokenValue`, `passwords`).
-        let remainder_base = remainder
-            .strip_suffix('s')
-            .filter(|base| KEY_QUALIFIERS.contains(base))
-            .unwrap_or(remainder);
-        if KEY_QUALIFIERS.contains(&remainder_base) || matches!(remainder, "s" | "es") {
-            return PrefixGlued::BareKey;
-        }
-        // Remainder length after decoding; a long component
-        // truncated for decoding still counts as long.
-        let remainder_len = if stripped.len() <= 256 {
-            remainder.len()
-        } else {
-            stripped.len().saturating_sub(prefix.len())
-        };
-        return if remainder_len >= 4
-            && (remainder_len >= 10
-                || remainder_folded.chars().any(|c| {
-                    c.is_ascii_digit() || c.is_ascii_uppercase() || !c.is_ascii_alphanumeric()
-                }))
-        {
-            PrefixGlued::Secret
-        } else {
-            PrefixGlued::Innocent
-        };
-    }
-    PrefixGlued::Innocent
+    let sep_only = !decoded.is_empty()
+        && decoded.chars().all(|c| {
+            crabby_redact::fold_char(c).is_ascii_punctuation()
+                || matches!(c, '\u{ab}' | '\u{bb}' | '\u{2039}' | '\u{203a}')
+                || unicode_joiner(c).is_some()
+        });
+    let assignment = sep_only
+        && decoded.chars().any(|c| {
+            matches!(crabby_redact::fold_char(c), '=' | ':' | '>')
+                || matches!(unicode_joiner(c), Some('=' | ':' | '>'))
+        });
+    (sep_only, assignment)
 }
 
-/// Whether any structural component (or `-`/`_`/`.` sub-
-/// component) of `token` is a prefix-glued secret. Components
-/// are disjoint, so the scan stays linear in the token.
-fn token_has_prefix_glued_secret(token: &str) -> bool {
-    token
-        .split(|c: char| {
-            matches!(
-                fold_fullwidth(c),
-                '/' | '\\'
-                    | '?'
-                    | '&'
-                    | ';'
-                    | ','
-                    | '='
-                    | ':'
-                    | '#'
-                    | '@'
-                    | '|'
-                    | '<'
-                    | '>'
-                    | '('
-                    | ')'
-                    | '['
-                    | ']'
-                    | '{'
-                    | '}'
-                    | '"'
-                    | '\''
-                    | '`'
-            )
-        })
-        .any(|component| {
-            prefix_glued_component(component) == PrefixGlued::Secret
-                || component
-                    .split(['-', '_', '.'])
-                    .any(|sub| prefix_glued_component(sub) == PrefixGlued::Secret)
-        })
-}
-
-/// Last encoded `@` (`%40`, double-encoded `%2540`, triple
-/// `%252540`) in `lower` (already lowercased), as
-/// (start, length). An encoded `@` still bounds URL userinfo
-/// for a downstream decoder.
-fn encoded_at(lower: &str) -> Option<(usize, usize)> {
-    ["%252540", "%2540", "%40"]
-        .iter()
-        .filter_map(|pat| lower.rfind(pat).map(|at| (at, pat.len())))
-        .max_by_key(|(at, len)| (*at, *len))
-}
-
-/// Whether a URL authority userinfo candidate carries a
-/// user/secret separator. `:` anywhere counts (existing
-/// fail-closed behaviour for passwords containing `/`); the
-/// other glued separators (`;`, `|`, `=`, `,`, `+`, ...) and
-/// encoded spellings only count before the first `/`/`?`/`#`,
-/// so a query pair after the host (`?email=user@host`) is not
-/// mistaken for userinfo.
-fn userinfo_has_secret_sep(userinfo: &str, encoded_at: bool) -> bool {
-    let lower = userinfo.to_ascii_lowercase();
-    let segment_end = userinfo.find(['/', '?', '#']).unwrap_or(userinfo.len());
-    let segment = &userinfo[..segment_end];
-    let lower_segment = &lower[..segment_end];
-    if segment
-        .chars()
-        .any(|c| matches!(c, ':' | ';' | '|' | '=' | ',' | '+' | '&' | '~' | '^'))
-        || ["%3a", "%253a", "%3b", "%7c", "%3d", "%2c", "%2b"]
-            .iter()
-            .any(|pat| lower_segment.contains(pat))
-    {
-        return true;
-    }
-    // Literal-`@` authority only: a colon after a `/` inside
-    // the password still bounds userinfo at the last `@`.
-    !encoded_at && userinfo.contains(':')
-}
-
-/// Start of the user in a bare `user<sep>secret@host` shape
-/// (any glued separator, not just `:`), or `None` for a plain
-/// `user@host`. The last separator that forms the shape wins,
-/// so a preceding pair (`x=user;SECRET@host`) is preserved.
-/// The user is alphanumerics plus `.`/`_`/`-`.
-fn bare_userinfo_start(before: &str) -> Option<usize> {
-    let mut found = None;
-    for (i, c) in before.char_indices() {
-        if !matches!(
-            c,
-            ':' | ';' | '|' | '=' | ',' | '+' | '&' | '~' | '^' | '*' | '!' | '$' | '%' | '#'
-        ) {
-            continue;
-        }
-        if i + c.len_utf8() >= before.len() {
-            continue;
-        }
-        let user_start = before[..i]
-            .rfind(|ch: char| {
-                matches!(
-                    ch,
-                    '/' | '\\'
-                        | '('
-                        | '['
-                        | '{'
-                        | '"'
-                        | '\''
-                        | '<'
-                        | '?'
-                        | '#'
-                        | ':'
-                        | ';'
-                        | '|'
-                        | '='
-                        | ','
-                        | '+'
-                        | '&'
-                        | '~'
-                        | '^'
-                        | '*'
-                        | '!'
-                        | '$'
-                        | '%'
-                )
-            })
-            .map(|j| j + before[j..].chars().next().map_or(1, char::len_utf8))
-            .unwrap_or(0);
-        let user = &before[user_start..i];
-        if !user.is_empty()
-            && user.chars().all(|ch| {
-                fold_fullwidth(ch).is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')
-            })
-        {
-            found = Some(user_start);
-        }
-    }
-    if found.is_some() {
-        return found;
-    }
-    // Encoded separator spellings (`user%3aSECRET@host`).
-    let lower = before.to_ascii_lowercase();
-    for pat in ["%253a", "%3a", "%3b", "%7c", "%3d", "%2c", "%2b"] {
-        let mut from = 0;
-        while let Some(rel) = lower[from..].find(pat) {
-            let i = from + rel;
-            if i + pat.len() < before.len() {
-                // Bound the backward scan: the user segment
-                // immediately before the separator is enough.
-                let window = tail_bounded(&before[..i], 128);
-                let window_start = i - window.len();
-                let user_start = window
-                    .rfind(|ch: char| {
-                        matches!(
-                            ch,
-                            '/' | '\\' | '(' | '[' | '{' | '"' | '\'' | '<' | '?' | '#'
-                        )
-                    })
-                    .map(|j| window_start + j + 1)
-                    .unwrap_or(window_start);
-                let user = &before[user_start..i];
-                if !user.is_empty()
-                    && user
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
-                {
-                    found = Some(user_start);
-                }
+/// Assignment run glued to its value in one token
+/// (`=hunterx`, `:=hunterx`, `=>hunterx` after a spaced
+/// key): (run prefix, value core). The run is a separator
+/// spelling, not a masking wrapper: judging the whole
+/// token a planted marker kept the value standing
+/// (`pass= =hunterx`).
+fn assignment_run_split(token: &str) -> Option<(&str, &str)> {
+    // Literal and encoded spellings (`=hunterx`,
+    // `:=hunterx`, `&#61;hunterx`, `&equals;hunterx`,
+    // `%3dhunterx`) judge by their decoded separator.
+    // Compound assigns and arrows are the same run
+    // (`+=hunterx`, `-=hunterx`, `/=hunterx`,
+    // `->hunterx`, `-->hunterx`): a separator run that
+    // contains an assignment/arrow spelling, whatever
+    // operator glyphs precede it. A run with no
+    // assignment spelling (`--hunterx`, `**hunterx`) is
+    // a masking spelling, not an assignment run.
+    let mut pos = 0usize;
+    let mut assignment = false;
+    while pos < token.len() {
+        match separator_at(token, pos) {
+            Some((len, Some(sep))) if sep != '"' => {
+                assignment |= matches!(sep, '=' | ':' | '>');
+                pos += len;
             }
-            from = i + pat.len();
+            _ => break,
         }
     }
-    found
-}
-
-fn credential_shaped(token: &str) -> bool {
-    let t = token.trim_matches(|c: char| {
-        matches!(
-            c,
-            '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
-        )
-    });
-    (t.len() == 20
-        && t.starts_with("AKIA")
-        && t.bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
-        || (t.len() > 24
-            && (t.starts_with("ghp_")
-                || t.starts_with("gho_")
-                || t.starts_with("github_pat_")
-                || t.starts_with("xoxb-")
-                || t.starts_with("xoxp-")
-                || t.starts_with("sk-ant-")
-                || t.starts_with("sk-proj-")))
-        || (t.len() > 40
-            && t.starts_with("eyJ")
-            && t.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
-}
-
-/// The suffix after a secret value inside one token. A secret
-/// may itself contain the delimiter that ended the value
-/// (`password=SECRET/TAIL`, `password=SECRET;TAIL`), so the
-/// suffix is secret continuation until proven structural:
-/// closing punctuation, a quoted structural continuation
-/// (`,"user":"alice"`), or a known-innocent query pair
-/// (`&next=home`) survives; everything else is dropped rather
-/// than echoed as a fake path/query tail.
-fn safe_value_suffix(suffix: &str, _quoted: bool) -> String {
-    // Only closing punctuation survives. A structural-looking
-    // continuation (`,"user":"..."`, `&next=...`) is
-    // indistinguishable from secret continuation carrying the
-    // credential in the next pair's value, so it is dropped
-    // rather than echoed.
-    if suffix
-        .chars()
-        .all(|c| matches!(c, ']' | ')' | '}' | '>' | ',' | '.' | ';' | ':' | '!' | '?'))
-    {
-        suffix.to_string()
+    if assignment && pos > 0 && pos < token.len() {
+        Some(token.split_at(pos))
     } else {
-        String::new()
+        None
     }
 }
 
-/// Redact one whitespace-delimited token. Returns the replacement
-/// and whether the following token is also a secret value (bare
-/// key, empty `key=` value, `Authorization: Bearer`, or a quoted
-/// value that continues past this token).
-fn redact_token(token: &str) -> (String, bool) {
-    if credential_shaped(token) {
-        return ("[redacted]".into(), false);
-    }
-    // URL userinfo: scheme://user:pass@host (also schemeless
-    // //user:pass@host, percent-encoded colon, encoded `@`,
-    // and glued separators `user;pass@host`). The LAST `@`
-    // bounds the authority: a password containing `@` must not
-    // leave its tail visible as a fake host.
-    let authority = token
-        .find("://")
-        .map(|i| i + 3)
-        .or_else(|| token.find("//").map(|i| i + 2));
-    if let Some(auth_start) = authority {
-        let rest = &token[auth_start..];
-        // The LAST `@` in the token bounds the authority even
-        // when the password contains `/`, `?` or `#`: ending
-        // at the first delimiter left the password tail
-        // visible as a fake host/path.
-        if let Some(at) = rest.rfind('@') {
-            let userinfo = &rest[..at];
-            if userinfo_has_secret_sep(userinfo, false) {
-                return (
-                    format!(
-                        "{}[redacted]{}",
-                        &token[..auth_start],
-                        redact_token(&rest[at..]).0
-                    ),
-                    false,
-                );
+/// Separator spellings in an assignment run prefix: a
+/// run of two or more (`==abcd`, `:=abcd`) is also a
+/// masking spelling whose follower chains, exactly like
+/// `sid ==abcd SECRET`.
+fn assignment_run_count(prefix: &str) -> usize {
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < prefix.len() {
+        match separator_at(prefix, pos) {
+            Some((len, Some(_))) => {
+                pos += len;
+                count += 1;
             }
-        }
-        // Encoded `@` (`https://user:SECRET%40example.com/`,
-        // double-encoded `%2540`) bounds userinfo the same
-        // way for a downstream decoder.
-        let lower_rest = rest.to_ascii_lowercase();
-        if let Some((at, at_len)) = encoded_at(&lower_rest) {
-            let userinfo = &rest[..at];
-            let host = &rest[at + at_len..];
-            if userinfo_has_secret_sep(userinfo, true)
-                && host
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '[')
-            {
-                return (
-                    format!(
-                        "{}[redacted]{}",
-                        &token[..auth_start],
-                        redact_token(&rest[at..]).0
-                    ),
-                    false,
-                );
-            }
-        }
-    } else {
-        // Bare `user<sep>pass@host` with no scheme slashes, for
-        // any glued separator (`user;SECRET@host`,
-        // `user|SECRET@host`, `user=SECRET@host`). A plain
-        // `user@host` has no separator and stays innocent.
-        // With an authority present this is skipped: a query
-        // pair after the host is not userinfo.
-        if let Some(at) = token.rfind('@') {
-            if let Some(user_start) = bare_userinfo_start(&token[..at]) {
-                return (
-                    format!(
-                        "{}[redacted]{}",
-                        &token[..user_start],
-                        redact_token(&token[at..]).0
-                    ),
-                    false,
-                );
-            }
-        }
-        let lower_token = token.to_ascii_lowercase();
-        if let Some((at, at_len)) = encoded_at(&lower_token) {
-            let host = &token[at + at_len..];
-            if !token[..at].contains('?')
-                && host
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '[')
-            {
-                if let Some(user_start) = bare_userinfo_start(&token[..at]) {
-                    return (
-                        format!(
-                            "{}[redacted]{}",
-                            &token[..user_start],
-                            redact_token(&token[at..]).0
-                        ),
-                        false,
-                    );
-                }
-            }
+            _ => break,
         }
     }
-    // Prefix-glued secret (`passwordSECRET`, `tokenSECRET`,
-    // `AuthorizationBearerSECRET`), including as a path/query
-    // component or an assignment key (`passwordSECRET=...`
-    // would otherwise echo the glued value as the key). The
-    // whole token is the credential; a trailing scheme/bare
-    // component still chains to the next token.
-    if token_has_prefix_glued_secret(token) {
-        let last = token
-            .rsplit(|c: char| {
-                matches!(
-                    fold_fullwidth(c),
-                    '/' | '\\' | '?' | '&' | ';' | ',' | '=' | ':' | '#' | '@' | '|'
-                )
-            })
-            .next()
-            .unwrap_or(token);
-        return (
-            "[redacted]".into(),
-            scheme_word(last) || bare_secret_key(last),
-        );
-    }
-    // key=value / key:value / key%3Dvalue / key%3Avalue, possibly
-    // embedded in a path or query segment (`/opt/token=.../app`,
-    // `?token=...&x=1`), with an attached quoted key
-    // (`{"password":"..."}`). Every separator candidate is
-    // tried: `x:password=...` must not stop at the first colon.
-    let lower = token.to_ascii_lowercase();
-    let mut seps: Vec<(usize, usize)> = Vec::new();
-    for (i, c) in token.char_indices() {
-        if c == '=' || c == ':' {
-            seps.push((i, 1));
-        }
-    }
-    for pat in ["%253d", "%253a", "%3d", "%3a"] {
-        let mut from = 0;
-        while let Some(rel) = lower[from..].find(pat) {
-            seps.push((from + rel, pat.len()));
-            from += rel + pat.len();
-        }
-    }
-    for pat in [":=->", ":->", ":=", "=>", "->", "::", "==", "~>", "=:"] {
-        let mut from = 0;
-        while let Some(rel) = token[from..].find(pat) {
-            seps.push((from + rel, pat.len()));
-            from += rel + pat.len();
-        }
-    }
-    // Longest separator first at each position: `password:=Bearer`
-    // must consume the compound separator, or the scheme word is
-    // swallowed as the value and the credential after it leaks.
-    seps.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-    for (at, sep_len) in seps {
-        // Bound the key candidate before matching: the last
-        // structural component, at most 256 chars, with `=`/`:`
-        // themselves structural (`x:password=...`,
-        // `x=password:...`). Scanning the whole prefix for
-        // every separator was quadratic on `a=a=a=...`.
-        let key_part = tail_bounded(&token[..at], 256).trim_end_matches([
-            '"', '\'', '`', '/', '\\', ';', ',', '&', '?', '#', '[', '(', '{',
-        ]);
-        let key = key_part
-            .rsplit([
-                '/', '\\', ';', ',', '&', '?', '#', '[', '(', '{', '"', '\'', '=', ':',
-            ])
-            .next()
-            .unwrap_or(key_part);
-        if !secret_key_name(key) {
-            continue;
-        }
-        let mut value_start = at + sep_len;
-        // Separator runs (`password:==Bearer`, `password=>=Bearer`)
-        // are one compound separator: consuming only the first
-        // character leaves `=Bearer` as the value, the scheme
-        // chain never fires, and the credential token leaks.
-        while value_start < token.len() {
-            if matches!(
-                token.as_bytes()[value_start],
-                b':' | b'=' | b'>' | b'~' | b'|'
-            ) {
-                value_start += 1;
-            } else if token[value_start..].starts_with("->") {
-                value_start += 2;
-            } else {
-                break;
-            }
-        }
-        let value = &token[value_start..];
-        // A quoted value runs to its unescaped closing quote:
-        // structural delimiters and escaped quotes inside it are
-        // value content, never the end of the secret.
-        let (raw_value, suffix, quoted_open, quoted) =
-            match value.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-                Some(q) => match unescaped_quote_pos(&value[q.len_utf8()..], q) {
-                    Some(end) => {
-                        let split = q.len_utf8() + end + q.len_utf8();
-                        (&value[..split], &value[split..], false, true)
-                    }
-                    None => (value, "", true, true),
-                },
-                None => {
-                    let value_len = value
-                        .find(['/', '\\', ';', ',', '&', '?', '#', '|', '<', ']', ')', '}'])
-                        .unwrap_or(value.len());
-                    let (raw, suffix) = value.split_at(value_len);
-                    (raw, suffix, false, false)
-                }
-            };
-        if raw_value.is_empty() {
-            // `password:` is a bare key: keep the key and
-            // redact the next token, rather than minting a
-            // marker value (`Authorization: Bearer ...`
-            // must keep its scheme word readable).
-            if token[at..].starts_with(':') {
-                return (token.to_string(), true);
-            }
-            return (
-                format!(
-                    "{}[redacted]{}",
-                    &token[..value_start],
-                    safe_value_suffix(suffix, quoted)
-                ),
-                true,
-            );
-        }
-        // `Authorization: Bearer` / `key=Basic`: the scheme
-        // word is not the secret; the next token is. An
-        // unterminated quoted value likewise continues.
-        let next_is_secret = scheme_word(raw_value) || quoted_open;
-        return (
-            format!(
-                "{}[redacted]{}",
-                &token[..value_start],
-                safe_value_suffix(suffix, quoted)
-            ),
-            next_is_secret,
-        );
-    }
-    // Glued delimiter after a secret segment
-    // (`password>SECRET`, `password#SECRET`, `token-SECRET`,
-    // `foo_password_SECRET`): any punctuation counts. The
-    // remainder is the value unless it is only qualifier
-    // vocabulary (`x-api-key`, `token_value` stay bare keys).
-    // The key candidate is the last structural component of
-    // the bounded tail, so per-delimiter matching stays
-    // bounded instead of rescanning the whole prefix.
-    for (idx, c) in token.char_indices() {
-        let folded = fold_fullwidth(c);
-        if idx == 0 || !folded.is_ascii_punctuation() || matches!(folded, '=' | ':') {
-            continue;
-        }
-        let (key, rest) = (&token[..idx], &token[idx + c.len_utf8()..]);
-        if rest.is_empty() {
-            continue;
-        }
-        let candidate = tail_bounded(key, 64);
-        let candidate = candidate
-            .rsplit([
-                '/', '\\', ';', ',', '&', '?', '#', '[', '(', '{', '<', '"', '\'', '=', ':', '@',
-                '|', '>', ')', ']', '}',
-            ])
-            .next()
-            .unwrap_or(candidate);
-        if !secret_key_name(candidate) {
-            continue;
-        }
-        if rest.len() <= 128 {
-            let rest_segments = key_segments(rest);
-            if !rest_segments.is_empty()
-                && rest_segments
-                    .iter()
-                    .all(|seg| KEY_QUALIFIERS.contains(&seg.as_str()))
-            {
-                continue;
-            }
-            // `password#Bearer SECRET`: the scheme/bare word
-            // is not the secret; the next token is.
-            if bare_secret_key(rest) || scheme_word(rest) {
-                return (format!("{key}{c}{rest}"), true);
-            }
-        }
-        return (format!("{key}{c}[redacted]"), false);
-    }
-    // `BearerSECRET` / `BasicSECRET` glued scheme+credential
-    // is covered by the prefix-glued check above.
-    if bare_secret_key(token) || scheme_word(token) {
-        // Bare `Basic SECRET` / `Digest ...`: the scheme word
-        // itself chains to the credential token.
-        return (token.to_string(), true);
-    }
-    (token.to_string(), false)
+    count
 }
 
-/// Replace secret values in free text with `[redacted]`,
-/// preserving whitespace layout. A bare secret key redacts the
-/// next token too: `password: hunter2` must not leak `hunter2`,
-/// and `Authorization: Basic hunter2` must not leak it either
-/// (the scheme word chains the redaction to the real value).
-pub(crate) fn redact_secret_tokens(text: &str) -> String {
-    // Strip control/format chars BEFORE matching: deleting them
-    // after redaction reassembled `pass\u{1}word=...` into a
-    // readable `password=...` the redactor never saw. Encoded
-    // separators (`\u003d`, `&#61;`) and `key%20value` are
-    // normalised for the same reason.
-    let mut cleaned: String = text
-        .chars()
-        .filter(|c| c.is_whitespace() || (!c.is_control() && !crate::is_identity_format_char(*c)))
-        .collect();
-    cleaned = normalize_separator_escapes(&cleaned);
-    // `bearer%20SECRET` / `password%20SECRET`: the encoded space
-    // is the key/value separator a downstream decoder would see.
-    {
-        let lower = cleaned.to_ascii_lowercase();
-        let mut out = String::with_capacity(cleaned.len());
-        let mut rest = cleaned.as_str();
-        let mut rest_lower = lower.as_str();
-        while let Some(pos) = rest_lower.find("%20") {
-            let before = &rest[..pos];
-            // Bound the backward word scan: rescanning the
-            // whole prefix per `%20` was quadratic.
-            let word = tail_bounded(before, 64)
-                .rsplit(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '&' | ';' | ','))
-                .next()
-                .unwrap_or(before);
-            out.push_str(before);
-            if secret_key_name(word) || scheme_word(word) {
-                out.push(' ');
-            } else {
-                out.push_str(&rest[pos..pos + 3]);
-            }
-            rest = &rest[pos + 3..];
-            rest_lower = &rest_lower[pos + 3..];
-        }
-        out.push_str(rest);
-        cleaned = out;
-    }
-    let mut out = String::with_capacity(cleaned.len());
+/// Ordinary weak-assignment value (`api=endpoint`,
+/// `api=true`, `code=200`): a single ordinary segment
+/// stands; a tail behind it (`api=endpoint-hunterx`,
+/// `api=true-hunterx`) is the credential.
+fn weak_ordinary_value(value: &str) -> bool {
+    let segments = key_segments(value);
+    segments.len() == 1
+        && (segments[0].bytes().all(|b| b.is_ascii_digit())
+            || matches!(
+                segments[0].as_str(),
+                "true"
+                    | "false"
+                    | "yes"
+                    | "no"
+                    | "on"
+                    | "off"
+                    | "enabled"
+                    | "disabled"
+                    | "public"
+                    | "private"
+                    | "profile"
+                    | "endpoint"
+                    | "home"
+                    | "login"
+                    | "logout"
+                    | "index"
+                    | "main"
+                    | "default"
+                    | "none"
+                    | "null"
+                    | "auto"
+                    | "manual"
+                    | "denied"
+                    | "granted"
+                    | "allowed"
+                    | "failed"
+                    | "success"
+                    | "locked"
+                    | "unlocked"
+                    | "connected"
+                    | "disconnected"
+                    | "active"
+                    | "inactive"
+                    | "pending"
+                    | "ready"
+                    | "complete"
+                    | "completed"
+                    | "error"
+                    | "ok"
+                    | "unknown"
+                    | "available"
+                    | "unavailable"
+            ))
+}
+
+/// Supplement pass: replace values the foundation would
+/// only partially redact. Two shapes:
+///  * `key<sep>value` where sep is slash/backslash or a
+///    percent-encoded separator and the key segment before
+///    it is credential-shaped (`mysid/SECRET`, `api\SECRET`,
+///    `theme=dark,mysid/SECRET`, `mysid%252FSECRET`,
+///    `https://host/mysid/SECRET`): the value run to the
+///    token end is replaced whole (a `/tail` after a secret
+///    value is continuation, not a proven path suffix).
+///  * bare key / scheme word followed by a value token,
+///    with separator tokens (`==`, `:=`, `=>`, `/`, `%3A`)
+///    skipped as separators, never consumed as the value
+///    (`key SECRET`, `tokenvalue SECRET`, `pass == SECRET`,
+///    `mysid / SECRET`, `--mysid SECRET`).
+/// Replacements use `placeholder` (proven absent from the
+/// input) so the foundation cannot eat a benign tail behind
+/// a marker it distrusts; the caller restores `[redacted]`.
+/// Linear: one token pass, key candidates tail-bounded.
+fn supplement_redact(text: &str, placeholder: &str) -> String {
+    let mut out = String::with_capacity(text.len());
     let mut redact_next = false;
-    // Cookie/Set-Cookie values are pair lists: every pair on the
-    // line is credential material, not just the first token.
-    let mut redact_line_rest = false;
+    let mut key_next = false;
+    let mut weak_next = false;
+    let mut weak_assign_next = false;
     let mut quote: Option<char> = None;
-    let mut rest = cleaned.as_str();
+    let mut rest = text;
     while !rest.is_empty() {
         let ws_len = rest.len() - rest.trim_start().len();
-        let ws = &rest[..ws_len];
-        if ws.contains('\n') {
-            redact_line_rest = false;
-        }
-        out.push_str(ws);
+        out.push_str(&rest[..ws_len]);
         rest = &rest[ws_len..];
         if rest.is_empty() {
             break;
@@ -2471,167 +3333,1141 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
         let (token, tail) = rest.split_at(tok_len);
         rest = tail;
         if let Some(q) = quote {
-            // Continuation of a quoted secret value; an escaped
-            // quote does not close it.
-            match unescaped_quote_pos(token, q) {
-                Some(end) => {
-                    out.push_str("[redacted]");
-                    // A tail glued to the closing quote is
-                    // secret continuation, not structure.
-                    out.push_str(&safe_value_suffix(&token[end + q.len_utf8()..], true));
+            // A separator-only token is never the quoted
+            // tail: `pass=< > hunterx` is an assignment
+            // run whose credential follows the closing
+            // separator, not a quoted value ending at it.
+            // It stands, closes the quote if it carries
+            // the closing glyph, and chains its follower.
+            if separator_only_token(token).0 {
+                out.push_str(token);
+                if token.contains(q) {
                     quote = None;
+                    redact_next = true;
                 }
-                None => out.push_str("[redacted]"),
-            }
-            continue;
-        }
-        if redact_line_rest {
-            out.push_str("[redacted]");
-            continue;
-        }
-        if redact_next {
-            // A separator spelled as its own token (`password =
-            // SECRET`, `password -> SECRET`, `password =: SECRET`,
-            // `password %3D SECRET`) is not the value.
-            let decoded_sep = if token.len() <= 16 {
-                percent_decode_key(token)
-            } else {
-                String::new()
-            };
-            if (!token.is_empty()
-                && token.len() <= 4
-                && token
-                    .chars()
-                    .all(|c| matches!(c, '=' | ':' | '>' | '~' | '|' | '-')))
-                || matches!(decoded_sep.as_str(), "=" | ":")
-            {
-                out.push_str(token);
                 continue;
             }
-            // A separator glued to the scheme word
-            // (`password =Bearer SECRET`) must still chain:
-            // consuming `=Bearer` as the value leaks SECRET.
-            let stripped =
-                token.trim_start_matches(['=', ':', '>', '~', '|', '\u{ff1d}', '\u{ff1a}']);
-            let stripped = stripped.strip_prefix("->").unwrap_or(stripped);
-            if stripped.len() < token.len() && (bare_secret_key(stripped) || scheme_word(stripped))
-            {
-                out.push_str(token);
-                continue;
-            }
+            // Continuation of a quoted secret value.
             redact_next = false;
-            if bare_secret_key(token) || scheme_word(token) {
-                // `Authorization: Basic SECRET`: the scheme word
-                // chains to the real credential.
+            key_next = false;
+            weak_next = false;
+            weak_assign_next = false;
+            out.push_str(placeholder);
+            if token.contains(q) {
+                quote = None;
+            }
+            continue;
+        }
+        if weak_assign_next {
+            // Value of a spaced weak assignment (`api =
+            // hunterx`, `api := hunterx`, `api = = hunterx`):
+            // assignment context judges plain values exactly
+            // like `api=hunterx`; an ordinary single segment
+            // (`api = endpoint`) stands.
+            let (sep_only, assignment) = separator_only_token(token);
+            if sep_only {
+                if !assignment {
+                    weak_assign_next = false;
+                    weak_next = true;
+                }
+                out.push_str(token);
+                continue;
+            }
+            weak_assign_next = false;
+            if let Some((prefix, core)) = assignment_run_split(token) {
+                if weak_ordinary_value(core) && !credential_shaped_value(core) {
+                    out.push_str(token);
+                } else {
+                    out.push_str(prefix);
+                    out.push_str(placeholder);
+                    redact_next = assignment_run_count(prefix) >= 2;
+                }
+                continue;
+            }
+            if let Some(q) = quoted_credential_token(token) {
+                quote = Some(q);
+                out.push_str(placeholder);
+                continue;
+            }
+            if bare_key_chains(token) || is_planted_marker(token) {
                 out.push_str(token);
                 redact_next = true;
                 continue;
             }
-            if let Some(q) = token.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-                if unescaped_quote_pos(&token[q.len_utf8()..], q).is_none() {
-                    quote = Some(q);
-                }
+            if weak_ordinary_value(token) && !credential_shaped_value(token) {
+                out.push_str(token);
+                continue;
             }
-            out.push_str("[redacted]");
+            if let Some(q) = unclosed_quote(token) {
+                quote = Some(q);
+            }
+            out.push_str(placeholder);
             continue;
         }
-        let key_word = token
-            .split(['=', ':'])
-            .next()
-            .unwrap_or(token)
-            .trim_end_matches([':', '=']);
-        // Any key ending in a cookie segment (`Cookie=`,
-        // `X-Cookie:`) opens pair-list mode for the line.
-        if key_segments(key_word)
-            .last()
-            .is_some_and(|seg| seg == "cookie")
-        {
-            redact_line_rest = true;
-        }
-        // PEM private-key block body is credential material.
-        if token == "-----BEGIN" {
-            redact_line_rest = true;
-        }
-        let (replacement, next) = redact_token(token);
-        if next {
-            // A quoted value opened in this token (after any
-            // separator spelling, compound included) and not
-            // closed continues into following tokens.
-            for q in ['"', '\''] {
-                if let Some(open) = token.find(q) {
-                    if unescaped_quote_pos(&token[open + q.len_utf8()..], q).is_none() {
+        if weak_next {
+            // Follower of a bare weak key (`api SECRET`,
+            // `code hunter2...`, literal NBSP spellings
+            // included): a credential-shaped follower is
+            // the value; prose (`code 200`, `user profile`)
+            // stands and is processed normally below. A
+            // separator token is never the value: an
+            // assignment spelling (`api = hunterx`,
+            // `api := hunterx`) keeps assignment context.
+            let (sep_only, assignment) = separator_only_token(token);
+            if sep_only {
+                if assignment {
+                    weak_next = false;
+                    weak_assign_next = true;
+                }
+                out.push_str(token);
+                continue;
+            }
+            weak_next = false;
+            if let Some((prefix, core)) = assignment_run_split(token) {
+                if weak_ordinary_value(core) && !credential_shaped_value(core) {
+                    out.push_str(token);
+                } else {
+                    out.push_str(prefix);
+                    out.push_str(placeholder);
+                    redact_next = assignment_run_count(prefix) >= 2;
+                }
+                continue;
+            }
+            if bare_key_chains(token) || is_planted_marker(token) {
+                if credential_masking_token(token) {
+                    out.push_str(placeholder);
+                    redact_next = true;
+                    continue;
+                }
+                if let Some(q) = quoted_credential_token(token) {
+                    quote = Some(q);
+                    out.push_str(placeholder);
+                    continue;
+                }
+                if is_planted_marker(token) {
+                    if let Some(q) = unclosed_quote(token) {
                         quote = Some(q);
                     }
                 }
+                out.push_str(token);
+                redact_next = true;
+                continue;
+            }
+            if credential_shaped_value(token) {
+                if let Some(q) = unclosed_quote(token) {
+                    quote = Some(q);
+                }
+                out.push_str(placeholder);
+                continue;
             }
         }
-        out.push_str(&replacement);
-        redact_next = next && quote.is_none() && !redact_line_rest;
+        if key_next {
+            // Follower of a marker assignment, judged in
+            // key position: a key spelling (weak and
+            // concatenated included) chains to its
+            // credential; a credential-shaped follower is
+            // the value itself (embedded-marker path forms
+            // like `foo.redacted/theme SECRET` judge here
+            // too); anything else is prose and is
+            // processed normally below. A key-shaped
+            // innocent compound (`author`, `secretary`,
+            // `passwordless`, `tokenless`) chains here: in
+            // this position it is eaten as the assignment
+            // tail and shields the credential.
+            let (sep_only, assignment) = separator_only_token(token);
+            if sep_only {
+                if assignment {
+                    key_next = false;
+                    redact_next = true;
+                }
+                out.push_str(token);
+                continue;
+            }
+            key_next = false;
+            if let Some((prefix, core)) = assignment_run_split(token) {
+                if bare_key_chains(core) || is_planted_marker(core) {
+                    out.push_str(token);
+                    redact_next = true;
+                } else {
+                    out.push_str(prefix);
+                    out.push_str(placeholder);
+                    redact_next = assignment_run_count(prefix) >= 2;
+                }
+                continue;
+            }
+            if bare_key_chains(token) || is_planted_marker(token) || key_shaped_spelling(token) {
+                if credential_masking_token(token) {
+                    out.push_str(placeholder);
+                    redact_next = true;
+                    continue;
+                }
+                if let Some(q) = quoted_credential_token(token) {
+                    quote = Some(q);
+                    out.push_str(placeholder);
+                    continue;
+                }
+                if is_planted_marker(token) {
+                    if let Some(q) = unclosed_quote(token) {
+                        quote = Some(q);
+                    }
+                }
+                out.push_str(token);
+                redact_next = true;
+                continue;
+            }
+            if credential_shaped_value(token) {
+                if let Some(q) = unclosed_quote(token) {
+                    quote = Some(q);
+                }
+                out.push_str(placeholder);
+                continue;
+            }
+        }
+        if redact_next {
+            // Separator spelled as its own token is not the
+            // value; a scheme/bare key chains to the real one.
+            // Any punctuation spelling counts, literal or
+            // encoded (`@`, `&#47;`, `&equals;`, `%2E`,
+            // `%5F`, `\u002f`): a pure-punctuation token is
+            // never the credential value itself.
+            // No length cap: a long pure-punctuation token
+            // (`mysid ========= SECRET`) is a separator,
+            // never the value; fullwidth spellings fold.
+            let (sep_only, _) = separator_only_token(token);
+            // Assignment run glued to the value
+            // (`pass= =hunterx`, `api= =hunterx`): the run
+            // is a separator spelling, not a masking
+            // wrapper, so the core is the value unless it
+            // is itself a marker/key/scheme chaining to
+            // the real credential.
+            if let Some((prefix, core)) = assignment_run_split(token) {
+                let core_segments = key_segments(core);
+                let core_scheme = core_segments.len() == 1
+                    && matches!(
+                        core_segments[0].as_str(),
+                        "bearer" | "basic" | "digest" | "negotiate" | "ntlm" | "authorization"
+                    );
+                if core_scheme || is_planted_marker(core) || bare_key_chains(core) {
+                    if let Some(q) = unclosed_quote(core) {
+                        quote = Some(q);
+                    }
+                    out.push_str(token);
+                } else {
+                    redact_next = assignment_run_count(prefix) >= 2;
+                    if let Some(q) = unclosed_quote(core) {
+                        quote = Some(q);
+                    }
+                    out.push_str(prefix);
+                    out.push_str(placeholder);
+                }
+                continue;
+            }
+            // A scheme word chains (`Authorization: Basic
+            // SECRET`), and so does a bare credential key:
+            // a marker assignment in front of it
+            // (`hidden/true sid SECRET`, `hidden%3dtrue
+            // sid SECRET`, any separator spelling) must not
+            // eat the key as its tail and leave the
+            // credential standing. A value that merely
+            // starts with a key prefix (`SECRETVALUE123`
+            // after `tokenvalue`) is the value, not a key.
+            let token_segments = key_segments(token);
+            let scheme = token_segments.len() == 1
+                && matches!(
+                    token_segments[0].as_str(),
+                    "bearer" | "basic" | "digest" | "negotiate" | "ntlm" | "authorization"
+                );
+            // A planted marker in value position does not
+            // shield the follower (`sid [redacted] SECRET`).
+            let planted_marker = is_planted_marker(token);
+            if sep_only || scheme || planted_marker || bare_key_chains(token) {
+                if credential_masking_token(token) {
+                    // Credential wearing a masking wrapper:
+                    // replace it and keep chaining.
+                    out.push_str(placeholder);
+                    continue;
+                }
+                if let Some(q) = quoted_credential_token(token) {
+                    quote = Some(q);
+                    out.push_str(placeholder);
+                    continue;
+                }
+                // Quoted marker-first value (`sid "[masked]
+                // hunter SECRET"`): carry quote state through
+                // the marker chain so the whole tail goes.
+                if planted_marker {
+                    if let Some(q) = unclosed_quote(token) {
+                        quote = Some(q);
+                    }
+                }
+                out.push_str(token);
+                continue;
+            }
+            redact_next = false;
+            if let Some(q) = unclosed_quote(token) {
+                quote = Some(q);
+            }
+            out.push_str(placeholder);
+            continue;
+        }
+        // Internal separator shape: find the first supplement
+        // separator whose preceding segment is a credential
+        // key. Single forward byte pass (re-searching every
+        // separator pattern from each position was quadratic
+        // on separator floods); key candidates are judged
+        // on a bounded tail window.
+        let bytes = token.as_bytes();
+        let mut replaced: Option<String> = None;
+        let mut scan = 0usize;
+        // Separator-run core cache (value_start, core_start,
+        // credential-shaped core): trimming the remaining
+        // token at every separator in a run was quadratic
+        // on `@`/`/`/joiner floods.
+        let mut core_cache: Option<(usize, usize, bool)> = None;
+        // Strength cache by bounded before-window on long
+        // tokens: separator/entity/percent/alternating
+        // floods repeat the same window, and re-segmenting
+        // it at every separator was quadratic in effect
+        // (`&` x16k, `a&`/`a%` x8k, `&bull;` x4k).
+        let mut strength_cache: Vec<(String, (KeyStrength, bool, bool, bool, bool))> = Vec::new();
+        while scan < bytes.len() {
+            let Some((sep_len, sep_char)) = separator_at(token, scan) else {
+                scan += 1;
+                continue;
+            };
+            let Some(sep_char) = sep_char else {
+                // Decoded key material (`mys%69d`,
+                // `mysid%c3%a9`): skip the whole spelling.
+                scan += sep_len;
+                continue;
+            };
+            let at = scan;
+            // `://` authority slashes are structure, not a
+            // key/value separator.
+            if token[at..].starts_with("://") {
+                scan = at + 3;
+                continue;
+            }
+            // Assignment separators: supplement replaces the
+            // whole value run for a strong key, because the
+            // foundation reads some suffix delimiters as
+            // structure and leaves the tail standing
+            // (`password=SECRET;tail`, `password=SECRET@tail`).
+            // Weak keys (`code=200`) stay foundation-judged.
+            let assignment = matches!(sep_char, '=' | ':');
+            // Punctuation joiners (`; , @ + | < > ~ # - _ .
+            // ( [ {`, unicode bullets/dashes, and encoded
+            // spellings) are judged for glued keys
+            // (`mysid;SECRET` / `mysid%7ESECRET` leak without
+            // foundation rescue) and for exact keys the
+            // foundation does not cover (`pass•SECRET`,
+            // `cert—SECRET`) when the value is
+            // credential-shaped, while ordinary hyphen/dot
+            // words (`password-reset`, `token.txt`) survive.
+            // The space class (encoded whitespace/format
+            // joiners, `sid%20SECRET`) is the spaced
+            // bare-key form: exact strong keys judge too,
+            // weak keys only on a credential-shaped value
+            // (`code%20200` stands).
+            let joiner = !matches!(sep_char, '=' | ':' | '/' | '\\' | ' ');
+            // Generic joiners judge exact keys on plain
+            // values too (`pass\u{2022}hunterx`,
+            // `cert\u{2014}hunterx`, `pass;hunterx`): the
+            // credential-shape gate was the hole, not the
+            // joiner vocabulary, and `pass hunterx` /
+            // `pass=hunterx` already redact. Hyphen/dot/
+            // underscore keep ordinary-word judgement
+            // (`password-reset`, `token.txt`, `sid_value`)
+            // unless the value is credential-shaped. Weak
+            // keys judge plain values behind symbol/entity
+            // joiners (`api\u{2022}hunterx`,
+            // `pass&bull;hunterx` is the strong spelling;
+            // `api&bull;hunterx` the weak), never behind
+            // spaced/slash/assignment prose spellings
+            // (`code 200`, `user profile`, `code=200`).
+            let generic_joiner = joiner && !matches!(sep_char, '-' | '.' | '_');
+            // Weak keys judge plain values behind every
+            // generic joiner (`api;hunterx`, `api,hunterx`,
+            // `api@hunterx`): a punctuation joiner is not
+            // the spaced/slash prose spelling weak judgement
+            // protects (`code 200`, `user profile`,
+            // `/home/user/app`).
+            let weak_generic_joiner = generic_joiner;
+            let mut window_start = at.saturating_sub(512);
+            while window_start < at && !token.is_char_boundary(window_start) {
+                window_start += 1;
+            }
+            let before = &token[window_start..at];
+            let (strength, glued, exact_short_key, weak_assignment_key, exact_strong_key) =
+                if token.len() > 1024 {
+                    match strength_cache.iter().find(|(window, _)| window == before) {
+                        Some((_, cached)) => *cached,
+                        None => {
+                            let judged = last_segment_strength(before);
+                            if strength_cache.len() >= 8 {
+                                strength_cache.remove(0);
+                            }
+                            strength_cache.push((before.to_string(), judged));
+                            judged
+                        }
+                    }
+                } else {
+                    last_segment_strength(before)
+                };
+            if strength == KeyStrength::None {
+                // No key segment before this separator:
+                // never trim-scan the remaining token
+                // (quadratic on `@`/`/` floods).
+                scan = at + sep_len;
+                continue;
+            }
+            let value = &token[at + sep_len..];
+            // Value behind a separator run (`pass++hunterx`,
+            // `pass\u{2022}\u{2022}hunterx`): judge the
+            // core, not the run, or the run reads as a
+            // planted marker and the in-token credential
+            // stands. Cached across the run (see above).
+            let value_start = at + sep_len;
+            let (core_start, core_credential) = match core_cache {
+                Some((cached_value_start, cached_core_start, credential))
+                    if value_start >= cached_value_start && value_start <= cached_core_start =>
+                {
+                    (cached_core_start, credential)
+                }
+                _ => {
+                    let trim = value.len()
+                        - value
+                            .trim_start_matches(|c: char| {
+                                !crabby_redact::fold_char(c).is_ascii_alphanumeric()
+                            })
+                            .len();
+                    let core_start = value_start + trim;
+                    let credential = credential_shaped_value(&token[core_start..]);
+                    core_cache = Some((value_start, core_start, credential));
+                    (core_start, credential)
+                }
+            };
+            let value_core = &token[core_start..];
+            // Assignment run behind the key, judged
+            // generatively over separator spellings:
+            // double assignment (`api==hunterx`,
+            // `pass:= =hunterx` in-token), arrows
+            // (`password-->hunterx`, `api->hunterx`),
+            // compound assigns (`api+=hunterx`,
+            // `api/=hunterx`, `token-=hunterx`), and
+            // encoded runs (`pass%3d%20%3d hunterx`,
+            // `api=&#61; hunterx`) are one run containing
+            // an assignment/arrow spelling, whatever
+            // operator glyphs precede it. A finite
+            // spelling list leaked every neighbour.
+            let mut run_pos = 0usize;
+            let mut run_assignment = matches!(sep_char, '=' | ':' | '>');
+            while run_pos < value.len() {
+                match separator_at(value, run_pos) {
+                    Some((len, Some(sep))) if sep != '"' => {
+                        run_assignment |= matches!(sep, '=' | ':' | '>');
+                        run_pos += len;
+                    }
+                    _ => break,
+                }
+            }
+            let run_core = &value[run_pos..];
+            // Exact short keys behind hyphen/dot/
+            // underscore (`pass-hunterx`, `sid-hunterx`,
+            // `auth-hunterx`, `cert.hunterx`,
+            // `pass_hunterx`) judge plain values too: the
+            // foundation does not cover these short keys,
+            // and ordinary compounds keep their suffix
+            // (`pass-reset`, `cert-file`, `pass_value`)
+            // exactly like `password-reset`/`token.txt`.
+            // The exemption covers the exact ordinary
+            // suffix only: a tail behind it
+            // (`pass-reset-hunterx`, `pass-reset=hunterx`,
+            // `password-reset-hunterx`, `pass.value.hunterx`)
+            // is the credential. Bounded head segmentation:
+            // only the first two value segments judge.
+            let mut value_head_end = value_core.len().min(128);
+            while value_head_end > 0 && !value_core.is_char_boundary(value_head_end) {
+                value_head_end -= 1;
+            }
+            let value_segments = key_segments(&value_core[..value_head_end]);
+            let ordinary_first = !value_segments.is_empty()
+                && matches!(
+                    value_segments[0].as_str(),
+                    "reset"
+                        | "txt"
+                        | "review"
+                        | "key"
+                        | "value"
+                        | "id"
+                        | "file"
+                        | "name"
+                        | "type"
+                        | "login"
+                        | "logout"
+                        | "home"
+                        | "index"
+                        | "main"
+                        | "default"
+                        | "profile"
+                        | "endpoint"
+                        | "code"
+                        | "token"
+                );
+            let ordinary_suffix =
+                ordinary_first && value_segments.len() == 1 && value_core.len() <= 128;
+            // Weak assignment ordinary value, exact single
+            // segment only (`api=endpoint`, `api=true`,
+            // `code=200` stand; `api=endpoint-hunterx`,
+            // `api=true-hunterx`, `code=200-hunterx` judge).
+            let weak_ordinary = value_segments.len() == 1
+                && value_core.len() <= 128
+                && weak_ordinary_value(value_core);
+            let weak_tail = assignment
+                && strength == KeyStrength::Weak
+                && value_segments.len() >= 2
+                && weak_ordinary_value(&value_segments[0]);
+            // Plain value behind an assignment run is the
+            // credential exactly like `api=hunterx`; an
+            // ordinary weak value (`api->endpoint`,
+            // `api+=endpoint`) stands like `api=endpoint`.
+            // The run must carry a separator spelling
+            // beyond the first separator itself: a plain
+            // assignment (`https://user:hunter2@host`)
+            // is foundation/weak judgement, not a run.
+            let assignment_run = run_assignment
+                && run_pos > 0
+                && !run_core.is_empty()
+                && !(strength == KeyStrength::Weak && weak_ordinary);
+            // Separator-only assignment value
+            // (`pass%3d%20%3d hunterx`, `api=&#61; hunterx`):
+            // the credential is the follower.
+            let assignment_separator_only =
+                run_assignment && run_core.is_empty() && !value.is_empty();
+            if (joiner
+                && (glued
+                    || (generic_joiner && strength == KeyStrength::Strong)
+                    || (weak_generic_joiner && strength == KeyStrength::Weak)
+                    || (exact_short_key && !ordinary_suffix)
+                    // Exact strong key behind hyphen/dot/
+                    // underscore, any key length
+                    // (`password-field=hunterx`,
+                    // `token-ready=hunterx`,
+                    // `secret-data_hunterx`): one judgement
+                    // for short and long keys; the exact
+                    // ordinary compound stands
+                    // (`password-reset`, `token.txt`), every
+                    // other tail is the credential. Judging
+                    // only short keys over a finite
+                    // ordinary-tail vocabulary leaked the
+                    // long-key neighbours.
+                    || (exact_strong_key
+                        && matches!(sep_char, '-' | '.' | '_')
+                        && !ordinary_suffix)
+                    // Compound key carrying a tail behind
+                    // its first segment
+                    // (`tokenvalue-field=hunterx`,
+                    // `login-page=hunterx`,
+                    // `account-name=hunterx`): the tail
+                    // judges whatever the first segment
+                    // spells. A single-segment compound
+                    // label (`sshd-keygen-wrapper`,
+                    // `login-page`) stands.
+                    || (matches!(sep_char, '-' | '.' | '_') && value_segments.len() >= 2)
+                    || assignment_run
+                    || (assignment_separator_only
+                        && (strength == KeyStrength::Strong || weak_assignment_key))
+                    || core_credential))
+                || (!joiner
+                    && (strength == KeyStrength::Strong
+                        || assignment_run
+                        || (assignment_separator_only && weak_assignment_key)
+                        // Weak assignment keys (`api=hunterx`,
+                        // `refresh=hunterx`, `private=hunterx`)
+                        // judge plain values: assignment is
+                        // credential context, unlike spaced
+                        // prose (`user profile`) and status
+                        // spellings (`code=200`, `api=endpoint`).
+                        || (assignment && weak_assignment_key && !weak_ordinary)
+                        || weak_tail
+                        || (!assignment && credential_shaped_value(value))))
+            {
+                // Value may be empty / separator-only / a
+                // planted marker with the real value as the
+                // next token (`mysid/ SECRET`,
+                // `sid/[redacted] SECRET`): bare key spelling.
+                // A separator run in front of an in-token
+                // credential (`pass++SECRET`) is the value
+                // itself, never a marker awaiting a follower.
+                let separator_run_value = value_core.len() < value.len()
+                    && !value_core.is_empty()
+                    && !key_segments(value_core)
+                        .first()
+                        .is_some_and(|seg| is_marker_word(seg) || segment_is_marker_residue(seg));
+                if !value.is_empty() && run_pos == value.len() {
+                    // Separator-only value in any spelling
+                    // (`pass%3d%20%3d hunterx`,
+                    // `api=&#61; hunterx`, `sid=-- hunterx`):
+                    // encoded digits in the spelling are
+                    // not a value core; the follower is the
+                    // credential.
+                    if let Some(q) = unclosed_quote(value) {
+                        quote = Some(q);
+                    }
+                    replaced = Some(token.to_string());
+                    redact_next = true;
+                } else if separator_run_value {
+                    // In-token credential behind a separator
+                    // run (`pass++hunterx`,
+                    // `pass\u{2022}\u{2022}hunterx`,
+                    // `api==hunterx`, `sid=\u{2020}hunterx`):
+                    // replace the core whole. A masking run
+                    // (`sid/***abcd SECRET`,
+                    // `sid=\u{2022}\u{2022}abcd SECRET`) also
+                    // chains its follower, and an unclosed
+                    // symmetric quote (`sid=!hunterx SECRET!`,
+                    // `sid=\u{2020}hunterx SECRET\u{2020}`)
+                    // carries quote state to its tail.
+                    let run = &value[..value.len() - value_core.len()];
+                    let mut run_chars = run.chars();
+                    let first_run = run_chars.next();
+                    // An assignment run in front of the
+                    // core (`sid=:hunterx SECRET:`,
+                    // `api==hunterx SECRET`) chains its
+                    // follower: the run is also a
+                    // symmetric-quote spelling, and the
+                    // tail behind it is ambiguous.
+                    let masking_run = run_assignment
+                        || run.chars().any(is_symbol_glyph)
+                        || (run.chars().count() >= 2
+                            && first_run.is_some_and(|first| {
+                                run.chars().all(|c| c == first) && is_masking_glyph(first)
+                            }));
+                    if masking_run {
+                        redact_next = true;
+                    }
+                    if let Some(q) = unclosed_quote(value) {
+                        quote = Some(q);
+                    }
+                    replaced = Some(format!("{}{placeholder}", &token[..at + sep_len]));
+                    if sep_char == '@' {
+                        redact_next = true;
+                    }
+                } else if value.is_empty()
+                    || value.chars().all(|c| {
+                        crabby_redact::fold_char(c).is_ascii_punctuation()
+                            || unicode_joiner(c).is_some()
+                    })
+                    || is_planted_marker(value)
+                    // Scheme / bare-key value (`sid=Basic
+                    // SECRET`, `auth%20Basic SECRET`,
+                    // `sid%20token SECRET`): the credential
+                    // is the follower, not the scheme word.
+                    || bare_key_chains(value)
+                    || {
+                        let segs = key_segments(value);
+                        segs.len() == 1
+                            && matches!(
+                                segs[0].as_str(),
+                                "bearer" | "basic" | "digest" | "negotiate" | "ntlm"
+                                    | "authorization"
+                            )
+                    }
+                {
+                    // Quoted marker-first value
+                    // (`sid="[masked] hunter SECRET"`): carry
+                    // quote state through the marker chain.
+                    if let Some(q) = unclosed_quote(value) {
+                        quote = Some(q);
+                    }
+                    // A bare-key/scheme value is ambiguous:
+                    // it may be a key label awaiting its
+                    // credential (`sid=tokenvalue SECRET`)
+                    // or the credential itself behind an
+                    // exact key (`pass\u{2022}secretvalue`).
+                    // Fail closed both ways: replace the
+                    // in-token value and chain the follower.
+                    // A planted marker stands as the marker
+                    // it is (`sid=[masked] SECRET`).
+                    replaced = Some(
+                        if !value.is_empty()
+                            && !is_planted_marker(value)
+                            && !value.chars().all(|c| {
+                                crabby_redact::fold_char(c).is_ascii_punctuation()
+                                    || unicode_joiner(c).is_some()
+                            })
+                        {
+                            format!("{}{placeholder}", &token[..at + sep_len])
+                        } else {
+                            token.to_string()
+                        },
+                    );
+                    redact_next = true;
+                } else {
+                    // Quoted multiword value (`sid="hunter
+                    // two"`): carry quote state so the tail
+                    // token is consumed too, instead of
+                    // destroying the quote structure.
+                    if let Some(q) = unclosed_quote(value) {
+                        quote = Some(q);
+                    }
+                    replaced = Some(format!("{}{placeholder}", &token[..at + sep_len]));
+                    // Glued key in an e-mail local part
+                    // (`foo.mysid@example.com SECRET`): the
+                    // domain consumed as the value is not
+                    // the credential; the follower is. An
+                    // exact-strong hyphen/dot/underscore
+                    // compound label (`password-field
+                    // hunterx`) chains the same: the
+                    // in-token tail may be the label, the
+                    // follower the credential.
+                    if sep_char == '@'
+                        || (exact_strong_key && matches!(sep_char, '-' | '.' | '_'))
+                        // Identity-shaped compound tail
+                        // (`user.profile@example.com SECRET`):
+                        // the follower chains like the
+                        // e-mail local-part shape.
+                        || (matches!(sep_char, '-' | '.' | '_') && value.contains('@'))
+                    {
+                        redact_next = true;
+                    }
+                }
+                break;
+            }
+            scan = at + sep_len;
+        }
+        if let Some(r) = replaced {
+            out.push_str(&r);
+            continue;
+        }
+        out.push_str(token);
+        // Token ending in a bare key / planted marker
+        // segment (`/home/redacted`, `…/password`,
+        // `…/sid/[masked]`) chains to its follower.
+        let trailing = token
+            .rsplit(|c: char| c.is_ascii_punctuation())
+            .find(|seg| !seg.is_empty())
+            .unwrap_or("");
+        // Embedded trailing segment only: a standalone
+        // marker in prose (`the [redacted] file`) must not
+        // chain, but `/home/redacted` / `…/password` must.
+        let trimmed = token.trim_end_matches(|c: char| c.is_ascii_punctuation());
+        let embedded = trimmed.len() > trailing.len()
+            && trimmed[..trimmed.len() - trailing.len()]
+                .chars()
+                .last()
+                .is_some_and(|c| {
+                    matches!(
+                        c,
+                        '/' | '\\'
+                            | '?'
+                            | '#'
+                            | '&'
+                            | ';'
+                            | ','
+                            | '|'
+                            | '='
+                            | ':'
+                            | '@'
+                            | '.'
+                            | '-'
+                            | '_'
+                            | '~'
+                            | '+'
+                    )
+                });
+        // Marker assignment (`hidden=true sid SECRET`,
+        // `hidden/true api SECRET`): the marker already
+        // carries its value in-token, so the follower is
+        // judged in key position instead of being eaten
+        // as the marker tail or shielding the credential
+        // behind a weak/concatenated key spelling.
+        // One full-token segmentation for trailing
+        // judgement: recomputing it per check made
+        // alternating floods quadratic in effect.
+        let token_segments = key_segments_full(token);
+        if marker_assignment_segments(token, &token_segments) {
+            key_next = true;
+        } else if bare_secret_key(token)
+            || (embedded && (bare_secret_key(trailing) || is_planted_marker(trailing)))
+            // Embedded marker/key segment (`foo.redacted`,
+            // `redacted-foo`, `foo.redacted/theme`,
+            // `my.api@example.com`, `x.api@example.com`):
+            // in a multi-segment token it chains to the
+            // follower, never standalone prose (`the
+            // [redacted] file` must not chain). A token
+            // refused plain-identity protection for a key
+            // subsegment must not shield its follower
+            // behind the foundation redacting it whole.
+            // An e-mail local part that is itself a
+            // concatenated key (`user.profile@example.com`,
+            // `code.review@example.com`) chains the same.
+            || {
+                // Full-token scan: a marker/key early in a
+                // long token still chains to its follower.
+                token_segments.len() >= 2
+                    && (any_subsegment_segments(token, &token_segments)
+                        || token
+                            .split_once('@')
+                            .is_some_and(|(local, _)| {
+                                secret_key_strength(local) == KeyStrength::Strong
+                            }))
+            }
+            || masking_marker_token(token)
+        {
+            redact_next = true;
+        } else if token_segments.len() == 1 && WEAK_SEGMENTS.contains(&token_segments[0].as_str()) {
+            weak_next = true;
+        }
     }
     out
 }
 
-/// Redact a bounded head of `text` sized for an output that will
-/// be capped at `max_chars`: redaction always precedes the cap,
-/// and the scan itself stays bounded on hostile input. A
-/// construct unterminated at the scan boundary (URL userinfo
-/// whose `@` lies past the head, a long JWT segment) is treated
-/// as secret-to-end: enlarging the window only moves the leak.
+/// Plain e-mail token (`user@example.com`) with no
+/// credential shape: local part is not a secret key and
+/// carries no separator-joined value, domain is dotted
+/// labels. `user+SECRET@example.com` is not plain.
+fn plain_email(token: &str) -> bool {
+    let core =
+        token.trim_matches(|c: char| matches!(c, '<' | '>' | '(' | ')' | ',' | ';' | '"' | '\''));
+    let Some((local, domain)) = core.split_once('@') else {
+        return false;
+    };
+    // Percent-encoded separator in the local part
+    // (`user%2FSECRET@example.com`, `api%2FSECRET@…`)
+    // shields a slash-joined value: not plain.
+    let decoded_local = percent_decode_key(local);
+    if decoded_local != local
+        && decoded_local
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':' | '=' | ';' | ',' | '|' | '#' | '~'))
+    {
+        return false;
+    }
+    if local.is_empty()
+        || domain.contains('@')
+        || !local
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '%'))
+        || secret_key_strength(local) == KeyStrength::Strong
+        || is_planted_marker(local)
+    {
+        return false;
+    }
+    // Any bare key / marker subsegment, domain labels
+    // included (`example.redacted`, `example.password`,
+    // `redacted.example.com`, `foo.redacted@…`), shields
+    // its follower behind protection: never plain.
+    if any_subsegment_is_marker_or_key(core) {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    labels.len() >= 2
+        && labels
+            .iter()
+            .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        && labels
+            .last()
+            .is_some_and(|t| t.len() >= 2 && t.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
+/// Plain-userinfo URL token (`https://user@example.com/x`):
+/// no password colon in the authority, user is not a secret
+/// key, and the remainder carries no secret shape.
+fn plain_userinfo_url(token: &str) -> bool {
+    let Some(scheme_end) = token.find("://") else {
+        return false;
+    };
+    let rest = &token[scheme_end + 3..];
+    let auth_end = rest
+        .find(|c: char| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let Some((user, host)) = authority.split_once('@') else {
+        return false;
+    };
+    // Host must be dotted labels with an optional numeric
+    // port: `example.com,password=SECRET`,
+    // `example.com:password=SECRET/`,
+    // `example.com;token=SECRET` are not plain authorities.
+    let (host_name, port_ok) = match host.rsplit_once(':') {
+        Some((name, port)) => (
+            name,
+            !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+        ),
+        None => (host, true),
+    };
+    let host_ok = port_ok
+        && !host_name.is_empty()
+        && host_name.split('.').all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    if user.is_empty()
+        || !host_ok
+        || host.contains('@')
+        || !user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        || secret_key_strength(user) == KeyStrength::Strong
+    {
+        return false;
+    }
+    // Remainder (host/path/query/fragment) must judge clean
+    // through the same pipeline pieces: no foundation secret
+    // and no supplement separator shape. A trailing bare
+    // key / planted marker segment (`/password`,
+    // `/sid/[masked]`, `/redacted`) judges clean in
+    // isolation but shields its follower once protected
+    // behind a placeholder, so it is never plain.
+    let remainder = &rest[auth_end..];
+    // Any bare key / marker subsegment in the token, so a
+    // bare host label (`https://user@example.redacted`),
+    // encoded tails (`/redacted%2f`), and mid-token
+    // markers (`/foo.redacted/theme`) refuse too.
+    !any_subsegment_is_marker_or_key(token)
+        && !foundation_redactor().contains_secret(remainder)
+        && supplement_redact(remainder, "[redacted]") == remainder
+}
+
+/// Labelled audit hash (`sha256:<64 hex>`): a digest of
+/// public plan material, not a credential; the foundation
+/// redacts the opaque run whole, which would break audit
+/// token binding display. Exact shape only.
+fn plain_labelled_hash(token: &str) -> bool {
+    token
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Plain filesystem path (`/home/user/app`,
+/// `/private/tmp/A.app`): no strong credential segment, no
+/// assignment/query/userinfo punctuation, no
+/// credential-shaped segment. The foundation redacts
+/// `user/`-segment paths whole; firewall app identities
+/// legitimately carry them.
+fn plain_path(token: &str) -> bool {
+    if !token.starts_with('/') || token.contains(['=', ':', '?', '#', '&', ';', ',', '@', '%']) {
+        return false;
+    }
+    !any_subsegment_is_marker_or_key(token)
+        && token.split('/').filter(|seg| !seg.is_empty()).count() >= 2
+        && token.split('/').all(|seg| {
+            seg.is_empty()
+                || (seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+                    && secret_key_strength(seg) != KeyStrength::Strong
+                    && !is_planted_marker(seg)
+                    && !credential_shaped_value(seg))
+        })
+}
+
+/// Protect plain e-mail / plain-userinfo URL tokens behind
+/// placeholders proven absent from the input, so the
+/// foundation does not redact a legitimate identity whole.
+/// A protected token in value position is still replaced by
+/// the supplement/foundation, so protection cannot shield a
+/// credential (`password user@example.com` redacts).
+fn protect_plain_identities(text: &str, placeholder_base: &str) -> (String, Vec<(String, String)>) {
+    let mut out = String::with_capacity(text.len());
+    let mut protected: Vec<(String, String)> = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let ws_len = rest.len() - rest.trim_start().len();
+        out.push_str(&rest[..ws_len]);
+        rest = &rest[ws_len..];
+        if rest.is_empty() {
+            break;
+        }
+        let tok_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let (token, tail) = rest.split_at(tok_len);
+        rest = tail;
+        // Identity judgement/restore on the strip-joined
+        // token (`user<ZWSP>@example.com` is the plain
+        // identity it displays as); unprotected tokens keep
+        // their format joiners for supplement judgement.
+        let cleaned_token = strip_join_clean(token);
+        if plain_email(&cleaned_token)
+            || plain_userinfo_url(&cleaned_token)
+            || plain_labelled_hash(&cleaned_token)
+            || plain_path(&cleaned_token)
+        {
+            // Letters-only unique suffix; base proven absent
+            // from the whole input, so no literal collision.
+            let mut n = protected.len();
+            let mut suffix = String::new();
+            loop {
+                suffix.push((b'a' + (n % 26) as u8) as char);
+                n /= 26;
+                if n == 0 {
+                    break;
+                }
+            }
+            // `aa` terminator: a suffix ending in a glued
+            // key spelling (`…pw`) must not make the
+            // placeholder itself a bare secret key that
+            // redacts the next protected identity.
+            let placeholder = format!("{placeholder_base}{suffix}aa");
+            out.push_str(&placeholder);
+            protected.push((placeholder, cleaned_token));
+        } else {
+            out.push_str(token);
+        }
+    }
+    (out, protected)
+}
+
+/// Replace secret values in free text with `[redacted]`,
+/// preserving whitespace layout. Pipeline: strip-join clean,
+/// protect plain identities, supplement (slash/backslash/
+/// percent-separator and bare-key values), foundation
+/// engine, restore placeholders. A bare secret key redacts
+/// the next token too, and a scheme word chains to the real
+/// credential (`Authorization: Basic SECRET`).
+pub(crate) fn redact_secret_tokens(text: &str) -> String {
+    let cleaned = strip_join_clean(text);
+    // Placeholder base proven absent from the input (a
+    // literal placeholder in hostile text must not be
+    // restored into a protected identity).
+    // Short absent base in one pass: collect the lowercase
+    // letters following each literal prefix occurrence and
+    // pick the shortest suffix none of them starts with.
+    // (A z-run-length base repeated per protected identity
+    // amplified a combined z-run + e-mail flood ~800x.)
+    let following: Vec<String> = cleaned
+        .match_indices("examplezxq")
+        .map(|(idx, _)| {
+            cleaned[idx + "examplezxq".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_lowercase())
+                .take(4)
+                .collect()
+        })
+        .collect();
+    let mut suffix = String::new();
+    'outer: for len in 1..=4usize {
+        let present: std::collections::HashSet<&str> = following
+            .iter()
+            .filter(|f| f.len() >= len)
+            .map(|f| &f[..len])
+            .collect();
+        // Odometer over a-z^len; bounded occurrences inside
+        // the scan bound cannot cover every combo by len 4.
+        let mut combo = vec![b'a'; len];
+        loop {
+            let candidate = std::str::from_utf8(&combo).unwrap_or("");
+            if !present.contains(candidate) {
+                suffix = candidate.to_string();
+                break 'outer;
+            }
+            let mut pos = len;
+            loop {
+                if pos == 0 {
+                    break;
+                }
+                pos -= 1;
+                if combo[pos] < b'z' {
+                    combo[pos] += 1;
+                    break;
+                }
+                combo[pos] = b'a';
+                if pos == 0 {
+                    pos = usize::MAX;
+                    break;
+                }
+            }
+            if pos == usize::MAX {
+                break;
+            }
+        }
+    }
+    let base = format!("examplezxq{suffix}");
+    // Supplement judges format/control joiners before they
+    // are strip-joined away (`mysid<ZWSP>SECRET`); the
+    // foundation then sees the same cleaned text as before.
+    let format_text = format_preserving_bounded(text);
+    let (protected_text, protected) = protect_plain_identities(&format_text, &base);
+    let supplement_placeholder = format!("{base}marker");
+    let supplemented = supplement_redact(&protected_text, &supplement_placeholder);
+    let supplemented = strip_join_clean(&supplemented);
+    let mut out = foundation_redactor().redact(&supplemented);
+    out = out.replace(&supplement_placeholder, crabby_redact::REDACTED);
+    if protected.is_empty() {
+        return out;
+    }
+    // Single-pass restore (one whole-string replace per
+    // identity was quadratic on an e-mail flood). The base
+    // was absent from the input, so every base occurrence
+    // here is a placeholder we inserted.
+    let lookup: std::collections::HashMap<&str, &str> = protected
+        .iter()
+        .map(|(placeholder, original)| (placeholder.as_str(), original.as_str()))
+        .collect();
+    let mut restored = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(pos) = rest.find(&base) {
+        restored.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let suffix_len = after[base.len()..]
+            .bytes()
+            .take_while(|b| b.is_ascii_lowercase())
+            .count();
+        let candidate = &after[..base.len() + suffix_len];
+        match lookup.get(candidate) {
+            Some(original) => {
+                restored.push_str(original);
+                rest = &after[candidate.len()..];
+            }
+            None => {
+                restored.push_str(&base);
+                rest = &after[base.len()..];
+            }
+        }
+    }
+    restored.push_str(rest);
+    restored
+}
+
+/// Whether `text` carries a secret shape, judged by the
+/// exact pipeline that redacts it (contains/redact parity:
+/// a gate must never wave through what display redacts, nor
+/// refuse a plain identity display keeps). Fails closed
+/// past the foundation scan bound.
+pub(crate) fn contains_secret(text: &str) -> bool {
+    if text.chars().take(crabby_redact::MAX_SCAN_CHARS + 1).count() > crabby_redact::MAX_SCAN_CHARS
+    {
+        return true;
+    }
+    redact_secret_tokens(text) != strip_join_clean(text)
+}
+
+/// Redact a bounded head of `text` sized for an output that
+/// will be capped at `max_chars`: redaction always precedes
+/// the cap, and the scan itself stays bounded on hostile
+/// input. A construct unterminated at the scan boundary
+/// (URL userinfo whose `@` lies past the head, a long JWT
+/// segment, a value whose key sits in the preceding tokens)
+/// is treated as secret-to-end: enlarging the window only
+/// moves the leak. The final incomplete token of a
+/// truncated head is always dropped (only shrinkage could
+/// have pulled it inside the cap), with a marker when it
+/// judges secret-shaped.
 pub fn redact_before_cap(text: &str, max_chars: usize) -> String {
-    let budget = max_chars.saturating_mul(4).saturating_add(1024);
+    let budget = max_chars
+        .saturating_mul(4)
+        .saturating_add(1024)
+        .min(crabby_redact::MAX_SCAN_CHARS);
     let mut head: String = text.chars().take(budget).collect();
     let truncated = head.chars().count() < text.chars().count();
     if truncated {
-        // Tail guard on the final, incomplete token of the
-        // scanned head. Two leak shapes:
-        //  * Shrinkage: redacting an earlier long secret to
-        //    `[redacted]` pulls this token inside the output
-        //    cap even though it started past the cap, so a
-        //    fragment the cap would have excluded is shown.
-        //  * Unterminated construct: URL userinfo whose real
-        //    `@` lies past the head (the fragment after an
-        //    in-secret `@`/`/` reads as a fake host/path), a
-        //    credential-shape fragment, an open quote, or a
-        //    value whose bare key/scheme/Cookie/Digest context
-        //    sits in the preceding tokens.
-        // A final token starting past the cap is dropped (or
-        // redacted when secret-shaped): it is incomplete, and
-        // only shrinkage could have shown it. A suspicious
-        // final token starting inside the cap is redacted to
-        // its safe prefix.
         let tail_start = head
             .rfind(char::is_whitespace)
             .map(|i| i + head[i..].chars().next().map_or(1, char::len_utf8))
             .unwrap_or(0);
         let tail = head[tail_start..].to_string();
         if !tail.is_empty() {
-            let tail_start_chars = head[..tail_start].chars().count();
-            let prefix = &head[..tail_start];
-            let line_prefix = prefix.rsplit('\n').next().unwrap_or(prefix);
-            let prev_tokens: Vec<&str> = line_prefix.split_whitespace().collect();
-            let context_secret = prev_tokens
-                .last()
-                .is_some_and(|t| bare_secret_key(t) || scheme_word(t))
-                || prev_tokens.iter().any(|t| {
-                    matches!(
-                        t.trim_end_matches([':', '=']).to_ascii_lowercase().as_str(),
-                        "cookie" | "set-cookie" | "digest" | "negotiate" | "ntlm"
-                    )
-                })
-                || (line_prefix.matches('"').count() % 2 == 1
-                    && prev_tokens.iter().any(|t| secret_key_name(t)));
-            let authority = tail
-                .find("://")
-                .map(|i| i + 3)
-                .or_else(|| tail.starts_with("//").then_some(2));
-            let url_userinfo = authority.is_some_and(|auth_start| {
-                let auth = &tail[auth_start..];
-                // Any user/secret separator (or encoded `@`)
-                // in the authority segment: the real `@` may
-                // lie past the scanned head.
-                userinfo_has_secret_sep(auth, false)
-                    || encoded_at(&auth.to_ascii_lowercase()).is_some()
-            });
+            let prefix = head[..tail_start].to_string();
+            let prev_token = prefix.split_whitespace().last().unwrap_or("");
             let lower_tail = tail.to_ascii_lowercase();
             let credential_fragment = [
                 "eyj",
@@ -2645,41 +4481,19 @@ pub fn redact_before_cap(text: &str, max_chars: usize) -> String {
                 "xoxp-",
             ]
             .iter()
-            .any(|pat| lower_tail.contains(pat))
-                || (tail.len() >= 24
-                    && tail.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/')
-                    })
-                    && tail.bytes().any(|b| b.is_ascii_digit())
-                    && tail.bytes().any(|b| b.is_ascii_alphabetic()));
-            let bare_userinfo = !tail.contains("://")
-                && (bare_userinfo_start(&tail).is_some()
-                    && (tail.contains('@')
-                        || tail.contains('/')
-                        || encoded_at(&tail.to_ascii_lowercase()).is_some()));
-            let suspicious = context_secret
-                || url_userinfo
-                || credential_fragment
-                || bare_userinfo
-                || redact_token(&tail).0 != tail;
-            // The final token is incomplete by construction:
-            // always drop/redact it, even when it starts
-            // inside the cap (a huge token's head is exactly
-            // where a glued secret sits).
-            let _ = tail_start_chars;
-            if true {
-                head.truncate(tail_start);
-                if suspicious {
-                    if let Some(auth_start) = authority.filter(|_| url_userinfo) {
-                        head.push_str(&tail[..auth_start]);
-                    } else if context_secret || credential_fragment || bare_userinfo {
-                        // Whole-token secret: no safe prefix.
-                    } else {
-                        head.push_str(&redact_token(&tail).0);
-                    }
-                    if !head.ends_with("[redacted]") {
-                        head.push_str("[redacted]");
-                    }
+            .any(|pat| lower_tail.contains(pat));
+            let suspicious = credential_fragment
+                || contains_secret(&tail)
+                || (!prev_token.is_empty() && contains_secret(&format!("{prev_token} {tail}")));
+            head.truncate(tail_start);
+            if suspicious {
+                // Keep a safe scheme prefix for URL userinfo
+                // fragments; otherwise no safe prefix exists.
+                if let Some(auth) = tail.find("://") {
+                    head.push_str(&tail[..auth + 3]);
+                }
+                if !head.ends_with(crabby_redact::REDACTED) {
+                    head.push_str(crabby_redact::REDACTED);
                 }
             }
         }
@@ -5407,13 +7221,20 @@ mod firewall_depth2_bundle_tests {
         let out = clean_text(&text, 300);
         assert!(!out.contains(secret), "{out}");
         assert!(!out.contains("hunter2"), "{out}");
+        // Foundation passphrase continuation over-redacts
+        // prose after a password key on the same line
+        // (fail-closed by design; flipped pin from the
+        // deleted local engine, which kept `ok`).
         assert_eq!(
             redact_secret_tokens("password: hunter2 ok"),
-            "password: [redacted] ok"
+            "password: [redacted]"
         );
+        // Foundation scheme consumption over-redacts the
+        // scheme word and trailing prose (fail-closed;
+        // flipped pin from the deleted local engine).
         assert_eq!(
             redact_secret_tokens("Authorization: Bearer hunter2 ok"),
-            "Authorization: Bearer [redacted] ok"
+            "Authorization: [redacted]"
         );
         assert_eq!(
             redact_secret_tokens("see https://user:hunter2@example.com/x"),
@@ -5902,6 +7723,1866 @@ mod remy_mustfix_bundle_tests {
         assert_eq!(redact_secret_tokens(&flood), flood);
         let flood = "a%3d".repeat(2000);
         assert_eq!(redact_secret_tokens(&flood), flood);
+    }
+
+    #[test]
+    fn migration_1804_residuals_and_services_lessons() {
+        // #1804 residuals folded into the migration: AKIA /
+        // JWT shapes, multibyte safety, entity/escape
+        // spellings, concatenated compounds. Services
+        // lessons: glued short keys on every surface
+        // (slash/backslash/percent/double-encoded, spaced,
+        // flag, separator runs, planted markers), benign
+        // assignment shielding, contains/redact parity.
+        let s = "SECRETVALUE123";
+        let cases = [
+            "AKIAIOSFODNN7EXAMPLE".to_string(),
+            "xAKIAIOSFODNN7EXAMPLE".to_string(),
+            format!(
+                "eyJ{}.{}.{}",
+                "a".repeat(40),
+                "b".repeat(40),
+                "c".repeat(20)
+            ),
+            format!("session{s}"),
+            format!("basic{s}"),
+            format!("password{s}"),
+            format!("tokenvalue {s}"),
+            format!("key {s}"),
+            format!("pass == {s}"),
+            format!("sid := {s}"),
+            format!("pass => {s}"),
+            format!("mysid={s}"),
+            format!("dbpass={s}"),
+            format!("appcode={s}"),
+            format!("mypw={s}"),
+            format!("myjwt={s}"),
+            format!("mysid {s}"),
+            format!("--mysid {s}"),
+            format!("mysid/{s}"),
+            format!("mysid\\{s}"),
+            format!("api/{s}"),
+            format!("user/{s}"),
+            format!("auth/{s}"),
+            format!("session/{s}"),
+            format!("key/{s}"),
+            format!("refresh/{s}"),
+            format!("private/{s}"),
+            format!("bearer/{s}"),
+            format!("cookie/{s}"),
+            format!("nonce/{s}"),
+            format!("https://host/mysid/{s}"),
+            format!("https://host\\mysid\\{s}"),
+            format!("https://host/x#mysid={s}"),
+            format!("theme=dark,mysid/{s}"),
+            format!("theme=dark&mysid/{s}"),
+            format!("theme=dark|mysid/{s}"),
+            format!("mysid%3A{s}"),
+            format!("mys%69d%3A{s}"),
+            format!("mysid%2F{s}"),
+            format!("mysid%5C{s}"),
+            format!("mysid%252F{s}"),
+            format!("api%252F{s}"),
+            format!("mysid%3A {s}"),
+            format!("mysid / {s}"),
+            format!("mysid/= {s}"),
+            format!("sid [redacted] {s}"),
+            format!("mysid [redacted] {s}"),
+            format!("foo= [redacted] {s}"),
+            format!("sid%3A[redacted] {s}"),
+            format!("sid/[redacted] {s}"),
+            format!("token/[redacted] {s}"),
+            format!("bearer <redacted> password={s}"),
+            format!("Digest abc123 Digest {s}"),
+            format!("DIGEST {s}"),
+            format!("password={s};tailsecretvalue"),
+            format!("password={s}@tailsecretvalue"),
+            format!("éépassword=\"hunter two\""),
+            format!("pass&#119;ord={s}"),
+            format!("pass\\u0077ord={s}"),
+            format!("password&#61;{s}"),
+        ];
+        for case in &cases {
+            let out = redact_secret_tokens(case);
+            assert!(!out.contains(s), "leaked in {case:?} -> {out:?}");
+            assert!(
+                !out.contains("tailsecretvalue"),
+                "tail leaked {case:?} -> {out:?}"
+            );
+            assert!(
+                !out.contains("hunter two"),
+                "quoted leaked {case:?} -> {out:?}"
+            );
+            // No value prefix stands (`SECRET[redacted]`).
+            assert!(!out.contains("SECRET"), "prefix leaked {case:?} -> {out:?}");
+            assert!(contains_secret(case), "contains parity {case:?}");
+            let capped = redact_before_cap(case, 300);
+            assert!(!capped.contains(s), "cap leaked {case:?} -> {capped:?}");
+        }
+        // Multibyte inputs never panic (netsh/localized
+        // output reaches these sinks verbatim).
+        for case in ["ééééa=", "%€=hunter2", "é".repeat(500).as_str()] {
+            let _ = redact_secret_tokens(case);
+            let _ = redact_before_cap(case, 64);
+            let _ = contains_secret(case);
+        }
+        // Innocent neighbours survive, and the gate agrees.
+        for innocent in [
+            "the [redacted] file",
+            "https://host/theme/dark",
+            "theme/dark",
+            "docs/guide",
+            "example.com:8080",
+            "user@example.com",
+            "https://user@example.com/",
+            "/home/user/app",
+            "/private/tmp/A.app",
+            "code=200",
+            "monkey=banana",
+        ] {
+            assert_eq!(redact_secret_tokens(innocent), innocent, "innocent changed");
+            assert!(
+                !contains_secret(innocent),
+                "contains parity innocent {innocent:?}"
+            );
+        }
+        // Separator floods stay linear and unchanged.
+        for flood in ["a=".repeat(4000), "a/".repeat(4000), "a%3d".repeat(2000)] {
+            assert_eq!(redact_secret_tokens(&flood), flood);
+        }
+        // Placeholder collisions: literal base text and
+        // more than 26 protected identities survive intact.
+        let many = (0..30)
+            .map(|i| format!("user{i}@example.com"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let with_literal = format!("examplezxq {many}");
+        assert_eq!(redact_secret_tokens(&with_literal), with_literal);
+        // Labelled audit hash is not a credential.
+        let hash = format!("plan sha256:{}", "a".repeat(64));
+        assert_eq!(redact_secret_tokens(&hash), hash);
+        assert!(!contains_secret(&hash));
+    }
+
+    #[test]
+    fn remy_1982_protect_marker_joiner_quote_panic_quadratic() {
+        let s = "SECRETVALUE123";
+        let mut cases: Vec<String> = vec![
+            // Protect-restore must not shield authority /
+            // local-part credential shapes.
+            format!("https://user@example.com,password={s}"),
+            format!("https://user@example.com:password={s}/"),
+            format!("https://user@example.com;token={s}"),
+            format!("user%2F{s}@example.com"),
+            format!("api%2F{s}@example.com"),
+            // Other-marker followers, every spelling.
+            format!("sid *** {s}"),
+            format!("sid [masked] {s}"),
+            format!("sid [hidden] {s}"),
+            format!("sid (redacted) {s}"),
+            format!("sid REDACTED {s}"),
+            format!("sid [redacted]. {s}"),
+            format!("sid/[masked] {s}"),
+            format!("sid%3D[masked] {s}"),
+            format!("sid=[masked] {s}"),
+            // Glued joiners / spaced joiners / triple /
+            // entity separators.
+            format!("mysid # {s}"),
+            format!("mysid ; {s}"),
+            format!("mysid %7E {s}"),
+            format!("mysid%25252F{s}"),
+            format!("mysid&#47;{s}"),
+            format!("mysid&#x2f;{s}"),
+            // Quoted multiword assignment tails.
+            "sid=\"hunter two\"".to_string(),
+            "token=\"hunter two\"".to_string(),
+            "mysid=\"hunter two\"".to_string(),
+            "sid='hunter two'".to_string(),
+        ];
+        for c in ['~', '#', '-', '_', '.', '(', '[', '{'] {
+            cases.push(format!("mysid{c}{s}"));
+            cases.push(format!("dbpass{c}{s}"));
+        }
+        cases.push(format!("mysid({s})"));
+        cases.push(format!("mysid[{s}]"));
+        for case in &cases {
+            let out = redact_secret_tokens(case);
+            assert!(!out.contains(s), "leaked in {case:?} -> {out:?}");
+            assert!(!out.contains("hunter"), "quoted leaked {case:?} -> {out:?}");
+            assert!(
+                !out.contains("two"),
+                "quoted tail leaked {case:?} -> {out:?}"
+            );
+            assert!(contains_secret(case), "contains parity {case:?}");
+            let capped = redact_before_cap(case, 300);
+            assert!(!capped.contains(s), "cap leaked in {case:?} -> {capped:?}");
+            assert!(
+                !capped.contains("hunter"),
+                "cap quoted {case:?} -> {capped:?}"
+            );
+        }
+        // Multibyte escape decoder never panics.
+        for case in [
+            format!("pass\\x€word={s}"),
+            format!("pass\\ué€word={s}"),
+            "pass\\x€word=".to_string(),
+            "pass\\ué€word=".to_string(),
+        ] {
+            let out = redact_secret_tokens(&case);
+            assert!(!out.contains(s), "escape leaked {case:?} -> {out:?}");
+            let _ = contains_secret(&case);
+            let _ = redact_before_cap(&case, 64);
+        }
+        // Innocent neighbours survive.
+        for innocent in [
+            "password-reset",
+            "https://user@example.com:8443/x",
+            "user@example.com",
+            "the [redacted] file",
+            "version 1.2.3",
+        ] {
+            assert_eq!(redact_secret_tokens(innocent), innocent, "innocent changed");
+            assert!(!contains_secret(innocent), "contains innocent {innocent:?}");
+        }
+        // Quadratic guards: z flood after literal base and
+        // e-mail flood restore stay linear.
+        let flood = format!("examplezxq{}", "z".repeat(65_526));
+        let out = redact_secret_tokens(&flood);
+        assert_eq!(out, flood);
+        let emails = (0..2000)
+            .map(|i| format!("user{i}@example.com"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let restored = redact_secret_tokens(&emails);
+        if restored != emails {
+            let at = restored
+                .bytes()
+                .zip(emails.bytes())
+                .position(|(a, b)| a != b)
+                .unwrap_or_else(|| restored.len().min(emails.len()));
+            panic!(
+                "email flood diff at {at}: got {:?} want {:?}",
+                &restored[at.saturating_sub(40)..(at + 60).min(restored.len())],
+                &emails[at.saturating_sub(40)..(at + 60).min(emails.len())]
+            );
+        }
+    }
+
+    #[test]
+    fn remy_2002_protect_marker_joiner_quote_flood() {
+        let s = "SECRETVALUE123";
+        let mut cases: Vec<String> = vec![
+            // A: protected token ending in bare key/marker
+            // must not shield its follower.
+            format!("https://user@example.com/password {s}"),
+            format!("https://user@example.com/sid/[masked] {s}"),
+            format!("https://user@example.com/redacted {s}"),
+            format!("/home/redacted {s}"),
+            format!("/home/masked {s}"),
+            format!("/home/hidden {s}"),
+            format!("/home/xxx {s}"),
+            // Lowercase follower: not opaque-token-shaped,
+            // so only the trailing-segment chain can catch it.
+            "https://user@example.com/password hunter2secretvalue".to_string(),
+            "https://user@example.com/sid/[masked] hunter2secretvalue".to_string(),
+            "https://user@example.com/redacted hunter2secretvalue".to_string(),
+            "/home/redacted hunter2secretvalue".to_string(),
+            // B: marker punctuation / wrapper / stars.
+            format!("sid [masked]: {s}"),
+            format!("sid [masked]) {s}"),
+            format!("sid [masked]/ {s}"),
+            format!("sid ([masked]) {s}"),
+            format!("sid **** {s}"),
+            format!("sid=[masked]: {s}"),
+            format!("sid/[masked]/ {s}"),
+            // C: remaining glued joiner spellings.
+            format!("theme=dark,mysid;{s}"),
+            format!("mysid%7E{s}"),
+            format!("mysid%23{s}"),
+            format!("mysid%3B{s}"),
+            format!("mysid%2C{s}"),
+            format!("mysid%7C{s}"),
+            format!("mysid&#47{s}"),
+            format!("mysid&#0000047;{s}"),
+            format!("mysid&equals{s}"),
+            format!("mysid\\u002f{s}"),
+            format!("mysid\\x2f{s}"),
+            format!("mysid &#47; {s}"),
+            format!("mysid &equals; {s}"),
+            format!("mysid %2E {s}"),
+            format!("mysid %5F {s}"),
+            format!("mysid @ {s}"),
+            // D: quoted marker-first tails.
+            format!("sid=\"[masked] hunter {s}\""),
+            format!("sid \"[masked] hunter {s}\""),
+        ];
+        for c in [';', ',', '@', '+', '|', '<'] {
+            cases.push(format!("mysid{c}{s}"));
+            cases.push(format!("dbpass{c}{s}"));
+        }
+        cases.push(format!("mysid<{s}>"));
+        for case in &cases {
+            let out = redact_secret_tokens(case);
+            assert!(!out.contains(s), "leaked in {case:?} -> {out:?}");
+            assert!(!out.contains("hunter"), "quoted leaked {case:?} -> {out:?}");
+            assert!(
+                !out.contains("hunter2secretvalue"),
+                "follower leaked {case:?} -> {out:?}"
+            );
+            assert!(contains_secret(case), "contains parity {case:?}");
+            let capped = redact_before_cap(case, 300);
+            assert!(!capped.contains(s), "cap leaked in {case:?} -> {capped:?}");
+            assert!(
+                !capped.contains("hunter"),
+                "cap quoted {case:?} -> {capped:?}"
+            );
+        }
+        // Innocent neighbours survive.
+        for innocent in [
+            "password-reset",
+            "code-review",
+            "https://user@example.com:8443/x",
+            "https://user@example.com/theme/dark",
+            "/home/user/app",
+            "the [redacted] file",
+            "version 1.2.3",
+        ] {
+            assert_eq!(redact_secret_tokens(innocent), innocent, "innocent changed");
+            assert!(!contains_secret(innocent), "contains innocent {innocent:?}");
+        }
+        // E: combined z-run + identity flood stays linear
+        // (short absent base, not repeated per identity).
+        let emails = (0..1480)
+            .map(|i| format!("user{i}@example.com"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let combined = format!("examplezxq{} {emails}", "z".repeat(32_768));
+        assert_eq!(redact_secret_tokens(&combined), combined);
+    }
+
+    #[test]
+    fn remy_2013_subsegment_marker_fullwidth_quote() {
+        let s = "hunter2secretvalue";
+        let mut cases: Vec<String> = vec![
+            // A: trailing subsegment bare key/marker shields
+            // its follower behind identity protection.
+            format!("https://user@example.com/foo.redacted {s}"),
+            format!("https://user@example.com/foo_redacted {s}"),
+            format!("https://user@example.com/redacted-foo {s}"),
+            format!("https://user@example.com/redacted%2f {s}"),
+            format!("https://user@example.redacted {s}"),
+            format!("/home/foo.redacted {s}"),
+            format!("/home/redacted-foo {s}"),
+            format!("/home/foo_redacted {s}"),
+            format!("user@example.redacted {s}"),
+            format!("user@example.password {s}"),
+            format!("user@example.masked {s}"),
+            format!("user@example.foo-redacted {s}"),
+            // B: marker trailing punctuation / wrappers.
+            format!("sid=[masked]! {s}"),
+            format!("sid/[masked]! {s}"),
+            format!("sid <redacted>! {s}"),
+            format!("sid masked! {s}"),
+            format!("sid hidden? {s}"),
+            // C: spaced fullwidth / long separators.
+            format!("mysid ／ {s}"),
+            format!("mysid ========= {s}"),
+            format!("mysid ---------- {s}"),
+            format!("mysid ////////// {s}"),
+            format!("mysid ########## {s}"),
+            format!("mysid @@@@@@@@@@ {s}"),
+            // D: curly/fullwidth quoted marker-first tails.
+            format!("sid=\u{201c}[masked] hunter {s}\u{201d}"),
+            format!("sid=\u{ab}[masked] hunter {s}\u{bb}"),
+            format!("sid=\u{ff02}[masked] hunter {s}\u{ff02}"),
+            format!("sid \u{201c}[masked] hunter {s}\u{201d}"),
+            format!("sid \u{2018}[masked] hunter {s}\u{2019}"),
+            format!("https://user@example.com/foo%2eredacted {s}"),
+            format!("/home/redacted.foo {s}"),
+            format!("sid [masked]\u{ff01} {s}"),
+            format!("mysid \u{ff1d}\u{ff1d}\u{ff1d}\u{ff1d}\u{ff1d} {s}"),
+            format!("sid=\u{2018}[masked] hunter {s}\u{2019}"),
+            format!("sid \u{ab}[masked] hunter {s}\u{bb}"),
+            format!("https://user@example.com/foo.redacted/theme {s}"),
+            format!("/home/foo.redacted/theme {s}"),
+            format!("user@redacted.example.com {s}"),
+        ];
+        for c in [
+            '!', '?', '#', '&', '=', '+', '~', '-', '_', '@', '$', '%', '^', '*',
+        ] {
+            cases.push(format!("sid [masked]{c} {s}"));
+        }
+        for prefix in [
+            "![masked]",
+            "*[masked]*",
+            "**[masked]**",
+            "__[masked]__",
+            "--[masked]",
+        ] {
+            cases.push(format!("sid {prefix} {s}"));
+        }
+        for c in [
+            '\u{ff0f}', '\u{ff0c}', '\u{ff5c}', '\u{ff5e}', '\u{ff03}', '\u{ff05}', '\u{ff06}',
+            '\u{ff0a}', '\u{ff0d}', '\u{ff0e}', '\u{ff3c}', '\u{ff3e}', '\u{ff40}', '\u{ff5b}',
+            '\u{ff5d}', '\u{ff3b}', '\u{ff3d}', '\u{ff1c}', '\u{ff1e}', '\u{ff1f}', '\u{ff01}',
+            '\u{ff04}', '\u{ff02}', '\u{ff07}', '\u{ff08}', '\u{ff09}',
+        ] {
+            cases.push(format!("mysid{c}{s}"));
+            cases.push(format!("dbpass{c}{s}"));
+        }
+        for case in &cases {
+            let out = redact_secret_tokens(case);
+            assert!(!out.contains(s), "leaked in {case:?} -> {out:?}");
+            assert!(!out.contains("hunter"), "quoted leaked {case:?} -> {out:?}");
+            assert!(contains_secret(case), "contains parity {case:?}");
+            let capped = redact_before_cap(case, 300);
+            assert!(!capped.contains(s), "cap leaked in {case:?} -> {capped:?}");
+            assert!(
+                !capped.contains("hunter"),
+                "cap quoted {case:?} -> {capped:?}"
+            );
+        }
+        // Innocent neighbours survive.
+        for innocent in [
+            "password-reset",
+            "code-review",
+            "https://user@example.com:8443/x",
+            "https://user@example.com/theme/dark",
+            "/home/user/app",
+            "user@example.com",
+            "the [redacted] file",
+            "version 1.2.3",
+        ] {
+            assert_eq!(redact_secret_tokens(innocent), innocent, "innocent changed");
+            assert!(!contains_secret(innocent), "contains innocent {innocent:?}");
+        }
+    }
+
+    #[test]
+    fn remy_2024_subsegment_marker_joiner_quote() {
+        let s = "hunter2secretvalue";
+        let long_path = "/aaaa".repeat(140);
+        let mut cases: Vec<String> = vec![
+            // A: marker/key early in a long protected token,
+            // encoded-space and plural subsegments, glued
+            // key in an e-mail local part.
+            format!("/home/foo.redacted{long_path} {s}"),
+            format!("https://user@redacted.example.com{long_path} {s}"),
+            format!("user@redacted{}.example.com {s}", ".aaaa".repeat(60)),
+            format!("https://user@example.com/foo%20redacted {s}"),
+            format!("foo%20redacted@example.com {s}"),
+            format!("https://user@example.com/foo.maskeds {s}"),
+            format!("/home/foo.hiddens {s}"),
+            format!("user@example.xxxs {s}"),
+            format!("foo.maskeds {s}"),
+            format!("foo.mysid@example.com {s}"),
+            format!("mysid@example.com {s}"),
+            // B: marker residue spellings.
+            format!("sid [masked]1 {s}"),
+            format!("sid masked123 {s}"),
+            format!("sid redacted1 {s}"),
+            format!("sid maskedX {s}"),
+            format!("sid mas.ked {s}"),
+            format!("sid red-acted {s}"),
+            format!("sid \u{a1}masked! {s}"),
+            format!("sid \u{bf}masked? {s}"),
+            format!("sid=[masked]1 {s}"),
+            format!("sid/masked123 {s}"),
+            format!("sid \u{2022}masked\u{2022} {s}"),
+            format!("sid \u{2014}masked\u{2014} {s}"),
+            format!("sid \u{3010}masked\u{3011} {s}"),
+            format!("sid \u{300c}masked\u{300d} {s}"),
+            format!("sid masked\u{2026} {s}"),
+            format!("sid masked\u{3002} {s}"),
+            // C: unicode joiners attached/spaced, %u spaced.
+            format!("mysid\u{2014}{s}"),
+            format!("mysid\u{2022}{s}"),
+            format!("mysid\u{3001}{s}"),
+            format!("mysid \u{2014}\u{2014}\u{2014} {s}"),
+            format!("theme=dark,mysid\u{2014}{s}"),
+            format!("mysid %u002f {s}"),
+            format!("mysid\u{2044}{s}"),
+            // D: reversed/ornamental/CJK quote pairs.
+            format!("sid=\u{bb}[masked] hunter {s}\u{ab}"),
+            format!("sid=\u{203a}[masked] hunter {s}\u{2039}"),
+            format!("sid=\u{201b}[masked] hunter {s}\u{2019}"),
+            format!("sid=\u{275d}[masked] hunter {s}\u{275e}"),
+            format!("sid=\u{276e}[masked] hunter {s}\u{276f}"),
+            format!("sid=\u{2e02}[masked] hunter {s}\u{2e03}"),
+            format!("sid=\u{301d}[masked] hunter {s}\u{301e}"),
+            format!("sid=\u{300c}[masked] hunter {s}\u{300d}"),
+            format!("sid=\u{300e}[masked] hunter {s}\u{300f}"),
+            format!("sid=\u{3010}[masked] hunter {s}\u{3011}"),
+            format!("sid=\u{3008}[masked] hunter {s}\u{3009}"),
+            format!("sid=\u{300a}[masked] hunter {s}\u{300b}"),
+            format!("sid=\u{3014}[masked] hunter {s}\u{3015}"),
+            format!("sid=\u{ff62}[masked] hunter {s}\u{ff63}"),
+            format!("sid=\u{b4}[masked] hunter {s}\u{b4}"),
+            format!("sid=\u{2b9}hunter {s}\u{2b9}"),
+            format!("sid=\u{2bc}hunter {s}\u{2bc}"),
+        ];
+        // Unicode joiner sweep: general punctuation, CJK
+        // punctuation, small forms, modifier letters,
+        // symbols — attached and spaced.
+        for c in [
+            '\u{2010}', '\u{2013}', '\u{2014}', '\u{2015}', '\u{2022}', '\u{2026}', '\u{2030}',
+            '\u{2032}', '\u{2035}', '\u{2044}', '\u{2053}', '\u{3001}', '\u{3002}', '\u{30fb}',
+            '\u{fe50}', '\u{fe54}', '\u{fe5f}', '\u{fe68}', '\u{2c9}', '\u{2cb}', '\u{2d8}',
+            '\u{2e5}', '\u{2ef}', '\u{a1}', '\u{bf}', '\u{b7}', '\u{d7}', '\u{f7}', '\u{2192}',
+            '\u{2605}', '\u{2713}', '\u{2e2e}', '\u{2e3a}', '\u{2042}', '\u{204e}', '\u{205c}',
+            '\u{29f8}',
+        ] {
+            cases.push(format!("mysid{c}{s}"));
+            cases.push(format!("mysid {c} {s}"));
+            cases.push(format!("dbpass{c}{s}"));
+        }
+        for case in &cases {
+            let out = redact_secret_tokens(case);
+            assert!(!out.contains(s), "leaked in {case:?} -> {out:?}");
+            assert!(!out.contains("hunter"), "quoted leaked {case:?} -> {out:?}");
+            assert!(contains_secret(case), "contains parity {case:?}");
+            let capped = redact_before_cap(case, 300);
+            assert!(!capped.contains(s), "cap leaked in {case:?} -> {capped:?}");
+            assert!(
+                !capped.contains("hunter"),
+                "cap quoted {case:?} -> {capped:?}"
+            );
+        }
+        for innocent in [
+            "password-reset",
+            "code-review",
+            "https://user@example.com:8443/x",
+            "https://user@example.com/theme/dark",
+            "/home/user/app",
+            "/private/tmp/A.app",
+            "user@example.com",
+            "first.last@example.com",
+            "the [redacted] file",
+            "hiddenvalley trail",
+            "version 1.2.3",
+        ] {
+            assert_eq!(redact_secret_tokens(innocent), innocent, "innocent changed");
+            assert!(!contains_secret(innocent), "contains innocent {innocent:?}");
+        }
+    }
+
+    #[test]
+    fn remy_2042_subsegment_residue_joiner_bracket() {
+        let s = "hunter2secretvalue";
+        let mut cases: Vec<String> = vec![
+            // A: subsegment marker/key residue and encoded
+            // whitespace shield the follower behind identity
+            // protection.
+            format!("foo.masked1s@example.com {s}"),
+            format!("foo.masked1x@example.com {s}"),
+            format!("foo.maskedx@example.com {s}"),
+            format!("foo.redacted1s@example.com {s}"),
+            format!("foo.xxx1s@example.com {s}"),
+            format!("foo.sid1s@example.com {s}"),
+            format!("foo.mysid1s@example.com {s}"),
+            format!("https://user@example.com/foo.masked1s {s}"),
+            format!("/home/foo.maskedabcd {s}"),
+            format!("foo%09redacted@example.com {s}"),
+            format!("https://user@example.com/foo%09redacted {s}"),
+            // B: marker residue 4+ and marker-assignment
+            // shield.
+            format!("sid masked1234 {s}"),
+            format!("sid=masked1234 {s}"),
+            format!("sid maskedabcd {s}"),
+            format!("sid [masked]1234 {s}"),
+            format!("sid redacted2024 {s}"),
+            format!("sid masked\u{ff11}\u{ff12}\u{ff13}\u{ff14} {s}"),
+            format!("sid masked\u{2460}\u{2461}\u{2462}\u{2463} {s}"),
+            format!("hidden=true sid {s}"),
+            format!("masked=false sid {s}"),
+            // C: circled/math/fullwidth alphanumeric joiners,
+            // format-char joiners, encoded-whitespace
+            // joiners.
+            format!("mysid\u{24b6}{s}"),
+            format!("mysid \u{24b6} {s}"),
+            format!("mysid\u{2460}{s}"),
+            format!("mysid \u{2460} {s}"),
+            format!("mysid\u{b9}{s}"),
+            format!("mysid\u{1d400}{s}"),
+            format!("mysid\u{ff21}{s}"),
+            format!("mysid%20{s}"),
+            format!("mysid%09{s}"),
+            format!("mysid%0a{s}"),
+            format!("mysid\\u0009{s}"),
+            format!("mysid\\x09{s}"),
+            format!("mysid&#9;{s}"),
+            // D: plain bracketed values and bracket/quote
+            // pair tails, marker-first and plain.
+            format!("sid=(hunter {s})"),
+            format!("sid=[hunter {s}]"),
+            format!("sid={{hunter {s}}}"),
+            format!("sid=\u{ff08}hunter {s}\u{ff09}"),
+            format!("sid=\u{ff3b}hunter {s}\u{ff3d}"),
+            format!("sid=\u{ff5b}hunter {s}\u{ff5d}"),
+            format!("sid=[[masked] hunter {s}]"),
+            format!("sid=\u{27e6}[masked] hunter {s}\u{27e7}"),
+            format!("sid=\u{27ea}[masked] hunter {s}\u{27eb}"),
+            format!("sid=\u{2768}[masked] hunter {s}\u{2769}"),
+            format!("sid=\u{301a}[masked] hunter {s}\u{301b}"),
+            format!("sid=\u{fd3e}[masked] hunter {s}\u{fd3f}"),
+            format!("sid=\u{ff5f}[masked] hunter {s}\u{ff60}"),
+            format!("sid=\u{201f}[masked] hunter {s}\u{201d}"),
+            format!("sid=\u{2033}hunter {s}\u{2033}"),
+            format!("sid=\u{2ba}hunter {s}\u{2ba}"),
+            format!("sid=\u{5f3}hunter {s}\u{5f3}"),
+            format!("sid=\u{27c5}[masked] hunter {s}\u{27c6}"),
+            format!("sid=\u{27e8}[masked] hunter {s}\u{27e9}"),
+            format!("sid=\u{2983}[masked] hunter {s}\u{2984}"),
+            format!("sid=\u{2997}[masked] hunter {s}\u{2998}"),
+            format!("sid (hunter {s})"),
+            format!("sid \u{27e6}hunter {s}\u{27e7}"),
+        ];
+        for enc in ["%09", "%0a", "%0d", "%00", "%0b", "%0c"] {
+            cases.push(format!("foo{enc}redacted@example.com {s}"));
+        }
+        // Format-char joiners: stripped joining would fuse
+        // the glued key to its value.
+        for c in [
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{2060}',
+            '\u{feff}',
+            '\u{ad}',
+            '\u{34f}',
+            '\u{61c}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{2800}',
+            '\u{fffc}',
+            '\u{e0041}',
+        ] {
+            cases.push(format!("mysid{c}{s}"));
+            cases.push(format!("dbpass{c}{s}"));
+        }
+        // Circled/superscript/math/fullwidth sweep.
+        for c in [
+            '\u{24b6}',
+            '\u{24d0}',
+            '\u{2460}',
+            '\u{24ea}',
+            '\u{b9}',
+            '\u{b2}',
+            '\u{2074}',
+            '\u{2081}',
+            '\u{1d400}',
+            '\u{1d41a}',
+            '\u{1d7ce}',
+            '\u{ff21}',
+            '\u{ff41}',
+            '\u{ff11}',
+            '\u{2160}',
+            '\u{bd}',
+            '\u{aa}',
+        ] {
+            cases.push(format!("mysid{c}{s}"));
+            cases.push(format!("mysid {c} {s}"));
+        }
+        for case in &cases {
+            let out = redact_secret_tokens(case);
+            assert!(!out.contains(s), "leaked in {case:?} -> {out:?}");
+            assert!(!out.contains("hunter"), "tail leaked {case:?} -> {out:?}");
+            assert!(contains_secret(case), "contains parity {case:?}");
+            let capped = redact_before_cap(case, 300);
+            assert!(!capped.contains(s), "cap leaked in {case:?} -> {capped:?}");
+            assert!(
+                !capped.contains("hunter"),
+                "cap tail {case:?} -> {capped:?}"
+            );
+        }
+        for innocent in [
+            "password-reset",
+            "code-review",
+            "https://user@example.com:8443/x",
+            "https://user@example.com/theme/dark",
+            "/home/user/app",
+            "user@example.com",
+            "first.last@example.com",
+            "author@example.com",
+            "secretary@example.com",
+            "keynote@example.com",
+            "the [redacted] file",
+            "hiddenvalley trail",
+            "version 1.2.3",
+        ] {
+            assert_eq!(redact_secret_tokens(innocent), innocent, "innocent changed");
+            assert!(!contains_secret(innocent), "contains innocent {innocent:?}");
+        }
+        // Innocent format text displays strip-joined and
+        // does not contain-judge as a secret.
+        assert_eq!(redact_secret_tokens("hel\u{200b}lo trail"), "hello trail");
+        assert!(!contains_secret("hel\u{200b}lo trail"));
+    }
+
+    #[test]
+    fn remy_2049_star_marker_encoded_space_bracket() {
+        let s = "hunter2secretvalue";
+        let mut cases: Vec<String> = vec![
+            // B: star-marker residue chains like masked1234.
+            format!("sid ***abcd {s}"),
+            format!("sid **abcd {s}"),
+            format!("sid ****abcd {s}"),
+            format!("sid ***x {s}"),
+            format!("sid ***value {s}"),
+            format!("sid ***1s {s}"),
+            format!("sid ***-abcd {s}"),
+            format!("sid [***]abcd {s}"),
+            format!("sid=***abcd {s}"),
+            format!("sid/***abcd {s}"),
+            format!("sid \u{ff0a}\u{ff0a}abcd {s}"),
+            format!("/home/***abcd {s}"),
+            format!("foo.***abcd@example.com {s}"),
+            format!("sid *abcd {s}"),
+            format!("sid [*]abcd {s}"),
+            format!("sid *-abcd {s}"),
+            format!("sid abcd* {s}"),
+            format!("sid \u{2731}abcd {s}"),
+            format!("***abcd {s}"),
+            format!("auth=Basic {s}"),
+            format!("sid=Basic {s}"),
+            format!("sid/Basic {s}"),
+            format!("auth%20Basic {s}"),
+            format!("sid%20token {s}"),
+            // B: marker assignment with any separator
+            // spelling must not eat the following bare key.
+            format!("hidden/true sid {s}"),
+            format!("hidden.true sid {s}"),
+            format!("hidden-true sid {s}"),
+            format!("hidden_true sid {s}"),
+            format!("hidden~true sid {s}"),
+            format!("hidden+true sid {s}"),
+            format!("hidden|true sid {s}"),
+            format!("hidden%3dtrue sid {s}"),
+            format!("hidden&#61;true sid {s}"),
+            format!("hidden&equals;true sid {s}"),
+            format!("masked/false sid {s}"),
+            format!("xxx/true sid {s}"),
+            format!("foo.hidden/true sid {s}"),
+            format!("hidden/true mysid {s}"),
+            format!("hidden/true token {s}"),
+            format!("hidden/true --sid {s}"),
+            // C: exact short key behind encoded whitespace
+            // judges like the spaced bare-key form.
+            format!("sid%20{s}"),
+            format!("sid%09{s}"),
+            format!("sid%0a{s}"),
+            format!("sid\\u0020{s}"),
+            format!("sid&#32;{s}"),
+            format!("pass%20{s}"),
+            format!("auth%09{s}"),
+            format!("key%20{s}"),
+            format!("sig%0a{s}"),
+            format!("sid%u0020{s}"),
+            format!("sid&Tab;{s}"),
+            format!("sid&NewLine;{s}"),
+            format!("sid&nbsp;{s}"),
+            format!("sid%2520{s}"),
+            format!("sid\\x20{s}"),
+            format!("sid\u{200b}{s}"),
+            format!("sid%20[masked] {s}"),
+            format!("theme=dark,sid%20{s}"),
+            // D: primes and symmetric quotes carry state.
+            format!("sid=\u{2032}hunter {s}\u{2032}"),
+            format!("sid=\u{2034}hunter {s}\u{2034}"),
+            format!("sid=\u{2035}hunter {s}\u{2035}"),
+            format!("sid=\u{2036}hunter {s}\u{2036}"),
+            format!("sid=\u{2037}hunter {s}\u{2037}"),
+            format!("sid=\u{2057}hunter {s}\u{2057}"),
+            format!("sid \u{2032}[masked] hunter {s}\u{2032}"),
+            format!("sid=\u{fd3e}hunter {s}\u{fd3f}"),
+            format!("sid=\u{301f}hunter {s}\u{301d}"),
+        ];
+        // D: every Ps/Pi opener (plus the category
+        // exceptions and ornamental pairs) carries plain
+        // and marker-first bracket state, and every
+        // Pe/Pf closer used as a reversed opener does too.
+        for (open, close) in [
+            ('\u{28}', '\u{29}'),
+            ('\u{3c}', '\u{3e}'),
+            ('\u{5b}', '\u{5d}'),
+            ('\u{7b}', '\u{7d}'),
+            ('\u{ab}', '\u{bb}'),
+            ('\u{f3a}', '\u{f3b}'),
+            ('\u{f3c}', '\u{f3d}'),
+            ('\u{169b}', '\u{169c}'),
+            ('\u{2018}', '\u{2019}'),
+            ('\u{201a}', '\u{2019}'),
+            ('\u{201b}', '\u{2019}'),
+            ('\u{201c}', '\u{201d}'),
+            ('\u{201e}', '\u{201d}'),
+            ('\u{201f}', '\u{201d}'),
+            ('\u{2039}', '\u{203a}'),
+            ('\u{2045}', '\u{2046}'),
+            ('\u{207d}', '\u{207e}'),
+            ('\u{208d}', '\u{208e}'),
+            ('\u{2308}', '\u{2309}'),
+            ('\u{230a}', '\u{230b}'),
+            ('\u{2329}', '\u{232a}'),
+            ('\u{275b}', '\u{275c}'),
+            ('\u{275d}', '\u{275e}'),
+            ('\u{275f}', '\u{2760}'),
+            ('\u{2762}', '\u{2763}'),
+            ('\u{2768}', '\u{2769}'),
+            ('\u{276a}', '\u{276b}'),
+            ('\u{276c}', '\u{276d}'),
+            ('\u{276e}', '\u{276f}'),
+            ('\u{2770}', '\u{2771}'),
+            ('\u{2772}', '\u{2773}'),
+            ('\u{2774}', '\u{2775}'),
+            ('\u{27c5}', '\u{27c6}'),
+            ('\u{27e6}', '\u{27e7}'),
+            ('\u{27e8}', '\u{27e9}'),
+            ('\u{27ea}', '\u{27eb}'),
+            ('\u{27ec}', '\u{27ed}'),
+            ('\u{27ee}', '\u{27ef}'),
+            ('\u{2983}', '\u{2984}'),
+            ('\u{2985}', '\u{2986}'),
+            ('\u{2987}', '\u{2988}'),
+            ('\u{2989}', '\u{298a}'),
+            ('\u{298b}', '\u{298c}'),
+            ('\u{298d}', '\u{298e}'),
+            ('\u{298f}', '\u{2990}'),
+            ('\u{2991}', '\u{2992}'),
+            ('\u{2993}', '\u{2994}'),
+            ('\u{2995}', '\u{2996}'),
+            ('\u{2997}', '\u{2998}'),
+            ('\u{29d8}', '\u{29d9}'),
+            ('\u{29da}', '\u{29db}'),
+            ('\u{29fc}', '\u{29fd}'),
+            ('\u{2e02}', '\u{2e03}'),
+            ('\u{2e04}', '\u{2e05}'),
+            ('\u{2e09}', '\u{2e0a}'),
+            ('\u{2e0c}', '\u{2e0d}'),
+            ('\u{2e1c}', '\u{2e1d}'),
+            ('\u{2e20}', '\u{2e21}'),
+            ('\u{2e22}', '\u{2e23}'),
+            ('\u{2e24}', '\u{2e25}'),
+            ('\u{2e26}', '\u{2e27}'),
+            ('\u{2e28}', '\u{2e29}'),
+            ('\u{2e42}', '\u{201d}'),
+            ('\u{2e55}', '\u{2e56}'),
+            ('\u{2e57}', '\u{2e58}'),
+            ('\u{2e59}', '\u{2e5a}'),
+            ('\u{2e5b}', '\u{2e5c}'),
+            ('\u{3008}', '\u{3009}'),
+            ('\u{300a}', '\u{300b}'),
+            ('\u{300c}', '\u{300d}'),
+            ('\u{300e}', '\u{300f}'),
+            ('\u{3010}', '\u{3011}'),
+            ('\u{3014}', '\u{3015}'),
+            ('\u{3016}', '\u{3017}'),
+            ('\u{3018}', '\u{3019}'),
+            ('\u{301a}', '\u{301b}'),
+            ('\u{301d}', '\u{301e}'),
+            ('\u{fd3f}', '\u{fd3e}'),
+            ('\u{fe17}', '\u{fe18}'),
+            ('\u{fe35}', '\u{fe36}'),
+            ('\u{fe37}', '\u{fe38}'),
+            ('\u{fe39}', '\u{fe3a}'),
+            ('\u{fe3b}', '\u{fe3c}'),
+            ('\u{fe3d}', '\u{fe3e}'),
+            ('\u{fe3f}', '\u{fe40}'),
+            ('\u{fe41}', '\u{fe42}'),
+            ('\u{fe43}', '\u{fe44}'),
+            ('\u{fe47}', '\u{fe48}'),
+            ('\u{fe59}', '\u{fe5a}'),
+            ('\u{fe5b}', '\u{fe5c}'),
+            ('\u{fe5d}', '\u{fe5e}'),
+            ('\u{fe64}', '\u{fe65}'),
+            ('\u{ff08}', '\u{ff09}'),
+            ('\u{ff1c}', '\u{ff1e}'),
+            ('\u{ff3b}', '\u{ff3d}'),
+            ('\u{ff5b}', '\u{ff5d}'),
+            ('\u{ff5f}', '\u{ff60}'),
+            ('\u{ff62}', '\u{ff63}'),
+        ] {
+            cases.push(format!("sid={open}hunter {s}{close}"));
+            cases.push(format!("sid={open}[masked] hunter {s}{close}"));
+            cases.push(format!("sid={close}hunter {s}{open}"));
+        }
+        for case in &cases {
+            let out = redact_secret_tokens(case);
+            assert!(!out.contains(s), "leaked in {case:?} -> {out:?}");
+            assert!(!out.contains("hunter"), "tail leaked {case:?} -> {out:?}");
+            assert!(contains_secret(case), "contains parity {case:?}");
+            let capped = redact_before_cap(case, 300);
+            assert!(!capped.contains(s), "cap leaked in {case:?} -> {capped:?}");
+            assert!(
+                !capped.contains("hunter"),
+                "cap tail {case:?} -> {capped:?}"
+            );
+        }
+        for innocent in [
+            "password-reset",
+            "code-review",
+            "code%20200",
+            "user%20profile",
+            "https://user@example.com/theme/dark",
+            "/home/user/app",
+            "user@example.com",
+            "first.last@example.com",
+            "the [redacted] file",
+            "hiddenvalley trail",
+            "version 1.2.3",
+            "**bold** text",
+            "2 ** 3",
+            "a * b",
+        ] {
+            assert_eq!(redact_secret_tokens(innocent), innocent, "innocent changed");
+            assert!(!contains_secret(innocent), "contains innocent {innocent:?}");
+        }
+    }
+
+    #[test]
+    fn remy_2059_marker_glyph_encoded_space_quote() {
+        let s = "hunter2secretvalue";
+        let mut cases: Vec<String> = Vec::new();
+        // B1: marker assignment (any separator) in front
+        // of a non-single-segment key must not eat the key.
+        for follower in [
+            "pw",
+            "api-key",
+            "tokenvalue",
+            "sid-value",
+            "mfa-code",
+            "access-token",
+            "x-api-key",
+            "client-secret",
+            "private-key",
+            "--pw",
+            "[pw]",
+            "passwordvalue",
+            "sessionvalue",
+            "secretvalue",
+            "credentialvalue",
+            "bearervalue",
+            "cookievalue",
+            "apikeyvalue",
+            "auth-token",
+            "api_key",
+            "api.key",
+            "my-sid",
+            "foo.mysid",
+            "code",
+            "api",
+            "user",
+            "private",
+            "refresh",
+            "token2",
+            "sid1",
+        ] {
+            cases.push(format!("hidden/true {follower} {s}"));
+            cases.push(format!("hidden=true {follower} {s}"));
+        }
+        for assignment in [
+            "hidden.true",
+            "hidden-true",
+            "hidden_true",
+            "hidden~true",
+            "hidden+true",
+            "hidden|true",
+            "hidden%3dtrue",
+            "hidden&#61;true",
+            "hidden&equals;true",
+            "masked/false",
+            "xxx/true",
+            "foo.hidden/true",
+            "hidden:true",
+        ] {
+            cases.push(format!("{assignment} pw {s}"));
+            cases.push(format!("{assignment} api-key {s}"));
+        }
+        cases.push(format!("sid=api-key {s}"));
+        cases.push(format!("sid/pw {s}"));
+        cases.push(format!("auth%20api-key {s}"));
+        cases.push(format!("hidden/true client-id {s}"));
+        cases.push(format!("xxx/1 client-id {s}"));
+        cases.push(format!("sid \u{200b}abcd {s}"));
+        cases.push(format!("sid \u{2057}\u{2057}abcd {s}"));
+        cases.push(format!("sid abcd<< {s}"));
+        cases.push(format!("api\u{a0}{s}"));
+        cases.push(format!("code\u{a0}{s}"));
+        cases.push(format!("sid=\u{301}hunterx {s}\u{301}"));
+        // B2: masking-glyph residue, judged by property.
+        for glyph in [
+            '\u{273e}',
+            '\u{273f}',
+            '\u{2740}',
+            '\u{2741}',
+            '\u{2742}',
+            '\u{2744}',
+            '\u{2746}',
+            '\u{2748}',
+            '\u{274c}',
+            '\u{274e}',
+            '\u{274f}',
+            '\u{2750}',
+            '\u{2751}',
+            '\u{2752}',
+            '\u{2022}',
+            '\u{25cf}',
+            '\u{2605}',
+            '\u{2726}',
+            '\u{d7}',
+            '\u{b7}',
+            '\u{25a0}',
+            '\u{2665}',
+            '\u{2b50}',
+            '\u{1f512}',
+            '#',
+            '@',
+            '$',
+            '%',
+            '^',
+            '&',
+            '~',
+            '|',
+            '?',
+            '!',
+            '-',
+            '=',
+        ] {
+            cases.push(format!("sid {glyph}{glyph}abcd {s}"));
+        }
+        for case in [
+            format!("sid \u{2022}abcd {s}"),
+            format!("sid \u{2605}abcd {s}"),
+            format!("sid \u{273e}abcd {s}"),
+            format!("sid #abcd {s}"),
+            format!("sid=\u{2022}\u{2022}abcd {s}"),
+            format!("sid/\u{2022}\u{2022}abcd {s}"),
+            format!("\u{2022}\u{2022}abcd {s}"),
+            format!("##abcd {s}"),
+            format!("\u{2605}abcd {s}"),
+            format!("/home/\u{2022}\u{2022}abcd {s}"),
+            format!("foo.\u{2022}\u{2022}abcd@example.com {s}"),
+            format!("/home/\u{2605}abcd {s}"),
+            format!("foo.\u{2605}abcd@example.com {s}"),
+        ] {
+            cases.push(case);
+        }
+        // C: UTF-8 percent whitespace, exact pw behind
+        // format/control joiners, form-space `+`.
+        for case in [
+            format!("mysid%c2%a0{s}"),
+            format!("pass%a0{s}"),
+            format!("cert%e2%80%83{s}"),
+            format!("dbpass%c2%a0{s}"),
+            format!("mycode%c2%a0{s}"),
+            format!("mysid%A0{s}"),
+            format!("sid%c2%a0{s}"),
+            format!("pw%c2%a0{s}"),
+            format!("mysid%25c2%25a0{s}"),
+            format!("foo%c2%a0redacted@example.com {s}"),
+            format!("mysid%e2%80%8b{s}"),
+            format!("mysid%c2%85{s}"),
+            format!("auth%e2%80%82{s}"),
+            format!("pw\u{200b}{s}"),
+            format!("pw\u{feff}{s}"),
+            format!("pw\u{b}{s}"),
+            format!("pw\u{c}{s}"),
+            format!("pw\u{85}{s}"),
+            format!("pw\u{200c}{s}"),
+            format!("pw\u{2060}{s}"),
+            format!("pass+{s}"),
+            format!("cert+{s}"),
+            format!("auth+{s}"),
+            format!("key+{s}"),
+            format!("sig+{s}"),
+            format!("pw+{s}"),
+            format!("token+{s}"),
+            format!("dbpass+{s}"),
+            format!("pass%2b{s}"),
+            format!("pass&plus;{s}"),
+            format!("pass\\u002b{s}"),
+            format!("pass\u{ff0b}{s}"),
+            format!("theme=dark,pass+{s}"),
+        ] {
+            cases.push(case);
+        }
+        // D: symmetric quote/modifier blocks carry state,
+        // plain and marker-first.
+        for cp in (0x2b0..=0x2ff)
+            .chain(0x2e00..=0x2e7f)
+            .chain(0xa700..=0xa71f)
+            .chain(0x1f650..=0x1f67f)
+            .chain([0x55a, 0x5f3, 0x5f4, 0xa788, 0xa78b])
+        {
+            let Some(c) = char::from_u32(cp) else {
+                continue;
+            };
+            cases.push(format!("sid={c}hunterx {s}{c}"));
+            cases.push(format!("sid={c}[masked] hunterx {s}{c}"));
+        }
+        for case in &cases {
+            let out = redact_secret_tokens(case);
+            assert!(!out.contains(s), "leaked in {case:?} -> {out:?}");
+            assert!(!out.contains("hunter"), "tail leaked {case:?} -> {out:?}");
+            assert!(contains_secret(case), "contains parity {case:?}");
+            let capped = redact_before_cap(case, 300);
+            assert!(!capped.contains(s), "cap leaked in {case:?} -> {capped:?}");
+            assert!(
+                !capped.contains("hunter"),
+                "cap tail {case:?} -> {capped:?}"
+            );
+        }
+        // Uppercase follower: opaque-token redaction must
+        // not mask the encoded-whitespace/form judgement.
+        let upper = "SECRETVALUE";
+        for case in [
+            format!("mysid%c2%a0{upper}"),
+            format!("pass%a0{upper}"),
+            format!("cert%e2%80%83{upper}"),
+            format!("pw\u{200b}{upper}"),
+            format!("pw\u{feff}{upper}"),
+            format!("pw\u{b}{upper}"),
+            format!("pw\u{85}{upper}"),
+            format!("pass+{upper}"),
+            format!("cert+{upper}"),
+            format!("code\u{200b}{upper}"),
+            format!("api\u{200b}{upper}"),
+            format!("hidden/true pw {upper}"),
+            format!("hidden/true api-key {upper}"),
+            format!("sid \u{2022}\u{2022}abcd {upper}"),
+            format!("sid=\u{2dd}hunterx {upper}\u{2dd}"),
+        ] {
+            let out = redact_secret_tokens(&case);
+            assert!(!out.contains(upper), "leaked in {case:?} -> {out:?}");
+            assert!(contains_secret(&case), "contains parity {case:?}");
+            let capped = redact_before_cap(&case, 300);
+            assert!(
+                !capped.contains(upper),
+                "cap leaked in {case:?} -> {capped:?}"
+            );
+        }
+        // A concatenated opaque value is consumed as the
+        // value, not chained as a key.
+        assert!(!redact_secret_tokens("tokenvalue SECRETVALUE123").contains("SECRETVALUE123"));
+        for innocent in [
+            "password-reset",
+            "code-review",
+            "code%20200",
+            "user%20profile",
+            "code+200",
+            "user+profile",
+            "a+b",
+            "c++",
+            "user@example.com",
+            "first.last@example.com",
+            "/home/user/app",
+            "https://user@example.com/theme/dark",
+            "the [redacted] file",
+            "hiddenvalley trail",
+            "**bold** text",
+            "2 ** 3",
+            "a * b",
+            "--verbose trail",
+            "well-known trail",
+            "hello\u{2014}world trail",
+            "caf\u{e9} trail",
+            "version 1.2.3",
+            "hidden=true trail",
+            "code 200",
+            "user profile",
+            "hidden/true trail",
+            "masked=false trail",
+        ] {
+            assert_eq!(redact_secret_tokens(innocent), innocent, "innocent changed");
+            assert!(!contains_secret(innocent), "contains innocent {innocent:?}");
+        }
+    }
+
+    #[test]
+    fn remy_2070_compound_joiner_entity_quote() {
+        let s = "hunter2secretvalue";
+        let mut cases: Vec<String> = Vec::new();
+        // (1) Marker assignment with any value spelling in
+        // front of a compound follower key.
+        for assignment in [
+            "hidden:1",
+            "xxx/1",
+            "hidden=maybe",
+            "hidden=2",
+            "hidden=unknown",
+            "hidden=yesplease",
+            "hidden=truely",
+            "hidden=truex",
+            "masked=partial",
+            "masked=0x",
+            "masked=1x",
+            "masked=01",
+            "masked=00",
+            "masked=1_0",
+            "masked=1.0",
+            "masked=1e0",
+            "masked=+1",
+            "masked=-1",
+            "visible=1",
+            "nonsecret=1",
+            "public=1",
+            "protected=1",
+            "concealed=1",
+            "omitted=1",
+            "hidden/unknown",
+            "foo.visible=1",
+        ] {
+            cases.push(format!("{assignment} tokenvalue1 {s}"));
+            cases.push(format!("{assignment} authvalue {s}"));
+        }
+        cases.push(format!("hidden=true/redacted {s}"));
+        cases.push(format!("hidden=redacted {s}"));
+        cases.push(format!("visible=tokenvalue {s}"));
+        // (2) Concatenated compound prefixes are generative
+        // over the secret-segment vocabulary.
+        for key in [
+            "authvalue",
+            "keyvalue",
+            "pwvalue",
+            "sidvalue",
+            "passvalue",
+            "passwdvalue",
+            "pwdvalue",
+            "certvalue",
+            "otpvalue",
+            "pinvalue",
+            "authhash",
+            "keydata",
+            "pwdata",
+            "tokenvalue1",
+        ] {
+            cases.push(format!("{key} {s}"));
+            cases.push(format!("hidden/true {key} {s}"));
+            cases.push(format!("{key}={s}"));
+        }
+        // (3) Exact pass/cert behind generic joiners, named
+        // whitespace entities, repeated/fullwidth plus, and
+        // mixed percent layers.
+        for joiner in [
+            '\u{2022}', '\u{2014}', '\u{b7}', '\u{a9}', '\u{ae}', '\u{b0}', '\u{2605}', '\u{273e}',
+            '\u{3001}', '\u{ff0b}', '\u{fe62}', '\u{2795}', '\u{2002}', '\u{2003}', '\u{2009}',
+            '\u{202f}', '\u{205f}', '\u{ad}',
+        ] {
+            cases.push(format!("pass{joiner}{s}"));
+            cases.push(format!("cert{joiner}{s}"));
+        }
+        for case in [
+            format!("pass++{s}"),
+            format!("cert++{s}"),
+            format!("pass&ensp;{s}"),
+            format!("pass&emsp;{s}"),
+            format!("cert&thinsp;{s}"),
+            format!("pass&hairsp;{s}"),
+            format!("pass&zwnj;{s}"),
+            format!("pass&ZeroWidthSpace;{s}"),
+            format!("cert&VeryThinSpace;{s}"),
+            format!("pass%2525c2%2525a0{s}"),
+            format!("mysid%c2%25a0{s}"),
+            format!("pass%c2%25a0{s}"),
+            format!("theme=dark,pass\u{2022}{s}"),
+        ] {
+            cases.push(case);
+        }
+        // (4) Sk spacing-accent symmetric quotes.
+        for c in [
+            '\u{a8}', '\u{af}', '\u{b8}', '\u{384}', '\u{385}', '\u{ff3e}', '\u{ffe3}', '^',
+            '\u{a789}', '\u{a6}', '\u{1fbd}', '\u{2016}', '\u{3003}', '\u{30fc}',
+        ] {
+            cases.push(format!("sid={c}hunterx {s}{c}"));
+            cases.push(format!("sid={c}[masked] hunterx {s}{c}"));
+        }
+        for case in &cases {
+            let out = redact_secret_tokens(case);
+            assert!(!out.contains(s), "leaked in {case:?} -> {out:?}");
+            assert!(!out.contains("hunter"), "tail leaked {case:?} -> {out:?}");
+            assert!(contains_secret(case), "contains parity {case:?}");
+            let capped = redact_before_cap(case, 300);
+            assert!(!capped.contains(s), "cap leaked in {case:?} -> {capped:?}");
+            assert!(
+                !capped.contains("hunter"),
+                "cap tail {case:?} -> {capped:?}"
+            );
+        }
+        let upper = "SECRETVALUE";
+        for case in [
+            format!("hidden:1 tokenvalue1 {upper}"),
+            format!("authvalue {upper}"),
+            format!("pass\u{2022}{upper}"),
+            format!("cert\u{2014}{upper}"),
+            format!("pass++{upper}"),
+            format!("pass&ensp;{upper}"),
+            format!("pass%2525c2%2525a0{upper}"),
+            format!("sid=\u{a8}hunterx {upper}\u{a8}"),
+        ] {
+            let out = redact_secret_tokens(&case);
+            assert!(!out.contains(upper), "leaked in {case:?} -> {out:?}");
+            assert!(contains_secret(&case), "contains parity {case:?}");
+            let capped = redact_before_cap(&case, 300);
+            assert!(
+                !capped.contains(upper),
+                "cap leaked in {case:?} -> {capped:?}"
+            );
+        }
+        for innocent in [
+            "password-reset",
+            "pass-reset",
+            "auth-login",
+            "key-name",
+            "token.txt",
+            "sid_value",
+            "code-review",
+            "keynote trail",
+            "author trail",
+            "secretary@example.com",
+            "signal trail",
+            "certificate trail",
+            "passing trail",
+            "tokenize trail",
+            "passwordless trail",
+            "hidden=true trail",
+            "hidden=maybe trail",
+            "visible=1 trail",
+            "theme=dark trail",
+            "code 200",
+            "user profile",
+            "the [redacted] file",
+            "hiddenvalley trail",
+        ] {
+            assert_eq!(redact_secret_tokens(innocent), innocent, "innocent changed");
+            assert!(!contains_secret(innocent), "contains innocent {innocent:?}");
+        }
+    }
+
+    #[test]
+    fn remy_2083_compound_joiner_quote_flood() {
+        let s = "hunter2secretvalue";
+        let mut cases: Vec<String> = Vec::new();
+        // A: concatenated/glued judgement is generative
+        // over the whole secret-segment vocabulary, any
+        // remainder/suffix, standalone and as a
+        // marker-assignment follower.
+        for key in [
+            "authpayload",
+            "keypayload",
+            "sidpayload",
+            "passpayload",
+            "certpayload",
+            "authvaluex",
+            "authvalue1s",
+            "keyvaluex",
+            "authbody",
+            "sidinput",
+            "pwbody",
+            "keyitem",
+            "authstuff",
+            "sidraw",
+            "passplain",
+            "keyactual",
+            "authfull",
+            "sidparam",
+            "keyarg",
+            "myotp",
+            "mypin",
+            "mysessionid",
+            "myapi",
+            "myuser",
+            "myrefresh",
+            "myprivate",
+        ] {
+            cases.push(format!("{key} {s}"));
+            cases.push(format!("hidden:1 {key} {s}"));
+            cases.push(format!("hidden=maybe {key} {s}"));
+            cases.push(format!("{key}={s}"));
+        }
+        // B: exact pass/cert behind generic joiners redact
+        // plain values; unknown named entities judge as
+        // generic joiners; weak assignment runs redact.
+        for case in [
+            "pass\u{2022}hunterx".to_string(),
+            "cert\u{2014}hunterx".to_string(),
+            "pass\u{2022}secretvalue".to_string(),
+            "pass\u{2022}\u{2022}hunterx".to_string(),
+            "pass;hunterx".to_string(),
+            "cert,hunterx".to_string(),
+            "api\u{2022}hunterx".to_string(),
+            "code\u{2022}hunterx".to_string(),
+            format!("pass&bull;{s}"),
+            format!("cert&middot;{s}"),
+            format!("pass&copy;{s}"),
+            format!("pass&reg;{s}"),
+            format!("pass&deg;{s}"),
+            format!("pass&star;{s}"),
+            format!("pass&sect;{s}"),
+            format!("pass&para;{s}"),
+            format!("pass&dagger;{s}"),
+            format!("pass&hellip;{s}"),
+            format!("pass&laquo;{s}"),
+            format!("pass&ENSP;{s}"),
+            format!("pass&BULL;{s}"),
+            "pass&#8226;hunterx".to_string(),
+            format!("api=={s}"),
+            "api==hunterx".to_string(),
+            "api:=hunterx".to_string(),
+            "api=>hunterx".to_string(),
+            format!("au.thpayload {s}"),
+            format!("tok.enpayload {s}"),
+            format!("my.api@example.com {s}"),
+            format!("user.profile@example.com {s}"),
+            format!("code.review@example.com {s}"),
+            "pass-hunterx".to_string(),
+            "pass.hunterx".to_string(),
+            "pass_hunterx".to_string(),
+            "api=hunterx".to_string(),
+            "refresh=hunterx".to_string(),
+            "private=hunterx".to_string(),
+            "api;hunterx".to_string(),
+            "api,hunterx".to_string(),
+            format!("sid=\u{2020}\u{2020}hunterx {s}\u{2020}\u{2020}"),
+            format!("pass+++hunterx {s}"),
+            "api===hunterx".to_string(),
+            "auth&bull;hunterx".to_string(),
+            "sid-hunterx".to_string(),
+            "pw-hunterx".to_string(),
+            "auth-hunterx".to_string(),
+            "key-hunterx".to_string(),
+            "cert.hunterx".to_string(),
+        ] {
+            cases.push(case);
+        }
+        // C: symmetric-quote judgement is generative over
+        // punctuation/symbol heads, plain and marker-first.
+        for c in [
+            '\u{2020}', '\u{2021}', '\u{2022}', '\u{2026}', '\u{2038}', '\u{203e}', '\u{2042}',
+            '\u{2047}', '\u{2055}', '\u{a720}', '\u{a721}', '\u{16ed}', '\u{2605}', '\u{25cf}',
+            '!', '?', '#', '$', '@', '~', '|', '%', '^', '&', '*', '+', '-', '.', '/', '\\', ':',
+            ';', ',', '=', '_',
+        ] {
+            cases.push(format!("sid={c}hunterx {s}{c}"));
+            cases.push(format!("sid={c}[masked] hunterx {s}{c}"));
+        }
+        for case in &cases {
+            let out = redact_secret_tokens(case);
+            assert!(!out.contains(s), "leaked in {case:?} -> {out:?}");
+            assert!(!out.contains("hunter"), "tail leaked {case:?} -> {out:?}");
+            assert!(contains_secret(case), "contains parity {case:?}");
+            let capped = redact_before_cap(case, 300);
+            assert!(!capped.contains(s), "cap leaked in {case:?} -> {capped:?}");
+            assert!(
+                !capped.contains("hunter"),
+                "cap tail {case:?} -> {capped:?}"
+            );
+        }
+        let upper = "SECRETVALUE";
+        for case in [
+            format!("authpayload {upper}"),
+            format!("hidden:1 authpayload {upper}"),
+            format!("myotp {upper}"),
+            format!("pass&bull;{upper}"),
+            format!("api=={upper}"),
+            format!("sid=\u{2020}hunterx {upper}\u{2020}"),
+            format!("sid=!hunterx {upper}!"),
+        ] {
+            let out = redact_secret_tokens(&case);
+            assert!(!out.contains(upper), "leaked in {case:?} -> {out:?}");
+            assert!(contains_secret(&case), "contains parity {case:?}");
+            let capped = redact_before_cap(&case, 300);
+            assert!(
+                !capped.contains(upper),
+                "cap leaked in {case:?} -> {capped:?}"
+            );
+        }
+        // D: separator floods stay linear and unchanged
+        // (strength judged before any remaining-token trim,
+        // last segment extracted in O(segment)).
+        for flood in [
+            "@".repeat(16_384),
+            "/".repeat(16_384),
+            "a@".repeat(8_192),
+            "a/".repeat(8_192),
+        ] {
+            assert_eq!(redact_secret_tokens(&flood), flood);
+            assert!(!contains_secret(&flood));
+            let _ = redact_before_cap(&flood, 300);
+        }
+        for innocent in [
+            "password-reset",
+            "pass-reset",
+            "auth-login",
+            "key-name",
+            "token.txt",
+            "sid_value",
+            "code-review",
+            "keynote trail",
+            "keyboard trail",
+            "author trail",
+            "secretary@example.com",
+            "signal trail",
+            "certificate trail",
+            "passing trail",
+            "basically trail",
+            "monkey banana",
+            "hotkey banana",
+            "code=200",
+            "api=endpoint",
+            "code 200",
+            "user profile",
+            "user@example.com",
+            "first.last@example.com",
+            "author@example.com",
+            "keynote@example.com",
+            "https://user@example.com/theme/dark",
+            "/home/user/app",
+            "/private/tmp/A.app",
+            "the [redacted] file",
+            "hiddenvalley trail",
+            "version 1.2.3",
+        ] {
+            assert_eq!(redact_secret_tokens(innocent), innocent, "innocent changed");
+            assert!(!contains_secret(innocent), "contains innocent {innocent:?}");
+        }
+    }
+
+    #[test]
+    fn remy_2094_flood_spaced_assignment_exemption_suffix() {
+        let s = "hunter2secretvalue";
+        let mut cases: Vec<String> = Vec::new();
+        // Spaced assignment runs: a separator token/run in
+        // value position is never the credential, and an
+        // assignment spelling after a weak key keeps the
+        // assignment context for its plain value.
+        for case in [
+            "pass= =hunterx",
+            "pass: :hunterx",
+            "api= =hunterx",
+            "api = = hunterx",
+            "api := hunterx",
+            "api => hunterx",
+            "api = hunterx",
+            "api =hunterx",
+            "pass = = hunterx",
+            "token= =hunterx",
+            "hidden:1 sid = hunterx",
+            "pass= &#61;hunterx",
+            "api &equals; hunterx",
+            "pass= =tokenvalue hunterx",
+            "tokenlessx=hunterx",
+            "passwordlessx hunterx",
+            "pass-reset-2024hunterx",
+        ] {
+            cases.push(case.to_string());
+        }
+        // Exemption-suffix compounds: less/ize/ise/ary
+        // residue beyond the exact innocent spelling is a
+        // credential key, standalone, in assignment, and
+        // as a marker-assignment follower (innocent
+        // compounds included: they must not shield).
+        for key in [
+            "tokenless",
+            "secretless",
+            "authless",
+            "passless",
+            "sidless",
+            "keyless",
+            "certless",
+            "jwtless",
+            "otpless",
+            "pinless",
+            "sessionless",
+            "cookieless",
+            "tokenise",
+            "secretise",
+            "authise",
+            "passise",
+            "tokenizex",
+            "secretaryx",
+            "authary",
+            "passary",
+            "keyary",
+            "author",
+            "secretary",
+            "passwordless",
+        ] {
+            cases.push(format!("hidden:1 {key} hunterx"));
+            cases.push(format!("hidden:1 {key} {s}"));
+        }
+        for key in [
+            "tokenless",
+            "secretless",
+            "authless",
+            "passless",
+            "sidless",
+            "keyless",
+            "certless",
+            "jwtless",
+            "otpless",
+            "pinless",
+            "sessionless",
+            "cookieless",
+            "tokenise",
+            "secretise",
+            "authise",
+            "passise",
+            "tokenizex",
+            "secretaryx",
+            "authary",
+            "passary",
+            "keyary",
+        ] {
+            cases.push(format!("{key}=hunterx"));
+            cases.push(format!("{key} hunterx"));
+        }
+        cases.push("tokenless SECRETVALUE123".to_string());
+        // Ordinary-suffix tails: the exemption covers the
+        // exact ordinary suffix only, never a tail behind
+        // it, in hyphen/dot/underscore and assignment form.
+        for case in [
+            "pass-reset-hunterx",
+            "pass-reset=hunterx",
+            "auth-login-hunterx",
+            "cert-file-hunterx",
+            "pass_value_hunterx",
+            "pass.value.hunterx",
+            "password-reset-hunterx",
+            "api=endpoint-hunterx",
+            "api=true-hunterx",
+            "code=200-hunterx",
+        ] {
+            cases.push(case.to_string());
+        }
+        for case in &cases {
+            let out = redact_secret_tokens(case);
+            assert!(!out.contains(s), "leaked in {case:?} -> {out:?}");
+            assert!(!out.contains("hunter"), "tail leaked {case:?} -> {out:?}");
+            assert!(contains_secret(case), "contains parity {case:?}");
+            let capped = redact_before_cap(case, 300);
+            assert!(!capped.contains(s), "cap leaked in {case:?} -> {capped:?}");
+            assert!(
+                !capped.contains("hunter"),
+                "cap tail {case:?} -> {capped:?}"
+            );
+        }
+        // Separator/entity/percent/alternating floods stay
+        // linear and unchanged, capped sink included.
+        for flood in [
+            "&".repeat(16_384),
+            "a&".repeat(8_192),
+            "a%".repeat(8_192),
+            "%".repeat(16_384),
+            "#".repeat(16_384),
+            ";".repeat(16_384),
+            "a@".repeat(8_192),
+            "\u{2022}".repeat(4_096),
+            "&bull;".repeat(4_096),
+            "%25".repeat(8_192),
+            "a;".repeat(8_192),
+            "a#".repeat(8_192),
+            "&amp;".repeat(4_096),
+            "%2f".repeat(8_192),
+        ] {
+            assert_eq!(redact_secret_tokens(&flood), flood);
+            assert!(!contains_secret(&flood));
+            let _ = redact_before_cap(&flood, 300);
+        }
+        for innocent in [
+            "password-reset",
+            "pass-reset",
+            "auth-login",
+            "cert-file",
+            "pass_value",
+            "key-name",
+            "token.txt",
+            "sid_value",
+            "code-review",
+            "api=endpoint",
+            "api=true",
+            "api = endpoint",
+            "code=200",
+            "code 200",
+            "user profile",
+            "passwordless trail",
+            "tokenize trail",
+            "secretary banana",
+            "author trail",
+            "keynote trail",
+            "user@example.com",
+            "secretary@example.com",
+            "/home/user/app",
+            "the [redacted] file",
+            "hiddenvalley trail",
+        ] {
+            assert_eq!(redact_secret_tokens(innocent), innocent, "innocent changed");
+            assert!(!contains_secret(innocent), "contains innocent {innocent:?}");
+        }
+    }
+
+    #[test]
+    fn remy_2101_ordinary_assignment_follower_format_quote() {
+        let s = "hunter2secretvalue";
+        let mut cases: Vec<String> = Vec::new();
+        // Long strong key + ordinary/metadata tail: one
+        // judgement for short and long keys, assignment and
+        // hyphen/dot/underscore tail forms alike.
+        for key in ["password", "token", "secret"] {
+            for tail in [
+                "field", "entry", "change", "mode", "kind", "data", "ready", "enabled", "disabled",
+                "only", "ring", "manager", "payload",
+            ] {
+                cases.push(format!("{key}-{tail}=hunterx"));
+                cases.push(format!("{key}-{tail}-hunterx"));
+                cases.push(format!("{key}_{tail}_hunterx"));
+                cases.push(format!("{key}.{tail}.hunterx"));
+                cases.push(format!("{key}-{tail}={s}"));
+            }
+        }
+        for case in [
+            "tokenvalue-field=hunterx",
+            "authvalue-field=hunterx",
+            "password-field hunterx",
+        ] {
+            cases.push(case.to_string());
+        }
+        // Spaced/encoded double assignment, arrows, and
+        // compound assigns: separator-run judgement is
+        // category-generative, entity/percent spellings and
+        // unicode assignment glyphs included.
+        for case in [
+            "pass:= = hunterx",
+            "pass=< > hunterx",
+            "pass &#61; &#61; hunterx",
+            "pass%3d%20%3d hunterx",
+            "pass%3d%3d hunterx",
+            "password-->hunterx",
+            "token-=hunterx",
+            "secret-->hunterx",
+            "api->hunterx",
+            "api+=hunterx",
+            "api-=hunterx",
+            "api/=hunterx",
+            "api*=hunterx",
+            "api%=hunterx",
+            "api=&#61; hunterx",
+            "api &#61; hunterx",
+            "pass := = hunterx",
+            "pass -> hunterx",
+            "api -> hunterx",
+            "api += hunterx",
+            "hidden:1 pass:= = hunterx",
+        ] {
+            cases.push(case.to_string());
+        }
+        for glyph in [
+            '\u{2254}', '\u{2255}', '\u{2236}', '\u{2a74}', '\u{2a75}', '\u{2192}', '\u{21d2}',
+            '\u{2261}', '\u{2248}',
+        ] {
+            cases.push(format!("api {glyph} hunterx"));
+            cases.push(format!("api{glyph}hunterx"));
+            cases.push(format!("pass {glyph} hunterx"));
+        }
+        // Marker-assignment follower shield: credential-
+        // adjacent spellings chain in follower position and
+        // judge in assignment, compounds included.
+        for key in [
+            "login",
+            "account",
+            "access",
+            "client",
+            "master",
+            "accountid",
+            "login-id",
+            "account-name",
+            "access-token",
+            "client-secret",
+            "master-key",
+            "loginvalue",
+            "accountvalue",
+            "mylogin",
+            "user-login",
+        ] {
+            cases.push(format!("hidden:1 {key} hunterx"));
+            cases.push(format!("hidden:1 {key} {s}"));
+            cases.push(format!("{key}=hunterx"));
+        }
+        // Cc/Cf symmetric-quote tails: control/format heads
+        // close with themselves, plain and marker-first.
+        for glyph in [
+            '\u{7f}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{202a}', '\u{2060}',
+            '\u{2066}', '\u{61c}', '\u{17b4}', '\u{17b5}', '\u{180b}', '\u{180f}', '\u{2800}',
+            '\u{ad}', '\u{feff}',
+        ] {
+            cases.push(format!("sid={glyph}hunterx {s}{glyph}"));
+            cases.push(format!("sid={glyph}[masked] hunter {s}{glyph}"));
+            cases.push(format!("sid {glyph}hunterx {s}{glyph}"));
+        }
+        for case in [
+            "login-page=hunterx",
+            "account-name=hunterx",
+            "user-profile=hunterx",
+            "code-review=hunterx",
+            "pass ->hunterx",
+            "sid +=hunterx hunter2secretvalue",
+            "sid ->hunterx hunter2secretvalue",
+            "api += hunterx",
+            "api ->hunterx",
+            "hidden:1 login-page hunterx",
+            "hidden:1 pagelogin hunterx",
+            "hidden:1 loginpage hunterx",
+            "sid=\u{200b} hunterx hunter2secretvalue\u{200b}",
+            "sid=! hunterx hunter2secretvalue!",
+            "password--> hunterx",
+            "api=endpoint-hunterx",
+            "access=denied-hunterx",
+        ] {
+            cases.push(case.to_string());
+        }
+        for case in &cases {
+            let out = redact_secret_tokens(case);
+            assert!(!out.contains(s), "leaked in {case:?} -> {out:?}");
+            assert!(!out.contains("hunter"), "tail leaked {case:?} -> {out:?}");
+            assert!(contains_secret(case), "contains parity {case:?}");
+            let capped = redact_before_cap(case, 300);
+            assert!(!capped.contains(s), "cap leaked in {case:?} -> {capped:?}");
+            assert!(
+                !capped.contains("hunter"),
+                "cap tail {case:?} -> {capped:?}"
+            );
+        }
+        for innocent in [
+            "password-reset",
+            "token.txt",
+            "auth-login",
+            "cert-file",
+            "pass_value",
+            "sid_value",
+            "code-review",
+            "sshd-keygen-wrapper",
+            "/usr/libexec/sshd-keygen-wrapper",
+            "login page",
+            "account settings",
+            "access denied",
+            "client name",
+            "master branch",
+            "login@example.com",
+            "account@example.com",
+            "access@example.com",
+            "client@example.com",
+            "master@example.com",
+            "api=endpoint",
+            "code=200",
+            "user profile",
+            "login=endpoint",
+            "access=denied",
+            "account=locked",
+            "the [redacted] file",
+        ] {
+            assert_eq!(redact_secret_tokens(innocent), innocent, "innocent changed");
+            assert!(!contains_secret(innocent), "contains innocent {innocent:?}");
+        }
     }
 
     #[cfg(unix)]
