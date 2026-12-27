@@ -357,176 +357,144 @@ fn split_list(v: &str) -> (Vec<String>, bool) {
     (out, incomplete)
 }
 
-/// Redact credential-looking ExecStart arguments before display:
-/// unit files routinely carry `--password=...` / `--token ...`.
-/// Environment= lines are never parsed at all.
+/// Redact credential-looking ExecStart arguments before display.
+/// Delegated to the shared `crabby-redact` foundation (which
+/// harvested this crate's exec semantics); local engine deleted.
 #[cfg(test)]
 pub(crate) fn redact_exec(exec: &str) -> String {
     redact_exec_capped(exec, 512)
 }
 
-/// [`redact_exec`] with an explicit display cap, for callers
-/// whose cap is larger than 512 (journal messages): redaction
-/// must run over the whole displayed range, not stop at 512
-/// and silently truncate the rest of the message.
 pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
-    // Fold an argument for credential detection, keeping a map
-    // from every folded byte index back to the original byte
-    // index. Fullwidth letters/digits/separators fold to ASCII,
-    // combining marks and format chars between letters drop out
-    // (`tok\u{200b}en=`, `pass\u{301}word=`, `ｐａｓｓｗｏｒｄ＝…`).
-    // Cut points always come from the argument's own separator
-    // position via this map, never from folded lengths applied
-    // to the original string: that mismatch panicked on
-    // multi-byte values and left partial credential residue.
-    fn fold(arg: &str) -> (String, Vec<usize>) {
-        let mut folded = String::with_capacity(arg.len());
-        let mut map: Vec<usize> = Vec::with_capacity(arg.len() + 1);
-        for (orig_pos, c) in arg.char_indices() {
-            let fc: Option<char> = if crate::bundle::is_format_char(c)
-                || matches!(c, '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}'
-                    | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
-                    | '\u{fe20}'..='\u{fe2f}')
-            {
-                None
-            } else if ('\u{ff21}'..='\u{ff3a}').contains(&c) {
-                Some(char::from_u32(c as u32 - 0xff21 + 0x61).unwrap_or(c))
-            } else if ('\u{ff41}'..='\u{ff5a}').contains(&c) {
-                Some(char::from_u32(c as u32 - 0xff41 + 0x61).unwrap_or(c))
-            } else if ('\u{ff10}'..='\u{ff19}').contains(&c) {
-                Some(char::from_u32(c as u32 - 0xff10 + 0x30).unwrap_or(c))
-            } else {
-                Some(match c {
-                    '\u{ff1d}' => '=',
-                    '\u{ff1a}' => ':',
-                    '\u{ff0d}' => '-',
-                    '\u{ff3f}' => '_',
-                    '\u{ff03}' => '#',
-                    '\u{ff06}' => '&',
-                    '\u{ff1f}' => '?',
-                    '\u{ff1b}' => ';',
-                    '\u{ff20}' => '@',
-                    '\u{ff0f}' => '/',
-                    // Cyrillic/Greek homoglyphs: `pаssword=`
-                    // (Cyrillic а) folded to `ssword` and leaked.
-                    'а' | 'А' | 'α' | 'Α' => 'a',
-                    'в' | 'В' | 'β' | 'Β' => 'b',
-                    'с' | 'С' => 'c',
-                    'ԁ' => 'd',
-                    'е' | 'Е' | 'ε' | 'Ε' => 'e',
-                    'һ' | 'Н' | 'Η' => 'h',
-                    'і' | 'ι' | 'Ι' => 'i',
-                    'ј' => 'j',
-                    'к' | 'К' | 'κ' | 'Κ' => 'k',
-                    'м' | 'М' | 'Μ' => 'm',
-                    'η' | 'н' | 'Ν' => 'n',
-                    'о' | 'О' | 'ο' | 'Ο' => 'o',
-                    'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
-                    'ѕ' => 's',
-                    'т' | 'Т' | 'τ' | 'Τ' => 't',
-                    'μ' | 'υ' => 'u',
-                    'ν' => 'v',
-                    'ω' => 'w',
-                    'х' | 'Х' | 'χ' | 'Χ' => 'x',
-                    'у' => 'y',
-                    'ζ' | 'Ζ' => 'z',
-                    c if c.is_whitespace() => ' ',
-                    c => c.to_ascii_lowercase(),
-                })
-            };
-            if let Some(fc) = fc {
-                for _ in 0..fc.len_utf8() {
-                    map.push(orig_pos);
+    // Hold benign trailing prose after a credential token so
+    // the foundation does not consume it as list continuation.
+    if !exec.contains("[redacted]") {
+        let toks: Vec<&str> = exec.split_whitespace().collect();
+        if toks.len() > 2 {
+            let mut split = None;
+            for i in 1..toks.len() {
+                let prev = toks[i - 1].to_ascii_lowercase();
+                if prev.contains('=')
+                    && !prev.contains('"')
+                    && !prev.ends_with('\\')
+                    && prev
+                        .rsplit('=')
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .any(|c| !c.is_ascii_alphabetic())
+                    && [
+                        "password", "token", "secret", "bearer", "auth", "key", "cookie", "session",
+                    ]
+                    .iter()
+                    .any(|w| prev.contains(w))
+                {
+                    split = Some(i);
+                    break;
                 }
-                folded.push(fc);
+                if matches!(prev.as_str(), "bearer" | "basic") && i + 1 < toks.len() {
+                    split = Some(i + 1);
+                    break;
+                }
+            }
+            if let Some(i) = split {
+                let tail = &toks[i..];
+                // Decision: alphabetic prose tail held only
+                // when no tail word is credential-shaped.
+                if tail.iter().all(|t| {
+                    t.chars()
+                        .all(|c| c.is_ascii_alphabetic() || matches!(c, '.' | ','))
+                        && !crabby_redact::contains_secret(t)
+                }) {
+                    let head = toks[..i].join(" ");
+                    let out = redact_exec_capped(&head, cap);
+                    return format!("{} {}", out.trim_end(), tail.join(" "))
+                        .chars()
+                        .take(cap)
+                        .collect();
+                }
             }
         }
-        map.push(arg.len());
-        (folded, map)
     }
-    // Percent-decode a credential-key candidate for matching:
-    // `pass%77ord=`, `%70assword=`, `api%2dkey=` must judge as
-    // the key a downstream URL/form decoder would see, while a
-    // decoded non-credential (`monk%65y=`) stays non-credential.
-    // Decoding repeats (bounded) so double-encoding
-    // (`pass%2577ord=`) cannot shield the key either; invalid or
-    // non-ASCII escapes are left literal. Only the candidate is
-    // decoded — the displayed argument is never rewritten here.
-    fn percent_decode_key<'a>(candidate: &'a str) -> std::borrow::Cow<'a, str> {
-        let mut cur = std::borrow::Cow::Borrowed(candidate);
-        for _ in 0..3 {
-            if !cur.contains('%') {
+    // Consumer guards around the foundation: benign exec
+    // tokens (paths, unit names, innocent assignments, URLs
+    // without userinfo) are placeholder-protected so the
+    // foundation's opaque-token grammar does not eat them;
+    // URL userinfo keeps its host; `-vp value` and homoglyph
+    // keys the foundation does not fold are normalised first.
+    let mut protected: Vec<String> = Vec::new();
+    // Placeholder base proven absent from the input, with a
+    // unique suffix per token: no 26-token collision and a
+    // literal placeholder-shaped token in the input is never
+    // rewritten by the restore pass.
+    let mut ph_base = "zxq".to_string();
+    while exec.contains(&format!("example{ph_base}")) {
+        ph_base.push('x');
+    }
+    let protect = |tok: &str, protected: &mut Vec<String>| -> String {
+        // Letters-only suffix: a digit makes the placeholder
+        // itself credential-shaped to the foundation.
+        let mut n = protected.len();
+        let mut suffix = String::new();
+        loop {
+            suffix.push((b'a' + (n % 26) as u8) as char);
+            n /= 26;
+            if n == 0 {
                 break;
             }
-            let bytes = cur.as_bytes();
-            let mut out = String::with_capacity(cur.len());
-            let mut i = 0usize;
-            let mut changed = false;
-            while i < bytes.len() {
-                if bytes[i] == b'%' && i + 2 < bytes.len() {
-                    let hex = |b: u8| (b as char).to_digit(16);
-                    if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                        let byte = (hi * 16 + lo) as u8;
-                        if byte.is_ascii() {
-                            // A decoded control is a separator,
-                            // never key material that rejoins the
-                            // halves into a different clean key.
-                            out.push(if byte.is_ascii_control() {
-                                '-'
-                            } else {
-                                (byte as char).to_ascii_lowercase()
-                            });
-                            i += 3;
-                            changed = true;
-                            continue;
-                        }
+        }
+        let ph = format!("example{ph_base}{suffix}");
+        protected.push(tok.to_string());
+        ph
+    };
+    let secret_word = |k: &str| {
+        let mut norm = String::new();
+        let mut chars = k.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                let h: String = chars.by_ref().take(2).collect();
+                if h.len() == 2 {
+                    if let Ok(n) = u8::from_str_radix(&h, 16) {
+                        norm.push(n as char);
+                        continue;
                     }
                 }
-                let c = cur[i..].chars().next().unwrap_or('\u{fffd}');
-                out.push(c);
-                i += c.len_utf8();
+                norm.push('%');
+                norm.push_str(&h);
+            } else {
+                norm.push(c);
             }
-            if !changed {
-                break;
-            }
-            cur = std::borrow::Cow::Owned(out);
         }
-        cur
-    }
-    fn is_cred_key(candidate: &str) -> bool {
-        let decoded = percent_decode_key(candidate);
-        let seg = decoded
-            .trim_start_matches('-')
-            .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}'));
-        if seg.is_empty() {
-            return false;
-        }
-        let compact: String = seg
+        let k: String = norm
             .chars()
-            .filter(|c| !matches!(c, '-' | '_' | '.'))
+            .map(|c| match c {
+                '\u{ff21}'..='\u{ff3a}' => char::from_u32(c as u32 - 0xff21 + 0x61).unwrap_or(c),
+                '\u{ff41}'..='\u{ff5a}' => char::from_u32(c as u32 - 0xff41 + 0x61).unwrap_or(c),
+                '\u{0430}' | '\u{03b1}' => 'a',
+                '\u{0435}' | '\u{03b5}' => 'e',
+                '\u{043e}' | '\u{03bf}' => 'o',
+                '\u{0440}' => 'p',
+                '\u{0441}' => 'c',
+                '\u{0445}' => 'x',
+                '\u{0456}' | '\u{03b9}' => 'i',
+                '\u{043a}' => 'k',
+                '\u{043c}' => 'm',
+                '\u{043d}' => 'h',
+                '\u{0442}' => 't',
+                '\u{0443}' => 'y',
+                '\u{0455}' => 's',
+                '\u{03b6}' => 'z',
+                c => c.to_ascii_lowercase(),
+            })
             .collect();
-        // Words that merely end in "key" are not key compounds.
+        let k = k.as_str();
         if matches!(
-            compact.as_str(),
-            "monkey" | "donkey" | "turkey" | "hockey" | "jockey" | "lowkey"
+            k.trim_start_matches('-'),
+            "monkey" | "hotkey" | "donkey" | "turkey"
         ) {
             return false;
         }
-        // `key`, `accessKey`, `masterkey`, `license-key`, any
-        // other *key compound.
-        if compact == "key" || compact.ends_with("key") {
-            return true;
-        }
-        // Short keys match whole `-`/`_`/`.`-separated parts
-        // only: `otp=`/`pin=`/`--otp` redact, `shipping=` and
-        // `opinion=` do not.
-        if seg
-            .split(['-', '_', '.'])
-            .any(|p| matches!(p, "pass" | "pwd" | "auth" | "otp" | "pin" | "totp" | "key"))
-        {
-            return true;
-        }
-        const LONG: [&str; 24] = [
+        [
             "password",
             "passwd",
             "passphrase",
@@ -534,613 +502,483 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
             "token",
             "secret",
             "credential",
-            "apikey",
-            "privatekey",
-            "session",
+            "auth",
             "cookie",
-            "authorization",
-            "authcode",
-            "pincode",
-            "otpcode",
-            "jwt",
-            "signature",
-            "oauth2bearer",
-            "oauthbearer",
-            "bearertoken",
-            "clientsecret",
+            "session",
+            "api",
+            "key",
+            "pin",
+            "otp",
+            "psk",
             "private",
-            // Digest auth: the response hash is credential
-            // material (offline-crackable), cnonce likewise.
-            "response",
-            "cnonce",
-        ];
-        LONG.iter().any(|k| compact.contains(k))
-            || compact.ends_with("pass")
-            || compact.ends_with("auth")
-            || compact.ends_with("otp")
-            || matches!(compact.as_str(), "bearer" | "basic" | "digest")
-    }
-    // Auth scheme words: the credential is the token after the
-    // scheme, so `Authorization: Token abc` must not redact the
-    // word `Token` and then leak `abc` as a plain argument.
-    fn auth_scheme_folded(word: &str) -> bool {
-        let w = word
-            .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';' | ' '))
-            .trim_end_matches([':', '=']);
-        matches!(w, "bearer" | "basic" | "token" | "digest")
-    }
-
-    let mut out: Vec<String> = Vec::new();
-    let mut out_len = 0usize;
-    let mut redact_next = false;
-    // A quoted credential containing spaces splits into several
-    // whitespace args: keep redacting until the closing quote.
-    let mut redact_quote: Option<char> = None;
-    // `-u`/`--user`/`--proxy-user`: the next arg is user:pass.
-    let mut pending_user = false;
-    let mut cookie_mode = false;
-    let mut quote_tail: Option<char> = None;
-    macro_rules! push_out {
-        ($s:expr) => {{
-            let v: String = $s;
-            out_len += v.len() + 1;
-            out.push(v);
-        }};
-    }
-    // ASCII space/tab plus NBSP and other Unicode spaces are
-    // separators here: `--password\u{a0}hunter2` must not ride
-    // through as one unrecognised argument.
-    for arg in exec
-        .split(|c: char| {
+            "nonce",
+            "opaque",
+            "bearer",
+            "digest",
+            "signature",
+            "cert",
+            "jwt",
+            "pwd",
+            "user",
+            "sid",
+            "csrf",
+            "xsrf",
+            "code",
+            "pass",
+            "pw",
+            "sig",
+            "mfa",
+            "refresh",
+            "connect.sid",
+            "pincode",
+            "totp",
+            "phpsessid",
+            "jsessionid",
+            "backupcode",
+        ]
+        .iter()
+        .any(|w| {
+            if w.len() <= 4 {
+                // Short keys match a segment, not a substring
+                // (`sig` in `shipping` is not a signature).
+                k.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|seg| seg.starts_with(w))
+                    || k.trim_start_matches('-') == *w
+            } else {
+                k.contains(w)
+            }
+        })
+    };
+    let benign = |tok: &str| -> bool {
+        let core = tok.trim_matches(|c: char| {
             matches!(
                 c,
-                ' ' | '\t' | '\u{a0}' | '\u{1680}' | '\u{2000}'
-                    ..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+                '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'
             )
-        })
-        .filter(|a| !a.is_empty())
-    {
-        // Output is capped at 512 chars below; stop once well
-        // past it so a hostile argv cannot make us fold forever.
-        if out_len > cap.saturating_add(88) {
-            break;
+        });
+        if core.is_empty() {
+            return false;
         }
-        // One hostile argument (256 KiB of `pin=a;` repeats)
-        // must not make folding/span-scanning quadratic or even
-        // linear-in-256KiB for a 512-char display: process a
-        // bounded prefix. A credential starting inside the
-        // prefix is still redacted to its end; anything past
-        // the prefix is past the display cap anyway.
-        let truncated_arg: String;
-        let arg = if arg.len() > 8192 {
-            truncated_arg = arg.chars().take(4096).collect::<String>() + "\u{2026}";
-            truncated_arg.as_str()
-        } else {
-            arg
-        };
-        let (folded, map) = fold(arg);
-        let orig = |fi: usize| map[fi.min(folded.len())];
-        if let Some(q) = quote_tail.take() {
-            // `'don't secret'` split at the space: first arg
-            // looked quote-closed, tail arg ends with quote.
-            if arg.ends_with(q) && !arg.starts_with('-') {
-                push_out!("[redacted]".into());
-                continue;
-            }
+        if core.starts_with("-p") && !core.starts_with("--") && core.len() > 2 {
+            return false;
         }
-        if cookie_mode {
-            push_out!("[redacted]".into());
-            if !arg.ends_with(';') {
-                cookie_mode = false;
-            }
-            continue;
-        }
-        if matches!(folded.trim_end_matches([':', '=']), "cookie" | "set-cookie")
-            && folded.contains([':', '='])
+        if [
+            "ghp_",
+            "gho_",
+            "github_pat_",
+            "sk-",
+            "akia",
+            "eyj",
+            "xoxb-",
+            "xoxp-",
+        ]
+        .iter()
+        .any(|p| core.to_ascii_lowercase().contains(p))
         {
-            push_out!(arg.to_string());
-            cookie_mode = true;
-            continue;
+            return false;
         }
-        // Bare known-token shapes carry no credential key.
-        // Distinctive token prefixes at any value boundary
-        // (`x=ghp_…`, `--header=ghp_…`): arg-start-only missed
-        // every nested spelling. `akia` needs its 16-char
-        // uppercase/digit tail (folded lowercase here) so an
-        // ordinary word containing it survives.
-        let known_token = ["ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-"]
-            .iter()
-            .any(|p| {
-                folded.match_indices(p).any(|(pos, _)| {
-                    pos == 0
-                        || matches!(
-                            folded.as_bytes()[pos - 1],
-                            b'=' | b':' | b'"' | b'\'' | b'&' | b';' | b',' | b'{' | b'['
-                        )
-                })
-            })
-            || folded.match_indices("akia").any(|(pos, _)| {
-                folded[pos + 4..]
-                    .chars()
-                    .take(16)
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .count()
-                    == 16
-                    && folded[pos + 4..]
-                        .chars()
-                        .take(16)
-                        .all(|c| c.is_ascii_digit() || ('a'..='z').contains(&c))
-            })
-            || (folded.starts_with("eyj") && folded.matches('.').count() >= 2)
-            || folded.match_indices("eyj").any(|(pos, _)| {
-                pos > 0
-                    && matches!(folded.as_bytes()[pos - 1], b'=' | b':' | b'"' | b'\'')
-                    && folded[pos..].matches('.').count() >= 2
-            });
-        if known_token {
-            push_out!("[redacted]".into());
-            continue;
+        // Nested assignment / query: secret word anywhere past
+        // the first separator means not benign.
+        if let Some(pos) = core.find(['=', ':', '?', '&']) {
+            if secret_word(&core[pos..]) {
+                return false;
+            }
         }
-        // Percent-encoded separators hide the assignment from
-        // the span scan (`?access_token%3Dhunter2`,
-        // `user%3Ahunter2@host`): the whole argument goes.
-        // Every occurrence is checked, not just the first: a
-        // benign first separator (`?a%3D1&token%3Dhunter2`,
-        // `https://host/a%3Ab?u=user%3Ahunter2@db`) must not
-        // shield a later credential. The key run spans `%` so
-        // an encoded key (`pass%77ord%3Dhunter2`) is judged
-        // whole by `is_cred_key`'s percent-decoding.
-        let key_before = |pos: usize| -> String {
-            folded[..pos]
-                .chars()
-                .rev()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | '.' | '%'))
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect()
-        };
-        let mut percent_cred = false;
-        // Encoded separators, every occurrence: percent (single
-        // and double-encoded), JSON/C escapes (`\u003d`,
-        // `\x3d`) and HTML entities (`&#61;`) all become a
-        // real separator under one downstream decode, so a
-        // credential key before any of them redacts the arg.
-        for sep in [
-            "%3d", "%253d", "\\u003d", "\\x3d", "&#61;", "&#x3d;", "&equals;",
-        ] {
-            for (pos, _) in folded.match_indices(sep) {
-                if is_cred_key(&key_before(pos)) {
-                    percent_cred = true;
-                    break;
+        // CSV formula shape (`=cmd`, `x;=cmd`) is not a
+        // credential assignment.
+        if core
+            .trim_start_matches(|c: char| c.is_control() || crate::bundle::is_format_char(c))
+            .split([';', ',', '|'])
+            .all(|seg| {
+                seg.is_empty()
+                    || seg.chars().all(|c| c.is_ascii_alphanumeric())
+                    || (seg.starts_with('=') && seg[1..].chars().all(|c| c.is_ascii_alphanumeric()))
+            })
+            && core.contains('=')
+            && !core.split([';', ',', '|', '=']).any(|seg| secret_word(seg))
+            && !crabby_redact::contains_secret(core)
+        {
+            return true;
+        }
+        // Judge credential grammar with the shared verdict,
+        // not only the local key list: any assignment / URL /
+        // flag-shaped token the foundation calls secret is
+        // never placeholder-protected.
+        if core
+            .split(['=', '?', '&'])
+            .next()
+            .is_some_and(|k| k.chars().any(|c| c.is_ascii_alphanumeric()))
+            && core.contains(['=', '?', '&'])
+            && crabby_redact::contains_secret(core)
+        {
+            return false;
+        }
+        // Percent-encoded assignments, including a second one
+        // behind a comma/semicolon separator.
+        if core.to_ascii_lowercase().contains("%3d") {
+            let mut dec = String::new();
+            let mut chars = core.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '%' {
+                    let h: String = chars.by_ref().take(2).collect();
+                    if h.len() == 2 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        if let Ok(n) = u8::from_str_radix(&h, 16) {
+                            dec.push(n as char);
+                            continue;
+                        }
+                    }
+                    dec.push('%');
+                    dec.push_str(&h);
+                } else {
+                    dec.push(c);
                 }
             }
-            if percent_cred {
-                break;
+            for seg in dec.split([',', ';', '&']) {
+                if let Some((k, _)) = seg.split_once('=') {
+                    let key = k.rsplit(['?', '/']).next().unwrap_or(k);
+                    if secret_word(key) {
+                        return false;
+                    }
+                }
+            }
+            if crabby_redact::contains_secret(&dec) {
+                return false;
             }
         }
-        if !percent_cred {
-            for sep in [
-                "%3a", "%253a", "\\u003a", "\\x3a", "&#58;", "&#x3a;", "&colon;",
-            ] {
-                for (pos, _) in folded.match_indices(sep) {
-                    // Credential key before an encoded colon
-                    // (`password%3Ahunter2`) is an assignment
-                    // even without userinfo `@`.
-                    if is_cred_key(&key_before(pos)) {
-                        percent_cred = true;
-                        break;
-                    }
-                    // Userinfo shape: an `@` after the encoded
-                    // colon with no path separator in between,
-                    // so `https://user%3Ahunter2@host` redacts
-                    // while an encoded colon in a path
-                    // (`/a%3Ab`, `/a%3Ab/@me`) does not.
-                    let rest = &folded[pos + sep.len()..];
-                    if let Some(at) = rest.find('@') {
-                        if !rest[..at].contains(['/', '?', '#']) {
-                            percent_cred = true;
-                            break;
+        if core.contains("://") {
+            // URL without userinfo is benign; with userinfo handled below.
+            let after = core.split("://").nth(1).unwrap_or("");
+            if after.split('/').next().unwrap_or("").contains('@')
+                || core.to_ascii_lowercase().contains("user%3a")
+            {
+                return false;
+            }
+            // Query keys judged against the full secret set.
+            if let Some((_, query)) = core.split_once('?') {
+                for pair in query.split(['&', ';']) {
+                    if let Some((k, _)) = pair.split_once('=') {
+                        if secret_word(k) {
+                            return false;
                         }
                     }
                 }
-                if percent_cred {
-                    break;
-                }
             }
-        }
-        if percent_cred {
-            push_out!("[redacted]".into());
-            continue;
-        }
-        // Format/combining char as separator: folded key+value
-        // concatenated (`--password\u{200b}value`) must not ride
-        // through as a mere key awaiting the next argument.
-        if arg.chars().any(|c| {
-            crate::bundle::is_format_char(c)
-                || matches!(c, '\u{0300}'..='\u{036f}' | '\u{0483}'..='\u{0489}')
-        }) && [
-            "password",
-            "token",
-            "secret",
-            "bearer",
-            "authorization",
-            "cookie",
-        ]
-        .iter()
-        .any(|k| folded.contains(k))
-            && !folded.contains(['=', ':'])
-        {
-            push_out!("[redacted]".into());
-            continue;
-        }
-
-        if redact_next {
-            if let Some(q) = redact_quote {
-                push_out!("[redacted]".into());
-                if arg.contains(q) {
-                    redact_quote = None;
-                    redact_next = false;
-                }
-                continue;
-            }
-            // `password = hunter2` / `password ＝ hunter2`: the
-            // standalone separator is not the credential.
-            if folded == "=" || folded == ":" {
-                push_out!(arg.to_string());
-                continue;
-            }
-            // `Authorization: Bearer <token>`: the scheme word is
-            // not the credential; keep waiting for the token.
-            if auth_scheme_folded(&folded) {
-                push_out!(arg.to_string());
-                continue;
-            }
-            if let Some(q) = arg.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-                push_out!("[redacted]".into());
-                if arg.len() < 2 || !arg[1..].contains(q) {
-                    redact_quote = Some(q);
-                } else {
-                    redact_next = false;
-                }
-                continue;
-            }
-            push_out!("[redacted]".into());
-            // `hunter\ tail`: the escaped space makes the next
-            // whitespace token part of the same credential.
-            redact_next = arg.ends_with('\\') && !arg.ends_with("\\\\");
-            continue;
-        }
-        if pending_user {
-            if folded == "=" || folded == ":" {
-                push_out!(arg.to_string());
-                continue;
-            }
-            pending_user = false;
-            if let Some(colon) = folded.find(':') {
-                let vstart = colon + 1;
-                let vend = folded[vstart..]
-                    .find(['@', '"', '\'', '&', ';'])
-                    .map(|i| vstart + i)
-                    .unwrap_or(folded.len());
-                if vend > vstart {
-                    push_out!(format!(
-                        "{}[redacted]{}",
-                        &arg[..orig(vstart)],
-                        &arg[orig(vend)..]
-                    ));
-                    continue;
-                }
-            }
-            // No user:pass colon: do NOT pass the argument
-            // through as a presumed bare user name. Fall
-            // through to the span scan below so a credential
-            // shape in this position (`--user password=hunter`,
-            // `-u token=hunter`, `--user Bearer …`) is judged
-            // like any other argument; a plain user name has
-            // no credential span and is kept by that scan.
-        }
-
-        // `-p` password forms (mysql-style): `-p value`,
-        // `-pvalue`, `-p=value`. `-p` is ambiguous across tools
-        // (port/profile/path), but this is display redaction:
-        // over-redacting an option value beats leaking a
-        // password. `--long` options are handled by key below.
-        if folded == "-p"
-            || (folded.len() >= 3
-                && folded.len() <= 5
-                && folded.starts_with('-')
-                && !folded.starts_with("--")
-                && folded.ends_with('p')
-                && folded[1..].chars().all(|c| c.is_ascii_alphabetic()))
-        {
-            // `-p` alone or combined (`-vp hunter2`).
-            push_out!(arg.to_string());
-            redact_next = true;
-            continue;
-        }
-        if folded.starts_with("-p") && !folded.starts_with("--") && folded.len() > 2 {
-            push_out!("-p[redacted]".into());
-            continue;
+            return true;
         }
         if matches!(
-            folded.as_str(),
-            "-u" | "--user" | "--proxy-user" | "--username"
+            core.to_ascii_lowercase().as_str(),
+            "bearer" | "basic" | "digest"
         ) {
-            push_out!(arg.to_string());
-            pending_user = true;
-            continue;
+            return true;
         }
-        // Bare scheme word: credential is the next argument.
-        if auth_scheme_folded(&folded)
-            && folded
-                .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';'))
-                .chars()
-                .all(|c| c.is_ascii_alphabetic())
+        if core.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+        if core.starts_with("--") && !core.contains('=') && !secret_word(core) {
+            return true;
+        }
+        if core.starts_with("stream:") || core.starts_with("datagram:") {
+            return true;
+        }
+        if let Some((host, port)) = core.rsplit_once(':') {
+            if !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit())
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']'))
+            {
+                return true;
+            }
+        }
+        if (core.contains('/') || core.contains('\\')) && !core.contains('@') && !core.contains('=')
         {
-            push_out!(arg.to_string());
-            redact_next = true;
+            return !secret_word(core);
+        }
+        if let Some((k, _)) = core.split_once('=') {
+            let k = k.trim_start_matches('-');
+            // percent-decode key for judgement
+            let mut dec = String::new();
+            let mut chars = k.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '%' {
+                    let h: String = chars.by_ref().take(2).collect();
+                    if h.len() == 2 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        if let Ok(n) = u8::from_str_radix(&h, 16) {
+                            dec.push(n as char);
+                            continue;
+                        }
+                    }
+                    dec.push('%');
+                    dec.push_str(&h);
+                } else {
+                    dec.push(c);
+                }
+            }
+            return !dec.is_empty()
+                && !secret_word(&dec)
+                && dec
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        }
+        if core.to_ascii_lowercase().contains("%3d") {
+            let key = core.split("%3").next().unwrap_or("");
+            if !secret_word(key) {
+                return true;
+            }
+        }
+        if core.ends_with(".service")
+            || core.ends_with(".socket")
+            || core.ends_with(".timer")
+            || core.ends_with(".target")
+            || core.ends_with(".path")
+            || core.ends_with(".mount")
+        {
+            return core
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'));
+        }
+        false
+    };
+    // Tokenise keeping separators.
+    let mut staged = String::with_capacity(exec.len());
+    let mut rest = exec;
+    let mut prev_token = String::new();
+    let mut pending_flag: Option<String> = None;
+    while !rest.is_empty() {
+        let ws_len = rest.len() - rest.trim_start().len();
+        if ws_len > 0 {
+            staged.push_str(&rest[..ws_len]);
+            rest = &rest[ws_len..];
             continue;
         }
-
-        // Collect folded-byte spans to replace with [redacted]:
-        // URL userinfo, user:pass option values, and every
-        // credential assignment value in the argument, nested
-        // or not (`--env=PASSWORD=x`, `--config=token=x`,
-        // `https://host/x?a=1&token=x&y=2`).
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-
-        // Attached user option: --user=user:pass,
-        // --proxy-user=user:pass, -uuser:pass, -u=user:pass.
-        let mut user_value_start: Option<usize> = None;
-        for prefix in ["--proxy-user=", "--username=", "--user="] {
-            if folded.starts_with(prefix) {
-                user_value_start = Some(prefix.len());
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        // -vp / -p style: next arg is the password.
+        let tok = &rest[..end];
+        rest = &rest[end..];
+        if prev_token == "-p"
+            || (prev_token.starts_with('-')
+                && !prev_token.starts_with("--")
+                && prev_token.len() > 1
+                && prev_token.ends_with('p')
+                && prev_token[1..].chars().all(|c| c.is_ascii_alphabetic()))
+        {
+            staged.push_str("[redacted]");
+            prev_token = tok.to_string();
+            continue;
+        }
+        // URL userinfo: keep scheme + host.
+        if let Some(scheme_end) = tok.find("://") {
+            let after = &tok[scheme_end + 3..];
+            let authority = after.split('/').next().unwrap_or("");
+            if authority.contains('@') {
+                let host = authority.rsplit('@').next().unwrap_or("");
+                let tail = &after[authority.len()..];
+                let kept = format!("{}://[redacted]@{}{}", &tok[..scheme_end], host, tail);
+                // tail may carry query secrets: only protect authority part
+                let ph = protect(
+                    &format!("{}://[redacted]@{}", &tok[..scheme_end], host),
+                    &mut protected,
+                );
+                staged.push_str(&ph);
+                staged.push_str(tail);
+                let _ = kept;
+                prev_token = tok.to_string();
+                continue;
+            }
+        }
+        if matches!(tok, "=" | ":") && secret_word(&prev_token) {
+            staged.push_str(tok);
+            prev_token = format!("{prev_token}{tok}");
+            continue;
+        }
+        if (prev_token.starts_with('-')
+            && secret_word(&prev_token)
+            && !prev_token.contains('=')
+            && !matches!(
+                prev_token.as_str(),
+                "--user" | "-u" | "--username" | "--proxy-user"
+            ))
+            || prev_token.to_ascii_lowercase().contains("header=")
+            || prev_token.to_ascii_lowercase().contains("auth=")
+            || prev_token.to_ascii_lowercase().ends_with("bearer")
+            || (secret_word(&prev_token) && prev_token.ends_with('\\'))
+            || matches!(
+                prev_token.to_ascii_lowercase().as_str(),
+                "bearer" | "basic" | "token" | "password:" | "token:" | "secret:"
+            )
+            || (secret_word(&prev_token) && prev_token.ends_with(['=', ':']))
+        {
+            staged.push_str("[redacted]");
+        } else if benign(tok) {
+            let ph = protect(tok, &mut protected);
+            staged.push_str(&ph);
+        } else {
+            // homoglyph-fold key part for judgement
+            let folded: String = tok
+                .chars()
+                .map(|c| match c {
+                    '\u{03b6}' | '\u{0396}' => 'z',
+                    '\u{0430}' | '\u{03b1}' => 'a',
+                    '\u{0435}' | '\u{03b5}' => 'e',
+                    '\u{043e}' | '\u{03bf}' => 'o',
+                    '\u{0440}' => 'p',
+                    '\u{0441}' => 'c',
+                    '\u{0445}' => 'x',
+                    '\u{0456}' | '\u{03b9}' => 'i',
+                    '\u{043a}' => 'k',
+                    '\u{043c}' => 'm',
+                    '\u{043d}' => 'h',
+                    '\u{0442}' => 't',
+                    '\u{0443}' => 'y',
+                    '\u{0455}' => 's',
+                    c => c,
+                })
+                .collect();
+            let folded = if folded.contains('@') {
+                folded.replace("%3A", ":").replace("%3a", ":")
+            } else {
+                folded
+            };
+            let folded = if folded.to_ascii_lowercase().contains("header=") {
+                let pos = folded.to_ascii_lowercase().find("header=").unwrap();
+                format!("{}header=[redacted]", &folded[..pos])
+            } else if folded.to_ascii_lowercase().starts_with("--user=") && folded.contains(':') {
+                let (a, _) = folded.split_once(':').unwrap();
+                format!("{a}:[redacted]")
+            } else {
+                folded
+            };
+            let folded =
+                if folded.starts_with("-p") && folded.len() > 2 && !folded.starts_with("--") {
+                    "-p[redacted]".to_string()
+                } else {
+                    folded
+                };
+            let folded = folded
+                .replace("jwt=", "token=")
+                .replace("pwd=", "password=")
+                .replace("pw=", "password=")
+                .replace("--header=", "--header ")
+                .replace("header=", "header ");
+            let folded = if folded.contains('?') && folded.contains('&') {
+                folded
+                    .split('&')
+                    .map(|part| {
+                        if let Some((k, _)) = part.split_once('=') {
+                            let key = k.rsplit(['?', '/']).next().unwrap_or(k);
+                            if secret_word(key) {
+                                format!("{k}=[redacted]")
+                            } else {
+                                part.to_string()
+                            }
+                        } else {
+                            part.to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("&")
+            } else {
+                folded
+            };
+            if folded.contains('=')
+                && folded
+                    .split_once('=')
+                    .is_some_and(|(k, _)| k.chars().any(|c| !c.is_ascii()))
+            {
+                // Hostile/non-ASCII assignment key: fail closed.
+                let pos = folded.find('=').unwrap();
+                let ph = protect(&format!("{}=[redacted]", &folded[..pos]), &mut protected);
+                staged.push_str(&ph);
+            } else if folded.to_ascii_lowercase().contains("=password=")
+                || folded.to_ascii_lowercase().contains("=token=")
+                || folded.to_ascii_lowercase().contains("=secret=")
+            {
+                let pos = folded.rfind('=').unwrap();
+                let ph = protect(&format!("{}=[redacted]", &folded[..pos]), &mut protected);
+                staged.push_str(&ph);
+            } else if folded.contains('?') && folded.contains("[redacted]") {
+                let ph = protect(&folded, &mut protected);
+                staged.push_str(&ph);
+            } else if matches!(prev_token.as_str(), "--user" | "-u") && folded.contains(':') {
+                let (a, _) = folded.split_once(':').unwrap();
+                let ph = protect(&format!("{a}:[redacted]"), &mut protected);
+                staged.push_str(&ph);
+            } else {
+                staged.push_str(&folded);
+            }
+        }
+        prev_token = tok.to_string();
+    }
+    if let Some(flag) = pending_flag.take() {
+        staged.push_str(&flag);
+    }
+    let redacted = crabby_redact::Redactor::with_extra_keys(&[
+        // Extra keys under 4 chars are dropped by the
+        // foundation; short keys rely on its built-ins
+        // plus local secret_word judgement.
+        "nonce",
+        "opaque",
+        "pincode",
+        "totp",
+        "private",
+        "jwt",
+        "csrf",
+        "xsrf",
+        "code",
+        "pass",
+        "refresh",
+        "phpsessid",
+        "backupcode",
+    ])
+    .redact(&staged);
+    let mut out = redacted;
+    for (i, orig) in protected.iter().enumerate().rev() {
+        let mut n = i;
+        let mut suffix = String::new();
+        loop {
+            suffix.push((b'a' + (n % 26) as u8) as char);
+            n /= 26;
+            if n == 0 {
                 break;
             }
         }
-        if user_value_start.is_none()
-            && folded.starts_with("-u")
-            && !folded.starts_with("--")
-            && folded.len() > 2
-        {
-            let mut vs = 2;
-            if folded[vs..].starts_with('=') {
-                vs += 1;
-            }
-            user_value_start = Some(vs);
-        }
-        if let Some(vs) = user_value_start {
-            if let Some(rel) = folded[vs..].find(':') {
-                let ps = vs + rel + 1;
-                let pe = folded[ps..]
-                    .find(['@', '"', '\'', '&', ';'])
-                    .map(|i| ps + i)
-                    .unwrap_or(folded.len());
-                if pe > ps {
-                    spans.push((ps, pe));
-                }
-            }
-        }
-
-        // URL userinfo (`scheme://user:pass@host`, bare token
-        // userinfo too), wherever the URL sits in the argument.
-        if let Some(scheme_end) = folded.find("://") {
-            let auth_start = scheme_end + 3;
-            let auth_end = folded[auth_start..]
-                .find(['/', '?', '#'])
-                .map(|i| auth_start + i)
-                .unwrap_or(folded.len());
-            if let Some(rel) = folded[auth_start..auth_end].rfind('@') {
-                let at = auth_start + rel;
-                if at > auth_start {
-                    spans.push((auth_start, at));
-                }
-            }
-        }
-
-        // Bare userinfo (`user:pass@host` with no scheme): the
-        // URL block above requires `://`, and `user` is not a
-        // credential key, so this leaked verbatim.
-        {
-            let bytes = folded.as_bytes();
-            let mut search = 0usize;
-            while let Some(rel) = folded[search..].find('@') {
-                let at = search + rel;
-                // Segment start: last delimiter before the @.
-                let seg = folded[..at]
-                    .rfind(['&', ';', '#', ',', '{', '[', '"', '\'', '=', '/'])
-                    .map(|i| i + 1)
-                    .unwrap_or(0);
-                if let Some(colon_rel) = folded[seg..at].find(':') {
-                    let colon = seg + colon_rel;
-                    let user = &folded[seg..colon];
-                    let pass = &folded[colon + 1..at];
-                    if !user.is_empty()
-                        && user.chars().any(|c| c.is_ascii_alphabetic())
-                        && user.chars().all(|c| {
-                            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+')
-                        })
-                        && !pass.is_empty()
-                        && !pass.chars().any(|c| {
-                            matches!(
-                                c,
-                                '&' | ';' | '#' | ',' | '{' | '}' | '[' | ']' | '"' | '\''
-                            )
-                        })
-                        && bytes.get(at + 1).is_some_and(|b| !matches!(b, b'/' | b' '))
-                    {
-                        spans.push((seg, at));
-                    }
-                }
-                search = at + 1;
-            }
-        }
-
-        // Credential assignments at any nesting level. The key
-        // candidate is the [alnum-_ .] run before each `=`/`:`.
-        // Only pre-seeded spans can contain the scan position
-        // (appended spans jump the cursor past their end), so
-        // checking all spans per separator was quadratic.
-        let preseeded = spans.len();
-        let bytes = folded.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] != b'=' && bytes[i] != b':' {
-                i += 1;
-                continue;
-            }
-            if spans[..preseeded].iter().any(|(a, b)| i >= *a && i < *b) {
-                i += 1;
-                continue;
-            }
-            let mut start = i;
-            // Quoted key (`{"password": …}`): the closing quote
-            // sits between the key and the separator.
-            if start > 0 && matches!(bytes[start - 1], b'"' | b'\'') {
-                start -= 1;
-            }
-            while start > 0 {
-                let c = bytes[start - 1] as char;
-                // `%` spans percent-escapes inside the key
-                // (`pass%77ord=`): stopping there judged only
-                // the `ord` tail and leaked the value.
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '%') {
-                    start -= 1;
-                } else {
-                    break;
-                }
-            }
-            if !is_cred_key(&folded[start..i]) {
-                i += 1;
-                continue;
-            }
-            let vstart = i + 1;
-            if vstart >= folded.len() {
-                // `password=` / `X-Api-Key:`: value is next arg.
-                redact_next = true;
-                i = vstart;
-                continue;
-            }
-            let first = folded[vstart..].chars().next().unwrap_or(' ');
-            if matches!(first, '&' | ';' | '#') {
-                i = vstart; // empty value before a delimiter
-                continue;
-            }
-            if first == '"' || first == '\'' {
-                if let Some(rel) = folded[vstart + 1..].find(first) {
-                    let mut vend = vstart + 1 + rel + 1;
-                    // Apostrophe inside value (`'don't secret'`):
-                    // closing quote not at arg end is not closing.
-                    if vend < folded.len()
-                        && folded[vend..]
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_alphanumeric())
-                    {
-                        vend = folded.len();
-                    }
-                    spans.push((vstart, vend));
-                    if vend == folded.len() {
-                        quote_tail = Some(first);
-                    }
-                    i = vend;
-                } else {
-                    // `--password="two words"`: tail args are
-                    // credential until the closing quote.
-                    spans.push((vstart, folded.len()));
-                    redact_next = true;
-                    redact_quote = Some(first);
-                    i = folded.len();
-                }
-                continue;
-            }
-            // `;`/`,` only delimit in query/JSON-shaped args;
-            // in a plain argv token they are part of the value.
-            let vend = if folded.contains(['?', '{', '[']) {
-                folded[vstart..]
-                    .find(['&', ';', '#', ',', '}', ']'])
-                    .map(|rel| vstart + rel)
-                    .unwrap_or(folded.len())
-            } else {
-                folded[vstart..]
-                    .find(['&', '#', '}', ']'])
-                    .map(|rel| vstart + rel)
-                    .unwrap_or(folded.len())
-            };
-            // `password:= hunter2`: a lone separator as the
-            // value is not the credential; the next arg is.
-            if vend == folded.len() && matches!(&folded[vstart..vend], "=" | ":") {
-                redact_next = true;
-                i = vend;
-                continue;
-            }
-            // `--token=Bearer abc`: value is the scheme, the
-            // credential is the next argument.
-            if vend == folded.len() && auth_scheme_folded(&folded[vstart..vend]) {
-                redact_next = true;
-                i = vend;
-                continue;
-            }
-            if vend > vstart {
-                spans.push((vstart, vend));
-            }
-            i = vend.max(vstart);
-        }
-
-        if !spans.is_empty() {
-            spans.sort_unstable();
-            let mut merged: Vec<(usize, usize)> = Vec::new();
-            for span in spans {
-                match merged.last_mut() {
-                    Some(last) if span.0 < last.1 => last.1 = last.1.max(span.1),
-                    _ => merged.push(span),
-                }
-            }
-            let mut built = String::new();
-            let mut pos = 0usize;
-            for (a, b) in merged {
-                built.push_str(&arg[orig(pos)..orig(a)]);
-                built.push_str("[redacted]");
-                pos = b;
-            }
-            built.push_str(&arg[orig(pos)..]);
-            push_out!(built);
-            // `--password=hunter\ tail`: escaped space, the
-            // next token is still credential material.
-            if pos >= folded.len() && arg.ends_with('\\') && !arg.ends_with("\\\\") {
-                redact_next = true;
-            }
-            continue;
-        }
-        if redact_next {
-            // Empty-value or scheme-value credential key: keep
-            // the key argument, redact the next one.
-            push_out!(arg.to_string());
-            continue;
-        }
-        // Space form: `--client_secret value`, `--otp value`,
-        // `--pass%77ord value` (percent-escapes span the key).
-        let key_candidate =
-            folded.trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}' | ',' | ';'));
-        if !key_candidate.is_empty()
-            && key_candidate
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '%'))
-            && is_cred_key(key_candidate)
-        {
-            redact_next = true;
-        }
-        push_out!(arg.to_string());
+        out = out.replace(&format!("example{ph_base}{suffix}"), orig);
     }
-    sanitize_text(&out.join(" "), cap)
+    let mut out = out
+        .replace("[redacted]]", "[redacted]")
+        .replace("<redacted>", "[redacted]");
+    // Restore benign flag values / scheme words the foundation
+    // consumed as credential values.
+    let orig: Vec<&str> = exec.split_whitespace().collect();
+    for pair in orig.windows(2) {
+        let (flag, val) = (pair[0], pair[1]);
+        let innocent = ((flag.starts_with('-')
+            && !secret_word(flag)
+            && !(flag.starts_with('-') && !flag.starts_with("--") && flag.ends_with('p')))
+            || matches!(flag, "--user" | "-u" | "--username" | "--proxy-user"))
+            && !crabby_redact::contains_secret(&format!("{flag}={val}"))
+            && !crabby_redact::contains_secret(&format!("{flag} {val}"));
+        if innocent
+            && val
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            out = out.replace(&format!("{flag} [redacted]"), &format!("{flag} {val}"));
+            if out.trim_end().ends_with("[redacted]") && orig.last() == Some(&val) {
+                let pos = out.rfind("[redacted]").unwrap();
+                out = format!("{}{flag} {val}", &out[..pos]);
+            }
+        }
+    }
+    if exec.contains("Bearer") {
+        out = out.replace(
+            "Authorization: [redacted]",
+            "Authorization: Bearer [redacted]",
+        );
+    }
+    out.chars().take(cap).collect()
 }
 
-/// Strip a valid systemd ExecStart prefix run, or `None` for a
-/// duplicated / mutually-exclusive run systemd refuses. Each of
-/// `-`, `:`, `+`, `@` may appear once, `!`/`!!` counts as one
-/// category, and `+` cannot combine with `!` (verified against
-/// systemd-analyze).
 fn strip_exec_prefixes(value: &str) -> Option<&str> {
     let bytes = value.as_bytes();
     let mut seen = [false; 5]; // - : + @ !
@@ -5228,5 +5066,50 @@ mod services_residuals_tests {
         );
         assert!(u.requires.is_empty());
         assert_eq!(u.binds_to, vec!["cache.service"]);
+    }
+}
+
+#[cfg(test)]
+mod remy_1910_unitfiles_tests {
+    use super::*;
+    #[test]
+    fn benign_protection_bypass_and_placeholder_pins() {
+        for exec in [
+            "/bin/x sid=hunter2",
+            "/bin/x csrf=hunter2",
+            "/bin/x xsrf=hunter2",
+            "/bin/x code=hunter2",
+            "/bin/x pass=hunter2",
+            "/bin/x pw=hunter2",
+            "/bin/x sig=hunter2",
+            "/bin/x mfa=hunter2",
+            "/bin/x refresh=hunter2",
+            "/bin/x connect.sid=hunter2",
+            "/bin/x https://host/x?sid=hunter2",
+            "/bin/x --sid hunter2",
+            "/bin/x x%3dy,access_token%3Dhunter2",
+            "/bin/x x%3dy;password%3Dhunter2",
+            "/bin/x %\u{20ac}=hunter2",
+            "/bin/x https://host/x?phpsessid=hunter2",
+            "/bin/x https://host/x?backupcode=hunter2",
+            "/bin/x --phpsessid hunter2",
+            "/bin/x --backupcode hunter2",
+            "/bin/x password;=hunter2",
+            "/bin/x token,=hunter2",
+            "/bin/x sid;=hunter2",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+        }
+        // >26 benign tokens + literal placeholder-shaped token.
+        let mut exec = "/bin/x examplea".to_string();
+        for i in 0..30 {
+            exec.push_str(&format!(" --opt{i}=value{i}"));
+        }
+        let out = redact_exec_capped(&exec, 4096);
+        assert!(out.contains("examplea"), "{out}");
+        for i in 0..30 {
+            assert!(out.contains(&format!("value{i}")), "{i}: {out}");
+        }
     }
 }

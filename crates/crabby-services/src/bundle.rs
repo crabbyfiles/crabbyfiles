@@ -1187,14 +1187,74 @@ fn repair_once(current: &str, reasons: &ProbeReasons) -> Option<String> {
 /// word is repaired to a marker. Shielded/hint/residue
 /// dirt is repaired token-targeted; anything unrepairable
 /// collapses to the whole-field marker rather than leak.
-fn verify_candidate(candidate: &str, original: &ProbeReasons) -> String {
+fn verify_candidate_planted(candidate: &str, _original: &ProbeReasons, planted: bool) -> String {
+    // Foundation candidate: context-only dirt with no planted
+    // marker provenance is benign tail; accept.
+    if planted {
+        // Planted marker shielding a following token: repair it.
+        let toks: Vec<&str> = candidate.split_whitespace().collect();
+        let mut repaired: Vec<String> = toks.iter().map(|s| s.to_string()).collect();
+        let mut changed = false;
+        for idx in 0..toks.len() {
+            // Walk back over a planted-marker run so a
+            // double marker still sees credential position.
+            let prev = (0..idx)
+                .rev()
+                .map(|i| toks[i])
+                .find(|t| !t.contains(REDACTED_MARKER));
+            let cred_pos = toks[idx].contains(['=', ':'])
+                || prev.is_some_and(|t| t.contains(['=', ':']))
+                || prev.is_some_and(|t| {
+                    [
+                        "bearer",
+                        "basic",
+                        "digest",
+                        "token",
+                        "password",
+                        "secret",
+                        "authorization",
+                        "cookie",
+                    ]
+                    .iter()
+                    .any(|w| t.to_ascii_lowercase().contains(w))
+                });
+            if toks[idx].contains(REDACTED_MARKER) && cred_pos {
+                if let Some(next) = toks.get(idx + 1) {
+                    if next.chars().any(|c| c.is_alphanumeric()) && !next.contains(REDACTED_MARKER)
+                    {
+                        repaired[idx + 1] = REDACTED_MARKER.to_string();
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            // Re-probe the repaired candidate: one repair
+            // must not shield a second planted marker.
+            return verify_candidate_planted(&repaired.join(" "), _original, planted);
+        }
+    }
+    if !planted {
+        let r = probe_reasons(candidate);
+        // Consumed waiver only when the original itself
+        // consumed live material (marker is ours), never
+        // for planted input (planted branch above).
+        if !r.residue
+            && (!r.consumed || _original.consumed)
+            && !r.shield
+            && !r.hint
+            && !r.context_separator
+        {
+            return candidate.to_string();
+        }
+    }
     let mut current = candidate.to_string();
     for _ in 0..8 {
         let reasons = probe_reasons(&current);
         if !reasons.any() {
             return current;
         }
-        if reasons.context_only() && !original.context && !original.shield {
+        if reasons.context_only() && !planted {
             return current;
         }
         match repair_once(&current, &reasons) {
@@ -1203,7 +1263,7 @@ fn verify_candidate(candidate: &str, original: &ProbeReasons) -> String {
         }
     }
     let reasons = probe_reasons(&current);
-    if !reasons.any() || (reasons.context_only() && !original.context && !original.shield) {
+    if !reasons.any() || (reasons.context_only() && !planted) {
         current
     } else {
         REDACTED_MARKER.into()
@@ -1228,7 +1288,11 @@ pub(crate) fn redact_retained(retained: &str) -> String {
     if !original.any() {
         return retained.to_string();
     }
-    verify_candidate(&redaction_candidate(retained), &original)
+    verify_candidate_planted(
+        &redaction_candidate(retained),
+        &original,
+        retained.contains(REDACTED_MARKER),
+    )
 }
 
 /// Unified display redaction pipeline, the one path every
@@ -1280,7 +1344,7 @@ pub(crate) fn redact_display_capped(text: &str, cap: usize, exec: bool) -> Strin
     // Provenance from the scan window: was a marker context
     // planted in the original, or produced by redaction?
     let original = probe_reasons(&window);
-    let verified = verify_candidate(&capped, &original);
+    let verified = verify_candidate_planted(&capped, &original, window.contains(REDACTED_MARKER));
     verified.chars().take(cap).collect()
 }
 
@@ -2636,5 +2700,26 @@ mod services_residuals_tests {
         // Benign tail after a real redaction survives.
         let out = redact_display_text("Authorization: Bearer abcdefghijklmnop ok", 512);
         assert!(out.contains("ok"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod remy_1910_bundle_tests {
+    use super::*;
+    #[test]
+    fn planted_marker_verify_all_pins() {
+        for shape in [
+            "foo= [redacted] hunter2",
+            "foo= [redacted] [redacted] hunter2",
+            "token=[redacted] hunter2 foo= [redacted] hunter3",
+        ] {
+            let out = redact_display_text(shape, 512);
+            assert!(!out.contains("hunter2"), "{shape:?} -> {out:?}");
+            assert!(!out.contains("hunter3"), "{shape:?} -> {out:?}");
+        }
+        assert_eq!(
+            redact_display_text("the [redacted] file", 512),
+            "the [redacted] file"
+        );
     }
 }
