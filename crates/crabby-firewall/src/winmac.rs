@@ -3528,6 +3528,24 @@ mod remy_mustfix_winmac_tests {
             format!("y:a123 [::1]:8080 alice:bb {s}"),
             format!("y:a123 example.com:8080 alice:bb {s}"),
             format!("y:a123 alice:smith alice:smith alice:bb {s}"),
+            // Dotted segmented tail, non-ASCII
+            // tail/head behind an equals / separator
+            // intermediate, outer label forms and
+            // head length: same judged chain.
+            format!("y:a.1 alice:smith alice:bb {s}"),
+            format!("y:a.1 user@example.com alice:bb {s}"),
+            format!("y:a.1 [::1]:8080 alice:bb {s}"),
+            format!("y:a123.456 alice:smith alice:bb {s}"),
+            format!("y:a\u{967}\u{968}\u{969} y=z alice:bb {s}"),
+            format!("y:a\u{b2} y=z alice:bb {s}"),
+            format!("\u{fe}y:a123 y=z alice:bb {s}"),
+            format!("y:a123\u{fe} y=z alice:bb {s}"),
+            format!("y:a\u{967}\u{968}\u{969} ~ alice:bb {s}"),
+            format!("colleague: y:a123 [::1]:8080 alice:bb {s}"),
+            format!("colleague: y:a123 user@example.com alice:bb {s}"),
+            format!("colleague: x=y:a123 alice:smith alice:bb {s}"),
+            format!("x=y:a123 alice:smith alice:bb {s}"),
+            format!("{}:a123 alice:smith alice:bb {s}", "y".repeat(300)),
         ] {
             assert!(has_secret_assignment(&case), "gate parity {case:?}");
             assert!(!sanitize_excerpt(&case, 300).contains(&s));
@@ -3729,6 +3747,10 @@ mod remy_mustfix_winmac_tests {
             "[::1]:8080 alice:bb",
             "colleague: x: user@example.com alice:bb",
             "user@example.com alice:bb",
+            "y:a.1 alice:bb",
+            "y:a.1 alice:smith paris",
+            "colleague: y:a123 [::1]:8080 paris",
+            "y:a\u{967}\u{968}\u{969} y=z paris",
         ] {
             assert!(
                 !has_secret_assignment(innocent),

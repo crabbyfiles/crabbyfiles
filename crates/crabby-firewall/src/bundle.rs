@@ -10691,6 +10691,45 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             // its follower redacts.
             if r.contains(placeholder) {
                 judged_chain_next = true;
+                // Alphanumeric-mixed chain token
+                // replaced in the supplement
+                // (`y:a\u{967}\u{968}\u{969} y=z
+                // alice:bb`, `\u{fe}y:a123 y=z
+                // alice:bb`, `y:a.1 alice:smith
+                // alice:bb`, `colleague: x=y:a123
+                // alice:smith alice:bb` redacted
+                // the inner token while the
+                // follower stood, where the ASCII
+                // status spelling `y:a123 y=z
+                // alice:bb` judged all three): the
+                // judged chain arms credential
+                // follower judgement through the
+                // intermediate exactly like the
+                // standing-token spelling below.
+                // The direct colon follower keeps
+                // its pinned judgement (`y:a1
+                // alice:bb` stands: credential-next
+                // alone does not judge it, only
+                // the intermediate re-arm does),
+                // and an ordinary follower stands.
+                if alphanumeric_mixed_chain_token(token) {
+                    credential_next = true;
+                    // Key position exactly like the
+                    // ASCII status spelling, whose
+                    // branch arms it above: an
+                    // equals / separator intermediate
+                    // (`y=z`, `~`) behind a
+                    // non-ASCII inner spelling
+                    // (`y:a\u{967}\u{968}\u{969} y=z
+                    // alice:bb`, `\u{fe}y:a123 ~
+                    // alice:bb`) expired the chain
+                    // while the ASCII spelling
+                    // judged all three. Script /
+                    // head spelling must not decide
+                    // which arming flags the chain
+                    // token carries.
+                    key_next = true;
+                }
             }
             out.push_str(&r);
             continue;
@@ -10919,8 +10958,13 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             // digit-first spelling, direct follower
             // keeping its judgement (`y:a1
             // alice:bb` stands: no generic arming).
+            // Key position as in the status /
+            // replaced spellings, so an equals /
+            // separator intermediate carries the
+            // chain in every script.
             credential_next = true;
             judged_chain_next = true;
+            key_next = true;
         } else if token_segments.iter().filter(|seg| !seg.is_empty()).count() == 1
             && token_segments
                 .iter()
@@ -12177,7 +12221,16 @@ fn colon_alphanumeric_mixed_assignment(token: &str) -> bool {
 }
 
 fn colon_mixed_assignment(token: &str, digit_first: bool) -> bool {
-    if token.is_empty() || token.len() > 256 {
+    // No token-length bound: judgement must not
+    // expire by head length (`y` x160 + `:a123`
+    // stood whole while the digit-first spelling
+    // judged to head 251 and the short head
+    // judged). One linear pass with prefix /
+    // suffix material flags, so a separator flood
+    // (`a:` x32768) stays linear instead of
+    // re-scanning head and tail at every group;
+    // callers memoise by spelling.
+    if token.is_empty() {
         return false;
     }
     let mut decoded = token.to_string();
@@ -12197,30 +12250,74 @@ fn colon_mixed_assignment(token: &str, digit_first: bool) -> bool {
     };
     let colon_class =
         |c: char| crabby_redact::fold_char(c) == ':' || unicode_joiner(c) == Some(':');
-    let mut chars = decoded.char_indices().peekable();
-    while let Some((at, c)) = chars.next() {
+    let chars: Vec<char> = decoded.chars().collect();
+    // Prefix alphanumeric material (the head) and
+    // suffix alphabetic / numeric material (the
+    // segmented tail), judged once.
+    let mut prefix_alnum = vec![false; chars.len() + 1];
+    for (i, c) in chars.iter().enumerate() {
+        prefix_alnum[i + 1] = prefix_alnum[i] || c.is_alphanumeric();
+    }
+    let mut suffix_alpha = vec![false; chars.len() + 1];
+    let mut suffix_numeric = vec![false; chars.len() + 1];
+    for i in (0..chars.len()).rev() {
+        suffix_alpha[i] = suffix_alpha[i + 1] || chars[i].is_alphabetic();
+        suffix_numeric[i] = suffix_numeric[i + 1] || chars[i].is_numeric();
+    }
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
         if label_separator_material(c) && assignment_class(c) {
-            let head = &decoded[..at];
-            let mut end = at + c.len_utf8();
+            let head_at = i;
             let mut run_has_colon = colon_class(c);
-            while let Some(&(next_at, next)) = chars.peek() {
-                if label_separator_material(next) && assignment_class(next) {
-                    run_has_colon |= colon_class(next);
-                    end = next_at + next.len_utf8();
-                    chars.next();
-                } else {
-                    break;
-                }
+            while i < chars.len()
+                && label_separator_material(chars[i])
+                && assignment_class(chars[i])
+            {
+                run_has_colon |= colon_class(chars[i]);
+                i += 1;
             }
-            if !run_has_colon || !head.chars().any(|c| c.is_alphanumeric()) {
-                return false;
+            if !run_has_colon || !prefix_alnum[head_at] {
+                // A nested assignment suffix is the
+                // same spelling one separator group
+                // in (`x=y:a123`, `colleague: x=y:a123
+                // alice:smith alice:bb` leaked the
+                // follower while `x=y:123a` judged):
+                // keep scanning separator groups
+                // instead of letting the first
+                // equals group expire the judgement.
+                continue;
             }
-            let tail = decoded[end..].trim_end_matches(|c: char| !c.is_alphanumeric());
-            return !tail.is_empty()
-                && tail.chars().all(|c| c.is_alphanumeric())
-                && tail.chars().any(|c| c.is_numeric())
-                && tail.chars().any(|c| c.is_alphabetic())
-                && (!digit_first || tail.chars().next().is_some_and(|c| c.is_numeric()));
+            // Segmented alphanumeric tail by
+            // category (`y:a.1`, `y:a1.2`,
+            // `y:a123.456`, digit-script dotted
+            // spellings): the all-alphanumeric
+            // requirement was a segmenter table --
+            // `;:~=/-_+` segmenters judged the
+            // chain while `.` shielded the
+            // follower behind identity, e-mail
+            // and bracket intermediates, where
+            // the digit-first dotted spelling
+            // (`y:1.a`, `y:123.456`) judged both.
+            // Separator material between
+            // alphanumeric segments is segment
+            // structure, whatever its class; a
+            // pure alpha / pure digit segmented
+            // tail keeps its judgement
+            // (`y:abc.def`, `y:1.2.3`, `12:30`:
+            // no mixed material in the tail
+            // itself -- a later separator group
+            // may still carry it).
+            if i < chars.len()
+                && chars[i].is_alphanumeric()
+                && suffix_alpha[i]
+                && suffix_numeric[i]
+                && (!digit_first || chars[i].is_numeric())
+            {
+                return true;
+            }
+        } else {
+            i += 1;
         }
     }
     false
@@ -12252,7 +12349,18 @@ fn colon_mixed_assignment(token: &str, digit_first: bool) -> bool {
 /// class (`y:abc`, `yyy:123` stand).
 fn alphanumeric_mixed_chain_token(token: &str) -> bool {
     memo_bool(14, token, || {
-        colon_alphanumeric_mixed_assignment(token) && foundation_redactor().redact(token) != token
+        colon_alphanumeric_mixed_assignment(token)
+            // The foundation judgement expires by
+            // token length (a head past ~160 chars
+            // stands whole there while the short
+            // head redacts): past that bound the
+            // structural class alone arms the
+            // chain, exactly like the digit-first
+            // spelling whose re-arm never depended
+            // on the foundation scan. Short
+            // spellings the foundation keeps
+            // (`y:a/1`) keep their judgement.
+            && (token.len() > 160 || foundation_redactor().redact(token) != token)
     })
 }
 
@@ -13489,6 +13597,32 @@ fn protect_plain_identities(text: &str, placeholder_base: &str) -> (String, Vec<
                             || joined_label_segments(value)
                             || joined_assignment_token(value))));
                     !nested_label
+                        // Alphanumeric-mixed value
+                        // behind an outer label
+                        // (`colleague: y:a123
+                        // [::1]:8080 alice:bb`,
+                        // `colleague: y:a123
+                        // user@example.com alice:bb`
+                        // stood whole while the
+                        // digit-first spelling
+                        // judged, and `colleague:
+                        // x=y:a123 alice:smith
+                        // alice:bb` leaked the
+                        // follower): protecting the
+                        // label sequence whole
+                        // expired the judged chain
+                        // by outer spelling, so the
+                        // sequence stands
+                        // unprotected where the
+                        // chain through an
+                        // intermediate reaches a
+                        // credential follower. An
+                        // ordinary follower keeps
+                        // sequence protection
+                        // (`colleague: y:a123
+                        // [::1]:8080 paris`).
+                        && !(alphanumeric_mixed_chain_token(value)
+                            && judged_chain_follower_credential(after_value, true))
                         && !prev_judged_chain
                         && !follower_chains(after_value, placeholder_base)
                         && (placeholder_len(protected.len()) <= sequence.len()
@@ -25300,6 +25434,153 @@ mod remy_mustfix_bundle_tests {
             "alice:smith",
             "user@example.com",
             "example.com:8080",
+        ] {
+            assert_eq!(
+                redact_secret_tokens(innocent),
+                innocent,
+                "display {innocent:?}"
+            );
+            assert!(!contains_secret(innocent), "contains {innocent:?}");
+            assert_eq!(
+                redact_before_cap(innocent, 300),
+                innocent,
+                "capped {innocent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remy_2393_dotted_script_outer_head_length() {
+        // Letter-first alphanumeric chain, same class
+        // one spelling over: dotted segmented tail,
+        // non-ASCII tail/head behind an equals /
+        // separator intermediate, outer label forms,
+        // and head length must not expire the judged
+        // chain the digit-first spelling carries.
+        for (case, expected) in [
+            (
+                "y:a.1 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "y:a.1 user@example.com alice:bb",
+                "[redacted] user@example.com [redacted]",
+            ),
+            (
+                "y:a.1 [::1]:8080 alice:bb",
+                "[redacted] [::1]:8080 [redacted]",
+            ),
+            (
+                "y:a1.2 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "y:a12.34 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "y:a123.456 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "abc:a.1 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "1:a.1 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "y:a.\u{967} alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "y:a%2e1 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "y:a\u{967}\u{968}\u{969} y=z alice:bb",
+                "[redacted] [redacted] [redacted]",
+            ),
+            ("y:a\u{b2} y=z alice:bb", "[redacted] [redacted] [redacted]"),
+            (
+                "y:a\u{ff11}\u{ff12} y=z alice:bb",
+                "[redacted] [redacted] [redacted]",
+            ),
+            (
+                "\u{fe}y:a123 y=z alice:bb",
+                "[redacted] [redacted] [redacted]",
+            ),
+            (
+                "y:a123\u{fe} y=z alice:bb",
+                "[redacted] [redacted] [redacted]",
+            ),
+            (
+                "y:a\u{967}\u{968}\u{969} ~ alice:bb",
+                "[redacted] ~ [redacted]",
+            ),
+            (
+                "colleague: y:a123 [::1]:8080 alice:bb",
+                "colleague: [redacted] [::1]:8080 [redacted]",
+            ),
+            (
+                "colleague: y:a123 user@example.com alice:bb",
+                "colleague: [redacted] user@example.com [redacted]",
+            ),
+            (
+                "colleague: x=y:a123 alice:smith alice:bb",
+                "colleague: [redacted] alice:smith [redacted]",
+            ),
+            (
+                "colleague: x=y:a123 user@example.com alice:bb",
+                "colleague: [redacted] user@example.com [redacted]",
+            ),
+            (
+                "x=y:a123 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+            (
+                "colleague=y:a123 alice:smith alice:bb",
+                "[redacted] alice:smith [redacted]",
+            ),
+        ] {
+            assert_eq!(redact_secret_tokens(case), expected, "display {case:?}");
+            assert!(contains_secret(case), "contains {case:?}");
+            assert_eq!(redact_before_cap(case, 300), expected, "capped {case:?}");
+        }
+        // Head length: judgement must not expire at
+        // the foundation scan bound or any token
+        // bound, in either tail order.
+        for n in [160usize, 200, 251, 300, 1000] {
+            for tail in ["a123", "123a", "a.1"] {
+                let case = format!("{}:{tail} alice:smith alice:bb", "y".repeat(n));
+                assert!(
+                    redact_secret_tokens(&case).ends_with("[redacted]"),
+                    "display head {n} tail {tail}"
+                );
+                assert!(contains_secret(&case), "contains head {n} tail {tail}");
+                assert!(
+                    !redact_before_cap(&case, 300).contains("alice:bb"),
+                    "capped head {n} tail {tail}"
+                );
+            }
+            let ordinary = format!("{}:a123 alice:smith paris", "y".repeat(n));
+            assert!(
+                redact_secret_tokens(&ordinary).ends_with("paris"),
+                "ordinary head {n}"
+            );
+            assert!(!contains_secret(&ordinary), "ordinary contains head {n}");
+        }
+        for innocent in [
+            "y:a.1 alice:bb",
+            "y:a.1 paris",
+            "y:a.1 alice:smith paris",
+            "colleague: y:a123 [::1]:8080 paris",
+            "colleague: y:a123 paris",
+            "y:a\u{967}\u{968}\u{969} y=z paris",
+            "12:30 alice:bb",
+            "example.com:8080 alice:bb",
+            "y=a123 alice:smith alice:bb",
         ] {
             assert_eq!(
                 redact_secret_tokens(innocent),
