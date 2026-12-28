@@ -21,28 +21,15 @@ use crate::{
     Protocol, Rule, Snapshot, MAX_BACKEND_LINE_BYTES, MAX_BACKEND_TEXT_BYTES, MAX_PARSE_RULES,
 };
 
-/// Redact credential-looking values (`password=…`, `"token": "…"`,
-/// `Authorization: Basic …`, `Bearer …`, URL userinfo) from text
-/// that is about to be echoed in a warning, error, rule `raw`, or
-/// `Debug` output. Hostile or merely verbose tool output must not
-/// launder a secret into the snapshot just because it was printed
-/// on a line we quote. The key itself stays, so the message still
-/// says what kind of thing was withheld.
-///
-/// One shared redactor with bundle: two divergent copies meant
-/// `bearer=…`, `--password …`, quoted multiword values, and
-/// credential shapes leaked through whichever copy was weaker,
-/// and `has_secret_assignment` stored such rule names verbatim.
-fn redact_secrets(text: &str) -> String {
-    crate::bundle::redact_secret_tokens(text)
-}
-
 /// Whether an identity field (rule name, app path) itself carries
 /// a credential-looking assignment: such a record is refused
 /// rather than stored, because id/name/app are echoed verbatim in
 /// the UI, JSON, and `Debug` output.
 fn has_secret_assignment(text: &str) -> bool {
-    redact_secrets(text) != text
+    // Judged by the exact pipeline that redacts display
+    // text (contains/redact parity), so a stored identity
+    // can never carry a shape display would have withheld.
+    crate::bundle::contains_secret(text)
 }
 
 /// Bounded, escaped excerpt of untrusted tool/error text for a
@@ -2920,6 +2907,295 @@ mod remy_mustfix_winmac_tests {
             assert!(!out.contains(&s), "pad {pad}: {out:?}");
             assert!(!out.contains(&s[..8]), "pad {pad}: {out:?}");
         }
+    }
+
+    #[test]
+    fn migration_contains_parity_and_netsh_multibyte() {
+        // Identity gate judges exactly what display redacts:
+        // glued/slash/percent shapes refuse, plain identities
+        // and paths store.
+        let s = secret();
+        for case in [
+            format!("mysid={s}"),
+            format!("mysid/{s}"),
+            format!("api/{s}"),
+            format!("backupcode:{s}"),
+            format!("sid [redacted] {s}"),
+            format!("theme=dark,mysid/{s}"),
+            format!("https://user@example.com,password={s}"),
+            format!("sid [masked] {s}"),
+            format!("mysid~{s}"),
+            format!("mysid%25252F{s}"),
+            format!("https://user@example.com/password {s}"),
+            format!("/home/redacted {s}"),
+            format!("sid [masked]: {s}"),
+            format!("mysid;{s}"),
+            format!("mysid%7E{s}"),
+            format!("mysid&#47{s}"),
+            format!("sid=\"[masked] hunter {s}\""),
+            format!("/home/foo.redacted{} {s}", "/aaaa".repeat(140)),
+            format!("foo%20redacted@example.com {s}"),
+            format!("foo.mysid@example.com {s}"),
+            format!("sid masked123 {s}"),
+            format!("mysid\u{2014}{s}"),
+            format!("mysid %u002f {s}"),
+            format!("sid=\u{bb}[masked] hunter {s}\u{ab}"),
+            format!("foo.masked1s@example.com {s}"),
+            format!("sid masked1234 {s}"),
+            format!("hidden=true sid {s}"),
+            format!("mysid\u{24b6}{s}"),
+            format!("mysid\u{200b}{s}"),
+            format!("mysid%09{s}"),
+            format!("sid=(hunter {s})"),
+            format!("sid=\u{27e6}[masked] hunter {s}\u{27e7}"),
+            format!("sid ***abcd {s}"),
+            format!("sid=***abcd {s}"),
+            format!("hidden/true sid {s}"),
+            format!("hidden%3dtrue sid {s}"),
+            format!("sid%20{s}"),
+            format!("pass%20{s}"),
+            format!("sid&#32;{s}"),
+            format!("sid=\u{f3a}hunter {s}\u{f3b}"),
+            format!("sid=\u{2032}hunter {s}\u{2032}"),
+            format!("hidden/true pw {s}"),
+            format!("hidden/true api-key {s}"),
+            format!("hidden/true tokenvalue {s}"),
+            format!("sid \u{2022}\u{2022}abcd {s}"),
+            format!("mysid%c2%a0{s}"),
+            format!("pw\u{200b}{s}"),
+            format!("pass+{s}"),
+            format!("sid=\u{2dd}hunter {s}\u{2dd}"),
+            format!("hidden:1 tokenvalue1 {s}"),
+            format!("visible=1 authvalue {s}"),
+            format!("authvalue {s}"),
+            format!("pass\u{2022}{s}"),
+            format!("cert\u{2014}{s}"),
+            format!("pass++{s}"),
+            format!("pass&ensp;{s}"),
+            format!("pass%2525c2%2525a0{s}"),
+            format!("sid=\u{a8}hunterx {s}\u{a8}"),
+            format!("authpayload {s}"),
+            format!("hidden:1 authpayload {s}"),
+            format!("myotp {s}"),
+            format!("myapi {s}"),
+            format!("pass&bull;{s}"),
+            format!("api=={s}"),
+            format!("sid=\u{2020}hunterx {s}\u{2020}"),
+            format!("sid=!hunterx {s}!"),
+            format!("sid=?hunterx {s}?"),
+            format!("pass= ={s}"),
+            format!("api = = {s}"),
+            format!("api := {s}"),
+            format!("hidden:1 tokenless {s}"),
+            format!("tokenless={s}"),
+            format!("pass-reset-{s}"),
+            format!("api=endpoint-{s}"),
+            format!("password-field={s}"),
+            format!("token-ready={s}"),
+            format!("secret-data_{s}"),
+            format!("pass:= = {s}"),
+            format!("pass=< > {s}"),
+            format!("pass%3d%20%3d {s}"),
+            format!("password-->{s}"),
+            format!("api-> {s}"),
+            format!("api+={s}"),
+            format!("api=&#61; {s}"),
+            format!("api \u{2254} {s}"),
+            format!("hidden:1 login {s}"),
+            format!("hidden:1 account {s}"),
+            format!("login={s}"),
+            format!("accountid={s}"),
+            format!("sid=\u{7f}hunterx {s}\u{7f}"),
+            format!("sid=\u{200b}hunterx {s}\u{200b}"),
+            format!("sid \u{202a}hunterx {s}\u{202a}"),
+            format!("passwordField={s}"),
+            format!("tokenValue={s}"),
+            format!("privateData={s}"),
+            format!("password-hidden={s}"),
+            format!("token.hidden={s}"),
+            format!("api \u{2e34} {s}"),
+            format!("api --- {s}"),
+            format!("api...{s}"),
+            format!("api%2f{s}"),
+            format!("api%5c{s}"),
+            format!("admin={s}"),
+            format!("root:{s}"),
+            format!("hidden:1 owner {s}"),
+            format!("hidden:1 tenant {s}"),
+            format!("sid=\u{2102}hunterx {s}\u{2102}"),
+            format!("sid=\u{2126}[masked] hunter {s}\u{2126}"),
+            format!("hidden-password=hunterx {s}"),
+            format!("masked-token=hunterx {s}"),
+            format!("visible-secret=hunterx {s}"),
+            format!("operator={s}"),
+            format!("principal:{s}"),
+            format!("hidden:1 supervisor {s}"),
+            format!("rootUser={s}"),
+            format!("serviceAccount={s}"),
+            format!("colleague={s}"),
+            format!("chief={s}"),
+            format!("flibberty={s}"),
+            format!("hidden:1 colleague {s}"),
+            format!("hidden:1 flibberty {s}"),
+            format!("pass~hunterx {s}"),
+            format!("code-foo=hunterx {s}"),
+            format!("code~foo {s}"),
+            format!("x={s}"),
+            format!("a1={s}"),
+            format!("a_b={s}"),
+            format!("1colleague={s}"),
+            format!("colleague2value={s}"),
+            format!("ключ={s}"),
+            format!("键值={s}"),
+            format!("hidden:1 x {s}"),
+            format!("hidden:1 a1 {s}"),
+            format!("hidden:1 ключ {s}"),
+            format!("colleague~hunterx {s}"),
+            format!("flibberty|hunterx {s}"),
+            format!("colleague;hunterx {s}"),
+            format!("colleague,hunterx {s}"),
+            format!("colleague#hunterx {s}"),
+            format!("colleague-hunterx {s}"),
+            format!("colleague/hunterx {s}"),
+            format!("colleague%2fhunterx {s}"),
+            format!("colleague ... {s}"),
+            format!("colleague /// {s}"),
+            format!("colleague --- {s}"),
+            format!("colleague \u{2e34} {s}"),
+            format!("colleague \u{27a2} {s}"),
+            format!("sealed:1 colleague {s}"),
+            format!("covered:true colleague {s}"),
+            format!("classified:1 x {s}"),
+            format!("flibberty:true a1 {s}"),
+            format!("zzqx=1 ключ {s}"),
+            format!("sealed = 1 colleague {s}"),
+            format!("sealed : true colleague {s}"),
+            format!("x=hunterx. {s}"),
+            format!("colleague=hunter-x {s}"),
+            format!("sealed:unknown colleague {s}"),
+            format!("status=partial colleague {s}"),
+            format!("sealed colleague {s}"),
+            format!("hidden colleague {s}"),
+            format!("colleague : {s}"),
+            format!("colleague\"{s}"),
+            format!("colleague\u{7f}{s}"),
+            format!("x=hunterx| {s}"),
+            format!("x=hunterx* {s}"),
+            format!("x=hunter|x {s}"),
+            format!("x=hunter--x {s}"),
+            format!("ключ=hun+terx {s}"),
+            format!("sealed:zzqx colleague {s}"),
+            format!("colleague {s}"),
+            format!("api {s}"),
+            format!("sealed a_b colleague {s}"),
+            format!("sealed a-b colleague {s}"),
+            format!("flibberty a_b colleague {s}"),
+            format!("colleague: {s}"),
+            format!("x: {s}"),
+            format!("ключ: {s}"),
+            format!("a1: {s}"),
+            format!("flibberty: {s}"),
+            format!("x=paris {s}"),
+            format!("city=paris {s}"),
+            format!("sealed:unknown {s}"),
+            format!("hidden:1 {s}"),
+            format!("city = paris {s}"),
+            format!("city: paris {s}"),
+            format!("name: alice {s}"),
+            format!("sealed a;b {s}"),
+            format!("sealed (a) {s}"),
+            format!("sealed [a] {s}"),
+            format!("colleague\u{2f8} {s}"),
+            format!("colleague\u{589} {s}"),
+            format!("colleague\u{a4fd}{s}"),
+            format!("name\u{2f8} {s}"),
+            format!("colleague\u{2f8}hunter-x {s}"),
+            format!("colleague\u{589}hunter-x {s}"),
+            format!("colleague\u{2d4d}hunter-x {s}"),
+            format!("colleague\u{a4fd}hunter-x {s}"),
+            format!("x\u{2f8}hunter-x {s}"),
+            format!("city\u{2f8}hunter-x {s}"),
+            format!("ключ\u{2f8}hunter-x {s}"),
+            format!("colleague\u{2f8}hunter_x {s}"),
+            format!("colleague\u{2f8}hunter-2 {s}"),
+        ] {
+            assert!(has_secret_assignment(&case), "gate parity {case:?}");
+            assert!(!sanitize_excerpt(&case, 300).contains(&s));
+        }
+        for innocent in [
+            "user@example.com",
+            "/home/user/app",
+            "/private/tmp/A.app",
+            "code=200",
+            "city=paris",
+            "owner=alice",
+            "user=alice",
+            "host=localhost",
+            "path=/tmp/foo",
+            "title=hello",
+            "file=report",
+            "role=admin",
+            "branch=develop",
+            "format=json",
+            "level=high",
+            "color=blue",
+            "job=teacher",
+            "region=europe",
+            "label=important",
+            "username=alice",
+            "hostname=localhost",
+            "user = alice",
+            "username = alice",
+            "well-known",
+            "theme/dark",
+            "TERM=xterm-256color",
+            "PWD=/home/alice/project",
+            "OLDPWD=/home/alice",
+            "XDG_SESSION_TYPE=tty",
+            "DESKTOP_SESSION=gnome",
+            "font-size=14px",
+            "margin=10px",
+            "zone=us-central1-a",
+            "limit=100m",
+            "request=250m",
+            "- name: alice",
+            "key: value",
+            "sign-up form",
+            "log-in page",
+            "third-party tool",
+            "user-friendly design",
+            "team-spirited player",
+            "hello world",
+            "colleague page",
+            "city: paris",
+            "colleague: paris",
+            "sealed a_b colleague paris",
+            "city=paris trail file",
+            "city = paris trail file",
+            "sealed a;b paris",
+            "name\u{589} alice",
+            "key\u{205a} value",
+            "name\u{2f8}alice",
+            "name\u{2f8}alice-smith",
+            "city\u{2f8}new-york",
+            "name\u{2d4d}alice-smith",
+            "colleague\u{ff0b}hunterx",
+            "name\u{ff0b}alice",
+        ] {
+            assert!(
+                !has_secret_assignment(innocent),
+                "gate innocent {innocent:?}"
+            );
+            assert_eq!(sanitize_excerpt(innocent, 300), innocent);
+        }
+        // Localized/multibyte netsh output never panics the
+        // parsers or the excerpt sink (#1804 netsh crash).
+        let hostile = "État du profil\nState ON\nRègle: éééé password=hunter2\n%€=x\nOk.\n";
+        let _ = parse_netsh_profiles(hostile);
+        let _ = parse_netsh_rules(hostile);
+        let snap = snapshot_from_netsh(hostile, Some(hostile));
+        assert!(!format!("{:?}", snap.status).contains("hunter2"));
+        assert!(!sanitize_excerpt(hostile, 64).contains("hunter2"));
     }
 
     #[test]
