@@ -3615,6 +3615,25 @@ mod remy_mustfix_winmac_tests {
             format!("colleague: a=b=c2 user@example.com alice:bb {s}"),
             format!("colleague: x=theme=v2 y=1e2 alice:bb {s}"),
             format!("colleague: theme=dark=123456a y=1e2 alice:bb {s}"),
+            // Spaced outer label / trailing
+            // separator on the judged head: same
+            // judged chain in every sink.
+            format!("colleague = theme=dark=1a y=1e2 alice:bb {s}"),
+            format!("colleague : theme=dark=1a y=1e2 alice:bb {s}"),
+            format!("x = a=b=2c y=1e2 alice:bb {s}"),
+            format!("colleague = theme=dark=1 y=1e2 alice:bb {s}"),
+            format!("colleague = y:a123 y=1e2 alice:bb {s}"),
+            format!("colleague = y:1=2 y=1e2 alice:bb {s}"),
+            format!("colleague ~ theme=dark=1a y=1e2 alice:bb {s}"),
+            format!("colleague = theme=dark=1a user@example.com alice:bb {s}"),
+            format!("theme=dark=1a_ y=1e2 alice:bb {s}"),
+            format!("theme=dark=1a- y=1e2 alice:bb {s}"),
+            format!("theme=dark=1a~ y=1e2 alice:bb {s}"),
+            format!("theme=dark=1a/ y=1e2 alice:bb {s}"),
+            format!("y:a123_ y=1e2 alice:bb {s}"),
+            format!("y:a123/ y=1e2 alice:bb {s}"),
+            format!("y:a123%2f y=1e2 alice:bb {s}"),
+            format!("theme=dark=1a. y=1e2 alice:bb {s}"),
         ] {
             assert!(has_secret_assignment(&case), "gate parity {case:?}");
             assert!(!sanitize_excerpt(&case, 300).contains(&s));
@@ -3838,6 +3857,11 @@ mod remy_mustfix_winmac_tests {
             "colleague: 12:30 y=1e2 alice:bb",
             "colleague: theme=dark=1a y=1e2 paris",
             "colleague: x=theme=v2 y=1e2 paris",
+            "colleague = theme=dark=1a y=1e2 paris",
+            "colleague = y:a123 y=1e2 paris",
+            "theme=dark=1a_ y=1e2 paris",
+            "y:a123/ y=1e2 paris",
+            "colleague = theme=dark=blue y=1e2 alice:bb",
         ] {
             assert!(
                 !has_secret_assignment(innocent),
