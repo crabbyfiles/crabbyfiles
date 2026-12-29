@@ -223,16 +223,41 @@ fn disp_capped(redacted: &str) -> String {
 /// display string.
 fn mounts_display(mounts: &[String]) -> String {
     // Redact the joined string once: per-piece redaction let a
-    // bare-key mount (`/mnt/password=`) and a credential mount
-    // assemble into a secret shape after the join.
-    let mut joined = mounts
-        .iter()
-        .take(64)
-        .map(|m| m.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    if mounts.len() > 64 {
-        joined.push_str(&format!(", \u{2026} and {} more", mounts.len() - 64));
+    // bare-key mount and a credential mount assemble into a
+    // secret shape after the join. Count and per-item length
+    // are capped before materialising the join (Remy #2523):
+    // 64 unbounded mounts must not mint a huge string before
+    // redaction/capping. The budget keeps early cross-field
+    // pairs whole; truncation is noted, never silent.
+    const MAX_MOUNTS: usize = 64;
+    const PER_MOUNT_CHARS: usize = 1024;
+    const JOIN_BUDGET_CHARS: usize = 8192;
+    let mut joined = String::new();
+    let mut shown = 0usize;
+    let mut truncated = false;
+    for mount in mounts.iter().take(MAX_MOUNTS) {
+        // Take one past the cap to detect truncation
+        // without scanning an unbounded mount string.
+        let mut piece: String = mount.chars().take(PER_MOUNT_CHARS + 1).collect();
+        if piece.chars().count() > PER_MOUNT_CHARS {
+            piece = piece.chars().take(PER_MOUNT_CHARS).collect();
+            truncated = true;
+        }
+        let extra = piece.chars().count() + if shown == 0 { 0 } else { 2 };
+        if joined.chars().count() + extra > JOIN_BUDGET_CHARS {
+            truncated = true;
+            break;
+        }
+        if shown > 0 {
+            joined.push_str(", ");
+        }
+        joined.push_str(&piece);
+        shown += 1;
+    }
+    if mounts.len() > shown {
+        joined.push_str(&format!(", \u{2026} and {} more", mounts.len() - shown));
+    } else if truncated {
+        joined.push_str(", \u{2026}");
     }
     disp_capped(&redact_display_text(&joined, 4096))
 }
@@ -4670,6 +4695,31 @@ mod audit_disk_depth2_tests {
             mounts_display(&["/mnt/data".into(), "/mnt/backup".into()]),
             "/mnt/data, /mnt/backup"
         );
+        // Bounded assembly (Remy #2523): many huge mounts
+        // cap count/per-item/total before the join, with a
+        // truncation note, and stay fast.
+        let huge: Vec<String> = (0..64).map(|_| "x".repeat(1_000_000)).collect();
+        let start = std::time::Instant::now();
+        let out = mounts_display(&huge);
+        assert!(
+            out.chars().count() <= 1030,
+            "bounded: {}",
+            out.chars().count()
+        );
+        assert!(
+            out.contains("more") || out.contains('\u{2026}'),
+            "{out:.80}"
+        );
+        assert!(start.elapsed().as_secs() < 5, "mounts flood slow");
+        assert!(!mounts_display(&["password".into(), "plainsecret".into()]).contains("plainsecret"));
+        let many: Vec<String> = (0..100_000).map(|i| format!("/mnt/d{i}")).collect();
+        let out = mounts_display(&many);
+        assert!(
+            out.chars().count() <= 1030,
+            "bounded: {}",
+            out.chars().count()
+        );
+        assert!(out.contains("more"), "{out:.80}");
     }
 
     #[test]
@@ -4683,9 +4733,12 @@ mod audit_disk_depth2_tests {
     fn mount_display_redacts_secrets() {
         assert_eq!(
             mounts_display(&["/mnt/token=hunter2secret".into()]),
-            "/mnt/token=***"
+            "/mnt/token=[redacted]"
         );
-        assert_eq!(disp("//alice:hunter2secret@host/share"), "//***@host/share");
+        assert_eq!(
+            disp("//alice:hunter2secret@host/share"),
+            "//[redacted]@host/share"
+        );
         assert_eq!(disp("/mnt/data"), "/mnt/data");
         assert_eq!(disp("My Passport"), "My Passport");
     }
