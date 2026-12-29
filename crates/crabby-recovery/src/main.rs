@@ -6439,3 +6439,17 @@ mod recovery_depth2_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod redact_migration_tests {
+    use super::*;
+
+    #[test]
+    fn gui_echo_capped_parity() {
+        let raw = format!("UUID=1234-ABCD {}", "x".repeat(500));
+        assert!(capped_clean(&raw, 300).contains("UUID=1234-ABCD"));
+        assert!(!echo_capped("password-ZZSECRETZZ").contains("ZZSECRETZZ"));
+        assert!(!gui_clean("colleague: ZZSECRETZZ").contains("ZZSECRETZZ"));
+        assert_eq!(gui_clean("password-rotation"), "password-rotation");
+    }
+}
