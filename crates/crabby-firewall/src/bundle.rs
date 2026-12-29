@@ -3216,6 +3216,80 @@ fn is_modifier_letter(c: char) -> bool {
     )
 }
 
+/// Colon-class separator spelling, judged by
+/// category, not a glyph list: non-ASCII
+/// punctuation / symbol / modifier / mark
+/// separator material between cores is the colon
+/// class (`y\u{2d0}a123`, `y\u{205a}a123`,
+/// `y\u{fe13}a123`, `y\u{a4fd}a123`,
+/// `y\u{16ec}a123`, `y\u{2982}a123`,
+/// `y\u{1804}a123`, astral `y\u{10a50}a123` /
+/// `y\u{16af5}a123` / `y\u{11c3f}a123` and the
+/// nested `theme\u{2d0}dark\u{2d0}1a` stood
+/// whole while the ASCII colon and the few
+/// listed modifier-colon spellings judged their
+/// follower -- the next colon-like glyph
+/// reopened the same expiry). The classes with
+/// their own judgement keep it: a folded ASCII
+/// spelling keeps its ASCII class (`y=a123`
+/// config, `y~a123` / `y-a123` / `y.a123`
+/// generic, fullwidth spellings of the same),
+/// space / format material is the space class,
+/// arrow blocks are the arrow class, slash
+/// lookalikes are the path class, and ordinary script
+/// letter / digit material is core material,
+/// never a separator spelling. Everything else
+/// in separator position -- punctuation, symbol,
+/// modifier letter and combining mark material
+/// in any script or plane -- carries the colon
+/// class exactly like `:` in the judged-chain
+/// head / intermediate judgement, in every sink.
+fn colon_like_separator(c: char) -> bool {
+    let folded = crabby_redact::fold_char(c);
+    if folded == ':' {
+        return true;
+    }
+    if c.is_ascii() || folded.is_ascii_alphanumeric() || folded.is_ascii_punctuation() {
+        return false;
+    }
+    if crate::is_identity_format_char(c) || c.is_whitespace() || c.is_control() {
+        return false;
+    }
+    // Slash / backslash lookalikes keep the path
+    // class and arrow blocks the arrow class.
+    // Math-operator material keeps no block
+    // exclusion: the colon-shaped spellings
+    // inside those blocks (proportion, colon
+    // equals, vertical ellipsis, double colon
+    // equal and their neighbours) expired the
+    // chain where the ratio spelling judged, and
+    // a colon-shape carve-out would be the same
+    // finite table one level up. Separator
+    // material judges by category wherever it
+    // sits, math blocks included, exactly like
+    // the bullet / en-dash / middle-dot material
+    // already in the class.
+    if matches!(
+        c,
+        '\u{2044}' | '\u{2215}' | '\u{29f5}' | '\u{29f8}' | '\u{2571}'
+            | '\u{2190}'..='\u{21ff}'
+            | '\u{27f0}'..='\u{27ff}'
+            | '\u{2900}'..='\u{297f}'
+            | '\u{2b00}'..='\u{2bff}'
+    ) {
+        return false;
+    }
+    // Ordinary script letter / digit material is
+    // core material (`ключ`, `键值`, `éclair`),
+    // never a separator spelling; modifier /
+    // symbol-block material the generic joiner
+    // already separates is separator material.
+    if c.is_alphanumeric() && unicode_joiner(c).is_none() {
+        return false;
+    }
+    true
+}
+
 fn unicode_joiner(c: char) -> Option<char> {
     if crate::is_identity_format_char(c) || c.is_whitespace() || c.is_control() {
         return Some(' ');
@@ -3229,12 +3303,12 @@ fn unicode_joiner(c: char) -> Option<char> {
     if folded.is_ascii_punctuation() {
         return Some(folded);
     }
-    // Colon-like spellings inside modifier blocks
-    // are the colon class, not generic modifier
-    // joiners: the block range below returned `~`
-    // for them, so a leading colon-like label
-    // (`\u{2f8}y`) read as a symbol segment while
-    // the ASCII colon label stood.
+    // Listed colon spellings inside modifier
+    // blocks are the colon class in the generic
+    // joiner judgement, not generic modifier
+    // joiners; the judged-chain head judgement
+    // generativises the class by category in
+    // `colon_like_separator` above.
     if matches!(c, '\u{2236}' | '\u{02f8}' | '\u{a789}' | '\u{fe55}') {
         return Some(':');
     }
@@ -8376,6 +8450,39 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
         if label_context && digit_host_token(token) {
             judged_chain_next = true;
         }
+        // Judged chain head arms before whichever
+        // branch consumes it, exactly like the
+        // digit host above: a spaced outer label
+        // (`colleague = theme=dark=1a y=1e2
+        // alice:bb`, `colleague : y:a123 y=1e2
+        // alice:bb` stood whole / leaked the
+        // follower while the attached spelling
+        // judged both) routes the head through
+        // the weak-assignment ordinary-value
+        // branch, and a trailing separator
+        // (`theme=dark=1a_ y=1e2 alice:bb`,
+        // `y:a123/ y=1e2 alice:bb` redacted the
+        // head but leaked the follower, where
+        // the bare head judged both) routes it
+        // through the joined-label status
+        // branch; neither armed the judged
+        // chain, so the intermediate expired
+        // follower judgement by outer spacing /
+        // trailing spelling alone. Arming by
+        // head class at entry carries the chain
+        // through the intermediate in every
+        // branch spelling; an ordinary follower
+        // still stands (`colleague =
+        // theme=dark=1a y=1e2 paris`), a pure
+        // ordinary nested head arms nothing
+        // (`theme=dark=blue`), and the direct
+        // pinned spelling keeps its protection
+        // judgement (`y:a123 alice:bb` stands:
+        // the protected head never reaches here
+        // as this token).
+        if judged_chain_token(token) {
+            judged_chain_next = true;
+        }
         let bare_origin = bare_key_next;
         bare_key_next = false;
         if let Some(q) = quote {
@@ -12414,9 +12521,9 @@ fn colon_mixed_assignment(token: &str, digit_first: bool) -> bool {
     let assignment_class = |c: char| {
         matches!(crabby_redact::fold_char(c), ':' | '=')
             || matches!(unicode_joiner(c), Some(':' | '='))
+            || colon_like_separator(c)
     };
-    let colon_class =
-        |c: char| crabby_redact::fold_char(c) == ':' || unicode_joiner(c) == Some(':');
+    let colon_class = |c: char| colon_like_separator(c);
     let chars: Vec<char> = decoded.chars().collect();
     // Prefix alphanumeric material (the head) and
     // suffix alphabetic / numeric material (the
@@ -12514,6 +12621,72 @@ fn colon_mixed_assignment(token: &str, digit_first: bool) -> bool {
 /// alice:bb` stands: no colon class), and a
 /// pure alpha / pure digit tail is not this
 /// class (`y:abc`, `yyy:123` stand).
+/// Trailing separator material after alphanumeric
+/// material, in any separator class or encoding
+/// (`y:a123/`, `theme=dark=1a_`, `y:a123%2f`,
+/// `y:a123&#47;`): the separator run trails the
+/// judged head, it does not change its class.
+fn trailing_separator_spelling(token: &str) -> bool {
+    let mut decoded = token.to_string();
+    for _ in 0..3 {
+        if !decoded.contains(['%', '&', '\\']) {
+            break;
+        }
+        let next = decode_key_escapes(&percent_decode_key(&decoded));
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    let trimmed = decoded.trim_end_matches(label_separator_material);
+    trimmed.len() < decoded.len() && trimmed.chars().last().is_some_and(|c| c.is_alphanumeric())
+}
+
+/// Foundation judgement of the same head in its
+/// bare ASCII colon spelling: separator material
+/// leading or trailing the token (`=y:a123`,
+/// `:y:a123_`) and a colon-class separator
+/// spelling the foundation does not itself judge
+/// (`y\u{2f8}a123`, `y\u{2236}123a`,
+/// `abc\u{a789}ab12`, encoded / entity spellings
+/// of the same) are placement and spelling, not
+/// a different head class -- the ASCII colon
+/// spelling (`y:a123`, `y\uff1aa123`) judges the
+/// follower through an intermediate while the
+/// modifier-colon spelling stood whole. Decode,
+/// strip the separator material around the core
+/// and fold every colon-class char to `:` for
+/// judgement only, exactly like the trailing
+/// spelling above; the equals config spelling
+/// keeps its judgement (`y=a123` normalises to
+/// itself), and a pure alpha / pure digit tail
+/// is not this class (`y\u{2f8}abc`, `12\u{2f8}30`
+/// stand).
+fn normalized_colon_spelling_judged(token: &str) -> bool {
+    let mut decoded = token.to_string();
+    for _ in 0..3 {
+        if !decoded.contains(['%', '&', '\\']) {
+            break;
+        }
+        let next = decode_key_escapes(&percent_decode_key(&decoded));
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    let core = decoded
+        .trim_start_matches(label_separator_material)
+        .trim_end_matches(label_separator_material);
+    if core.is_empty() {
+        return false;
+    }
+    let normalized: String = core
+        .chars()
+        .map(|c| if colon_like_separator(c) { ':' } else { c })
+        .collect();
+    normalized != token && foundation_redactor().redact(&normalized) != normalized
+}
+
 fn alphanumeric_mixed_chain_token(token: &str) -> bool {
     memo_bool(14, token, || {
         colon_alphanumeric_mixed_assignment(token)
@@ -12527,7 +12700,24 @@ fn alphanumeric_mixed_chain_token(token: &str) -> bool {
             // on the foundation scan. Short
             // spellings the foundation keeps
             // (`y:a/1`) keep their judgement.
-            && (token.len() > 160 || foundation_redactor().redact(token) != token)
+            // A trailing separator spelling is
+            // the same expiry by spelling: the
+            // foundation keeps `y:a123/` /
+            // `y:123a/` / `y:a123%2f` whole as a
+            // path shape while the bare head
+            // redacts, so the structural class
+            // arms the chain there too, whatever
+            // separator class or encoding trails
+            // the mixed tail; a pure alpha / pure
+            // digit tail is not this class
+            // (`y:abc/`, `y:123/` keep their
+            // judgement), and an ordinary
+            // follower stands (`y:a123/ y=1e2
+            // paris`).
+            && (token.len() > 160
+                || foundation_redactor().redact(token) != token
+                || trailing_separator_spelling(token)
+                || normalized_colon_spelling_judged(token))
     })
 }
 
@@ -12576,6 +12766,7 @@ fn nested_assignment_chain_token(token: &str) -> bool {
         && !token.chars().any(|c| {
             matches!(crabby_redact::fold_char(c), ':' | '=')
                 || matches!(unicode_joiner(c), Some(':' | '='))
+                || colon_like_separator(c)
         })
     {
         return false;
@@ -12598,14 +12789,32 @@ fn nested_assignment_chain_token_uncached(token: &str) -> bool {
     let assignment_class = |c: char| {
         matches!(crabby_redact::fold_char(c), ':' | '=')
             || matches!(unicode_joiner(c), Some(':' | '='))
+            || colon_like_separator(c)
     };
-    let colon_class =
-        |c: char| crabby_redact::fold_char(c) == ':' || unicode_joiner(c) == Some(':');
+    let colon_class = |c: char| colon_like_separator(c);
     // Cores and separator groups in one linear
     // pass, exactly like the assignment
     // intermediate parse; segment judgement is
     // cached by spelling so a nested flood token
     // (`y:1=2` repeated) stays bounded work.
+    // Separator material leading the first core
+    // is placement, not structure: it counts as
+    // no group at all, so `=theme=dark=1a`,
+    // `==theme=dark=1a`, `=a=b=2c`, the encoded /
+    // fullwidth equals leads and a colon lead
+    // with a trailing separator
+    // (`:theme=dark=1a_`) parse as the bare
+    // nested head they spell, exactly like the
+    // `_` / `~` / `/` / `(` leads and the
+    // trailing spelling already did; the nested
+    // parse expired only where no core preceded
+    // the first assignment group. A pure
+    // ordinary final keeps its judgement behind
+    // the equals lead (`=theme=dark=blue`
+    // stands; the colon lead spelling
+    // `:theme=dark=blue` judges its follower in
+    // the label judgement above, deliberately
+    // unchanged).
     let mut cores: Vec<&str> = Vec::new();
     let mut core_start: Option<usize> = None;
     let mut assignment_groups = 0usize;
@@ -12625,7 +12834,6 @@ fn nested_assignment_chain_token_uncached(token: &str) -> bool {
                 in_separator_run = true;
                 run_assignment = false;
                 run_colon = false;
-                separator_groups += 1;
             }
             if assignment_class(c) {
                 run_assignment = true;
@@ -12633,13 +12841,20 @@ fn nested_assignment_chain_token_uncached(token: &str) -> bool {
             }
         } else {
             if in_separator_run {
-                if run_assignment {
-                    if assignment_groups == 0 {
-                        cores_before_first_assignment = cores.len();
-                        first_assignment_colon = run_colon;
+                // A run with no core before it is
+                // leading separator material: it
+                // is not a group of the nested
+                // spelling at all.
+                if !cores.is_empty() {
+                    separator_groups += 1;
+                    if run_assignment {
+                        if assignment_groups == 0 {
+                            cores_before_first_assignment = cores.len();
+                            first_assignment_colon = run_colon;
+                        }
+                        assignment_groups += 1;
+                        colon_group |= run_colon;
                     }
-                    assignment_groups += 1;
-                    colon_group |= run_colon;
                 }
                 in_separator_run = false;
             }
@@ -12651,18 +12866,20 @@ fn nested_assignment_chain_token_uncached(token: &str) -> bool {
     if let Some(start) = core_start {
         cores.push(&decoded[start..]);
     }
-    if in_separator_run && run_assignment {
-        if assignment_groups == 0 {
-            cores_before_first_assignment = cores.len();
-            first_assignment_colon = run_colon;
+    if in_separator_run && !cores.is_empty() {
+        separator_groups += 1;
+        if run_assignment {
+            if assignment_groups == 0 {
+                cores_before_first_assignment = cores.len();
+                first_assignment_colon = run_colon;
+            }
+            assignment_groups += 1;
+            colon_group |= run_colon;
         }
-        assignment_groups += 1;
-        colon_group |= run_colon;
     }
     if assignment_groups == 0
         || separator_groups < 2
         || (assignment_groups < 2 && !first_assignment_colon)
-        || cores_before_first_assignment == 0
         || cores.len() <= cores_before_first_assignment + 1
     {
         return false;
@@ -12811,6 +13028,7 @@ fn nested_digit_assignment_token(token: &str) -> bool {
     let assignment_class = |c: char| {
         matches!(crabby_redact::fold_char(c), ':' | '=')
             || matches!(unicode_joiner(c), Some(':' | '='))
+            || colon_like_separator(c)
     };
     let mut assignment_groups = 0usize;
     let mut in_assignment_run = false;
@@ -12877,6 +13095,7 @@ fn joined_follower_rearm_uncached(token: &str, in_label_context: bool) -> bool {
     let assignment_class = |c: char| {
         matches!(crabby_redact::fold_char(c), ':' | '=')
             || matches!(unicode_joiner(c), Some(':' | '='))
+            || colon_like_separator(c)
     };
     let mut cores = 0usize;
     let mut in_core = false;
@@ -12923,19 +13142,19 @@ fn joined_follower_rearm_uncached(token: &str, in_label_context: bool) -> bool {
             }
             has_assignment_separator |= assignment_class(c);
             if separator_count == 1 {
-                first_separator_assignment_colon = assignment_class(c)
-                    && (crabby_redact::fold_char(c) == ':' || unicode_joiner(c) == Some(':'));
+                first_separator_assignment_colon = assignment_class(c) && colon_like_separator(c);
             }
             any_nonassignment_separator |= !assignment_class(c);
             any_equals_separator |= assignment_class(c)
                 && (crabby_redact::fold_char(c) == '=' || unicode_joiner(c) == Some('='));
             if assignment_class(c) && first_assignment_class.is_none() {
-                first_assignment_class =
-                    Some(if matches!(crabby_redact::fold_char(c), ':' | '=') {
-                        crabby_redact::fold_char(c)
-                    } else {
-                        unicode_joiner(c).unwrap_or(':')
-                    });
+                first_assignment_class = Some(if colon_like_separator(c) {
+                    ':'
+                } else if matches!(crabby_redact::fold_char(c), ':' | '=') {
+                    crabby_redact::fold_char(c)
+                } else {
+                    unicode_joiner(c).unwrap_or(':')
+                });
             }
             if assignment_class(c) {
                 if !in_assignment_run {
@@ -13580,6 +13799,7 @@ fn digit_host_token(token: &str) -> bool {
         && !token.chars().any(|c| {
             matches!(crabby_redact::fold_char(c), ':' | '=')
                 || matches!(unicode_joiner(c), Some(':' | '='))
+                || colon_like_separator(c)
         })
     {
         return false;
@@ -13604,6 +13824,7 @@ fn digit_host_token_uncached(token: &str) -> bool {
     let assignment_class = |c: char| {
         matches!(crabby_redact::fold_char(c), ':' | '=')
             || matches!(unicode_joiner(c), Some(':' | '='))
+            || colon_like_separator(c)
     };
     let mut cores = 0usize;
     let mut in_core = false;
@@ -13866,6 +14087,7 @@ fn assignment_intermediate(token: &str) -> bool {
         && !token.chars().any(|c| {
             matches!(crabby_redact::fold_char(c), ':' | '=')
                 || matches!(unicode_joiner(c), Some(':' | '='))
+                || colon_like_separator(c)
         })
     {
         return false;
@@ -13888,9 +14110,9 @@ fn assignment_intermediate_uncached(token: &str) -> bool {
     let assignment_class = |c: char| {
         matches!(crabby_redact::fold_char(c), ':' | '=')
             || matches!(unicode_joiner(c), Some(':' | '='))
+            || colon_like_separator(c)
     };
-    let colon_class =
-        |c: char| crabby_redact::fold_char(c) == ':' || unicode_joiner(c) == Some(':');
+    let colon_class = |c: char| colon_like_separator(c);
     // Cores and assignment groups in one linear
     // pass: a core is alphanumeric material that
     // is not separator material, an assignment
@@ -26770,6 +26992,523 @@ mod remy_mustfix_bundle_tests {
             "colleague: y:dark=blue y=1e2 alice:bb",
             "colleague: theme=v2=blue y=1e2 alice:bb",
         ] {
+            assert_eq!(
+                redact_secret_tokens(innocent),
+                innocent,
+                "display {innocent:?}"
+            );
+            assert!(!contains_secret(innocent), "contains {innocent:?}");
+            assert_eq!(
+                redact_before_cap(innocent, 300),
+                innocent,
+                "capped {innocent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remy_2452_colonlike_separator_class() {
+        // Colon class by category, not a glyph
+        // list: non-ASCII punctuation / symbol /
+        // modifier / mark separator material in
+        // the judged head judges the credential
+        // follower through an ordinary
+        // intermediate in every sink, exactly like
+        // the ASCII colon spelling. A pure alpha /
+        // pure digit tail, a pure ordinary nested
+        // final, the equals config spelling, the
+        // ASCII generic separator spellings and
+        // ordinary followers stand.
+        for case in [
+            // Exact Remy shapes: triangular colon,
+            // presentation forms, script punctuation
+            // and astral spellings, either tail
+            // order, spaced outer and nested head.
+            "y\u{2d0}a123 y=1e2 alice:bb",
+            "y\u{2d0}123a y=1e2 alice:bb",
+            "colleague = y\u{2d0}a123 y=1e2 alice:bb",
+            "theme\u{2d0}dark\u{2d0}1a y=1e2 alice:bb",
+            "y\u{205a}a123 y=1e2 alice:bb",
+            "y\u{fe13}a123 y=1e2 alice:bb",
+            "y\u{fe30}a123 y=1e2 alice:bb",
+            "y\u{a4fd}a123 y=1e2 alice:bb",
+            "y\u{16ec}a123 y=1e2 alice:bb",
+            "y\u{2982}a123 y=1e2 alice:bb",
+            "y\u{1804}a123 y=1e2 alice:bb",
+            "y\u{10a50}a123 y=1e2 alice:bb",
+            "y\u{16af5}a123 y=1e2 alice:bb",
+            "y\u{11c3f}a123 y=1e2 alice:bb",
+            // Category neighbours one glyph out:
+            // script full stops / colons, half
+            // triangular colon, middle dot, bullet,
+            // en dash and a modifier letter are the
+            // same separator-material class.
+            "y\u{589}a123 y=1e2 alice:bb",
+            "y\u{5c3}a123 y=1e2 alice:bb",
+            "y\u{703}a123 y=1e2 alice:bb",
+            "y\u{2d1}a123 y=1e2 alice:bb",
+            "y\u{b7}a123 y=1e2 alice:bb",
+            "y\u{2022}a123 y=1e2 alice:bb",
+            "y\u{2013}a123 y=1e2 alice:bb",
+            "y\u{2b0}a123 y=1e2 alice:bb",
+            "abc\u{2d0}ab12 y=1e2 alice:bb",
+            "1\u{2d0}a123 y=1e2 alice:bb",
+            "\u{fe}y\u{2d0}a123 y=1e2 alice:bb",
+            "y\u{2d0}a\u{967}\u{968}\u{969} y=1e2 alice:bb",
+            // Intermediate / follower / placement
+            // spellings carry the same chain.
+            "y\u{2d0}a123 y=1e2 hunterx",
+            "y\u{2d0}a123 user@example.com alice:bb",
+            "y\u{2d0}a123 alice:smith alice:bb",
+            "y\u{2d0}a123 ~ alice:bb",
+            "y\u{205a}a123 user@example.com alice:bb",
+            "theme\u{205a}dark\u{205a}1a y=1e2 alice:bb",
+            "theme=dark\u{2d0}1a y=1e2 alice:bb",
+            "theme\u{2d0}dark=1a y=1e2 alice:bb",
+            "y\u{2d0}a123_ y=1e2 alice:bb",
+            "=y\u{2d0}a123 y=1e2 alice:bb",
+            "colleague: y\u{2d0}a123 y=1e2 alice:bb",
+            // Encoded / entity spellings of the
+            // same separator material.
+            "y%cb%90a123 y=1e2 alice:bb",
+            "y&#720;a123 y=1e2 alice:bb",
+            "theme%cb%90dark%cb%901a y=1e2 alice:bb",
+            // Listed modifier-colon and ASCII /
+            // fullwidth contrasts that already
+            // judged.
+            "y\u{2f8}a123 y=1e2 alice:bb",
+            "y\u{2236}a123 y=1e2 alice:bb",
+            "y\u{a789}a123 y=1e2 alice:bb",
+            "y\u{fe55}a123 y=1e2 alice:bb",
+            "y:a123 y=1e2 alice:bb",
+            "y\u{ff1a}a123 y=1e2 alice:bb",
+        ] {
+            let follower = if case.contains("hunterx") {
+                "hunterx"
+            } else {
+                "alice:bb"
+            };
+            assert!(
+                !redact_secret_tokens(case).contains(follower),
+                "display {case:?} -> {:?}",
+                redact_secret_tokens(case)
+            );
+            assert!(contains_secret(case), "contains {case:?}");
+            assert!(
+                !redact_before_cap(case, 300).contains(follower),
+                "capped {case:?} -> {:?}",
+                redact_before_cap(case, 300)
+            );
+        }
+        // Head length does not expire the class.
+        let long_head = format!("{}\u{2d0}a123 y=1e2 alice:bb", "y".repeat(300));
+        assert!(!redact_secret_tokens(&long_head).contains("alice:bb"));
+        assert!(contains_secret(&long_head));
+        assert!(!redact_before_cap(&long_head, 300).contains("alice:bb"));
+        for innocent in [
+            "y\u{2d0}abc y=1e2 alice:bb",
+            "12\u{2d0}30 y=1e2 alice:bb",
+            "y\u{205a}abc y=1e2 alice:bb",
+            "y\u{2d0}a123 y=1e2 paris",
+            "theme\u{2d0}dark\u{2d0}blue y=1e2 alice:bb",
+            "theme\u{2d0}dark\u{2d0}1a y=1e2 paris",
+            "y=a123 y=1e2 alice:bb",
+            "y~a123 y=1e2 alice:bb",
+            "y-a123 y=1e2 alice:bb",
+            "y.a123 y=1e2 alice:bb",
+            "y/a123 y=1e2 alice:bb",
+            "name\u{2d0}alice-smith",
+            "key\u{205a} value",
+        ] {
+            assert_eq!(
+                redact_secret_tokens(innocent),
+                innocent,
+                "display {innocent:?}"
+            );
+            assert!(!contains_secret(innocent), "contains {innocent:?}");
+            assert_eq!(
+                redact_before_cap(innocent, 300),
+                innocent,
+                "capped {innocent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remy_2461_math_colonlike_separator_class() {
+        // Colon-like material inside the math
+        // blocks judges by category, not by a
+        // colon-shape glyph list: proportion,
+        // colon equals, vertical ellipsis and
+        // double colon equal -- and every other
+        // math-operator separator spelling in
+        // the same slot -- carry the judged
+        // chain exactly like the ratio spelling
+        // and the ASCII colon. A pure alpha /
+        // pure digit tail, a pure ordinary
+        // nested final and ordinary followers
+        // stand.
+        for case in [
+            // Exact Remy shapes.
+            "y\u{2237}a123 y=1e2 alice:bb",
+            "y\u{2254}a123 y=1e2 alice:bb",
+            "y\u{22ee}a123 y=1e2 alice:bb",
+            "y\u{2a74}a123 y=1e2 alice:bb",
+            "y\u{2236}a123 y=1e2 alice:bb",
+            // Colon-shape neighbours one glyph
+            // out: equals colon, geometric
+            // proportion, triple colon operator,
+            // equals with two dots above and
+            // below, either tail order, spaced
+            // outer and nested head.
+            "y\u{2255}a123 y=1e2 alice:bb",
+            "y\u{223a}a123 y=1e2 alice:bb",
+            "y\u{2af6}a123 y=1e2 alice:bb",
+            "y\u{2a77}a123 y=1e2 alice:bb",
+            "y\u{2237}123a y=1e2 alice:bb",
+            "abc\u{2254}ab12 y=1e2 alice:bb",
+            "colleague = y\u{2237}a123 y=1e2 alice:bb",
+            "theme\u{2237}dark\u{2237}1a y=1e2 alice:bb",
+            "theme\u{2254}dark\u{2254}1a y=1e2 alice:bb",
+            "theme=dark\u{22ee}1a y=1e2 alice:bb",
+            // Generic math-operator separator
+            // material in the same slot is the
+            // same category, pinned explicitly:
+            // minus, almost equal, not equal,
+            // less-than, plus, multiplication
+            // and the supplemental block.
+            "y\u{2212}a123 y=1e2 alice:bb",
+            "y\u{2248}a123 y=1e2 alice:bb",
+            "y\u{2260}a123 y=1e2 alice:bb",
+            "y\u{2264}a123 y=1e2 alice:bb",
+            "y\u{2217}a123 y=1e2 alice:bb",
+            "y\u{2a2f}a123 y=1e2 alice:bb",
+            "y\u{2200}a123 y=1e2 alice:bb",
+            // Intermediate / follower / placement
+            // spellings carry the same chain.
+            "y\u{2237}a123 y=1e2 hunterx",
+            "y\u{2254}a123 user@example.com alice:bb",
+            "y\u{22ee}a123 alice:smith alice:bb",
+            "y\u{2a74}a123 ~ alice:bb",
+            "y\u{2237}a123_ y=1e2 alice:bb",
+            "=y\u{2237}a123 y=1e2 alice:bb",
+            "colleague: y\u{2254}a123 y=1e2 alice:bb",
+            // Encoded / entity spellings of the
+            // same separator material.
+            "y%e2%88%b7a123 y=1e2 alice:bb",
+            "y&#8759;a123 y=1e2 alice:bb",
+            "theme%e2%89%94dark%e2%89%941a y=1e2 alice:bb",
+        ] {
+            let follower = if case.contains("hunterx") {
+                "hunterx"
+            } else {
+                "alice:bb"
+            };
+            assert!(
+                !redact_secret_tokens(case).contains(follower),
+                "display {case:?} -> {:?}",
+                redact_secret_tokens(case)
+            );
+            assert!(contains_secret(case), "contains {case:?}");
+            assert!(
+                !redact_before_cap(case, 300).contains(follower),
+                "capped {case:?} -> {:?}",
+                redact_before_cap(case, 300)
+            );
+        }
+        // Head length does not expire the class.
+        let long_head = format!("{}\u{2237}a123 y=1e2 alice:bb", "y".repeat(300));
+        assert!(!redact_secret_tokens(&long_head).contains("alice:bb"));
+        assert!(contains_secret(&long_head));
+        assert!(!redact_before_cap(&long_head, 300).contains("alice:bb"));
+        for innocent in [
+            "y\u{2237}abc y=1e2 alice:bb",
+            "12\u{2237}30 y=1e2 alice:bb",
+            "y\u{2254}abc y=1e2 alice:bb",
+            "y\u{2212}abc y=1e2 alice:bb",
+            "12\u{2212}30 y=1e2 alice:bb",
+            "y\u{2237}a123 y=1e2 paris",
+            "y\u{2254}a123 y=1e2 paris",
+            "theme\u{2237}dark\u{2237}blue y=1e2 alice:bb",
+            "theme\u{2237}dark\u{2237}1a y=1e2 paris",
+            "name\u{2237}alice-smith",
+            "key\u{2237} value",
+            "y=a123 y=1e2 alice:bb",
+            "y~a123 y=1e2 alice:bb",
+        ] {
+            assert_eq!(
+                redact_secret_tokens(innocent),
+                innocent,
+                "display {innocent:?}"
+            );
+            assert!(!contains_secret(innocent), "contains {innocent:?}");
+            assert_eq!(
+                redact_before_cap(innocent, 300),
+                innocent,
+                "capped {innocent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remy_2443_leading_separator_modifier_colon() {
+        // Separator placement / class around the
+        // judged head must not expire the chain:
+        // a leading assignment separator glued to
+        // a nested head, a colon lead plus a
+        // trailing separator, and a modifier-colon
+        // alphanumeric head judge the credential
+        // follower through an ordinary
+        // intermediate in every sink, exactly like
+        // the bare / ASCII-colon spellings. A pure
+        // ordinary nested final behind the equals
+        // lead and ordinary followers stand; the
+        // colon-lead pure ordinary spelling keeps
+        // its existing follower judgement.
+        for case in [
+            // Leading assignment separator on a
+            // nested head, every spelling.
+            "=theme=dark=1a y=1e2 alice:bb",
+            "==theme=dark=1a y=1e2 alice:bb",
+            "=a=b=2c y=1e2 alice:bb",
+            "%3dtheme=dark=1a y=1e2 alice:bb",
+            "&#61;theme=dark=1a y=1e2 alice:bb",
+            "\u{ff1d}theme=dark=1a y=1e2 alice:bb",
+            "=theme=dark=1a y=1e2 hunterx",
+            "=theme=dark=1a user@example.com alice:bb",
+            "colleague = :theme=dark=1a y=1e2 alice:bb",
+            "colleague = =theme=dark=1a y=1e2 alice:bb",
+            "x = =theme=dark=1a y=1e2 alice:bb",
+            "colleague = =a=b=2c y=1e2 alice:bb",
+            ";theme=dark=1a y=1e2 alice:bb",
+            ",theme=dark=1a y=1e2 alice:bb",
+            "|theme=dark=1a y=1e2 alice:bb",
+            "...theme=dark=1a y=1e2 alice:bb",
+            "%3atheme=dark=1a y=1e2 alice:bb",
+            "&#58;theme=dark=1a y=1e2 alice:bb",
+            "\u{2f8}theme=dark=1a y=1e2 alice:bb",
+            "\u{ff1a}theme=dark=1a y=1e2 alice:bb",
+            "\"theme=dark=1a y=1e2 alice:bb",
+            "[theme=dark=1a y=1e2 alice:bb",
+            "\u{301}theme=dark=1a y=1e2 alice:bb",
+            ":=theme=dark=1a y=1e2 alice:bb",
+            "=:theme=dark=1a y=1e2 alice:bb",
+            "=theme=dark=1a_ y=1e2 alice:bb",
+            "colleague = =theme=dark=1a_ y=1e2 alice:bb",
+            // Colon lead plus trailing separator,
+            // every trailing class.
+            ":theme=dark=1a_ y=1e2 alice:bb",
+            ":theme=dark=1a- y=1e2 alice:bb",
+            ":theme=dark=1a~ y=1e2 alice:bb",
+            ":theme=dark=1a/ y=1e2 alice:bb",
+            ":theme=dark=1a. y=1e2 alice:bb",
+            ":theme=dark=1a; y=1e2 alice:bb",
+            ":theme=dark=1a, y=1e2 alice:bb",
+            ":theme=dark=1a| y=1e2 alice:bb",
+            ":theme=dark=1a: y=1e2 alice:bb",
+            ":theme=dark=1a... y=1e2 alice:bb",
+            ":theme=dark=1a%5f y=1e2 alice:bb",
+            ":theme=dark=1a%2f y=1e2 alice:bb",
+            ":theme=dark=1a&#47; y=1e2 alice:bb",
+            ":theme=dark=1a] y=1e2 alice:bb",
+            ":theme=dark=1a\" y=1e2 alice:bb",
+            ":theme=dark=1a\u{301} y=1e2 alice:bb",
+            ":theme=dark=1a\u{2b0} y=1e2 alice:bb",
+            ":theme=dark=1a\u{ff3f} y=1e2 alice:bb",
+            // Contrasts that already judged.
+            "_theme=dark=1a y=1e2 alice:bb",
+            "~theme=dark=1a y=1e2 alice:bb",
+            "/theme=dark=1a y=1e2 alice:bb",
+            "(theme=dark=1a y=1e2 alice:bb",
+            ":theme=dark=1a y=1e2 alice:bb",
+            "=theme=dark=1a alice:bb",
+            // Modifier-colon alphanumeric head,
+            // every colon-class spelling.
+            "y\u{2f8}a123 y=1e2 alice:bb",
+            "y\u{2f8}123a y=1e2 alice:bb",
+            "abc\u{2f8}ab12 y=1e2 alice:bb",
+            "colleague = y\u{2f8}a123 y=1e2 alice:bb",
+            "y\u{2236}a123 y=1e2 alice:bb",
+            "y\u{a789}a123 y=1e2 alice:bb",
+            "y\u{fe55}a123 y=1e2 alice:bb",
+            "y%cb%b8a123 y=1e2 alice:bb",
+            "y&#760;a123 y=1e2 alice:bb",
+            "y\u{2f8}a123 alice:smith alice:bb",
+            "y\u{2f8}a123 ~ alice:bb",
+            "y\u{2f8}a123 y=1e2 hunterx",
+            "1\u{2f8}a123 y=1e2 alice:bb",
+            "\u{fe}y\u{2f8}a123 y=1e2 alice:bb",
+            "y\u{2f8}a\u{967}\u{968}\u{969} y=1e2 alice:bb",
+            // ASCII / fullwidth colon and trailing
+            // contrasts that already judged, and
+            // leading-separator alphanumeric heads.
+            "y:a123 y=1e2 alice:bb",
+            "y\u{ff1a}a123 y=1e2 alice:bb",
+            "y\u{2f8}a123_ y=1e2 alice:bb",
+            "=y:a123 y=1e2 alice:bb",
+            ":y:a123 y=1e2 alice:bb",
+            "_y:a123 y=1e2 alice:bb",
+            "=y:123a y=1e2 alice:bb",
+        ] {
+            let follower = if case.contains("hunterx") {
+                "hunterx"
+            } else {
+                "alice:bb"
+            };
+            assert!(
+                !redact_secret_tokens(case).contains(follower),
+                "display {case:?} -> {:?}",
+                redact_secret_tokens(case)
+            );
+            assert!(contains_secret(case), "contains {case:?}");
+            assert!(
+                !redact_before_cap(case, 300).contains(follower),
+                "capped {case:?} -> {:?}",
+                redact_before_cap(case, 300)
+            );
+        }
+        for innocent in [
+            "=theme=dark=blue y=1e2 alice:bb",
+            "=theme=dark=1a y=1e2 paris",
+            "=theme=dark=blue y=1e2 paris",
+            "y\u{2f8}a123 y=1e2 paris",
+            "y\u{2f8}abc y=1e2 alice:bb",
+            "y\u{2f8}abc y=1e2 paris",
+            "12\u{2f8}30 y=1e2 alice:bb",
+        ] {
+            assert_eq!(
+                redact_secret_tokens(innocent),
+                innocent,
+                "display {innocent:?}"
+            );
+            assert!(!contains_secret(innocent), "contains {innocent:?}");
+            assert_eq!(
+                redact_before_cap(innocent, 300),
+                innocent,
+                "capped {innocent:?}"
+            );
+        }
+        // Colon lead plus trailing separator: the
+        // head itself redacts in value position,
+        // the ordinary follower stands.
+        let paris = ":theme=dark=1a_ y=1e2 paris";
+        assert!(redact_secret_tokens(paris).contains("paris"));
+        assert!(redact_before_cap(paris, 300).contains("paris"));
+    }
+
+    #[test]
+    fn remy_2437_spaced_outer_trailing_separator() {
+        // Judged-chain arming by head class: a
+        // spaced outer label and a trailing
+        // separator on the judged head must not
+        // expire follower judgement through an
+        // ordinary intermediate, whatever outer
+        // separator spelling, head class or
+        // trailing separator class carries it.
+        // The credential follower judges in
+        // every sink; an ordinary follower and
+        // a pure ordinary nested head stand.
+        for case in [
+            // Spaced outer label, nested /
+            // alphanumeric-mixed / nested-numeric
+            // heads, assignment / e-mail /
+            // separator / identity intermediates.
+            "colleague = theme=dark=1a y=1e2 alice:bb",
+            "colleague : theme=dark=1a y=1e2 alice:bb",
+            "x = a=b=2c y=1e2 alice:bb",
+            "colleague = theme=dark=1 y=1e2 alice:bb",
+            "colleague = y:a123 y=1e2 alice:bb",
+            "colleague = y:1=2 y=1e2 alice:bb",
+            "colleague ~ theme=dark=1a y=1e2 alice:bb",
+            "colleague - y:a123 y=1e2 alice:bb",
+            "colleague ... theme=dark=1a y=1e2 alice:bb",
+            "x : theme=dark=1a y=1e2 alice:bb",
+            "note = y:1=2 y=1e2 alice:bb",
+            "api = y:1=2 y=1e2 alice:bb",
+            "colleague: = theme=dark=1a y=1e2 alice:bb",
+            "colleague := y:a123 y=1e2 alice:bb",
+            "colleague = theme=dark=1a user@example.com alice:bb",
+            "colleague = y:a123 user@example.com alice:bb",
+            "colleague = theme=dark=1a ~ alice:bb",
+            "colleague = theme=dark=1a alice:smith alice:bb",
+            // Attached / digit-host contrasts that
+            // already judged.
+            "colleague: theme=dark=1a y=1e2 alice:bb",
+            "colleague = 127.0.0.1:8080 y=1e2 alice:bb",
+            "colleague = theme=dark=1a alice:bb",
+            // Trailing separator on the judged
+            // head, no outer label, every
+            // separator class / encoding.
+            "theme=dark=1a_ y=1e2 alice:bb",
+            "theme=dark=1a- y=1e2 alice:bb",
+            "theme=dark=1a~ y=1e2 alice:bb",
+            "theme=dark=1a/ y=1e2 alice:bb",
+            "y:a123_ y=1e2 alice:bb",
+            "y:a123- y=1e2 alice:bb",
+            "y:a123~ y=1e2 alice:bb",
+            "y:a123/ y=1e2 alice:bb",
+            "theme=dark=1a. y=1e2 alice:bb",
+            "theme=dark=1a; y=1e2 alice:bb",
+            "theme=dark=1a, y=1e2 alice:bb",
+            "theme=dark=1a| y=1e2 alice:bb",
+            "theme=dark=1a: y=1e2 alice:bb",
+            "theme=dark=1a... y=1e2 alice:bb",
+            "theme=dark=1a%5f y=1e2 alice:bb",
+            "y:a123%2f y=1e2 alice:bb",
+            "y:a123&#47; y=1e2 alice:bb",
+            "y:123a/ y=1e2 alice:bb",
+            "y:a1/ y=1e2 alice:bb",
+            "theme=dark=1a_ user@example.com alice:bb",
+            "y:a123_ user@example.com alice:bb",
+            "theme=dark=1a_ ~ alice:bb",
+            "colleague = theme=dark=1a_ y=1e2 alice:bb",
+            "colleague = y:a123/ y=1e2 alice:bb",
+            // Bare head contrast that already
+            // judged.
+            "theme=dark=1a y=1e2 alice:bb",
+        ] {
+            assert!(
+                !redact_secret_tokens(case).contains("alice:bb"),
+                "display {case:?} -> {:?}",
+                redact_secret_tokens(case)
+            );
+            assert!(contains_secret(case), "contains {case:?}");
+            assert!(
+                !redact_before_cap(case, 300).contains("alice:bb"),
+                "capped {case:?} -> {:?}",
+                redact_before_cap(case, 300)
+            );
+        }
+        for innocent in [
+            "colleague = theme=dark=1a y=1e2 paris",
+            "colleague : theme=dark=1a y=1e2 paris",
+            "colleague = y:a123 y=1e2 paris",
+            "colleague = y:1=2 y=1e2 paris",
+            "theme=dark=1a_ y=1e2 paris",
+            "theme=dark=1a/ y=1e2 paris",
+            "y:a123_ y=1e2 paris",
+            "y:a123/ y=1e2 paris",
+            "colleague: theme=dark=blue y=1e2 alice:bb",
+            "colleague = theme=dark=blue y=1e2 alice:bb",
+            "theme=dark=blue_ y=1e2 alice:bb",
+            "y:a123 alice:bb",
+            "y:abc/ y=1e2 alice:bb",
+        ] {
+            // Spaced colon spelling judges the
+            // head itself in value position; the
+            // ordinary follower stands.
+            if innocent == "colleague : theme=dark=1a y=1e2 paris" {
+                assert_eq!(
+                    redact_secret_tokens(innocent),
+                    "colleague : [redacted] y=1e2 paris"
+                );
+                assert!(contains_secret(innocent), "contains {innocent:?}");
+                assert_eq!(
+                    redact_before_cap(innocent, 300),
+                    "colleague : [redacted] y=1e2 paris"
+                );
+                continue;
+            }
             assert_eq!(
                 redact_secret_tokens(innocent),
                 innocent,
