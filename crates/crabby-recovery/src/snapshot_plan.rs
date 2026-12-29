@@ -3753,3 +3753,20 @@ mod residuals3_tests {
         assert_eq!(redacted_capped("short", 8), "short");
     }
 }
+
+#[cfg(test)]
+mod redact_migration_tests {
+    use super::*;
+
+    #[test]
+    fn capped_ordinary_and_joined_tail_parity() {
+        let raw = format!("UUID=1234-ABCD {}", "x".repeat(500));
+        assert!(redacted_capped(&raw, 300).contains("UUID=1234-ABCD"));
+        let raw = format!("{} password-ZZSECRETZZ", "x".repeat(290));
+        assert!(!redacted_capped(&raw, 300).contains("ZZSECRETZZ"));
+        assert_eq!(
+            redacted_capped("password-rotation", 300),
+            "password-rotation"
+        );
+    }
+}

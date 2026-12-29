@@ -683,7 +683,22 @@ pub fn now_unix() -> i64 {
 /// able to inject terminal escape sequences or fake lines into
 /// a report a human or agent reads.
 pub(crate) fn is_format_char(c: char) -> bool {
+    // Private-use material (Unicode category Co) has no
+    // standard identity a reader can verify, and the
+    // foundation strips it for judgement: recovery
+    // treats it as format material in every sink, so a
+    // private-use badge attached to a label
+    // (`colleague\u{e000} …`) judges before sanitizing
+    // can strip it into a bare label, benign private-use
+    // text stands exact in display, sanitizers escape
+    // it, and labels refuse it — display, contains,
+    // capped, and label agree, where the glyph alone
+    // diverged by sink.
     foundation::text::is_format_char(c)
+        || matches!(c,
+            '\u{e000}'..='\u{f8ff}'
+            | '\u{f0000}'..='\u{ffffd}'
+            | '\u{100000}'..='\u{10fffd}')
 }
 
 pub fn sanitize_text(s: &str) -> String {
@@ -709,1122 +724,4307 @@ pub fn sanitize_text(s: &str) -> String {
 /// retained text (audit fields, findings).
 #[doc(hidden)]
 pub fn redact_secret_text(s: &str) -> String {
-    redact_secret_inner(s, 0, None)
+    redact_engine(s)
 }
 
-/// Depth bounds percent-decoding recursion: a token may be
-/// double/triple-encoded (`%253d`), never infinitely.
-fn redact_secret_inner(s: &str, depth: u8, cap: Option<usize>) -> String {
-    /// One percent-decoding pass, `None` when no valid
-    /// `%XX` escape is present. Recognition only: callers
-    /// keep the original spelling unless the decoded form
-    /// proves credential-shaped.
-    fn pct_decode(s: &str) -> Option<String> {
-        if !s.contains('%') {
-            return None;
-        }
-        let bytes = s.as_bytes();
-        let mut out: Vec<u8> = Vec::with_capacity(s.len());
-        let mut i = 0;
-        let mut any = false;
-        while i < bytes.len() {
-            if bytes[i] == b'%'
-                && i + 2 < bytes.len()
-                && bytes[i + 1].is_ascii_hexdigit()
-                && bytes[i + 2].is_ascii_hexdigit()
-            {
-                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
-                out.push(u8::from_str_radix(hex, 16).ok()?);
-                i += 3;
-                any = true;
-            } else {
-                out.push(bytes[i]);
-                i += 1;
-            }
-        }
-        any.then(|| String::from_utf8_lossy(&out).into_owned())
-    }
-    fn pct_decode_passes(s: &str) -> String {
-        let mut cur = s.to_string();
-        for _ in 0..6 {
-            match pct_decode(&cur) {
-                Some(next) if next != cur => cur = next,
-                _ => break,
-            }
-        }
-        cur
-    }
+/// Recovery-specific extra keys on top of the shared
+/// foundation set: the old local engine treated these as
+/// secret keys, the foundation does not list them all.
+const REDACT_EXTRA_KEYS: &[&str] = &["oauthcode", "authenticate"];
 
-    /// Fold lookalike letters/separators for recognition:
-    /// fullwidth, math alphanumerics, Cyrillic/Greek
-    /// homoglyphs, ideographic space. Combining marks and
-    /// private-use splitters drop out. Recognition only;
-    /// original spelling is kept unless credential-shaped.
-    fn fold_char(c: char) -> Option<char> {
-        Some(match c {
-            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0)?,
-            '\u{3000}' => ' ',
-            '\u{1d400}'..='\u{1d419}' => char::from_u32(b'A' as u32 + (c as u32 - 0x1d400))?,
-            '\u{1d41a}'..='\u{1d433}' => char::from_u32(b'a' as u32 + (c as u32 - 0x1d41a))?,
-            '\u{1d7ce}'..='\u{1d7d7}' => char::from_u32(b'0' as u32 + (c as u32 - 0x1d7ce))?,
-            'а' | 'А' | 'α' => 'a',
-            'е' | 'Е' => 'e',
-            'о' | 'О' | 'ο' => 'o',
-            'р' | 'Р' | 'ρ' => 'p',
-            'с' | 'С' => 'c',
-            'у' | 'У' => 'y',
-            'х' | 'Х' => 'x',
-            'і' | 'І' => 'i',
-            'ѕ' | 'Ѕ' => 's',
-            'һ' | 'Н' => 'h',
-            'к' | 'К' => 'k',
-            'м' | 'М' => 'm',
-            'т' | 'Т' => 't',
-            'в' | 'В' => 'b',
-            '\u{0300}'..='\u{036f}' | '\u{e000}'..='\u{f8ff}' => return None,
-            c => c,
+fn foundation_redactor() -> crabby_redact::Redactor {
+    crabby_redact::Redactor::with_extra_keys(REDACT_EXTRA_KEYS)
+}
+
+/// Secret-key names the supplement judges by segment shape.
+/// The foundation owns the general engine; this list only
+/// drives the recovery residuals below (joined `-_.+`
+/// forms, non-ASCII-folded key spellings, URL/path context),
+/// where a segment naming one of these keys joins a tail.
+const SUPPLEMENT_KEYS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "passcode",
+    "token",
+    "secret",
+    "apikey",
+    "credential",
+    "credentials",
+    "authorization",
+    "authenticate",
+    "auth",
+    "pin",
+    "otp",
+    "pwd",
+    "cookie",
+    "bearer",
+    "basic",
+    "digest",
+    "negotiate",
+    "ntlm",
+    "cnonce",
+    "nonce",
+    "opaque",
+    "response",
+    "session",
+    "csrf",
+    "xsrf",
+    "signature",
+    "sig",
+    "sid",
+    "jwt",
+    "key",
+    "secretkey",
+    "accesskey",
+    "privatekey",
+    "clientsecret",
+    "accesstoken",
+    "refreshtoken",
+    "sessionid",
+    "authcode",
+    "oauthcode",
+    "sshkey",
+    "signingkey",
+];
+
+/// Combining-mark material: Unicode mark category
+/// (Mn/Me/Mc), judged by category ranges like the
+/// sentence-punctuation table, never a block list.
+/// A mark drops out of the fold wherever it sits, so
+/// a decomposed spelling judges as its precomposed
+/// form (`e\u{301}bcd.` is `ébcd.`, a pointed or
+/// vowel-signed spelling is its base letters), and a
+/// mark attached to a core letter makes that core
+/// wildcard-bearing in `wildcard_bearing_core`.
+fn combining_mark_char(c: char) -> bool {
+    if c.is_ascii() {
+        return false;
+    }
+    const RANGES: &[(u32, u32)] = &[
+        (0x300, 0x36f),
+        (0x483, 0x489),
+        (0x591, 0x5bd),
+        (0x5bf, 0x5bf),
+        (0x5c1, 0x5c2),
+        (0x5c4, 0x5c5),
+        (0x5c7, 0x5c7),
+        (0x610, 0x61a),
+        (0x64b, 0x65f),
+        (0x670, 0x670),
+        (0x6d6, 0x6dc),
+        (0x6df, 0x6e4),
+        (0x6e7, 0x6e8),
+        (0x6ea, 0x6ed),
+        (0x711, 0x711),
+        (0x730, 0x74a),
+        (0x7a6, 0x7b0),
+        (0x7eb, 0x7f3),
+        (0x7fd, 0x7fd),
+        (0x816, 0x819),
+        (0x81b, 0x823),
+        (0x825, 0x827),
+        (0x829, 0x82d),
+        (0x859, 0x85b),
+        (0x898, 0x89f),
+        (0x8ca, 0x8e1),
+        (0x8e3, 0x903),
+        (0x93a, 0x93c),
+        (0x93e, 0x94f),
+        (0x951, 0x957),
+        (0x962, 0x963),
+        (0x981, 0x983),
+        (0x9bc, 0x9bc),
+        (0x9be, 0x9c4),
+        (0x9c7, 0x9c8),
+        (0x9cb, 0x9cd),
+        (0x9d7, 0x9d7),
+        (0x9e2, 0x9e3),
+        (0x9fe, 0x9fe),
+        (0xa01, 0xa03),
+        (0xa3c, 0xa3c),
+        (0xa3e, 0xa42),
+        (0xa47, 0xa48),
+        (0xa4b, 0xa4d),
+        (0xa51, 0xa51),
+        (0xa70, 0xa71),
+        (0xa75, 0xa75),
+        (0xa81, 0xa83),
+        (0xabc, 0xabc),
+        (0xabe, 0xac5),
+        (0xac7, 0xac9),
+        (0xacb, 0xacd),
+        (0xae2, 0xae3),
+        (0xafa, 0xaff),
+        (0xb01, 0xb03),
+        (0xb3c, 0xb3c),
+        (0xb3e, 0xb44),
+        (0xb47, 0xb48),
+        (0xb4b, 0xb4d),
+        (0xb55, 0xb57),
+        (0xb62, 0xb63),
+        (0xb82, 0xb82),
+        (0xbbe, 0xbc2),
+        (0xbc6, 0xbc8),
+        (0xbca, 0xbcd),
+        (0xbd7, 0xbd7),
+        (0xc00, 0xc04),
+        (0xc3c, 0xc3c),
+        (0xc3e, 0xc44),
+        (0xc46, 0xc48),
+        (0xc4a, 0xc4d),
+        (0xc55, 0xc56),
+        (0xc62, 0xc63),
+        (0xc81, 0xc83),
+        (0xcbc, 0xcbc),
+        (0xcbe, 0xcc4),
+        (0xcc6, 0xcc8),
+        (0xcca, 0xccd),
+        (0xcd5, 0xcd6),
+        (0xce2, 0xce3),
+        (0xcf3, 0xcf3),
+        (0xd00, 0xd03),
+        (0xd3b, 0xd3c),
+        (0xd3e, 0xd44),
+        (0xd46, 0xd48),
+        (0xd4a, 0xd4d),
+        (0xd57, 0xd57),
+        (0xd62, 0xd63),
+        (0xd81, 0xd83),
+        (0xdca, 0xdca),
+        (0xdcf, 0xdd4),
+        (0xdd6, 0xdd6),
+        (0xdd8, 0xddf),
+        (0xdf2, 0xdf3),
+        (0xe31, 0xe31),
+        (0xe34, 0xe3a),
+        (0xe47, 0xe4e),
+        (0xeb1, 0xeb1),
+        (0xeb4, 0xebc),
+        (0xec8, 0xece),
+        (0xf18, 0xf19),
+        (0xf35, 0xf35),
+        (0xf37, 0xf37),
+        (0xf39, 0xf39),
+        (0xf3e, 0xf3f),
+        (0xf71, 0xf84),
+        (0xf86, 0xf87),
+        (0xf8d, 0xf97),
+        (0xf99, 0xfbc),
+        (0xfc6, 0xfc6),
+        (0x102b, 0x103e),
+        (0x1056, 0x1059),
+        (0x105e, 0x1060),
+        (0x1062, 0x1064),
+        (0x1067, 0x106d),
+        (0x1071, 0x1074),
+        (0x1082, 0x108d),
+        (0x108f, 0x108f),
+        (0x109a, 0x109d),
+        (0x135d, 0x135f),
+        (0x1712, 0x1715),
+        (0x1732, 0x1734),
+        (0x1752, 0x1753),
+        (0x1772, 0x1773),
+        (0x17b4, 0x17d3),
+        (0x17dd, 0x17dd),
+        (0x180b, 0x180d),
+        (0x180f, 0x180f),
+        (0x1885, 0x1886),
+        (0x18a9, 0x18a9),
+        (0x1920, 0x192b),
+        (0x1930, 0x193b),
+        (0x1a17, 0x1a1b),
+        (0x1a55, 0x1a5e),
+        (0x1a60, 0x1a7c),
+        (0x1a7f, 0x1a7f),
+        (0x1ab0, 0x1ace),
+        (0x1b00, 0x1b04),
+        (0x1b34, 0x1b44),
+        (0x1b6b, 0x1b73),
+        (0x1b80, 0x1b82),
+        (0x1ba1, 0x1bad),
+        (0x1be6, 0x1bf3),
+        (0x1c24, 0x1c37),
+        (0x1cd0, 0x1cd2),
+        (0x1cd4, 0x1ce8),
+        (0x1ced, 0x1ced),
+        (0x1cf4, 0x1cf4),
+        (0x1cf7, 0x1cf9),
+        (0x1dc0, 0x1dff),
+        (0x20d0, 0x20f0),
+        (0x2cef, 0x2cf1),
+        (0x2d7f, 0x2d7f),
+        (0x2de0, 0x2dff),
+        (0x302a, 0x302f),
+        (0x3099, 0x309a),
+        (0xa66f, 0xa672),
+        (0xa674, 0xa67d),
+        (0xa69e, 0xa69f),
+        (0xa6f0, 0xa6f1),
+        (0xa802, 0xa802),
+        (0xa806, 0xa806),
+        (0xa80b, 0xa80b),
+        (0xa823, 0xa827),
+        (0xa82c, 0xa82c),
+        (0xa880, 0xa881),
+        (0xa8b4, 0xa8c5),
+        (0xa8e0, 0xa8f1),
+        (0xa8ff, 0xa8ff),
+        (0xa926, 0xa92d),
+        (0xa947, 0xa953),
+        (0xa980, 0xa983),
+        (0xa9b3, 0xa9c0),
+        (0xa9e5, 0xa9e5),
+        (0xaa29, 0xaa36),
+        (0xaa43, 0xaa43),
+        (0xaa4c, 0xaa4d),
+        (0xaa7b, 0xaa7d),
+        (0xaab0, 0xaab0),
+        (0xaab2, 0xaab4),
+        (0xaab7, 0xaab8),
+        (0xaabe, 0xaabf),
+        (0xaac1, 0xaac1),
+        (0xaaeb, 0xaaef),
+        (0xaaf5, 0xaaf6),
+        (0xabe3, 0xabea),
+        (0xabec, 0xabed),
+        (0xfb1e, 0xfb1e),
+        (0xfe00, 0xfe0f),
+        (0xfe20, 0xfe2f),
+        (0x101fd, 0x101fd),
+        (0x102e0, 0x102e0),
+        (0x10376, 0x1037a),
+        (0x10a01, 0x10a03),
+        (0x10a05, 0x10a06),
+        (0x10a0c, 0x10a0f),
+        (0x10a38, 0x10a3a),
+        (0x10a3f, 0x10a3f),
+        (0x10ae5, 0x10ae6),
+        (0x10d24, 0x10d27),
+        (0x10eab, 0x10eac),
+        (0x10efd, 0x10eff),
+        (0x10f46, 0x10f50),
+        (0x10f82, 0x10f85),
+        (0x11000, 0x11002),
+        (0x11038, 0x11046),
+        (0x11070, 0x11070),
+        (0x11073, 0x11074),
+        (0x1107f, 0x11082),
+        (0x110b0, 0x110ba),
+        (0x110c2, 0x110c2),
+        (0x11100, 0x11102),
+        (0x11127, 0x11134),
+        (0x11145, 0x11146),
+        (0x11173, 0x11173),
+        (0x11180, 0x11182),
+        (0x111b3, 0x111c0),
+        (0x111c9, 0x111cc),
+        (0x111ce, 0x111cf),
+        (0x1122c, 0x11237),
+        (0x1123e, 0x1123e),
+        (0x11241, 0x11241),
+        (0x112df, 0x112ea),
+        (0x11300, 0x11303),
+        (0x1133b, 0x1133c),
+        (0x1133e, 0x11344),
+        (0x11347, 0x11348),
+        (0x1134b, 0x1134d),
+        (0x11357, 0x11357),
+        (0x11362, 0x11363),
+        (0x11366, 0x1136c),
+        (0x11370, 0x11374),
+        (0x11435, 0x11446),
+        (0x1145e, 0x1145e),
+        (0x114b0, 0x114c3),
+        (0x115af, 0x115b5),
+        (0x115b8, 0x115c0),
+        (0x115dc, 0x115dd),
+        (0x11630, 0x11640),
+        (0x116ab, 0x116b7),
+        (0x1171d, 0x1172b),
+        (0x1182c, 0x1183a),
+        (0x11930, 0x11935),
+        (0x11937, 0x11938),
+        (0x1193b, 0x1193e),
+        (0x11940, 0x11940),
+        (0x11942, 0x11943),
+        (0x119d1, 0x119d7),
+        (0x119da, 0x119e0),
+        (0x119e4, 0x119e4),
+        (0x11a01, 0x11a0a),
+        (0x11a33, 0x11a39),
+        (0x11a3b, 0x11a3e),
+        (0x11a47, 0x11a47),
+        (0x11a51, 0x11a5b),
+        (0x11a8a, 0x11a99),
+        (0x11c2f, 0x11c36),
+        (0x11c38, 0x11c3f),
+        (0x11c92, 0x11ca7),
+        (0x11ca9, 0x11cb6),
+        (0x11d31, 0x11d36),
+        (0x11d3a, 0x11d3a),
+        (0x11d3c, 0x11d3d),
+        (0x11d3f, 0x11d45),
+        (0x11d47, 0x11d47),
+        (0x11d8a, 0x11d8e),
+        (0x11d90, 0x11d91),
+        (0x11d93, 0x11d97),
+        (0x11ef3, 0x11ef6),
+        (0x11f00, 0x11f01),
+        (0x11f03, 0x11f03),
+        (0x11f34, 0x11f3a),
+        (0x11f3e, 0x11f42),
+        (0x13440, 0x13440),
+        (0x13447, 0x13455),
+        (0x16af0, 0x16af4),
+        (0x16b30, 0x16b36),
+        (0x16f4f, 0x16f4f),
+        (0x16f51, 0x16f87),
+        (0x16f8f, 0x16f92),
+        (0x16fe4, 0x16fe4),
+        (0x16ff0, 0x16ff1),
+        (0x1bc9d, 0x1bc9e),
+        (0x1cf00, 0x1cf2d),
+        (0x1cf30, 0x1cf46),
+        (0x1d165, 0x1d169),
+        (0x1d16d, 0x1d172),
+        (0x1d17b, 0x1d182),
+        (0x1d185, 0x1d18b),
+        (0x1d1aa, 0x1d1ad),
+        (0x1d242, 0x1d244),
+        (0x1da00, 0x1da36),
+        (0x1da3b, 0x1da6c),
+        (0x1da75, 0x1da75),
+        (0x1da84, 0x1da84),
+        (0x1da9b, 0x1da9f),
+        (0x1daa1, 0x1daaf),
+        (0x1e000, 0x1e006),
+        (0x1e008, 0x1e018),
+        (0x1e01b, 0x1e021),
+        (0x1e023, 0x1e024),
+        (0x1e026, 0x1e02a),
+        (0x1e08f, 0x1e08f),
+        (0x1e130, 0x1e136),
+        (0x1e2ae, 0x1e2ae),
+        (0x1e2ec, 0x1e2ef),
+        (0x1e4ec, 0x1e4ef),
+        (0x1e8d0, 0x1e8d6),
+        (0x1e944, 0x1e94a),
+        (0xe0100, 0xe01ef),
+    ];
+    let value = c as u32;
+    RANGES
+        .binary_search_by(|&(lo, hi)| {
+            if value < lo {
+                std::cmp::Ordering::Greater
+            } else if value > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
         })
+        .is_ok()
+}
+
+/// Enclosing-mark material (Unicode category Me:
+/// enclosing circle/square/diamond/keycap and kin):
+/// a mark that turns its base character into a badge,
+/// never letter decoration. It survives the fold as
+/// badge material (`colleague\u{20e3} …` arms like
+/// `colleague★ …`), where dropping it with the other
+/// combining marks glued the badge into a bare label
+/// whose follower stood as prose. Non-enclosing marks
+/// (Mn/Mc: accents, vowel signs) remain letter
+/// decoration and drop out below; variation selectors
+/// are judged by position (`variation_selector_char`).
+fn enclosing_mark_char(c: char) -> bool {
+    matches!(c,
+        '\u{488}'..='\u{489}'
+        | '\u{1abe}'
+        | '\u{20dd}'..='\u{20e0}'
+        | '\u{20e2}'..='\u{20e4}'
+        | '\u{a670}'..='\u{a672}')
+}
+
+/// Variation-selector material: a mark that selects a
+/// glyph variant of its base character. Inside a word
+/// it is letter decoration like any combining mark
+/// (`e\u{fe0f}bcd.` is the wildcard core `ébcd.`,
+/// `pass\u{fe0f}word` is `password`), so it drops out
+/// of the fold; at a label boundary or glued between
+/// label and value it is badge material like an
+/// enclosing mark (`colleague\u{fe0f} …`,
+/// `\u{fe0f}colleague …`, `colleague\u{fe0f}hunterx`
+/// arm / judge like `colleague\u{20e3} …`), judged
+/// on the decoded spelling before any sanitizer
+/// strips it — dropping it everywhere let the VS
+/// badge expire the label in display/capped while
+/// the label sink refused it as format material.
+fn variation_selector_char(c: char) -> bool {
+    matches!(c,
+        '\u{180b}'..='\u{180d}'
+        | '\u{180f}'
+        | '\u{fe00}'..='\u{fe0f}'
+        | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// Fold one character for supplement key judgement:
+/// foundation folding (fullwidth/math/circled/homoglyph),
+/// combining marks and format characters drop out, and any
+/// other non-ASCII alphabetic character becomes a wildcard
+/// letter (`?`): a key spelled with accented or otherwise
+/// non-ASCII letters (`pässword`, `passwörd`) names the
+/// same credential as its ASCII spelling, whatever glyph
+/// was chosen — judgement by category, not a glyph list.
+/// Enclosing marks are the exception: badge material,
+/// kept as themselves.
+fn supplement_fold(c: char) -> Option<char> {
+    if enclosing_mark_char(c) {
+        return Some(c);
     }
-    fn fold_text(s: &str) -> String {
-        s.chars().filter_map(fold_char).collect()
+    if combining_mark_char(c) {
+        return None;
     }
-    /// One HTML-entity / backslash-escape decoding pass,
-    /// `None` when nothing decodes. Bounded: entities are
-    /// short, escapes are `\uXXXX`, `\u{...}`, `\xXX`.
-    fn entity_decode(s: &str) -> Option<String> {
-        if !s.contains(['&', '\\']) {
+    if is_format_char(c) || (c.is_control() && !c.is_whitespace()) {
+        // Format/control material between a key and its
+        // tail is separator material (`token<ZWSP>secret`),
+        // never a join that glues key and value into one
+        // unjudged segment.
+        return Some('\u{1}');
+    }
+    if matches!(c, '\u{2018}'..='\u{201f}') {
+        // Curly quotes are non-ASCII badge/placement
+        // material (`colleague“ …` arms like
+        // `colleague« …`, paired `“results”` stands):
+        // folding them to ASCII quotes erased that
+        // class, like fullwidth percent below.
+        return Some(c);
+    }
+    if c == '％' {
+        // Fullwidth percent is non-ASCII separator
+        // material (assignment class, like modifier
+        // colon): folding it to ASCII `%` erased that
+        // class and `ab％<secret>` stood while the
+        // encoded-equals spelling judged. ASCII `%`
+        // keeps its own bare-join class.
+        return Some(c);
+    }
+    if matches!(c, '\u{2100}'..='\u{214f}') {
+        // Letterlike symbols (`ℵ`, `ℂ`, `ℹ`, `№`) are
+        // symbol material whatever letter category
+        // some carry: folding them to a wildcard or
+        // ASCII letter glued an attached badge into
+        // the label core (`colleagueℵ …` stood where
+        // `colleague★ …` judges).
+        return Some(c);
+    }
+    let folded = crabby_redact::fold_char(c);
+    if folded.is_ascii_alphanumeric() {
+        Some(folded.to_ascii_lowercase())
+    } else if folded.is_ascii() {
+        // Folded separator spelling (`：`, `＝`, `％`):
+        // keep its ASCII separator class.
+        Some(folded)
+    } else if matches!(c,
+        '\u{2b0}'..='\u{2ff}'
+        | '\u{1d2c}'..='\u{1d6a}'
+        | '\u{a700}'..='\u{a71f}'
+        | '\u{a788}'..='\u{a78a}')
+    {
+        // Spacing modifier letters (`ː`, `˸`, `꞉`, `꞊`)
+        // are separator material, not script letters:
+        // the wildcard-letter fold glued
+        // `colleagueː<secret>` into one unjudged segment.
+        Some(c)
+    } else if c.is_alphabetic() {
+        Some('?')
+    } else {
+        Some(folded)
+    }
+}
+
+/// Fold preserving letter case, for generic value
+/// judgement (`ZZAB` is credential-shaped, `menu` is
+/// not; the key fold lowercases both).
+fn supplement_fold_preserve_case(c: char) -> Option<char> {
+    let folded = supplement_fold(c)?;
+    if folded.is_ascii_alphabetic()
+        && (c.is_uppercase() || crabby_redact::fold_char(c).is_ascii_uppercase())
+    {
+        Some(folded.to_ascii_uppercase())
+    } else {
+        Some(folded)
+    }
+}
+
+/// One percent-encoded byte at the head of `rest`,
+/// through any number of encoding layers (`%3d`,
+/// `%253d`, `%25253d` all spell `=`): returns the byte
+/// and the original bytes consumed. Layered spelling
+/// is `%` + `25`×layers + final hex pair.
+fn percent_byte_at(rest: &str) -> Option<(u8, usize)> {
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'%') {
+        return None;
+    }
+    let mut pos = 1usize;
+    loop {
+        let pair = bytes.get(pos..pos + 2)?;
+        if pair == b"25"
+            && bytes
+                .get(pos + 2..pos + 4)
+                .is_some_and(|next| next.iter().all(|b| b.is_ascii_hexdigit()))
+        {
+            pos += 2;
+            continue;
+        }
+        if !pair.iter().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        let named = [
-            ("equals", '='),
-            ("colon", ':'),
-            ("semi", ';'),
-            ("sol", '/'),
-            ("bsol", '\\'),
-            ("verbar", '|'),
-            ("amp", '&'),
-            ("quot", '"'),
-            ("apos", '\''),
-            ("lt", '<'),
-            ("gt", '>'),
-            ("nbsp", ' '),
-            ("Tab", '\t'),
-            ("NewLine", '\n'),
-            ("commat", '@'),
-            ("num", '#'),
-            ("percnt", '%'),
-            ("quest", '?'),
-            ("plus", '+'),
-            ("comma", ','),
-            ("period", '.'),
-            ("hyphen", '-'),
-            ("lowbar", '_'),
-            ("lpar", '('),
-            ("rpar", ')'),
-            ("lsqb", '['),
-            ("rsqb", ']'),
-            ("lcub", '{'),
-            ("rcub", '}'),
-        ];
-        let chars: Vec<char> = s.chars().collect();
-        let mut out = String::with_capacity(s.len());
-        let mut any = false;
-        let mut i = 0;
-        while i < chars.len() {
-            if chars[i] == '&' {
-                let rest: String = chars[i + 1..].iter().take(12).collect();
-                let mut done = false;
-                if let Some(num) = rest.strip_prefix('#') {
-                    let (radix, digits) = match num.strip_prefix(['x', 'X']) {
-                        Some(hex) => (16, hex),
-                        None => (10, num),
-                    };
-                    let dlen = digits.chars().take_while(|c| c.is_digit(radix)).count();
-                    if dlen > 0 && dlen <= 7 {
-                        let dstr: String = digits.chars().take(dlen).collect();
-                        if let Ok(n) = u32::from_str_radix(&dstr, radix) {
-                            if let Some(c) = char::from_u32(n) {
-                                out.push(c);
-                                i += 1 + 1 + (rest.len() - digits.len()) + dlen;
-                                if chars.get(i) == Some(&';') {
-                                    i += 1;
-                                }
-                                any = true;
-                                done = true;
-                            }
+        let hex = std::str::from_utf8(pair).ok()?;
+        return Some((u8::from_str_radix(hex, 16).ok()?, pos + 2));
+    }
+}
+
+/// An encoded character spelling at the head of `rest`:
+/// percent-encoding (layered, UTF-8 sequences included),
+/// HTML numeric/named entities, and backslash escapes
+/// (`\u003d`, `\u{3d}`, `\x3d`). Encoded separator
+/// spellings judge as the separator they spell
+/// (`ab%3d<secret>`, `ab&#61;<secret>`,
+/// `ab\u003d<secret>` leaked while `ab%3a<secret>`
+/// judged through the foundation): judgement by the
+/// decoded category, not the spelling list: an encoded
+/// percent spells the percent character itself, with
+/// its bare-join class (`100%25off` stands), while the
+/// fullwidth percent glyph carries the non-ASCII
+/// separator class. Bounded scans only: a flood of partial
+/// spellings stays linear.
+fn encoded_char_at(rest: &str) -> Option<(char, usize)> {
+    let first = rest.chars().next()?;
+    let decoded = match first {
+        '%' => {
+            let (byte, mut consumed) = percent_byte_at(rest)?;
+            if byte.is_ascii() {
+                (byte as char, consumed)
+            } else {
+                // Percent-encoded UTF-8 (`%EF%BC%9D` is
+                // the fullwidth equals): gather the
+                // continuation bytes, decode one char.
+                let mut buf = vec![byte];
+                while buf.len() < 4 {
+                    match percent_byte_at(&rest[consumed..]) {
+                        Some((next, used)) if (0x80..0xc0).contains(&next) => {
+                            buf.push(next);
+                            consumed += used;
                         }
-                    }
-                } else {
-                    for (name, c) in named {
-                        if rest.starts_with(name) {
-                            out.push(c);
-                            i += 1 + name.len();
-                            if chars.get(i) == Some(&';') {
-                                i += 1;
-                            }
-                            any = true;
-                            done = true;
-                            break;
-                        }
+                        _ => break,
                     }
                 }
-                if done {
-                    continue;
+                let text = std::str::from_utf8(&buf).ok()?;
+                let mut chars = text.chars();
+                let c = chars.next()?;
+                if chars.next().is_some() {
+                    return None;
                 }
+                (c, consumed)
             }
-            if chars[i] == '\\' && i + 1 < chars.len() {
-                let hex_take = |from: usize, max: usize| -> Option<(char, usize)> {
-                    let d: String = chars[from..]
-                        .iter()
-                        .take(max)
-                        .take_while(|c| c.is_ascii_hexdigit())
-                        .collect();
-                    if d.is_empty() {
+        }
+        '&' => {
+            let semi = rest[..rest.len().min(14)].find(';')?;
+            let body = &rest[1..semi];
+            let c = if let Some(num) = body.strip_prefix('#') {
+                let value =
+                    if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+                        u32::from_str_radix(hex, 16).ok()?
+                    } else {
+                        num.parse::<u32>().ok()?
+                    };
+                char::from_u32(value)?
+            } else {
+                // Named separator entities: the vocabulary
+                // is the entity table's, the judgement is
+                // the decoded separator category.
+                match body.to_ascii_lowercase().as_str() {
+                    "equals" => '=',
+                    "colon" => ':',
+                    "percnt" => '%',
+                    "sol" => '/',
+                    "plus" => '+',
+                    "hyphen" | "dash" => '-',
+                    "period" => '.',
+                    "lowbar" => '_',
+                    "num" => '#',
+                    "verbar" | "vert" => '|',
+                    "tilde" => '~',
+                    "commat" => '@',
+                    "semi" => ';',
+                    "quest" => '?',
+                    "amp" => '&',
+                    "comma" => ',',
+                    "lpar" => '(',
+                    "rpar" => ')',
+                    "lsqb" => '[',
+                    "rsqb" => ']',
+                    "lcub" => '{',
+                    "rcub" => '}',
+                    "quot" => '"',
+                    "apos" => '\'',
+                    "bsol" => '\\',
+                    "dollar" => '$',
+                    "ast" => '*',
+                    "excl" => '!',
+                    "grave" => '`',
+                    "circ" => '^',
+                    _ => return None,
+                }
+            };
+            (c, semi + 1)
+        }
+        '\\' => {
+            let tail = &rest[1..];
+            if let Some(hex) = tail.strip_prefix('x') {
+                let pair = hex.get(..2)?;
+                if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                (u8::from_str_radix(pair, 16).ok()? as char, 4)
+            } else if let Some(after_u) = tail.strip_prefix('u') {
+                if let Some(braced) = after_u.strip_prefix('{') {
+                    let close = braced[..braced.len().min(8)].find('}')?;
+                    let value = u32::from_str_radix(&braced[..close], 16).ok()?;
+                    (char::from_u32(value)?, close + 4)
+                } else {
+                    let quad = after_u.get(..4)?;
+                    if !quad.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return None;
                     }
-                    let n = u32::from_str_radix(&d, 16).ok()?;
-                    char::from_u32(n).map(|c| (c, d.len()))
-                };
-                let decoded = match chars[i + 1] {
-                    'u' if chars.get(i + 2) == Some(&'{') => {
-                        let close = chars[i + 3..].iter().take(8).position(|c| *c == '}');
-                        close.and_then(|rel| {
-                            hex_take(i + 3, rel)
-                                .filter(|(_, l)| *l == rel)
-                                .map(|(c, _)| (c, rel + 4))
-                        })
-                    }
-                    'u' => hex_take(i + 2, 4)
-                        .filter(|(_, l)| *l == 4)
-                        .map(|(c, l)| (c, l + 2)),
-                    'x' => hex_take(i + 2, 2)
-                        .filter(|(_, l)| *l == 2)
-                        .map(|(c, l)| (c, l + 2)),
-                    _ => None,
-                };
-                if let Some((c, adv)) = decoded {
-                    out.push(c);
-                    i += adv;
-                    any = true;
-                    continue;
+                    (char::from_u32(u32::from_str_radix(quad, 16).ok()?)?, 6)
                 }
-            }
-            out.push(chars[i]);
-            i += 1;
-        }
-        any.then_some(out)
-    }
-    /// Recognition decoding: percent, entity and escape
-    /// layers interleaved (`password%26%2361%3B..` is
-    /// `password&#61;..` is `password=..`), bounded.
-    fn decode_recognition(s: &str) -> Option<String> {
-        let mut cur = s.to_string();
-        let mut any = false;
-        for _ in 0..6 {
-            let next = pct_decode(&cur).or_else(|| entity_decode(&cur));
-            match next {
-                Some(n) if n != cur => {
-                    cur = n;
-                    any = true;
-                }
-                _ => break,
-            }
-        }
-        any.then_some(cur)
-    }
-    fn secret_key(key: &str) -> bool {
-        // Percent-encoded keys (`pass%77ord`, double-encoded
-        // `pass%2577ord`) name the same credential.
-        let decoded = decode_recognition(key).unwrap_or_else(|| key.to_string());
-        let decoded = fold_text(&decoded);
-        let key: String = decoded
-            .chars()
-            .filter(|c| !is_format_char(*c))
-            .collect::<String>()
-            .trim_matches(|c: char| matches!(c, '-' | '"' | '\'' | '(' | '[' | '{' | '<'))
-            .to_ascii_lowercase();
-        key.split(|c: char| !c.is_ascii_alphanumeric()).any(|seg| {
-            matches!(
-                seg,
-                "password"
-                    | "passwd"
-                    | "passphrase"
-                    | "token"
-                    | "secret"
-                    | "apikey"
-                    | "credential"
-                    | "credentials"
-                    | "authorization"
-                    | "auth"
-                    | "pin"
-                    | "otp"
-                    | "passcode"
-                    | "pwd"
-                    | "cookie"
-                    | "bearer"
-                    | "basic"
-                    | "digest"
-                    | "negotiate"
-                    | "ntlm"
-                    | "authenticate"
-                    | "cnonce"
-                    | "nonce"
-                    | "opaque"
-                    | "response"
-                    | "session"
-                    | "csrf"
-                    | "signature"
-                    | "sig"
-                    | "sid"
-                    | "jwt"
-                    | "key"
-            )
-        }) || key.contains("password")
-            || key.contains("api_key")
-            || key.contains("private_key")
-            || key.contains("access_token")
-            || {
-                let squashed: String = key.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-                [
-                    "apikey",
-                    "secretkey",
-                    "accesskey",
-                    "privatekey",
-                    "clientsecret",
-                    "accesstoken",
-                    "refreshtoken",
-                    "sessionid",
-                    "authcode",
-                    "oauthcode",
-                    "sshkey",
-                    "signingkey",
-                ]
-                .iter()
-                .any(|k| squashed.contains(k))
-            }
-    }
-    fn redact_token(tok: &str) -> String {
-        // URL: drop userinfo and the whole query/fragment
-        // (credentials hide there as often as in userinfo).
-        if let Some((scheme, rest)) = tok.split_once("://") {
-            let rest = rest.split(['?', '#']).next().unwrap_or("");
-            let host = match rest.rsplit_once('@') {
-                Some((_, host)) => host.to_string(),
-                None => {
-                    // Incomplete userinfo cut by a cap:
-                    // scheme://user:partial with no '@' yet
-                    // must not retain the partial password.
-                    match rest.split_once(':') {
-                        Some((user, _)) if !rest.contains('/') => {
-                            format!("{user}:[redacted]")
-                        }
-                        _ => rest.to_string(),
-                    }
-                }
-            };
-            // Path segments can carry key=value secrets too
-            // (https://host/password=...): redact those, keep
-            // the rest of the path.
-            let host = match host.split_once('/') {
-                Some((h, path)) => {
-                    let raw_segs: Vec<&str> = path.split('/').collect();
-                    let mut redact_seg = false;
-                    let segs: Vec<String> = raw_segs
-                        .iter()
-                        .map(|seg| {
-                            let seg = *seg;
-                            if redact_seg {
-                                redact_seg = false;
-                                return "[redacted]".to_string();
-                            }
-                            if secret_key(seg) {
-                                redact_seg = true;
-                                return seg.to_string();
-                            }
-                            seg.split(';')
-                                .map(|part| match part.split_once('=') {
-                                    Some((k, _)) if secret_key(k) => {
-                                        format!("{k}=[redacted]")
-                                    }
-                                    _ => part.to_string(),
-                                })
-                                .collect::<Vec<_>>()
-                                .join(";")
-                        })
-                        .collect();
-                    format!("{h}/{}", segs.join("/"))
-                }
-                None => host,
-            };
-            return format!("{scheme}://{host}");
-        }
-        // key=value, including --key=, ?key=, &key=, ;key=
-        // and compound keys (access_token, client_secret).
-        if let Some(eq) = tok.find('=') {
-            let (before, _) = tok.split_at(eq);
-            let key = before
-                .rsplit(['?', '&', ';', ',', '#'])
-                .next()
-                .unwrap_or(before);
-            if secret_key(key) {
-                let clean_key: String = tok[..eq].chars().filter(|c| !is_format_char(*c)).collect();
-                return format!("{clean_key}=[redacted]");
-            }
-        }
-        // user:pass@host without a scheme.
-        if let Some((userinfo, host)) = tok.rsplit_once('@') {
-            if let Some((user, _)) = userinfo.split_once(':') {
-                if !user.is_empty() && !host.is_empty() {
-                    return format!("{user}:[redacted]@{host}");
-                }
-            }
-        }
-        tok.to_string()
-    }
-    // An auth scheme word, however quoted/escaped/punctuated
-    // or percent-encoded: `Bearer`, `"Bearer`, `Bearer"`,
-    // `\"Bearer`, `'Basic`, `%42earer`, `Bearer%20<secret>`,
-    // and separator-joined forms (`Digest:response=..`,
-    // `Digest/response=..`): the leading alphabetic word
-    // names the scheme when a non-alphanumeric separator
-    // (or the token end) follows it. `Digestive` does not.
-    fn scheme_kind(tok: &str) -> Option<&'static str> {
-        let decoded = decode_recognition(tok).unwrap_or_else(|| tok.to_string());
-        let decoded = fold_text(&decoded);
-        let first = decoded.split_whitespace().next().unwrap_or("");
-        let clean: String = first.chars().filter(|c| !is_format_char(*c)).collect();
-        let bare = clean.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
-        let word_len = bare
-            .find(|c: char| !c.is_ascii_alphabetic())
-            .unwrap_or(bare.len());
-        let word = &bare[..word_len];
-        ["negotiate", "bearer", "digest", "basic", "ntlm"]
-            .into_iter()
-            .find(|k| word.eq_ignore_ascii_case(k))
-    }
-    fn scheme_word(tok: &str) -> bool {
-        scheme_kind(tok).is_some()
-    }
-    /// Digest/Negotiate/NTLM carry comma parameters
-    /// (`username="..", response="..", cnonce=..`): every
-    /// following token on the line is credential material,
-    /// not just the first.
-    fn scheme_rest_of_line(kind: Option<&str>) -> bool {
-        matches!(kind, Some("digest" | "negotiate" | "ntlm"))
-    }
-    /// A separator standing alone between key and value:
-    /// `password : <secret>`, `password := <secret>`,
-    /// `Digest ; <secret>`, percent-encoded `%3A`/`%20`.
-    /// Consuming it as the secret leaked the real value
-    /// after it, so any all-punctuation token qualifies.
-    fn is_separator(tok: &str) -> bool {
-        let decoded = pct_decode_passes(tok);
-        let trimmed = decoded.trim();
-        (!decoded.is_empty() && trimmed.is_empty())
-            || (!trimmed.is_empty() && trimmed.chars().all(|c| !c.is_ascii_alphanumeric()))
-    }
-    /// A planted/already-redacted marker is not the secret:
-    /// `Bearer [redacted] <secret>` must keep awaiting the
-    /// credential instead of consuming the marker as it.
-    fn is_marker(tok: &str) -> bool {
-        let decoded = pct_decode_passes(tok);
-        let bare = decoded
-            .trim()
-            .trim_matches(|c: char| matches!(c, '[' | ']' | '<' | '>' | '(' | ')' | '"' | '\''));
-        bare.eq_ignore_ascii_case("redacted") || matches!(bare, "***" | "xxx" | "XXX")
-    }
-    /// Separator-joined scheme/auth token:
-    /// `Digest:response=..`, `Digest/response=..`,
-    /// `Bearer;<secret>`, `Authorization;Digest ..`,
-    /// `WWW-Authenticate|Digest:response=..`, `x-Digest:..`,
-    /// plus the suffix form `x-Digest` awaiting parameters.
-    /// Returns (prefix to keep, scheme kind if any, tail).
-    /// Hyphen/underscore/dot joins only count when the tail
-    /// is parameter-shaped, so prose (`basic-education`,
-    /// `bearer-token`) survives.
-    fn joined_auth(tok: &str) -> Option<(String, Option<&'static str>, String)> {
-        // Matching view: format chars removed, original byte
-        // indices retained so the kept prefix is verbatim.
-        let view: Vec<(usize, char)> = tok
-            .char_indices()
-            .filter(|(_, c)| !is_format_char(*c))
-            .filter_map(|(b, c)| fold_char(c).map(|f| (b, f)))
-            .collect();
-        let text: String = view.iter().map(|(_, c)| *c).collect();
-        let lower = text.to_ascii_lowercase();
-        let byte_at = |text_pos: usize| -> usize {
-            let chars = text[..text_pos].chars().count();
-            view.get(chars).map(|(b, _)| *b).unwrap_or(tok.len())
-        };
-        let param_shaped = |tail: &str| tail.contains('=') || tail.starts_with(['"', '\'']);
-        // Earliest scheme/auth word preceded by a separator
-        // (or at the start) and joined to a tail.
-        let mut best: Option<(usize, Option<&'static str>, usize)> = None;
-        let words: [(&str, Option<&str>); 8] = [
-            ("negotiate", Some("negotiate")),
-            ("authorization", None),
-            ("authenticate", None),
-            ("bearer", Some("bearer")),
-            ("digest", Some("digest")),
-            ("basic", Some("basic")),
-            ("ntlm", Some("ntlm")),
-            ("auth", None),
-        ];
-        for (word, kind) in words {
-            let mut from = 0;
-            while let Some(rel) = lower[from..].find(word) {
-                let pos = from + rel;
-                from = pos + word.len();
-                let prev_ok = pos == 0
-                    || !lower[..pos]
-                        .chars()
-                        .last()
-                        .is_some_and(|c| c.is_ascii_alphanumeric());
-                if !prev_ok {
-                    continue;
-                }
-                let after = pos + word.len();
-                let rest = &text[after..];
-                if rest.is_empty()
-                    || rest
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_alphanumeric())
-                {
-                    continue;
-                }
-                let sep_len = rest
-                    .find(|c: char| c.is_ascii_alphanumeric())
-                    .unwrap_or(rest.len());
-                let tail = &rest[sep_len..];
-                if tail.is_empty() {
-                    continue;
-                }
-                let seps = &rest[..sep_len];
-                if seps.len() == 1
-                    && seps.chars().all(|c| matches!(c, '-' | '_' | '.'))
-                    && !param_shaped(tail)
-                {
-                    continue;
-                }
-                if best.is_none_or(|(b, _, _)| pos < b) {
-                    best = Some((pos, kind, after + sep_len));
-                }
-                break;
-            }
-        }
-        if let Some((_, kind, tail_pos)) = best {
-            return Some((
-                tok[..byte_at(tail_pos)].to_string(),
-                kind,
-                text[tail_pos..].to_string(),
-            ));
-        }
-        // Scheme as a suffix segment awaiting a value:
-        // `x-Digest response=..`.
-        let word_end = text
-            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
-            .unwrap_or(text.len());
-        if text[word_end..].chars().all(|c| !c.is_ascii_alphanumeric()) {
-            let word = &lower[..word_end];
-            let last_seg = word.rsplit(['-', '_', '.']).next().unwrap_or(word);
-            for kind in ["negotiate", "bearer", "digest", "basic", "ntlm"] {
-                if last_seg == kind && word.len() > kind.len() {
-                    return Some((tok.to_string(), Some(kind), String::new()));
-                }
-            }
-        }
-        None
-    }
-    /// State left behind by a joined token's tail.
-    fn joined_state(kind: Option<&str>, tail: &str) -> (bool, bool, Option<char>) {
-        if tail.is_empty() {
-            // Suffix scheme awaiting its value/parameters;
-            // the caller refines Digest by lookahead.
-            return (!scheme_rest_of_line(kind), scheme_rest_of_line(kind), None);
-        }
-        if scheme_rest_of_line(kind) {
-            return (false, true, None);
-        }
-        if kind.is_some() {
-            // Bearer/Basic tail is the credential; a
-            // passphrase/parameter continuation may follow
-            // on the line.
-            return (false, true, unclosed_quote(tail));
-        }
-        // Auth word: the tail may itself be a scheme.
-        let tail_kind = scheme_kind(tail);
-        if scheme_rest_of_line(tail_kind) {
-            (false, true, None)
-        } else if tail_kind.is_some() {
-            // `Authorization;Bearer` — credential follows,
-            // unless it was attached to the scheme tail.
-            let attached = joined_auth(tail).is_some();
-            (!attached, attached, None)
-        } else {
-            (false, true, unclosed_quote(tail))
-        }
-    }
-    /// State a decoded percent-token tail leaves behind:
-    /// `password%3A` awaits a value, `Bearer%20` awaits a
-    /// credential, `Digest%20` awaits parameters,
-    /// `Digest%2Fresponse%3D..` parameters continue.
-    /// Returns (redact_next, pending_key, rest_of_line, quote).
-    fn awaiting_tail(decoded: &str) -> (bool, bool, bool, Option<char>) {
-        let trimmed = decoded.trim_end();
-        let mut words = trimmed.rsplit(char::is_whitespace);
-        let last = words.next().unwrap_or("");
-        if is_separator(last) || is_marker(last) {
-            let prev = words.next().unwrap_or("");
-            if secret_key(prev) || scheme_word(prev) {
-                return (true, false, scheme_rest_of_line(scheme_kind(prev)), None);
-            }
-            return (false, false, false, None);
-        }
-        if let Some((_, kind, tail)) = joined_auth(last) {
-            let (next, line, quote) = joined_state(kind, &tail);
-            return (next, false, line, quote);
-        }
-        if let Some(kind) = scheme_kind(last) {
-            // Scheme with only punctuation after it awaits
-            // its credential/parameters (`Digest%2F`).
-            let clean: String = last.chars().filter(|c| !is_format_char(*c)).collect();
-            let bare = clean.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
-            if bare[kind.len()..]
-                .chars()
-                .all(|c| !c.is_ascii_alphanumeric())
-            {
-                return (
-                    !scheme_rest_of_line(Some(kind)),
-                    false,
-                    scheme_rest_of_line(Some(kind)),
-                    None,
-                );
-            }
-            return (false, false, false, None);
-        }
-        let key_part = last.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
-        if key_part.len() < last.len() && secret_key(key_part) {
-            return (true, false, false, None);
-        }
-        if !last.contains(['=', ':']) && secret_key(last) {
-            return (false, true, false, None);
-        }
-        // A quoted value opened inside the encoded token
-        // (`token%3d%22two` + `words%22`) keeps redacting
-        // until its closing quote, encoded or not.
-        if let Some(eq) = last.find(['=', ':']) {
-            if secret_key(&last[..eq]) {
-                if let Some(q) = unclosed_quote(&last[eq + 1..]) {
-                    return (false, false, false, Some(q));
-                }
-            }
-        }
-        (false, false, false, None)
-    }
-    // A quoted secret value may span tokens
-    // (`password="two words"`): the opening quote, if not
-    // closed inside this token, keeps redacting until the
-    // token carrying the closing quote.
-    fn unclosed_quote(value: &str) -> Option<char> {
-        let t = value.trim_start_matches(|c: char| matches!(c, '{' | '[' | '(' | ',' | ';'));
-        let q = t.chars().next()?;
-        if q != '"' && q != '\'' {
-            return None;
-        }
-        if t[q.len_utf8()..].contains(q) {
-            None
-        } else {
-            Some(q)
-        }
-    }
-    /// A token that itself awaits a value (`password:`,
-    /// `Bearer`, `Digest`): consuming it as the previous
-    /// key's value leaked the value after it
-    /// (`password= password: <secret>`).
-    fn key_form(tok: &str) -> bool {
-        if scheme_word(tok) {
-            let clean: String = tok.chars().filter(|c| !is_format_char(*c)).collect();
-            let bare = clean.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
-            let kind = scheme_kind(tok).unwrap_or("");
-            return bare[kind.len()..]
-                .chars()
-                .all(|c| !c.is_ascii_alphanumeric());
-        }
-        let key_part = tok.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
-        // A joined form (`response/<secret>`) is not a key
-        // awaiting a value: only a lone key (compound
-        // `-_.` joins allowed) with optional trailing
-        // separators qualifies.
-        !key_part.contains(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))
-            && secret_key(key_part)
-            && !tok.contains('=')
-    }
-
-    /// Generic secret key joined to its value by a
-    /// separator other than `=`/`:`/whitespace (those have
-    /// their own paths). Returns (prefix incl. separator
-    /// run, tail). The key may be the last path/query
-    /// component of the prefix.
-    fn joined_key(tok: &str) -> Option<(String, String)> {
-        let view: Vec<(usize, char)> = tok
-            .char_indices()
-            .filter_map(|(b, c)| {
-                if is_format_char(c) {
-                    Some((b, '\u{1}'))
-                } else {
-                    fold_char(c).map(|f| (b, f))
-                }
-            })
-            .collect();
-        let text: String = view.iter().map(|(_, c)| *c).collect();
-        for (idx, c) in text.char_indices() {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@') {
-                continue;
-            }
-            // Separator run starting here.
-            let sep_end = text[idx..]
-                .find(|ch: char| ch.is_ascii_alphanumeric())
-                .map(|rel| idx + rel)
-                .unwrap_or(text.len());
-            let tail = &text[sep_end..];
-            if tail.is_empty() {
+            } else {
                 return None;
             }
-            let prefix = &text[..idx];
-            let key = prefix
-                .rsplit(['/', '?', '&', ';', ',', '#', '(', '[', '{', '<', '"', '\''])
-                .next()
-                .unwrap_or(prefix);
-            // The kept prefix must itself be clean: a prefix
-            // carrying userinfo/query material
-            // (`https://user:<secret>@host/password/x`) would
-            // echo the secret it precedes.
-            let prefix_clean = !prefix.contains(['@', '='])
-                && !prefix
-                    .split_once("://")
-                    .map(|(_, rest)| rest)
-                    .unwrap_or(prefix)
-                    .contains(':');
-            if prefix_clean && !key.is_empty() && secret_key(key) {
-                let chars = text[..sep_end].chars().count();
-                let byte = view.get(chars).map(|(b, _)| *b).unwrap_or(tok.len());
-                return Some((tok[..byte].to_string(), tail.to_string()));
-            }
-            // Keep scanning: the key may be a later path
-            // component (`dir/password/<secret>`).
         }
-        None
+        _ => return None,
+    };
+    Some(decoded)
+}
+
+/// Folded view of a token with original byte spans:
+/// (byte start, byte end, folded char) per judged
+/// character. Encoded spellings collapse to the
+/// character they spell, spanning the whole spelling,
+/// so prefix-keeping redaction keeps the original
+/// spelling through the separator. Combining marks
+/// drop out, as in `supplement_fold`.
+fn fold_view(tok: &str, preserve_case: bool) -> Vec<(usize, usize, char)> {
+    decoded_view(tok)
+        .into_iter()
+        .filter_map(|(start, end, c)| {
+            let folded = if preserve_case {
+                supplement_fold_preserve_case(c)
+            } else {
+                supplement_fold(c)
+            };
+            folded.map(|f| (start, end, f))
+        })
+        .collect()
+}
+
+/// Decoded view of a token with original byte spans:
+/// (byte start, byte end, decoded char) per judged
+/// character, before folding. Encoded spellings
+/// collapse to the character they spell, spanning
+/// the whole spelling.
+fn decoded_view(tok: &str) -> Vec<(usize, usize, char)> {
+    let mut view = Vec::with_capacity(tok.len());
+    let mut pos = 0usize;
+    while pos < tok.len() {
+        let rest = &tok[pos..];
+        let (c, consumed) = match encoded_char_at(rest) {
+            Some((decoded, used)) => (decoded, used),
+            None => {
+                let c = rest.chars().next().unwrap_or('\0');
+                (c, c.len_utf8())
+            }
+        };
+        view.push((pos, pos + consumed, c));
+        pos += consumed;
     }
-    fn scheme_param_tail(s: &str, kind: Option<&str>) -> bool {
-        joined_auth(s).is_some_and(|(_, k, tail)| k == kind && tail.contains(['=', ',']))
+    view
+}
+
+/// Folded text of a token (decoded spellings judged as
+/// what they spell), for label/word judgement.
+fn folded_text(tok: &str) -> String {
+    fold_view(tok, false).iter().map(|(_, _, c)| *c).collect()
+}
+
+/// Decoded characters of a token spelling, before
+/// folding: encoded spellings judge as the character
+/// they spell (`%C3%A9bcd.` is `ébcd.`).
+fn decoded_chars(tok: &str) -> Vec<char> {
+    decoded_view(tok).into_iter().map(|(_, _, c)| c).collect()
+}
+
+/// A variation-selector badge at a label boundary:
+/// a VS run leading a core word
+/// (`\u{fe0f}colleague …`) or trailing one
+/// (`colleague\u{fe0f} …`, `host\u{fe0f} …`), on
+/// the decoded spelling (encoded VS included).
+/// The fold drops the selector as letter
+/// decoration, so the boundary badge is judged
+/// here, like the enclosing-mark badge the fold
+/// keeps; a VS inside a word or after a symbol
+/// (`❤\u{fe0f} …`) is decoration, not a badge.
+/// An adjacent join/mark run does not expire the
+/// badge (`\u{fe0f}+colleague …`,
+/// `colleague\u{fe0f}+ …`,
+/// `colleague\u{301}\u{fe0f} …` judge like
+/// `★+colleague …` / `colleague★+ …`): once badge
+/// material arms a label, the run after it is a
+/// trailing segment, never a position table. A
+/// selector segment token carrying join/badge
+/// material but no core (`\u{fe0f}+ …`,
+/// `host \u{fe0f}: …`) is the same badge in
+/// token-split spelling, like `★+ …`; a lone
+/// selector or a terminator spelling
+/// (`\u{fe0f}. …`) is decoration, like `★. …`.
+fn vs_boundary_badge(tok: &str) -> bool {
+    // Fast path: a spelling with no selector and no
+    // encoded-character marker carries no badge
+    // (symbol floods stay allocation-free here).
+    if !tok.contains(['%', '&', '\\']) && !tok.chars().any(variation_selector_char) {
+        return false;
     }
-    // Preserve whitespace exactly (leading spaces, CR/LF
-    // that later sanitizers escape): only tokens change.
-    // With a cap, emission is by *original* offset: tokens
-    // starting at/past the cap never enter the output, so
-    // redaction shrinkage cannot pull wide-head tail
-    // material into the narrow window (second straddle).
-    let mut out = String::with_capacity(s.len());
-    let mut redact_next = false;
-    let mut redact_until_quote: Option<char> = None;
-    let mut pending_secret_key = false;
-    // Digest/Negotiate/NTLM parameters run to end of line.
-    let mut redact_rest_of_line = false;
-    let mut rest = s;
-    let mut offset = 0usize; // original chars consumed
+    let chars = decoded_chars(tok);
+    if !chars.iter().any(|c| variation_selector_char(*c)) {
+        return false;
+    }
+    let first_core = chars.iter().position(|c| c.is_alphanumeric());
+    let last_core = chars.iter().rposition(|c| c.is_alphanumeric());
+    match (first_core, last_core) {
+        (Some(first), Some(last)) => {
+            // Badge material in the leading run before
+            // the first core or the trailing run after
+            // the last core, whatever join/mark material
+            // spells the rest of the run; a selector
+            // between cores is internal decoration.
+            chars[..first].iter().any(|c| variation_selector_char(*c))
+                || chars[last + 1..]
+                    .iter()
+                    .any(|c| variation_selector_char(*c))
+        }
+        _ => chars.iter().any(|c| {
+            !variation_selector_char(*c)
+                && !combining_mark_char(*c)
+                && !terminator_comma_char(*c)
+                && !c.is_whitespace()
+        }),
+    }
+}
+
+/// A label token ending in a badge-armed short
+/// segment (`colleague★+a …`, `colleague★+123 …`,
+/// `menu#+a …`, `colleague\u{fe0f}+a …`): the badge
+/// already armed the label, and the segment core at
+/// the token's tail is the same trailing segment as
+/// the spaced segment token (`colleague★ +a …`), so
+/// the spaced follower is judged like the glued
+/// value (`colleague★+a+hunterx`). Segment cores
+/// chain to the token's end, whatever join spells
+/// either side of each; an ordinary or
+/// credential-shaped core after the badge is the
+/// value itself and disarms the tail
+/// (`colleague★+menu …`, `colleague★+a+menu …`
+/// stand by value judgement), symbol ornament on a
+/// decorated prose core stands (`menu★+a today`,
+/// `data★+a …`), and an ANSI escape tail
+/// (`a<ESC>[31 …`) is escape material, not a badge
+/// segment.
+fn badge_segment_tail(tok: &str) -> bool {
+    // Fast path: no badge-join material, selector, or
+    // encoded-character marker carries no badge tail
+    // (plain-word floods stay allocation-free here).
+    if !tok.contains(['%', '&', '\\'])
+        && !tok
+            .chars()
+            .any(|c| badge_join_char(c) || variation_selector_char(c))
+    {
+        return false;
+    }
+    // Badge spelling, on the folded token.
+    {
+        let preserve = fold_view(tok, true);
+        let pchars: Vec<char> = preserve.iter().map(|(_, _, c)| *c).collect();
+        let mut idx = 0usize;
+        while idx < pchars.len() {
+            if !badge_join_char(pchars[idx]) {
+                idx += 1;
+                continue;
+            }
+            let badge_start = idx;
+            while idx < pchars.len() && badge_join_char(pchars[idx]) {
+                idx += 1;
+            }
+            let badge_end = idx;
+            while idx < pchars.len()
+                && !label_core_char(pchars[idx])
+                && !pchars[idx].is_whitespace()
+            {
+                idx += 1;
+            }
+            if badge_start == 0
+                || idx >= pchars.len()
+                || !pchars[..badge_start].iter().any(|c| label_core_char(*c))
+            {
+                continue;
+            }
+            // Chain segment cores to the token's end;
+            // a non-segment core is the value and
+            // disarms this split.
+            let first_core_start = idx;
+            let mut segments = 0usize;
+            let mut tail = false;
+            loop {
+                let core_start = idx;
+                while idx < pchars.len() && label_core_char(pchars[idx]) {
+                    idx += 1;
+                }
+                if !segment_shaped_core(&pchars[core_start..idx]) {
+                    break;
+                }
+                segments += 1;
+                while idx < pchars.len()
+                    && !label_core_char(pchars[idx])
+                    && !pchars[idx].is_whitespace()
+                {
+                    idx += 1;
+                }
+                if idx >= pchars.len() {
+                    tail = true;
+                    break;
+                }
+            }
+            if !tail || segments == 0 {
+                continue;
+            }
+            // ANSI escape tail, as in the glued
+            // judgement: sentinel alone before a
+            // bracketed digit segment.
+            if pchars[badge_start..badge_end].iter().all(|c| *c == '\u{1}')
+                && pchars.get(badge_end) == Some(&'[')
+                && pchars[first_core_start].is_ascii_digit()
+            {
+                continue;
+            }
+            let symbol_only = pchars[badge_start..]
+                .iter()
+                .filter(|c| !label_core_char(**c))
+                .all(|c| symbol_badge_char(*c) || !badge_join_char(*c));
+            if symbol_only {
+                let label_lower: String = pchars[..badge_start]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                let label_chars: Vec<char> = label_lower.chars().collect();
+                let metadata_or_key = core_runs(&label_chars).iter().any(|run| {
+                    let run: String = run.iter().collect();
+                    METADATA_KEYS.contains(&run.as_str()) || supplement_bare_key_word(&run)
+                });
+                if !metadata_or_key && prose_decorated_core(&label_lower) {
+                    continue;
+                }
+            }
+            return true;
+        }
+    }
+    // Variation-selector spelling, on the decoded
+    // token: the fold drops the selector, so a
+    // selector between cores is internal decoration
+    // to the boundary judgement — but a segment core
+    // after it is the badge-armed tail above
+    // (`colleague\u{fe0f}+a …` like
+    // `colleague★+a …`); a value core after it
+    // (`pass\u{fe0f}word …`,
+    // `colleague\u{fe0f}+menu …`) stands.
+    if tok.contains(['%', '&', '\\']) || tok.chars().any(variation_selector_char) {
+        let dchars = decoded_chars(tok);
+        let mut idx = 0usize;
+        while idx < dchars.len() {
+            if !variation_selector_char(dchars[idx]) {
+                idx += 1;
+                continue;
+            }
+            let mut badge_start = idx;
+            while badge_start > 0
+                && !dchars[badge_start - 1].is_alphanumeric()
+                && !dchars[badge_start - 1].is_whitespace()
+            {
+                badge_start -= 1;
+            }
+            while idx < dchars.len()
+                && !dchars[idx].is_alphanumeric()
+                && !dchars[idx].is_whitespace()
+            {
+                idx += 1;
+            }
+            if badge_start == 0
+                || idx >= dchars.len()
+                || !dchars[..badge_start].iter().any(|c| c.is_alphanumeric())
+            {
+                continue;
+            }
+            let mut segments = 0usize;
+            let mut tail = false;
+            loop {
+                let core_start = idx;
+                while idx < dchars.len() && dchars[idx].is_alphanumeric() {
+                    idx += 1;
+                }
+                let core: Vec<char> = dchars[core_start..idx]
+                    .iter()
+                    .filter_map(|c| supplement_fold_preserve_case(*c))
+                    .collect();
+                if !segment_shaped_core(&core) {
+                    break;
+                }
+                segments += 1;
+                while idx < dchars.len()
+                    && !dchars[idx].is_alphanumeric()
+                    && !dchars[idx].is_whitespace()
+                {
+                    idx += 1;
+                }
+                if idx >= dchars.len() {
+                    tail = true;
+                    break;
+                }
+            }
+            if !tail || segments == 0 {
+                continue;
+            }
+            let symbol_only = dchars[badge_start..]
+                .iter()
+                .filter(|c| !c.is_alphanumeric())
+                .all(|c| {
+                    variation_selector_char(*c)
+                        || combining_mark_char(*c)
+                        || supplement_fold(*c)
+                            .is_some_and(|f| symbol_badge_char(f) || !badge_join_char(f))
+                });
+            if symbol_only {
+                let label_lower: String = dchars[..badge_start]
+                    .iter()
+                    .filter_map(|c| supplement_fold(*c))
+                    .collect();
+                let label_chars: Vec<char> = label_lower.chars().collect();
+                let metadata_or_key = core_runs(&label_chars).iter().any(|run| {
+                    let run: String = run.iter().collect();
+                    METADATA_KEYS.contains(&run.as_str()) || supplement_bare_key_word(&run)
+                });
+                if !metadata_or_key && prose_decorated_core(&label_lower) {
+                    continue;
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Is a decoded character a wildcard letter — a
+/// non-ASCII letter whose identity the fold cannot
+/// pin to one ASCII letter (`é` in `ébcd.`, a Greek
+/// or CJK letter), rather than a compatibility
+/// spelling of an ASCII letter (fullwidth, circled,
+/// mathematical alphanumeric) or a spacing modifier
+/// letter carrying separator class? A wildcard-
+/// bearing core is credential material at any length
+/// in the segment slot, like its `?`-spelled form
+/// (`?abcd`, `abcd?`): the fold's diacritic table
+/// (`é` → `e`) is for key matching, and letting it
+/// also turn a decorated core into an ordinary
+/// 4-char word (`ébcd.` standing where `?bcd.`
+/// judges) was a length-table expiry. The cost is
+/// foreign-prose over-redaction in that slot only
+/// (`colleague café. …` judges; `café menu`,
+/// `café=menu` stand by their own judgements).
+fn wildcard_letter_char(c: char) -> bool {
+    !c.is_ascii()
+        && c.is_alphabetic()
+        && !matches!(c,
+            '\u{2b0}'..='\u{2ff}'
+            | '\u{1d2c}'..='\u{1d6a}'
+            | '\u{a700}'..='\u{a71f}'
+            | '\u{a788}'..='\u{a78a}'
+            | '\u{24b6}'..='\u{24e9}'
+            | '\u{ff21}'..='\u{ff3a}'
+            | '\u{ff41}'..='\u{ff5a}'
+            | '\u{1d400}'..='\u{1d6a5}')
+}
+
+/// Is a folded character label core material — an
+/// alphanumeric or wildcard letter the fold pinned
+/// the label's identity to? Symbol/emoji, private-use
+/// (folded to the format sentinel), and enclosing-mark
+/// material after the last core character is a
+/// trailing badge segment in spaced-label judgement
+/// (`colleague★ …`, `host🔑 …`,
+/// `colleague\u{e000} …`, `colleague\u{20e3} …`
+/// arm like `colleague# …`), never part of the core
+/// a plain follower stands behind; leading/internal
+/// symbol material and a symbol-only label keep their
+/// identity (`★ab …`, `🔑 …` are bare labels,
+/// `🔑: …` awaits its value).
+fn label_core_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '?'
+}
+
+/// Is a folded character label material — part of a
+/// label's identity rather than separator material?
+/// Alphanumeric and wildcard letters, plus symbol/
+/// emoji material (`🔑=…`, `★=…`, `★ab=…` leaked
+/// whole while `ab★=…` judged: the label scan knew
+/// only ASCII/wildcard material). Separator blocks
+/// (modifier letters, general/CJK punctuation, math
+/// operators carrying the colon class) are not
+/// material; every other non-ASCII character is.
+/// Sentence punctuation in any script (`。`, `«»`,
+/// `、`) is separator material, never label identity:
+/// a prose word it decorates (`results。`,
+/// `«results»`) is the same word as its ASCII-
+/// punctuated spelling (`results.`, `"results"`).
+/// Trailing symbol material after a core is judged
+/// as a badge segment in the spaced-label pass (see
+/// `label_core_char`); this predicate still names
+/// the material a joined label carries.
+fn label_material_char(c: char) -> bool {
+    if c.is_ascii_alphanumeric() || c == '?' {
+        return true;
+    }
+    if c.is_ascii() || c.is_whitespace() || c.is_control() || sentence_punctuation_char(c) {
+        return false;
+    }
+    !matches!(c,
+        '\u{a1}'..='\u{bf}'
+        | '\u{2b0}'..='\u{2ff}'
+        | '\u{2000}'..='\u{206f}'
+        | '\u{2200}'..='\u{22ff}'
+        | '\u{1d2c}'..='\u{1d6a}'
+        | '\u{a700}'..='\u{a71f}'
+        | '\u{a788}'..='\u{a78a}'
+        | '\u{3000}'..='\u{303f}'
+        | '\u{fe10}'..='\u{fe6f}'
+        | '\u{ff01}'..='\u{ff0f}'
+        | '\u{ff1a}'..='\u{ff20}'
+        | '\u{ff3b}'..='\u{ff40}'
+        | '\u{ff5b}'..='\u{ff65}')
+}
+
+/// Is a folded character assignment-class separator
+/// material (`=`, `:`, fullwidth percent, or a
+/// colon-like spelling: modifier/fullwidth/math
+/// punctuation)? Judged by category — non-ASCII
+/// punctuation between label and value carries the
+/// colon class wherever it sits (firewall lesson);
+/// slash/at and the ASCII compound joins (`+`, `%`,
+/// `~`, `#`, `|`) keep their own classes, and symbol
+/// material is label material, not a separator.
+fn assignment_separator_char(c: char) -> bool {
+    matches!(c, '=' | ':' | '％' | '\u{2a74}')
+        || matches!(c, '\u{2b0}'..='\u{2ff}' | '\u{1d2c}'..='\u{1d6a}' | '\u{a700}'..='\u{a71f}' | '\u{a788}'..='\u{a78a}')
+        // Sentence punctuation joined between label and
+        // value carries the separator class in any
+        // script (`colleague。…`, `colleague«…`,
+        // `colleague⸮…` judge like `colleague:…`); a
+        // trailing sentence mark after a prose word is
+        // not an assignment awaiting a value (spaced-
+        // label judgement below), and slash/at
+        // spellings keep their path/userinfo class.
+        || (sentence_punctuation_char(c)
+            && !c.is_ascii()
+            && !matches!(c, '⁄' | '／' | '∕' | '＠'))
+        || (!c.is_ascii()
+            && !c.is_alphanumeric()
+            && !c.is_whitespace()
+            && !label_material_char(c)
+            && !matches!(c, '⁄' | '／' | '∕' | '＠'))
+}
+
+/// Placement material around a separator or value
+/// (brackets, quotes, sentence punctuation in any
+/// script, control/format sentinel): it neither
+/// joins nor separates by itself.
+fn placement_char(c: char) -> bool {
+    // `?` is a wildcard letter in folded spelling
+    // (`同事:` folds to `??:`), never placement
+    // material trimming a label core.
+    c.is_control() || (c != '?' && sentence_punctuation_char(c))
+}
+
+/// Does a folded label carry label material anywhere
+/// (compound labels judge by their whole spelling;
+/// separator-only prefixes are not labels)?
+fn label_has_material(label: &str) -> bool {
+    label.chars().any(label_material_char)
+}
+
+/// Does a folded segment name a secret key? Exact match,
+/// wildcard letters matching any key letter, or a compound
+/// segment ending in a key name (`dbpassword`, `xpin`,
+/// `myotp`, a long qualifier before `password`): judgement
+/// by suffix category at any key/qualifier length, on
+/// chars — a folded segment may still carry multibyte
+/// separator material (`y∷a123` as a label word), and
+/// byte-slicing it by key length panicked inside a char.
+fn supplement_key_segment(folded: &str) -> bool {
+    let chars: Vec<char> = folded.chars().collect();
+    if chars.is_empty() {
+        return false;
+    }
+    SUPPLEMENT_KEYS.iter().any(|key| {
+        let key_chars: Vec<char> = key.chars().collect();
+        chars.len() >= key_chars.len()
+            && chars[chars.len() - key_chars.len()..]
+                .iter()
+                .zip(key_chars.iter())
+                .all(|(a, b)| *a == '?' || a == b)
+    })
+}
+
+/// Bare words whose secret-key suffix is prose, not a
+/// key (`monkey business`, `author notes`): the word
+/// stands by follower shape, never exempting a
+/// credential-shaped follower whole.
+const PROSE_EXCEPTION_WORDS: &[&str] =
+    &["monkey", "turnkey", "hockey", "donkey", "turkey", "author"];
+
+/// Bare-word key judgement for a label's first word:
+/// compound suffixes count (`xpin <secret>`,
+/// `dbpassword <secret>` refuse), but a prose-exception
+/// word is not a credential label by itself. The joined
+/// spelling (`monkey-<secret>`) keeps the fail-closed
+/// joined judgement through `supplement_key_segment`.
+fn supplement_bare_key_word(folded: &str) -> bool {
+    !PROSE_EXCEPTION_WORDS.contains(&folded) && supplement_key_segment(folded)
+}
+
+/// Is a folded character a pure assignment spelling —
+/// an equals/colon glyph itself (ASCII, fullwidth
+/// percent, modifier-letter colon/equals, math ratio/
+/// proportion/colon-equals, presentation/small colon/
+/// equals) rather than separator material in the same
+/// blocks (`˂`, `˃`, `∀`, tone marks, variation
+/// selectors) or quote/badge/general punctuation
+/// (`»`, `·`, `“`, `›`)? The broad assignment category
+/// above judges generic labels joined by any non-ASCII
+/// punctuation; the exact-metadata exemption is the
+/// narrow documented chief call, so only the pinned
+/// pure spellings keep it: a metadata key followed by
+/// any other separator token (`host ˂: …`, `host ∀: …`,
+/// `host»: …`, `host·=…`) carries a trailing segment
+/// and is a generic label, like `host-: …`, never the
+/// exact key. Benign values still stand by value
+/// judgement either way.
+fn pure_assignment_char(c: char) -> bool {
+    matches!(
+        c,
+        '=' | ':'
+            | '％'
+            | '\u{2d0}'
+            | '\u{2f8}'
+            | '\u{a789}'
+            | '\u{a78a}'
+            | '\u{2236}'
+            | '\u{2237}'
+            | '\u{2254}'
+            | '\u{2255}'
+            | '\u{2a74}'
+            | '\u{fe13}'
+            | '\u{fe30}'
+            | '\u{fe55}'
+            | '\u{fe66}'
+    )
+}
+
+/// Is a separator run a pure assignment spelling?
+/// Placement material after the assignment separator
+/// is value placement (`host=[…]`, the pinned metadata
+/// spelling); placement or quote/badge material before
+/// it is a label segment (`host]=…`, `host»=…`).
+fn pure_assignment_run(run: &[char]) -> bool {
+    let mut seen_pure = false;
+    for c in run {
+        if pure_assignment_char(*c) {
+            seen_pure = true;
+        } else if !(seen_pure && placement_char(*c)) {
+            return false;
+        }
+    }
+    seen_pure
+}
+
+/// Generic plain-value judgement shared by joined and
+/// spaced labels, whatever the label script/shape: a
+/// non-prose alphanumeric value is credential material
+/// when long (any plain value), short identity-shaped
+/// (2–3 chars, `alice:bb` / `colleague=bb`), or
+/// mixed/upper-case at 4 chars (`a1b2`, `ZZAB`).
+/// Ordinary 4-char words (`menu`, `pass`) and prose
+/// values (`paris`, `rotation`) stand by value
+/// judgement, not by label script.
+///
+/// The plain core of a generic value: leading separator/
+/// placement material (`colleague=-<secret>`,
+/// `colleague=[<secret>]`) is not part of the value,
+/// but a slash/at lead is path/userinfo shape, judged
+/// by its own classes, never stripped into a value.
+fn generic_value_core(value: &str) -> String {
+    value
+        .trim_start_matches(|c: char| {
+            !c.is_ascii_alphanumeric() && c != '?' && !matches!(c, '/' | '@' | '／' | '＠')
+        })
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '?')
+        .collect()
+}
+
+/// Judgement statistics of one plain core segment:
+/// length, alpha/digit/upper-or-wildcard presence, and
+/// prose-word standing. Computed once per segment so
+/// a separator-chain token (`=-`×n before a value)
+/// judges every split in linear time, never rescanning
+/// the separator run or the core per split.
+#[derive(Clone, Copy, Default)]
+struct CoreStats {
+    len: usize,
+    has_alpha: bool,
+    has_digit: bool,
+    has_upper: bool,
+    prose: bool,
+}
+
+fn core_stats(chars: &[char]) -> CoreStats {
+    let mut stats = CoreStats {
+        len: chars.len(),
+        ..CoreStats::default()
+    };
+    for c in chars {
+        stats.has_alpha |= c.is_ascii_alphabetic() || *c == '?';
+        stats.has_digit |= c.is_ascii_digit();
+        stats.has_upper |= c.is_ascii_uppercase() || *c == '?';
+    }
+    if stats.len <= 16 {
+        // Prose standing is case-insensitive: a badge
+        // value (`protected) · SAMPLE DATA`) is the same
+        // prose word as its lowercase spelling, in every
+        // sink — joined `colleague=SAMPLE` already stood
+        // through ordinary-value protection.
+        let core: String = chars.iter().collect::<String>().to_ascii_lowercase();
+        stats.prose = supplement_tail_is_prose(&core);
+    }
+    stats
+}
+
+fn generic_credential_stats(stats: CoreStats) -> bool {
+    if stats.len < 2 || stats.prose || !stats.has_alpha {
+        return false;
+    }
+    stats.len >= 5 || stats.len <= 3 || (stats.len == 4 && (stats.has_digit || stats.has_upper))
+}
+
+fn generic_credential_value(value: &str) -> bool {
+    let core = generic_value_core(value);
+    generic_credential_stats(core_stats(&core.chars().collect::<Vec<_>>()))
+}
+
+/// Credential judgement for a chained assignment split
+/// (a later separator in the same token, or a label
+/// already carrying one: `colleague:host=<secret>`,
+/// `host=server=<secret>`): the value must be
+/// credential-shaped beyond short-identity length, so
+/// benign chains keep standing (`theme=dark=1a`,
+/// `a:b:c`) while a long tail cannot hide behind an
+/// earlier innocent split.
+fn chained_credential_value(value: &str) -> bool {
+    generic_credential_value(value) && generic_value_core(value).len() >= 4
+}
+
+fn chained_credential_stats(stats: CoreStats) -> bool {
+    generic_credential_stats(stats) && stats.len >= 4
+}
+
+/// Prose words that keep a joined/assignment form
+/// innocent (`password-rotation`, `secret.txt`,
+/// `token-ring`): a tail naming a topic, not a value.
+/// Anything else joined to a secret key is credential
+/// material (fail closed; benign over-redaction of an
+/// unlisted prose word is the documented chief-call
+/// cost, a leaked tail is not).
+const PROSE_WORDS: &[&str] = &[
+    "rotation",
+    "business",
+    "solution",
+    "policy",
+    "update",
+    "change",
+    "manager",
+    "entry",
+    "ring",
+    "reset",
+    "recovery",
+    "check",
+    "audit",
+    "hygiene",
+    "expiry",
+    "expiration",
+    "age",
+    "strength",
+    "txt",
+    "md",
+    "json",
+    "yaml",
+    "toml",
+    "csv",
+    "pdf",
+    "png",
+    "jpg",
+    "zip",
+    "tar",
+    "token",
+    "education",
+    "file",
+    "files",
+    "dir",
+    "path",
+    "name",
+    "id",
+    "type",
+    "status",
+    "mode",
+    "list",
+    "info",
+    "help",
+    "guide",
+    "docs",
+    "documentation",
+    "history",
+    "log",
+    "logs",
+    "backup",
+    "restore",
+    "snapshot",
+    "point",
+    "points",
+    "provider",
+    "service",
+    "system",
+    "user",
+    "users",
+    "account",
+    "login",
+    "auth",
+    "security",
+    "privacy",
+    "settings",
+    "config",
+    "configuration",
+    "management",
+    "administration",
+    "admin",
+    "support",
+    "center",
+    "centre",
+    "page",
+    "pages",
+    "form",
+    "field",
+    "fields",
+    "input",
+    "prompt",
+    "dialog",
+    "window",
+    "screen",
+    "view",
+    "display",
+    "text",
+    "label",
+    "title",
+    "description",
+    "detail",
+    "details",
+    "summary",
+    "note",
+    "notes",
+    "comment",
+    "message",
+    "error",
+    "warning",
+    "alert",
+    "notice",
+    "event",
+    "events",
+    "record",
+    "records",
+    "data",
+    "metadata",
+    "value",
+    "values",
+    "key",
+    "keys",
+    "code",
+    "codes",
+    "hash",
+    "digest",
+    "signature",
+    "certificate",
+    "cert",
+    "keyring",
+    "report",
+    "reports",
+    "findings",
+    "failed",
+    "failure",
+    "received",
+    "required",
+    "available",
+    "present",
+    "missing",
+    "invalid",
+    "expired",
+    "locked",
+    "enabled",
+    "disabled",
+    "active",
+    "inactive",
+    "pending",
+    "complete",
+    "completed",
+    "live",
+    "quiet",
+    "splash",
+    "sample",
+    "demo",
+    "dark",
+    "light",
+    "glass",
+    "points",
+    "backup",
+    "startup",
+    "drive",
+    "home",
+    "root",
+    "host",
+    "server",
+    "client",
+    "local",
+    "remote",
+    "public",
+    "private",
+    "internal",
+    "external",
+    "default",
+    "custom",
+    "manual",
+    "automatic",
+    "true",
+    "false",
+    "weekly",
+    "paris",
+    "menu",
+    "daily",
+    "monthly",
+    "yearly",
+    "hourly",
+];
+
+fn supplement_tail_is_prose(tail: &str) -> bool {
+    let segments: Vec<&str> = tail
+        .split(|c: char| matches!(c, '-' | '_' | '.' | '+' | '/'))
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    !segments.is_empty()
+        && segments
+            .iter()
+            .all(|seg| seg.chars().all(|c| c.is_ascii_alphabetic()) && PROSE_WORDS.contains(seg))
+}
+
+/// Segment material in a token between a label and its
+/// value: symbol/emoji material, a digit, or any
+/// separator material — sentence/placement punctuation
+/// and the wildcard/question glyph included (`a,`,
+/// `a.`, `(a)`, `?` are segments when their core is
+/// segment-shaped; excluding that material class let
+/// a punctuation-decorated short core shield the
+/// follower where the same core decorated by symbol
+/// material judged). Assignment material counts only
+/// in the segment-token judgement, where it sits
+/// leading or internal in the label part (`:a`, `＝a`
+/// spelled `=a`, `％a`); an assignment pair itself is
+/// judged by the joined assignment judgement, never
+/// as a credential segment token (`colleague:host` is
+/// a chained label, not a value). Whether a decorated
+/// core is a segment, a credential value, or a
+/// decorated prose word is judged by core shape in
+/// `segment_token` / `credential_segment_token`, never
+/// by the decorating glyph class alone.
+fn segment_material_char(c: char, assignment_counts: bool) -> bool {
+    if c.is_ascii_digit() {
+        return true;
+    }
+    if c.is_ascii_alphabetic() {
+        return false;
+    }
+    if assignment_separator_char(c) {
+        return assignment_counts;
+    }
+    true
+}
+
+/// Sentence/placement punctuation material: the
+/// decoration ordinary prose carries (`results.`,
+/// `ext4,`, `(demo)`), in any script — judged by
+/// Unicode punctuation category (dash, bracket,
+/// quote, and other punctuation; connector
+/// punctuation like `‿` is a join, not sentence
+/// material, and symbol/math material `★`, `©`,
+/// `∀`, `˂` is strong segment material, never
+/// sentence punctuation). An ASCII-only list let
+/// non-ASCII sentence punctuation (`results。`,
+/// `«results»`, `results、`) judge a prose word as
+/// a credential segment where `results.` /
+/// `"results"` stand. It is segment material like
+/// any other separator class, but a core decorated
+/// only by it (and digits/wildcards) is judged by
+/// core shape — a short identity, upper-case, or
+/// wildcard-bearing core (`ab.`, `ab。`, `«ab»`,
+/// `ZZAB.`, `?abcd`, `ébcd.`) is credential
+/// material, a plain prose-shaped word (`results.`,
+/// `results。`, `«results»`, `menu.`, `ext4,`)
+/// stands.
+fn sentence_punctuation_char(c: char) -> bool {
+    if c.is_ascii() {
+        return matches!(
+            c,
+            '.' | ',' | ';' | '!' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\''
+        );
+    }
+    // Non-ASCII punctuation-category ranges (dash,
+    // bracket, quote, and other punctuation),
+    // binary-searched: a linear range scan per
+    // character made symbol-token floods quadratic
+    // in constant factor.
+    const RANGES: &[(u32, u32)] = &[
+        (0xa1, 0xa1),
+        (0xa7, 0xa7),
+        (0xab, 0xab),
+        (0xb6, 0xb7),
+        (0xbb, 0xbb),
+        (0xbf, 0xbf),
+        (0x37e, 0x37e),
+        (0x387, 0x387),
+        (0x55a, 0x55f),
+        (0x589, 0x58a),
+        (0x5be, 0x5be),
+        (0x5c0, 0x5c0),
+        (0x5c3, 0x5c3),
+        (0x5c6, 0x5c6),
+        (0x5f3, 0x5f4),
+        (0x609, 0x60a),
+        (0x60c, 0x60d),
+        (0x61b, 0x61b),
+        (0x61d, 0x61f),
+        (0x66a, 0x66d),
+        (0x6d4, 0x6d4),
+        (0x700, 0x70d),
+        (0x7f7, 0x7f9),
+        (0x830, 0x83e),
+        (0x85e, 0x85e),
+        (0x964, 0x965),
+        (0x970, 0x970),
+        (0x9fd, 0x9fd),
+        (0xa76, 0xa76),
+        (0xaf0, 0xaf0),
+        (0xc77, 0xc77),
+        (0xc84, 0xc84),
+        (0xdf4, 0xdf4),
+        (0xe4f, 0xe4f),
+        (0xe5a, 0xe5b),
+        (0xf04, 0xf12),
+        (0xf14, 0xf14),
+        (0xf3a, 0xf3d),
+        (0xf85, 0xf85),
+        (0xfd0, 0xfd4),
+        (0xfd9, 0xfda),
+        (0x104a, 0x104f),
+        (0x10fb, 0x10fb),
+        (0x1360, 0x1368),
+        (0x1400, 0x1400),
+        (0x166e, 0x166e),
+        (0x169b, 0x169c),
+        (0x16eb, 0x16ed),
+        (0x1735, 0x1736),
+        (0x17d4, 0x17d6),
+        (0x17d8, 0x17da),
+        (0x1800, 0x180a),
+        (0x1944, 0x1945),
+        (0x1a1e, 0x1a1f),
+        (0x1aa0, 0x1aa6),
+        (0x1aa8, 0x1aad),
+        (0x1b5a, 0x1b60),
+        (0x1b7d, 0x1b7e),
+        (0x1bfc, 0x1bff),
+        (0x1c3b, 0x1c3f),
+        (0x1c7e, 0x1c7f),
+        (0x1cc0, 0x1cc7),
+        (0x1cd3, 0x1cd3),
+        (0x2010, 0x2027),
+        (0x2030, 0x203e),
+        (0x2041, 0x2043),
+        (0x2045, 0x2051),
+        (0x2053, 0x2053),
+        (0x2055, 0x205e),
+        (0x207d, 0x207e),
+        (0x208d, 0x208e),
+        (0x2308, 0x230b),
+        (0x2329, 0x232a),
+        (0x2768, 0x2775),
+        (0x27c5, 0x27c6),
+        (0x27e6, 0x27ef),
+        (0x2983, 0x2998),
+        (0x29d8, 0x29db),
+        (0x29fc, 0x29fd),
+        (0x2cf9, 0x2cfc),
+        (0x2cfe, 0x2cff),
+        (0x2d70, 0x2d70),
+        (0x2e00, 0x2e2e),
+        (0x2e30, 0x2e4f),
+        (0x2e52, 0x2e5d),
+        (0x3001, 0x3003),
+        (0x3008, 0x3011),
+        (0x3014, 0x301f),
+        (0x3030, 0x3030),
+        (0x303d, 0x303d),
+        (0x30a0, 0x30a0),
+        (0x30fb, 0x30fb),
+        (0xa4fe, 0xa4ff),
+        (0xa60d, 0xa60f),
+        (0xa673, 0xa673),
+        (0xa67e, 0xa67e),
+        (0xa6f2, 0xa6f7),
+        (0xa874, 0xa877),
+        (0xa8ce, 0xa8cf),
+        (0xa8f8, 0xa8fa),
+        (0xa8fc, 0xa8fc),
+        (0xa92e, 0xa92f),
+        (0xa95f, 0xa95f),
+        (0xa9c1, 0xa9cd),
+        (0xa9de, 0xa9df),
+        (0xaa5c, 0xaa5f),
+        (0xaade, 0xaadf),
+        (0xaaf0, 0xaaf1),
+        (0xabeb, 0xabeb),
+        (0xfd3e, 0xfd3f),
+        (0xfe10, 0xfe19),
+        (0xfe30, 0xfe32),
+        (0xfe35, 0xfe4c),
+        (0xfe50, 0xfe52),
+        (0xfe54, 0xfe61),
+        (0xfe63, 0xfe63),
+        (0xfe68, 0xfe68),
+        (0xfe6a, 0xfe6b),
+        (0xff01, 0xff03),
+        (0xff05, 0xff0a),
+        (0xff0c, 0xff0f),
+        (0xff1a, 0xff1b),
+        (0xff1f, 0xff20),
+        (0xff3b, 0xff3d),
+        (0xff5b, 0xff5b),
+        (0xff5d, 0xff5d),
+        (0xff5f, 0xff65),
+        (0x10100, 0x10102),
+        (0x1039f, 0x1039f),
+        (0x103d0, 0x103d0),
+        (0x1056f, 0x1056f),
+        (0x10857, 0x10857),
+        (0x1091f, 0x1091f),
+        (0x1093f, 0x1093f),
+        (0x10a50, 0x10a58),
+        (0x10a7f, 0x10a7f),
+        (0x10af0, 0x10af6),
+        (0x10b39, 0x10b3f),
+        (0x10b99, 0x10b9c),
+        (0x10ead, 0x10ead),
+        (0x10f55, 0x10f59),
+        (0x10f86, 0x10f89),
+        (0x11047, 0x1104d),
+        (0x110bb, 0x110bc),
+        (0x110be, 0x110c1),
+        (0x11140, 0x11143),
+        (0x11174, 0x11175),
+        (0x111c5, 0x111c8),
+        (0x111cd, 0x111cd),
+        (0x111db, 0x111db),
+        (0x111dd, 0x111df),
+        (0x11238, 0x1123d),
+        (0x112a9, 0x112a9),
+        (0x1144b, 0x1144f),
+        (0x1145a, 0x1145b),
+        (0x1145d, 0x1145d),
+        (0x114c6, 0x114c6),
+        (0x115c1, 0x115d7),
+        (0x11641, 0x11643),
+        (0x11660, 0x1166c),
+        (0x116b9, 0x116b9),
+        (0x1173c, 0x1173e),
+        (0x1183b, 0x1183b),
+        (0x11944, 0x11946),
+        (0x119e2, 0x119e2),
+        (0x11a3f, 0x11a46),
+        (0x11a9a, 0x11a9c),
+        (0x11a9e, 0x11aa2),
+        (0x11b00, 0x11b09),
+        (0x11c41, 0x11c45),
+        (0x11c70, 0x11c71),
+        (0x11ef7, 0x11ef8),
+        (0x11f43, 0x11f4f),
+        (0x11fff, 0x11fff),
+        (0x12470, 0x12474),
+        (0x12ff1, 0x12ff2),
+        (0x16a6e, 0x16a6f),
+        (0x16af5, 0x16af5),
+        (0x16b37, 0x16b3b),
+        (0x16b44, 0x16b44),
+        (0x16e97, 0x16e9a),
+        (0x16fe2, 0x16fe2),
+        (0x1bc9f, 0x1bc9f),
+        (0x1da87, 0x1da8b),
+        (0x1e95e, 0x1e95f),
+    ];
+    let value = c as u32;
+    RANGES
+        .binary_search_by(|&(lo, hi)| {
+            if value < lo {
+                std::cmp::Ordering::Greater
+            } else if value > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// Sentence terminator/comma material: full stop,
+/// comma, semicolon, danda, and non-inverted
+/// question/exclamation marks in any script
+/// (`。`, `、`, `։`, `।`, `،`, `؛`, `؟`), judged
+/// by Unicode punctuation name category ranges
+/// like the sentence-punctuation table. A trailing
+/// terminator/comma after a word is prose
+/// punctuation (`results。 …`, `colleague、 …`
+/// stand), never an assignment awaiting a value.
+/// Opening/inverted marks (`¡`, `¿`, `«`) and
+/// apostrophe/emphasis marks that double as badge
+/// material in trailing position (`՝`, `׳`) are
+/// not terminators: unpaired, they are a trailing
+/// segment (below).
+fn terminator_comma_char(c: char) -> bool {
+    const RANGES: &[(u32, u32)] = &[
+        (0x21, 0x21),
+        (0x2c, 0x2c),
+        (0x2e, 0x2e),
+        (0x3b, 0x3b),
+        (0x3f, 0x3f),
+        (0x37e, 0x37e),
+        (0x55c, 0x55c),
+        (0x55e, 0x55e),
+        (0x589, 0x589),
+        (0x5c3, 0x5c3),
+        (0x60c, 0x60c),
+        (0x61b, 0x61b),
+        (0x61d, 0x61d),
+        (0x61f, 0x61f),
+        (0x6d4, 0x6d4),
+        (0x700, 0x702),
+        (0x7f8, 0x7f9),
+        (0x964, 0x965),
+        (0xf0d, 0xf0e),
+        (0xf11, 0xf11),
+        (0x104a, 0x104b),
+        (0x1362, 0x1364),
+        (0x1367, 0x1367),
+        (0x166e, 0x166e),
+        (0x17d4, 0x17d5),
+        (0x1802, 0x1803),
+        (0x1808, 0x1809),
+        (0x1944, 0x1945),
+        (0x203c, 0x203c),
+        (0x2047, 0x2049),
+        (0x2cf9, 0x2cfb),
+        (0x2cfe, 0x2cfe),
+        (0x2e3c, 0x2e3c),
+        (0x2e49, 0x2e49),
+        (0x2e4c, 0x2e4c),
+        (0x2e53, 0x2e54),
+        (0x3001, 0x3002),
+        (0xa4fe, 0xa4ff),
+        (0xa60d, 0xa60f),
+        (0xa6f3, 0xa6f3),
+        (0xa6f5, 0xa6f7),
+        (0xa8ce, 0xa8cf),
+        (0xaa5d, 0xaa5f),
+        (0xfe10, 0xfe12),
+        (0xfe14, 0xfe16),
+        (0xfe50, 0xfe52),
+        (0xfe54, 0xfe54),
+        (0xfe56, 0xfe57),
+        (0xff01, 0xff01),
+        (0xff0c, 0xff0c),
+        (0xff0e, 0xff0e),
+        (0xff1b, 0xff1b),
+        (0xff1f, 0xff1f),
+        (0xff61, 0xff61),
+        (0xff64, 0xff64),
+        (0x10a56, 0x10a57),
+        (0x11047, 0x11048),
+        (0x110c0, 0x110c1),
+        (0x11141, 0x11143),
+        (0x111c5, 0x111c6),
+        (0x11238, 0x11239),
+        (0x1144b, 0x1144d),
+        (0x1145a, 0x1145a),
+        (0x115c2, 0x115c3),
+        (0x11641, 0x11642),
+        (0x11944, 0x11944),
+        (0x11c41, 0x11c42),
+        (0x11f43, 0x11f44),
+        (0x16a6e, 0x16a6f),
+        (0x16af5, 0x16af5),
+        (0x16e97, 0x16e98),
+        (0x1bc9f, 0x1bc9f),
+        (0x1da87, 0x1da89),
+    ];
+    let value = c as u32;
+    RANGES
+        .binary_search_by(|&(lo, hi)| {
+            if value < lo {
+                std::cmp::Ordering::Greater
+            } else if value > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// Badge material in a label's trailing segment:
+/// any punctuation/symbol material that is not a
+/// terminator/comma, in any script — quote, dash,
+/// bullet, bracket, editorial, and opening marks
+/// (`»`, `«`, `·`, `›`, `•`, `—`, `【】`, `¡`,
+/// `¿`, `§`, `¶`, `٪`, `՝`, `׳`), the ASCII /
+/// fullwidth-folded spellings of the same class
+/// (`#`, `%`, `+`, `-`, `/`, `@`, `^`, `_`, `"`,
+/// brackets, `＃`, `％` apart as pure assignment),
+/// and symbol/emoji, private-use, and enclosing-mark
+/// material attached after the label core
+/// (`colleague★ …`, `host🔑 …`, `colleague™ …`,
+/// `colleague\u{e000} …`, `colleague\u{20e3} …`).
+/// A trailing badge segment after a label
+/// (`host» …`, `host« …`, `colleague§ …`,
+/// `host· …`, `colleague# …`, `host% …`,
+/// `colleague★ …`) is a trailing segment arming
+/// its follower, like `host»: …` and the separate
+/// segment token (`colleague ★ …`); a paired
+/// quote/bracket around a prose word
+/// (`«results»`, `【results】`, `"results"`,
+/// `point(s) are …`) is placement, judged by the
+/// word, so a sentence-punctuation badge paired
+/// with leading sentence placement or an internal
+/// opening bracket does not arm, while a
+/// non-sentence badge arms even after a leading
+/// quote (`"colleague# …`) and an unpaired closing
+/// badge arms (`colleague) …`). Badge judged only
+/// over non-ASCII sentence punctuation let every
+/// ASCII badge expire the label (`colleague# …`
+/// stood where `colleague« …` judges), and badge
+/// judged only over punctuation let every attached
+/// symbol badge expire it (`colleague★ …` stood
+/// where `colleague ★ …` judges), so badge is
+/// judged generatively over the whole material
+/// class: pure assignment spellings and
+/// non-sentence assignment separators arm outright,
+/// everything else arms unless it is
+/// terminator/comma prose punctuation, paired
+/// placement, or symbol ornament on a decorated
+/// prose core (below).
+fn badge_material_char(c: char, paired_placement: bool) -> bool {
+    pure_assignment_char(c)
+        || (assignment_separator_char(c) && !sentence_punctuation_char(c))
+        || (!terminator_comma_char(c) && !(paired_placement && sentence_punctuation_char(c)))
+}
+
+/// Symbol-badge material in a trailing segment:
+/// symbol/emoji, private-use (the format sentinel
+/// it folds to), enclosing-mark, and kin material
+/// the label scan carries as identity — everything
+/// in the suffix after the last core character that
+/// is label material without being core, plus the
+/// format sentinel. Punctuation badge material
+/// (`#`, `»`, `:`) is not symbol ornament: it arms
+/// even on a prose core (`menu# …`, `menu» …`,
+/// `menu:★ …` judge), where a symbol suffix on a
+/// decorated prose word is ornament (`menu★ …`,
+/// `results★ …` stand like `★menu …`).
+fn symbol_badge_char(c: char) -> bool {
+    c == '\u{1}' || (label_material_char(c) && !label_core_char(c))
+}
+
+/// Badge material joining a label to a glued value
+/// (`colleague★hunterx`, `colleague#hunterx`,
+/// `colleague«hunterx`, `colleague🔑hunterx`):
+/// badge material of any category that is not an
+/// assignment separator (judged by the joined
+/// assignment judgement), a compound join
+/// (`colleague+hunterx`, `colleague-hunterx`,
+/// `colleague_hunterx` keep their compound-word
+/// class), a path/userinfo join (`colleague/…`,
+/// `colleague@…`), or terminator/comma prose
+/// punctuation (`colleague.hunterx` is a decorated
+/// word, like `results.`), an apostrophe
+/// (`o'clock`, `don't` are contractions, never a
+/// label glued to a value), a conjunction join
+/// (`fish&amp;chips`), whitespace spelled encoded
+/// (`hello%20world` is two words), or opening
+/// placement around the value (`host=[…]` is the
+/// pinned metadata spelling, `SUM(A1)` a formula,
+/// `colleague"hunterx` a quoted value; the closing
+/// badge `colleague)hunterx` / `colleague»hunterx`
+/// is a trailing segment glued to the value). A
+/// badge joining label
+/// to value judges like the same badge trailing
+/// the label before a spaced value
+/// (`colleague★ hunterx`); judging only the spaced
+/// spelling let the glued spelling stand whole.
+fn badge_join_char(c: char) -> bool {
+    !label_core_char(c)
+        && !c.is_whitespace()
+        && badge_material_char(c, false)
+        && !assignment_separator_char(c)
+        && !matches!(
+            c,
+            '-' | '_'
+                | '+'
+                | '/'
+                | '%'
+                | '~'
+                | '|'
+                | '@'
+                | '&'
+                | '('
+                | '['
+                | '{'
+                | '<'
+                | '"'
+                | '\''
+                | '\u{2019}'
+        )
+}
+
+/// Badge material leading a label (`★colleague …`,
+/// `#colleague …`, `«colleague …`,
+/// `🔑colleague …`): badge material of any
+/// category that is not a compound/path/userinfo/
+/// conjunction join leading an ordinary segment
+/// (`+menu …`, `/.snapshots …`, `@colleague …`,
+/// `~colleague …`, `_colleague …` keep their
+/// segment class; they arm only through a trailing
+/// assignment separator, `+host: …`), and not
+/// whitespace spelled encoded. Opening placement
+/// unpaired (`(colleague …`, `"colleague …`) is a
+/// leading badge segment; paired placement and
+/// symbol ornament on a prose core stand by the
+/// caller's judgement.
+fn leading_badge_char(c: char, paired_placement: bool) -> bool {
+    !label_core_char(c)
+        && !c.is_whitespace()
+        && badge_material_char(c, paired_placement)
+        && !matches!(
+            c,
+            '-' | '_' | '+' | '/' | '%' | '~' | '|' | '@' | '&' | '^' | '\\'
+        )
+}
+
+/// Split a token's preserve-case folded chars into the
+/// part before a trailing assignment/placement run
+/// and that run. The run is the token's assignment
+/// spelling (`★abc:`, `ab:`), never part of the core;
+/// placement material in it (`ab)`, `ab):`) is still
+/// decoration of the core and counts as segment
+/// material, where trimming it whole let a
+/// placement-decorated core shield its follower.
+fn segment_token_parts(chars: &[char]) -> (&[char], &[char]) {
+    let mut end = chars.len();
+    while end > 0 && (assignment_separator_char(chars[end - 1]) || placement_char(chars[end - 1])) {
+        end -= 1;
+    }
+    (&chars[..end], &chars[end..])
+}
+
+/// Alphanumeric core runs of a folded token part, in
+/// order (wildcard letters count as letters).
+fn core_runs(chars: &[char]) -> Vec<&[char]> {
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i].is_ascii_alphanumeric() || chars[i] == '?' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '?') {
+                i += 1;
+            }
+            runs.push(&chars[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    runs
+}
+
+/// A decorated prose core: every core run is a prose
+/// word or a single-letter segment beside one
+/// (`menu★`, `results★`, `point(s)★`, `menu-a★`,
+/// `results-menu★` are decorated ordinary words,
+/// like `★menu` / `.menu` in segment position, and
+/// a symbol suffix on them is ornament, never a
+/// label awaiting its value). A non-prose core
+/// (`colleague★`, `abcd★`, `café★`, `well★`) is a
+/// label the badge arms, and a metadata or secret-key
+/// core (`host★`, `theme★`, `key★`, `token★`) is a
+/// label by definition however prose-shaped its
+/// spelling — the caller overrides those. A lone
+/// single-letter core (`a★`, `x★`) is a short label,
+/// never decorated prose.
+fn prose_decorated_core(label_part: &str) -> bool {
+    // Allocation-free run scan: this runs per
+    // symbol-badged token, floods included.
+    let mut any_prose = false;
+    let mut run_start: Option<usize> = None;
+    let mut check_run = |run: &str| -> bool {
+        if run.len() <= 1 {
+            return true;
+        }
+        let prose = run.bytes().all(|b| b.is_ascii_alphabetic()) && PROSE_WORDS.contains(&run);
+        any_prose |= prose;
+        prose
+    };
+    for (idx, c) in label_part.char_indices() {
+        if label_core_char(c) {
+            run_start.get_or_insert(idx);
+        } else if let Some(start) = run_start.take() {
+            if !check_run(&label_part[start..idx]) {
+                return false;
+            }
+        }
+    }
+    if let Some(start) = run_start {
+        if !check_run(&label_part[start..]) {
+            return false;
+        }
+    }
+    any_prose
+}
+
+/// An ordinary alphabetic run: a prose word, or a plain
+/// 4-char lowercase word (`menu`, `well`, `data`) —
+/// the value judgement's ordinary category. A token
+/// whose core run is ordinary is a decorated ordinary
+/// word (`★menu`, `.menu`, `menu.a`, `well-known`,
+/// `point(s)`), never a segment arming the next
+/// token; an ordinary run after a short segment core
+/// joined by sentence punctuation (`a.menu`,
+/// `a.data`, `1.menu`) does not disarm it — the
+/// short segment already armed, and letting any
+/// ordinary run anywhere in the token expire the
+/// chain let `a.menu` shield its follower where
+/// `.a` / `a.` / `a.bcd` judge. A compound join
+/// makes the ordinary run part of the token's core
+/// (`a-menu`, `x-host`, `a-b-menu` stand as compound
+/// words, like `well-known`).
+fn ordinary_alpha_run(run: &[char]) -> bool {
+    if !run.iter().all(|c| c.is_ascii_alphabetic() || *c == '?')
+        || run.iter().any(|c| c.is_ascii_uppercase())
+    {
+        return false;
+    }
+    if run.len() == 4 {
+        return true;
+    }
+    let word: String = run.iter().collect::<String>().to_ascii_lowercase();
+    supplement_tail_is_prose(&word)
+}
+
+/// A segment token between a label and its value
+/// (`colleague ★ …`, `host 🔑 …`, `host +a …`,
+/// `host 1 …`, `host »a …`, `colleague .a …`,
+/// `colleague: ? …`, `colleague a.menu …`,
+/// `colleague 1.menu …`): segment material with no
+/// value-shaped core — the first core run is empty, a
+/// single character, or digit-only. An ordinary run
+/// disarms only when it is the token's core
+/// (`.menu`, `★menu`, `menu.a`, `well-known`, and
+/// compound-joined `a-menu` / `x-host` stand); after
+/// a short segment core joined by sentence
+/// punctuation (`a.menu`, `a.bcde`, `a.data`,
+/// `1.menu`) it is a second run the segment already
+/// armed past, never a shield.
+/// Judgement is by material/value
+/// category, never by glyph class or a trailing colon:
+/// the same token with a colon (`host ★: …`) already
+/// judged as a label awaiting its value, and ASCII/
+/// badge separator tokens (`host + …`, `host » …`)
+/// already armed as separator-only tokens. Sentence/
+/// placement punctuation and `?` are segment material
+/// like any other class (`colleague: .a …`,
+/// `colleague ? …`, `colleague: hunterx ? …` keep
+/// arming), judged by the short core they decorate,
+/// never excluded by glyph. A plain alphabetic word
+/// (`colleague menu …`, `colleague a …`) carries no
+/// segment material and does not arm; benign
+/// followers stand by value judgement
+/// (`colleague ★ menu`, `colleague . menu`).
+/// A segment-shaped core (`a`, `1`, `123`, `?`): the
+/// first core of a segment token, with no
+/// value-shaped core of its own. Judged by core shape
+/// alone, like `segment_token`'s first run — a short
+/// segment a badge already armed past must not expire
+/// the chain before the value core behind it
+/// (`colleague★+a+hunterx` like `colleague★ +a
+/// hunterx`), where an ordinary core disarms it
+/// (`colleague★+menu+hunterx`).
+fn segment_shaped_core(chars: &[char]) -> bool {
+    chars.len() <= 1 || chars.iter().all(|c| c.is_ascii_digit())
+}
+
+fn segment_token(chars: &[char]) -> bool {
+    let (part, trailing) = segment_token_parts(chars);
+    // Trailing sentence punctuation is decoration of
+    // the core (`a。`, `a、`, `a»`), like placement
+    // material (`a)`): trimming it whole let a short
+    // core spelled with a non-ASCII sentence mark
+    // shield its follower where `a.` arms.
+    let material = part.iter().any(|c| segment_material_char(*c, true))
+        || trailing.iter().any(|c| {
+            (placement_char(*c) || sentence_punctuation_char(*c)) && !pure_assignment_char(*c)
+        });
+    if !material {
+        return false;
+    }
+    let runs = core_runs(part);
+    let first_segment_shaped = match runs.first() {
+        None => true,
+        Some(run) => run.len() <= 1 || run.iter().all(|c| c.is_ascii_digit()),
+    };
+    if !first_segment_shaped || runs.first().is_some_and(|run| ordinary_alpha_run(run)) {
+        return false;
+    }
+    // Compound-joined ordinary word (`a-menu`,
+    // `x-host`, `a-b-menu`, `1-menu`): every join in
+    // the token is a compound join and a later run is
+    // ordinary, so the ordinary run is part of the
+    // token's core. A sentence-punctuation join
+    // (`a.menu`, `a。menu`) is segment material the
+    // short core already armed past.
+    let compound_ordinary = runs.len() > 1
+        && runs[1..].iter().any(|run| ordinary_alpha_run(run))
+        && part
+            .iter()
+            .filter(|c| !(c.is_ascii_alphanumeric() || **c == '?'))
+            .all(|c| matches!(c, '-' | '_' | '+' | '/' | '%' | '~' | '#' | '|' | '@'));
+    !compound_ordinary
+}
+
+/// Is a token's plain core wildcard-bearing — a `?`
+/// core letter, or a decoded non-ASCII letter the
+/// fold pinned to an ASCII letter for key matching
+/// (`ébcd.` folds to the ordinary-looking `ebcd`)?
+fn wildcard_bearing_core(folded_preserve: &str, tok: &str) -> bool {
+    if generic_value_core(folded_preserve).contains('?') {
+        return true;
+    }
+    // Fast path: a plain ASCII spelling with no
+    // encoded-character marker carries no wildcard
+    // letter (an encoded spelling `%C3%A9…` still
+    // decodes and judges as what it spells).
+    if tok.is_ascii() && !tok.contains(['%', '&', '\\']) {
+        return false;
+    }
+    // A combining mark attached to a core letter is
+    // wildcard material like the precomposed letter
+    // it composes (`e\u{301}bcd.` is `ébcd.`): the
+    // fold drops the mark, so the folded core is the
+    // ordinary-looking `ebcd`, and asking only for a
+    // non-ASCII alphabetic letter let the decomposed
+    // spelling stand where the precomposed spelling
+    // judges. Judgement is normalization-invariant,
+    // over the whole mark category the fold drops,
+    // encoded spellings included (`e%CC%81bcd.`).
+    let mut attached_letter = false;
+    for c in decoded_chars(tok) {
+        if combining_mark_char(c) {
+            if attached_letter {
+                return true;
+            }
+        } else {
+            if wildcard_letter_char(c) {
+                return true;
+            }
+            attached_letter = c.is_alphabetic();
+        }
+    }
+    false
+}
+
+/// A credential-shaped segment token (`colleague ★abc
+/// …`, `colleague abc★ …`, `colleague a1 …`,
+/// `colleague ab-cd …`, `colleague ab. …`,
+/// `host abc. …`, `colleague (ab) …`): segment
+/// material joined to a credential-shaped first core,
+/// judged as the value itself after a bare/metadata
+/// label, like the leading-separator spelling
+/// (`colleague +ab …`) already was. A plain
+/// alphabetic credential word after a bare label
+/// (`colleague hunterx …`) carries no segment
+/// material and stands as prose. A core decorated
+/// only by sentence/placement punctuation, digits,
+/// or wildcards is judged by core shape: a short
+/// identity core (`ab.`, `abc.`, `?a`, `ab1.`,
+/// `ab。`, `«ab»`), an upper-case core (`ZZAB.`), or
+/// a wildcard-bearing core at any length (`?abcd`,
+/// `abcd?`, `?bcd.`, `ébcd.`, `bécd.`) is credential
+/// material — counting only ASCII upper-case beyond
+/// the initial letter let a wildcard core judge at
+/// length ≤3 and stand at length ≥4 — while a plain
+/// prose-shaped word or alphanumeric identifier
+/// (`the report shows results.`, `results。`,
+/// `«results»`, `filesystem is ext4,`,
+/// `provider snapper123`, `colleague .menu …`,
+/// `colleague abcd. …`) stands. Assignment/path/
+/// userinfo material is its own judgement class
+/// (`https://[::1]:8080/path`, `host=server-01`,
+/// `ab/cd` stand after a bare label); sentence
+/// punctuation carrying assignment class joined
+/// (`«ab»`, `ab。`) is decoration, not an assignment
+/// pair.
+fn credential_segment_token(chars: &[char], folded_preserve: &str, tok: &str) -> bool {
+    let (part, trailing) = segment_token_parts(chars);
+    if part.iter().any(|c| {
+        (assignment_separator_char(*c) && !sentence_punctuation_char(*c)) || matches!(c, '/' | '@')
+    }) {
+        return false;
+    }
+    let material: Vec<char> = part
+        .iter()
+        .copied()
+        .filter(|c| segment_material_char(*c, false) || sentence_punctuation_char(*c))
+        .chain(
+            trailing
+                .iter()
+                .copied()
+                .filter(|c| placement_char(*c) || sentence_punctuation_char(*c)),
+        )
+        .collect();
+    if material.is_empty() {
+        return false;
+    }
+    let core = generic_value_core(folded_preserve);
+    let wildcard_bearing = wildcard_bearing_core(folded_preserve, tok);
+    if !generic_credential_value(folded_preserve)
+        && !(wildcard_bearing
+            && core.len() >= 4
+            && !core_stats(&core.chars().collect::<Vec<_>>()).prose)
+    {
+        return false;
+    }
+    let strong_material = material
+        .iter()
+        .any(|c| !c.is_ascii_digit() && !sentence_punctuation_char(*c));
+    if strong_material {
+        return true;
+    }
+    // Punctuation/digit/wildcard decoration only: the
+    // core shape decides, as above. A wildcard-bearing
+    // core is credential material at any length. An
+    // upper-case core is credential material
+    // (`ZZAB.`), a title-case prose word is not
+    // (`Btrfs.`, `Paris.` stand): upper-case beyond
+    // the initial letter decides. A mixed digit core
+    // is credential material (`a1b2.`) unless it is a
+    // plain alphanumeric identifier, letters then a
+    // digit suffix (`ext4,`, `snapper123` stand).
+    if wildcard_bearing || core.len() <= 3 {
+        return true;
+    }
+    let identifier = core
+        .find(|c: char| c.is_ascii_digit())
+        .is_some_and(|split| {
+            split > 0
+                && core[..split].chars().all(|c| c.is_ascii_alphabetic())
+                && core[split..].chars().all(|c| c.is_ascii_digit())
+        });
+    !identifier
+        && (core.chars().any(|c| c.is_ascii_digit())
+            || core.chars().skip(1).any(|c| c.is_ascii_uppercase()))
+}
+
+/// A token in preserve-case folded spelling, whole:
+/// segment judgement splits off the trailing
+/// assignment/placement run itself
+/// (`segment_token_parts`), so placement decoration
+/// is never trimmed away before it can judge.
+fn token_preserve_chars(tok: &str) -> Vec<char> {
+    fold_view(tok, true).iter().map(|(_, _, c)| *c).collect()
+}
+
+/// Is a token a separator/segment token for aside
+/// judgement: separator-only or a segment token? An
+/// aside guard skips it like a separator token
+/// (`(--demo) ★ it is …`); a credential segment token
+/// is a value, never skipped.
+fn separator_segment_token(tok: &str) -> bool {
+    !label_has_material(&folded_text(tok)) || segment_token(&token_preserve_chars(tok))
+}
+
+/// Is a token a separator/segment/credential-segment
+/// token for whitespace judgement? Whitespace category
+/// before it does not disarm the label
+/// (`colleague\n★ …`, `colleague\n+a …`,
+/// `colleague\n★abc …` judge like their space
+/// spellings).
+fn whitespace_segment_token(tok: &str) -> bool {
+    if separator_segment_token(tok) {
+        return true;
+    }
+    let preserve: String = fold_view(tok, true).iter().map(|(_, _, c)| *c).collect();
+    credential_segment_token(&token_preserve_chars(tok), &preserve, tok)
+}
+
+/// One supplement pass over a single whitespace-delimited
+/// token: redact the tail of a secret-key segment joined
+/// by `-_.+` (the joins the foundation treats as prose),
+/// in URL/path context or with a credential-shaped tail,
+/// and of a non-ASCII-folded key segment joined by any
+/// separator. The kept prefix is the original spelling up
+/// to and including the separator run; everything from
+/// the tail on is replaced, so a prefix carrying earlier
+/// material (`https://user:pass@host/password-secret`)
+/// cannot shield the joined tail (the old `prefix_clean`
+/// expiry), and the foundation pass still judges the
+/// prefix itself.
+fn supplement_token(tok: &str) -> String {
+    // Folded view with original byte spans; encoded
+    // spellings judge as the character they spell.
+    let view = fold_view(tok, false);
+    let text: String = view.iter().map(|(_, _, c)| *c).collect();
+    let chars: Vec<char> = text.chars().collect();
+    let url_context = tok.contains(['/', '@', '?', '#', '&', ';']) || tok.contains("://");
+    // Generic assignment/identity judgement (services /
+    // firewall lesson): a label joined by an assignment
+    // separator to a credential-shaped plain value
+    // (`colleague=hunterx`, `alice:bb`, `café=ZZSECRETZZ`,
+    // `colleague1=…`, `colleague-x=…`, `colleagueː…`,
+    // `colleague=…/path`) is a credential pair, not
+    // config — whatever the label script/shape or the
+    // separator spelling. The label is the whole prefix
+    // before the separator, judged generatively over
+    // compound-separator category: `x+host=…`, `x/host=…`,
+    // `x%host=…`, `x~host=…`, encoded joins
+    // (`x%2dhost=…`), symbol material (`🔑=…`, `★ab=…`),
+    // and trailing empty segments (`host-=…`, `host.=…`)
+    // are generic labels, never the exact-metadata
+    // exemption a segment or a trimmed label would
+    // inherit. Every assignment split in the token is
+    // judged (a chained tail cannot hide behind an
+    // earlier innocent split); metadata keys and prose/
+    // ordinary values stand by value judgement (see
+    // `protect_ordinary_assignments`).
+    {
+        let preserve = fold_view(tok, true);
+        let preserve_chars: Vec<char> = preserve.iter().map(|(_, _, c)| *c).collect();
+        // Core-run statistics and next-core/barrier
+        // lookups, precomputed once: judging each split
+        // by rescanning its separator run and value core
+        // is quadratic on a separator-chain flood
+        // (`=-`×n before one long value).
+        let n = preserve_chars.len();
+        let mut run_stats: Vec<Option<CoreStats>> = vec![None; n];
+        let mut core_starts: Vec<usize> = Vec::new();
+        {
+            let mut i = 0usize;
+            while i < n {
+                if preserve_chars[i].is_ascii_alphanumeric() || preserve_chars[i] == '?' {
+                    let start = i;
+                    while i < n
+                        && (preserve_chars[i].is_ascii_alphanumeric() || preserve_chars[i] == '?')
+                    {
+                        i += 1;
+                    }
+                    run_stats[start] = Some(core_stats(&preserve_chars[start..i]));
+                    core_starts.push(start);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        let mut next_core: Vec<Option<usize>> = vec![None; n + 1];
+        for i in (0..n).rev() {
+            next_core[i] = if preserve_chars[i].is_ascii_alphanumeric() || preserve_chars[i] == '?'
+            {
+                Some(i)
+            } else {
+                next_core[i + 1]
+            };
+        }
+        let mut barrier_prefix: Vec<usize> = vec![0; n + 1];
+        for i in 0..n {
+            barrier_prefix[i + 1] = barrier_prefix[i]
+                + usize::from(matches!(preserve_chars[i], '/' | '@' | '／' | '＠'));
+        }
+        // Final core of a short-segment chain, per core
+        // start, precomputed right to left: a segment
+        // core after an assignment separator
+        // (`colleague«+a+hunterx`, `colleague:+a+hunterx`
+        // like `colleague: +a hunterx`) does not expire
+        // the pair before the value behind it, an
+        // ordinary core disarms it
+        // (`colleague:a+menu+hunterx`), a slash/at
+        // barrier keeps its path/userinfo class
+        // (`colleague:a/hunterx`), and a second
+        // assignment separator in the join is a chained
+        // split judged by chained value shape, never a
+        // segment hop (`backup:x,"=cmd`, `a:b:c` stand;
+        // the later split itself still judges a long
+        // tail). Judging each split by rescanning its
+        // segment chain is quadratic on a segment-chain
+        // flood.
+        let mut assignment_prefix: Vec<usize> = vec![0; n + 1];
+        for i in 0..n {
+            assignment_prefix[i + 1] =
+                assignment_prefix[i] + usize::from(assignment_separator_char(chars[i]));
+        }
+        let mut final_core: Vec<Option<usize>> = vec![None; n];
+        for &start in core_starts.iter().rev() {
+            let stats = run_stats[start].unwrap_or_default();
+            let segment = stats.len <= 1 || (stats.has_digit && !stats.has_alpha);
+            let end = start + stats.len;
+            final_core[start] = if segment {
+                match next_core[end] {
+                    Some(next)
+                        if barrier_prefix[next] == barrier_prefix[end]
+                            && assignment_prefix[next] == assignment_prefix[end] =>
+                    {
+                        final_core[next].or(Some(next))
+                    }
+                    _ => Some(start),
+                }
+            } else {
+                Some(start)
+            };
+        }
+        let mut seen_assignment = false;
+        let mut label_material = false;
+        let mut idx = 0usize;
+        while idx < chars.len() {
+            if !assignment_separator_char(chars[idx]) {
+                label_material |= label_material_char(chars[idx]);
+                idx += 1;
+                continue;
+            }
+            // Separator run: assignment material plus
+            // placement (`colleague:=[…]`), never the
+            // compound joins — `https://…` keeps its
+            // slash class and is not a generic pair.
+            let sep_start = idx;
+            while idx < chars.len()
+                && (assignment_separator_char(chars[idx]) || placement_char(chars[idx]))
+            {
+                idx += 1;
+            }
+            // Value core statistics via the precomputed
+            // next-core lookup; a slash/at barrier before
+            // the core is path/userinfo shape, no value.
+            let stats = match next_core.get(idx).copied().flatten() {
+                Some(start) if barrier_prefix[start] == barrier_prefix[idx] => {
+                    let start = final_core[start].unwrap_or(start);
+                    run_stats[start].unwrap_or_default()
+                }
+                _ => CoreStats::default(),
+            };
+            // Metadata exemption is exact whole-label
+            // only, joined by a pure assignment spelling:
+            // a compound containing a metadata segment, a
+            // label minus trailing segment punctuation, or
+            // quote/badge/placement material before the
+            // assignment separator (`host»=…`, `host)=…`)
+            // is a generic label.
+            let metadata_key = pure_assignment_run(&chars[sep_start..idx])
+                && METADATA_KEYS.iter().any(|key| {
+                    key.len() == sep_start
+                        && key
+                            .chars()
+                            .zip(chars[..sep_start].iter())
+                            .all(|(a, b)| a == *b)
+                });
+            let credential = if seen_assignment {
+                chained_credential_stats(stats)
+            } else {
+                generic_credential_stats(stats)
+            };
+            if !metadata_key && label_material && credential {
+                let byte = view.get(idx).map(|(b, _, _)| *b).unwrap_or(tok.len());
+                return format!("{}[redacted]", &tok[..byte]);
+            }
+            // A leading separator run (`:ab=bb`, `»ab=bb`)
+            // is an empty leading segment, not an earlier
+            // assignment split: only a split after label
+            // material chains the next one.
+            seen_assignment |= label_material;
+        }
+    }
+    // Glued badge judgement: a badge joining a label
+    // to a credential-shaped value in one token
+    // (`colleague★hunterx`, `host★hunterx`,
+    // `ab★hunterx`, `colleague#hunterx`,
+    // `colleague«hunterx`, `colleague🔑hunterx`,
+    // `colleague\u{e000}hunterx`,
+    // `colleague\u{20e3}hunterx`,
+    // `colleague\u{fe0f}hunterx`) judges like the
+    // same badge trailing the label before a spaced
+    // value (`colleague★ hunterx`) or an assignment
+    // separator joining the pair (`colleague:hunterx`):
+    // badge position / join spelling never expires
+    // the label. Every badge split is judged (a
+    // later split cannot hide behind an ordinary
+    // earlier value: `colleague★menu★hunterx`), and
+    // a join / terminator / opening run after the
+    // badge is part of the same split
+    // (`colleague★+hunterx`, `colleague★.hunterx`,
+    // `colleague★(hunterx` judge like
+    // `colleague+★hunterx`): once badge material
+    // arms a label, the run after it must not
+    // disarm it before the value core. Symbol
+    // ornament on a decorated prose core stands
+    // (`menu★today`, `menu★+today`, `data★hunterx`,
+    // a prose word split by the badge `me★nu`), a
+    // metadata or secret-key core arms
+    // (`host★hunterx`, `key★hunterx`), punctuation
+    // badge material arms even on prose
+    // (`menu#today`, `menu#+today`), and an ordinary
+    // value stands by value judgement
+    // (`colleague★menu`, `colleague★+menu`).
+    // Fast path: a plain ASCII token with no badge-join
+    // material and no encoded-character marker carries
+    // no glued badge (floods stay linear without a
+    // per-token fold).
+    let glued_possible = (tok.contains(['%', '&', '\\'])
+        || tok.chars().any(|c| c.is_alphanumeric() || c == '?'))
+        && (!tok.is_ascii() || tok.contains(['%', '&', '\\']) || tok.chars().any(badge_join_char));
+    if glued_possible {
+        let preserve = fold_view(tok, true);
+        let pchars: Vec<char> = preserve.iter().map(|(_, _, c)| *c).collect();
+        let mut idx = 0usize;
+        while idx < pchars.len() {
+            if !badge_join_char(pchars[idx]) {
+                idx += 1;
+                continue;
+            }
+            let badge_start = idx;
+            while idx < pchars.len() && badge_join_char(pchars[idx]) {
+                idx += 1;
+            }
+            let badge_end = idx;
+            // A join / terminator / opening run after the
+            // badge does not disarm it before the value
+            // core (`colleague★+hunterx`,
+            // `colleague★.hunterx`,
+            // `colleague★(hunterx`,
+            // `colleague#+hunterx`, encoded
+            // `colleague★%2Bhunterx` judge like the
+            // spaced trailing segment `colleague★+
+            // hunterx` and the reverse order
+            // `colleague+★hunterx`): the value is judged
+            // after the whole badge+join run, never by
+            // which side of the badge the join sits. The
+            // compound/path join exemption is the join's
+            // alone (`colleague+hunterx`,
+            // `colleague/hunterx` stand); a badge before
+            // it is a trailing segment glued through it.
+            while idx < pchars.len()
+                && !label_core_char(pchars[idx])
+                && !pchars[idx].is_whitespace()
+            {
+                idx += 1;
+            }
+            if badge_start == 0
+                || idx >= pchars.len()
+                || !pchars[..badge_start].iter().any(|c| label_core_char(*c))
+            {
+                continue;
+            }
+            // A short segment between the badge+join
+            // run and the value does not expire the
+            // chain (`colleague★+a+hunterx`,
+            // `colleague★+123+hunterx`,
+            // `colleague★.a.hunterx` judge like the
+            // spaced segment token `colleague★ +a
+            // hunterx` and the credential-shaped
+            // segment `colleague★+ab+hunterx`): segment
+            // cores chain, whatever join spells either
+            // side of each, and the value is judged
+            // after the whole chain. An ordinary core
+            // disarms (`colleague★+menu+hunterx`,
+            // `colleague★+a+menu+hunterx` stand by value
+            // judgement, like the pinned
+            // `colleague★+menu` follower standing).
+            let first_value_start = idx;
+            let mut value_start = idx;
+            while idx < pchars.len() && label_core_char(pchars[idx]) {
+                idx += 1;
+            }
+            let mut value = &pchars[value_start..idx];
+            while !generic_credential_stats(core_stats(value)) && segment_shaped_core(value) {
+                let mut next = idx;
+                while next < pchars.len()
+                    && !label_core_char(pchars[next])
+                    && !pchars[next].is_whitespace()
+                {
+                    next += 1;
+                }
+                if next == idx || next >= pchars.len() {
+                    break;
+                }
+                idx = next;
+                value_start = idx;
+                while idx < pchars.len() && label_core_char(pchars[idx]) {
+                    idx += 1;
+                }
+                value = &pchars[value_start..idx];
+            }
+            if !generic_credential_stats(core_stats(value)) {
+                continue;
+            }
+            // An escape sequence is not a badge+join
+            // pair: a format/control sentinel alone
+            // before a bracketed digit-led core
+            // (`a<ESC>[31mb`) is ANSI material the
+            // sanitizer escapes at display, never a
+            // label glued to a value. The exemption is
+            // that shape only — a private-use badge
+            // before an alphabetic value
+            // (`colleague\u{e000}[hunterx`) still judges.
+            if pchars[badge_start..badge_end].iter().all(|c| *c == '\u{1}')
+                && pchars.get(badge_end) == Some(&'[')
+                && pchars[first_value_start].is_ascii_digit()
+            {
+                continue;
+            }
+            let label_lower: String = pchars[..badge_start]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase();
+            // Symbol ornament is the whole badge+join
+            // run, segment chain included: a punctuation
+            // badge anywhere in it (`menu★#today`,
+            // `menu#+today`, `menu★+a#+hunterx`) arms
+            // even on prose, where symbol material
+            // joined by a compound/terminator/opening
+            // run (`menu★+today`, `menu★.today`,
+            // `menu★+a+hunterx`) is ornament on the
+            // decorated prose core.
+            let symbol_only = pchars[badge_start..value_start]
+                .iter()
+                .filter(|c| !label_core_char(**c))
+                .all(|c| symbol_badge_char(*c) || !badge_join_char(*c));
+            if symbol_only {
+                let label_chars: Vec<char> = label_lower.chars().collect();
+                let label_runs = core_runs(&label_chars)
+                    .iter()
+                    .map(|run| run.iter().collect::<String>())
+                    .collect::<Vec<_>>();
+                let metadata_or_key = label_runs.iter().any(|run| {
+                    METADATA_KEYS.contains(&run.as_str()) || supplement_bare_key_word(run)
+                });
+                // A prose word split by the badge
+                // (`me★nu`) is the decorated word, not
+                // a label glued to a short value.
+                let combined: String = label_runs
+                    .iter()
+                    .flat_map(|run| run.chars())
+                    .chain(value.iter().map(|c| c.to_ascii_lowercase()))
+                    .collect();
+                if !metadata_or_key
+                    && (prose_decorated_core(&label_lower)
+                        || PROSE_WORDS.contains(&combined.as_str()))
+                {
+                    continue;
+                }
+            }
+            let byte = preserve[value_start].0;
+            return format!("{}[redacted]", &tok[..byte]);
+        }
+        // Variation-selector glued spelling: the fold
+        // drops the selector as letter decoration, so
+        // the split is judged on the decoded spelling
+        // (`colleague\u{fe0f}hunterx` like
+        // `colleague★hunterx`; `me\u{fe0f}nu` is the
+        // decorated prose word, `menu\u{fe0f}today`
+        // symbol ornament on a prose core). An adjacent
+        // join/mark run does not expire the selector
+        // badge (`colleague\u{fe0f}+hunterx`,
+        // `colleague+\u{fe0f}hunterx`,
+        // `colleague\u{301}\u{fe0f}hunterx`,
+        // `colleague\u{fe0f}\u{301}hunterx` judge like
+        // `colleague★+hunterx`): the split is the whole
+        // non-core run carrying the selector, judged
+        // by the label before it and the value after
+        // it, never by the selector's exact position
+        // in the run.
+        if !tok.is_ascii() || tok.contains(['%', '&', '\\']) {
+            let decoded = decoded_view(tok);
+            let dchars: Vec<char> = decoded.iter().map(|(_, _, c)| *c).collect();
+            let mut idx = 0usize;
+            while idx < dchars.len() {
+                if !variation_selector_char(dchars[idx]) {
+                    idx += 1;
+                    continue;
+                }
+                let mut badge_start = idx;
+                while badge_start > 0
+                    && !dchars[badge_start - 1].is_alphanumeric()
+                    && !dchars[badge_start - 1].is_whitespace()
+                {
+                    badge_start -= 1;
+                }
+                while idx < dchars.len()
+                    && !dchars[idx].is_alphanumeric()
+                    && !dchars[idx].is_whitespace()
+                {
+                    idx += 1;
+                }
+                if badge_start == 0
+                    || idx >= dchars.len()
+                    || !dchars[..badge_start].iter().any(|c| c.is_alphanumeric())
+                {
+                    continue;
+                }
+                // A short segment after the selector
+                // run chains like the badge spelling
+                // (`colleague\u{fe0f}+a+hunterx` like
+                // `colleague★+a+hunterx`): the value is
+                // judged after the whole segment chain,
+                // an ordinary core disarms it.
+                let mut value_start = idx;
+                while idx < dchars.len() && dchars[idx].is_alphanumeric() {
+                    idx += 1;
+                }
+                let mut value: Vec<char> = dchars[value_start..idx]
+                    .iter()
+                    .filter_map(|c| supplement_fold_preserve_case(*c))
+                    .collect();
+                while !generic_credential_stats(core_stats(&value)) && segment_shaped_core(&value) {
+                    let mut next = idx;
+                    while next < dchars.len()
+                        && !dchars[next].is_alphanumeric()
+                        && !dchars[next].is_whitespace()
+                    {
+                        next += 1;
+                    }
+                    if next == idx || next >= dchars.len() {
+                        break;
+                    }
+                    idx = next;
+                    value_start = idx;
+                    while idx < dchars.len() && dchars[idx].is_alphanumeric() {
+                        idx += 1;
+                    }
+                    value = dchars[value_start..idx]
+                        .iter()
+                        .filter_map(|c| supplement_fold_preserve_case(*c))
+                        .collect();
+                }
+                if !generic_credential_stats(core_stats(&value)) {
+                    continue;
+                }
+                let label_lower: String = dchars[..badge_start]
+                    .iter()
+                    .filter_map(|c| supplement_fold(*c))
+                    .collect();
+                let label_chars: Vec<char> = label_lower.chars().collect();
+                let label_runs = core_runs(&label_chars)
+                    .iter()
+                    .map(|run| run.iter().collect::<String>())
+                    .collect::<Vec<_>>();
+                let metadata_or_key = label_runs.iter().any(|run| {
+                    METADATA_KEYS.contains(&run.as_str()) || supplement_bare_key_word(run)
+                });
+                let combined: String = label_runs
+                    .iter()
+                    .flat_map(|run| run.chars())
+                    .chain(value.iter().map(|c| c.to_ascii_lowercase()))
+                    .collect();
+                // Symbol ornament is the whole run,
+                // segment chain included: a punctuation
+                // badge beside the selector
+                // (`menu\u{fe0f}#today`,
+                // `menu\u{fe0f}+a#+hunterx`) arms even on
+                // prose, where selector/mark material
+                // joined by a compound/terminator run
+                // (`menu\u{fe0f}+today`,
+                // `menu\u{fe0f}+a+hunterx`) is ornament.
+                let symbol_only = dchars[badge_start..value_start]
+                    .iter()
+                    .filter(|c| !c.is_alphanumeric())
+                    .all(|c| {
+                        variation_selector_char(*c)
+                            || combining_mark_char(*c)
+                            || supplement_fold(*c)
+                                .is_some_and(|f| symbol_badge_char(f) || !badge_join_char(f))
+                    });
+                if symbol_only
+                    && !metadata_or_key
+                    && (prose_decorated_core(&label_lower)
+                        || PROSE_WORDS.contains(&combined.as_str()))
+                {
+                    continue;
+                }
+                let byte = decoded[value_start].0;
+                return format!("{}[redacted]", &tok[..byte]);
+            }
+        }
+    }
+    // Segment boundaries: alphanumeric runs (wildcards
+    // count as letters) separated by punctuation runs.
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'?') {
+            i += 1;
+            continue;
+        }
+        let seg_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'?') {
+            i += 1;
+        }
+        let segment = &text[seg_start..i];
+        if !supplement_key_segment(segment) {
+            continue;
+        }
+        // Separator run after the segment.
+        let sep_start = i;
+        while i < bytes.len() && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'?') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let seps = &text[sep_start..i];
+        let tail = &text[i..];
+        let joined_join = seps
+            .chars()
+            .all(|c| matches!(c, '-' | '_' | '.' | '+' | '\u{1}'));
+        let nonascii_key = segment.contains('?');
+        if !joined_join && !nonascii_key {
+            // Ordinary separator joins are the foundation's
+            // judgement; only the prose joins and folded
+            // key spellings are supplement residuals.
+            continue;
+        }
+        if joined_join
+            && supplement_tail_is_prose(tail)
+            && (!url_context
+                || tail
+                    .split(['-', '_', '.', '+'])
+                    .all(|seg| seg.is_empty() || PROSE_WORDS.contains(&seg)))
+        {
+            continue;
+        }
+        // Keep original prefix through the separator run.
+        let keep_chars = text[..i].chars().count();
+        let byte = view
+            .get(keep_chars)
+            .map(|(b, _, _)| *b)
+            .unwrap_or(tok.len());
+        return format!("{}[redacted]", &tok[..byte]);
+    }
+    tok.to_string()
+}
+
+/// A token carrying a planted marker in credential
+/// position (`password=[redacted]`, `user:[redacted]@host`):
+/// the following tokens on the line are the continuation
+/// the marker was shielding, not prose.
+fn supplement_marker_credential(tok: &str) -> bool {
+    let folded = folded_text(tok);
+    if !folded.contains("[redacted]") {
+        return false;
+    }
+    let before = folded.split("[redacted]").next().unwrap_or("");
+    folded.contains('@')
+        || folded.contains("://")
+        || before
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '?'))
+            .any(supplement_key_segment)
+}
+
+/// A token ending in an auth scheme joined by an
+/// assignment separator (`Authorization=Digest`,
+/// `auth:Bearer`, badge-decorated
+/// `Authorization=Digest★`): the credential follows
+/// as the next token, however ordinary it looks.
+fn supplement_scheme_awaiting(tok: &str) -> bool {
+    let folded = folded_text(tok);
+    let folded = folded.trim_end_matches(|c: char| !label_core_char(c));
+    let Some((before, last)) =
+        folded.rsplit_once(|c: char| !(c.is_ascii_alphanumeric() || c == '?'))
+    else {
+        return false;
+    };
+    !before.is_empty() && matches!(last, "digest" | "negotiate" | "ntlm" | "bearer" | "basic")
+}
+
+/// Supplement pass over free text: token by token,
+/// preserving whitespace exactly. Bounded by the
+/// foundation scan bound; callers needing a cap use
+/// `redact_capped_head` for the window discipline.
+fn supplement_redact(text: &str) -> String {
+    supplement_redact_bounded(text, crabby_redact::MAX_SCAN_CHARS)
+}
+
+fn supplement_redact_bounded(text: &str, bound: usize) -> String {
+    let bounded: String = text.chars().take(bound).collect();
+    // Pieces: (is_whitespace, slice), preserving exact
+    // spacing; lookahead judges bare scheme context.
+    let mut pieces: Vec<(bool, &str)> = Vec::new();
+    let mut rest = bounded.as_str();
     while !rest.is_empty() {
         let ws_len = rest.len() - rest.trim_start().len();
         if ws_len > 0 {
-            let ws = &rest[..ws_len];
-            let ws_chars = ws.chars().count();
-            if let Some(cap) = cap {
-                if offset >= cap {
-                    break;
-                }
-                if offset + ws_chars > cap {
-                    out.extend(ws.chars().take(cap - offset));
-                    break;
-                }
-            }
-            if ws.contains(['\n', '\r']) {
+            pieces.push((true, &rest[..ws_len]));
+            rest = &rest[ws_len..];
+            continue;
+        }
+        let tok_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        pieces.push((false, &rest[..tok_len]));
+        rest = &rest[tok_len..];
+    }
+    // A token's core word, minus leading/trailing
+    // badge material of any category (`Authorization★`,
+    // `Digest★`, `monkey★` are the same words as their
+    // bare spellings; trimming only non-material
+    // suffixes glued a symbol badge to the word).
+    let folded_word = |tok: &str| -> String {
+        folded_text(tok)
+            .trim_matches(|c: char| !label_core_char(c))
+            .to_string()
+    };
+    let mut out = String::with_capacity(bounded.len());
+    let mut redact_rest_of_line = false;
+    let mut prev_auth_context = false;
+    let mut prev_ordinary_label = false;
+    let mut prev_ordinary_chain = false;
+    let mut prev_bare_label = false;
+    let mut prev_bare_chain = false;
+    let mut prev_bare_metadata_label = false;
+    let mut prev_metadata_awaiting = false;
+    let mut prev_separator_token = false;
+    let mut prev_follower_label = false;
+    let mut prev_sample_label = false;
+    for (idx, (is_ws, piece)) in pieces.iter().enumerate() {
+        if *is_ws {
+            if piece.contains(['\n', '\r']) {
                 redact_rest_of_line = false;
+                // Whitespace category before a separator/
+                // segment token is not a judgement
+                // boundary: `colleague\n: …`, `host\n+:
+                // …`, `colleague\n★ …`, and `colleague
+                // +\n: …` judge like their space/tab
+                // spellings, and a separator/segment
+                // token before a label (`+\n host: …`,
+                // `★\n host: …`) keeps its leading-
+                // segment standing. A label already
+                // carrying its assignment separator
+                // awaits its value across the line break
+                // too (`colleague:\n…`, `colleague: \n
+                // …`, `ab:\r…` judge like every other
+                // whitespace spelling in the value slot;
+                // exact metadata `host:\n…` keeps its
+                // exemption). A newline before a plain
+                // value token still resets bare-label and
+                // credential-follower arming
+                // (`colleague\n…`, `colleague: hunterx\n…`
+                // stand on the next line).
+                let next_is_separator = pieces
+                    .get(idx + 1)
+                    .filter(|(ws, _)| !ws)
+                    .is_some_and(|(_, tok)| whitespace_segment_token(tok));
+                if !next_is_separator && !prev_separator_token {
+                    prev_auth_context = false;
+                    prev_bare_label = false;
+                    prev_bare_chain = false;
+                    prev_bare_metadata_label = false;
+                    prev_metadata_awaiting = false;
+                    prev_separator_token = false;
+                    prev_follower_label = false;
+                    prev_sample_label = false;
+                }
             }
-            out.push_str(ws);
-            offset += ws_chars;
+            out.push_str(piece);
+            continue;
+        }
+        let tok = *piece;
+        if redact_rest_of_line {
+            out.push_str("[redacted]");
+            continue;
+        }
+        let mut redacted = supplement_token(tok);
+        let mut judged_credential = false;
+        // Spaced generic label (`colleague: hunterx`,
+        // `colleague = hunterx`, `café: ZZSECRETZZ`):
+        // non-metadata label awaiting a plain
+        // credential-shaped value, same value judgement
+        // as the joined spelling. A credential-shaped
+        // value judged here keeps the chain armed for
+        // its follower (`colleague: hunterx <secret>`,
+        // `colleague: alice:bb <secret>` redact the
+        // follower too, like `password: hunterx
+        // <secret>` redacts the rest); an ordinary
+        // value disarms (`colleague: menu <secret>`
+        // stands by value judgement).
+        if prev_ordinary_label || prev_follower_label {
+            let folded_tok: String = fold_view(tok, true).iter().map(|(_, _, c)| *c).collect();
+            let credential = if prev_ordinary_label && prev_ordinary_chain {
+                chained_credential_value(&folded_tok)
+            } else {
+                generic_credential_value(&folded_tok)
+            };
+            if credential {
+                redacted = "[redacted]".to_string();
+                judged_credential = true;
+            }
+        }
+        // Separator segment joined to the value token
+        // (`colleague +:…`, `host +…`, `colleague :…`):
+        // the same separator-token judgement in joined
+        // spelling. A generic bare label judges any
+        // leading separator run; an exact-metadata label
+        // awaiting its value judges only a non-pure run
+        // (`host =…` / `host :…` keep the exemption,
+        // `host +…` / `host +:…` carry a trailing
+        // segment). A token that is itself a label
+        // awaiting a value (`»colleague: …` after a bare
+        // label) is not a value: its leading run carries
+        // no assignment separator and it ends in one.
+        if redacted == tok && (prev_bare_label || prev_metadata_awaiting) {
+            let folded_preserve: Vec<char> =
+                fold_view(tok, true).iter().map(|(_, _, c)| *c).collect();
+            if let Some(first_material) =
+                folded_preserve.iter().position(|c| label_material_char(*c))
+            {
+                if first_material > 0 {
+                    let leading = &folded_preserve[..first_material];
+                    let label_awaiting_shape =
+                        !leading.iter().any(|c| assignment_separator_char(*c))
+                            && folded_preserve.last().is_some_and(|c| {
+                                assignment_separator_char(*c) || placement_char(*c)
+                            });
+                    // A leading run of sentence
+                    // punctuation alone is quote/bracket
+                    // placement around a prose word
+                    // (`colleague «results» …`,
+                    // `host 【results】 …`), never a
+                    // separator segment joined to a
+                    // value; a short/credential core it
+                    // wraps (`«ab»`) judges through the
+                    // credential-segment judgement below.
+                    let judged = if leading.iter().all(|c| sentence_punctuation_char(*c)) {
+                        false
+                    } else if prev_bare_label {
+                        true
+                    } else {
+                        !pure_assignment_run(leading)
+                    };
+                    if judged && !label_awaiting_shape {
+                        let folded_tok: String = folded_preserve.iter().collect();
+                        let credential = if prev_bare_label && prev_bare_chain {
+                            chained_credential_value(&folded_tok)
+                        } else {
+                            generic_credential_value(&folded_tok)
+                        };
+                        if credential {
+                            redacted = "[redacted]".to_string();
+                            judged_credential = true;
+                        }
+                    }
+                }
+            }
+        }
+        // Credential-shaped segment token after a bare/
+        // metadata/awaiting label or a judged value
+        // (`colleague ★abc …`, `host abc★ …`,
+        // `host: a1 …`, `colleague: ébcd. …` and its
+        // decomposed spelling `colleague: e\u{301}bcd.
+        // …`): segment
+        // material joined to a credential core is the
+        // value itself, judged like the leading-
+        // separator spelling, and its follower stays
+        // armed. A segment token with no value-shaped
+        // core (`colleague ★ …`, `host 1 …`) arms the
+        // next token instead (state below).
+        if redacted == tok
+            && (prev_bare_label
+                || prev_bare_metadata_label
+                || prev_metadata_awaiting
+                || prev_ordinary_label
+                || prev_follower_label)
+        {
+            let folded_preserve: String = fold_view(tok, true).iter().map(|(_, _, c)| *c).collect();
+            if credential_segment_token(&token_preserve_chars(tok), &folded_preserve, tok) {
+                // A wildcard-bearing core (`ébcd.`) is
+                // credential material at any length in
+                // this slot even where the generic value
+                // judgement reads its folded spelling as
+                // an ordinary 4-char word.
+                let wildcard_credential = wildcard_bearing_core(&folded_preserve, tok)
+                    && generic_value_core(&folded_preserve).len() >= 4;
+                let credential = if prev_bare_label && prev_bare_chain {
+                    chained_credential_value(&folded_preserve) || wildcard_credential
+                } else {
+                    generic_credential_value(&folded_preserve) || wildcard_credential
+                };
+                if credential {
+                    redacted = "[redacted]".to_string();
+                    judged_credential = true;
+                }
+            }
+        }
+        let word = folded_word(tok);
+        let next_tok = pieces[idx + 1..]
+            .iter()
+            .find(|(ws, _)| !ws)
+            .map(|(_, tok)| *tok);
+        let next_credential_shaped = next_tok.is_some_and(|next| {
+            next.chars().any(|c| c.is_ascii_digit())
+                || next.contains(['=', ',', '"', '\''])
+                || next.chars().count() > 12
+        });
+        if supplement_marker_credential(tok)
+            || supplement_scheme_awaiting(tok)
+            // `Authorization: Digest <secret>`: scheme word
+            // in auth context awaits its credential even
+            // when the following word is not parameter
+            // shaped; bare `Digest <secret>` likewise when
+            // the next token is credential-shaped, while
+            // prose (`Digest report`) stands.
+            || (matches!(
+                word.as_str(),
+                "digest" | "negotiate" | "ntlm" | "bearer" | "basic"
+            ) && (prev_auth_context
+                || (matches!(word.as_str(), "digest" | "negotiate" | "ntlm")
+                    && next_credential_shaped)))
+        {
+            redact_rest_of_line = true;
+        }
+        // Label awaiting a spaced value: the whole token
+        // is the label, judged generatively over
+        // compound-separator category and label material
+        // (`x+host: …`, `x/host: …`, `host-: …`, `🔑: …`,
+        // `ab％ …`, encoded `ab%3d …`), joined to a
+        // trailing assignment separator, or a bare label
+        // followed by a separator token (`x+host = …`,
+        // `host- = …`, `🔑 = …`). A leading separator
+        // segment is the same empty-segment class as a
+        // trailing one (`+host: …`, `/ab: …`, `%2dhost:
+        // …`, `«host»: …`, `(host): …`, a separator token
+        // before the label `+ host = …`): the label is
+        // its whole spelling, never the material core a
+        // separator run would trim it to. Exact
+        // whole-label metadata joined by a pure
+        // assignment spelling stands by key (`host: …`,
+        // `host꞉ …`); quote/badge/placement material
+        // before the separator (`host»: …`, `host): …`)
+        // is a trailing segment, not the exact key.
+        // Ordinary values stand by value judgement
+        // above. A label already carrying an assignment
+        // split after its material is a chain
+        // (`theme=dark: 1a` stands, a long tail judges);
+        // a leading separator run is not a split
+        // (`:ab: bb` judges like `ab: bb`). A
+        // separator-only token after the label is a
+        // trailing segment in token-split spelling
+        // whatever its category (`host +: …`,
+        // `colleague - …`), and whitespace category
+        // before that token or the assignment separator
+        // (`colleague\n: …`) does not disarm the label.
+        let folded_tok = folded_text(tok);
+        let folded_chars: Vec<char> = folded_tok.chars().collect();
+        // The label's trailing segment is its whole
+        // suffix after the last core character, whatever
+        // category spells it: trimming only assignment/
+        // placement material glued an ASCII badge to
+        // the label (`colleague# …`, `colleague% …`,
+        // fullwidth `colleague＃ …` folded to the same
+        // spelling), degrading it to a bare label whose
+        // plain follower stood as prose, where the
+        // non-ASCII badge (`colleague« …`) arms; and
+        // trimming only non-material suffixes glued a
+        // symbol/private-use/enclosing badge the same
+        // way (`colleague★ …`, `host🔑 …`,
+        // `colleague\u{e000} …`,
+        // `colleague\u{20e3} …` stood where the
+        // separate segment token `colleague ★ …`
+        // judges). A symbol-only label keeps its
+        // identity (`🔑 …` is a bare label, `🔑: …`
+        // awaits its value); a leading badge segment
+        // arms like a trailing one (below), and a
+        // badge glued to a value judges in
+        // `supplement_token` (`ab★cd` is a label glued
+        // to a short value, not a bare label).
+        let has_core = folded_chars.iter().any(|c| label_core_char(*c));
+        let mut label_end = folded_chars.len();
+        if has_core {
+            while label_end > 0 && !label_core_char(folded_chars[label_end - 1]) {
+                label_end -= 1;
+            }
+        } else {
+            while label_end > 0 && !label_material_char(folded_chars[label_end - 1]) {
+                label_end -= 1;
+            }
+        }
+        let trailing_run = &folded_chars[label_end..];
+        // A trailing sentence terminator/comma is not
+        // an assignment awaiting a value (`results。
+        // …`, `colleague、 …` are prose words, like
+        // `results. …`), whatever script spells it,
+        // and a paired quote/bracket around a prose
+        // word (`«results» …`, `【results】 …`,
+        // `"results" …`) is placement; only a pure
+        // assignment spelling (`host︰ …`, `host％ …`),
+        // a non-sentence assignment separator
+        // (`host»: …`, `host꞉ …`), or an unpaired
+        // trailing badge segment arms the spaced
+        // label. Badge is judged generatively over
+        // the whole punctuation/symbol material class,
+        // ASCII, fullwidth-folded, symbol/emoji,
+        // private-use, and enclosing-mark included
+        // (`host» …`, `colleague» …`, `host· …`,
+        // `colleague# …`, `host% …`, `colleague" …`,
+        // `colleague★ …`, `host🔑 …`,
+        // `colleague\u{e000} …`,
+        // `colleague\u{20e3} …`): any non-terminator
+        // material in the trailing segment arms its
+        // follower, with benign followers standing by
+        // value judgement (`colleague★ menu`). A
+        // sentence-punctuation badge paired with
+        // leading sentence placement or an internal
+        // opening bracket (`point(s) are …`) stands
+        // as placement; a non-sentence badge arms
+        // even after a leading quote
+        // (`"colleague# …`), and an unpaired closing
+        // badge arms (`colleague) …`). Symbol ornament
+        // on a decorated prose core stands as the
+        // ordinary word it decorates (`menu★ today`,
+        // `results★ …`, `colleague menu★ …` like
+        // `★menu …`), unless the core is a metadata
+        // or secret-key label (`host★ …`, `theme★ …`,
+        // `key★ …` arm) or the trailing segment also
+        // carries punctuation/assignment badge
+        // material (`menu# …`, `menu»★ …`,
+        // `menu:★ …` judge). Joined sentence
+        // punctuation between label and value
+        // (`colleague。…`) keeps its separator class
+        // in the joined judgement.
+        let label_part: String = folded_chars[..label_end].iter().collect();
+        let paired_placement = folded_chars
+            .first()
+            .is_some_and(|c| sentence_punctuation_char(*c))
+            || (trailing_run
+                .iter()
+                .any(|c| sentence_punctuation_char(*c) && !terminator_comma_char(*c))
+                && [
+                    ('(', ')'),
+                    ('[', ']'),
+                    ('{', '}'),
+                    ('«', '»'),
+                    ('‹', '›'),
+                    ('“', '”'),
+                    ('‘', '’'),
+                    ('"', '"'),
+                    ('\'', '\''),
+                ]
+                .iter()
+                .any(|(open, close)| label_part.contains(*open) && trailing_run.contains(close)));
+        let core_word = label_part.trim_start_matches(|c: char| !label_core_char(c));
+        let symbol_ornament = !trailing_run.is_empty()
+            && trailing_run.iter().all(|c| {
+                symbol_badge_char(*c)
+                    || terminator_comma_char(*c)
+                    || (paired_placement && sentence_punctuation_char(*c))
+            })
+            && !METADATA_KEYS.contains(&core_word)
+            && !supplement_bare_key_word(core_word)
+            && prose_decorated_core(&label_part);
+        // A leading badge segment arms like a trailing
+        // one (`★colleague …`, `★★colleague …`,
+        // `#colleague …`, `«colleague …`,
+        // `🔑colleague …`, `★host …`, `★ab …` like
+        // `colleague★ …`): badge judgement is
+        // position-generative, never trailing-only.
+        // Symbol ornament on a decorated prose core
+        // stands in leading position too (`★menu
+        // today`, `★data …` like `menu★ today`), a
+        // metadata or secret-key core arms (`★host
+        // …`, `★key …`), punctuation badge material
+        // arms even on prose (`#menu …` like `menu#
+        // …`), paired placement stands (`«results»
+        // …`, `"results" …`, `(results) …`), and a
+        // leading terminator/comma is prose placement
+        // (`.colleague …` like `colleague. …`).
+        // Benign followers stand by value judgement
+        // (`★colleague menu`).
+        let leading_end = if has_core {
+            folded_chars
+                .iter()
+                .position(|c| label_core_char(*c))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let leading_run = &folded_chars[..leading_end];
+        let leading_paired = !leading_run.is_empty()
+            && leading_run.iter().all(|c| sentence_punctuation_char(*c))
+            && trailing_run
+                .iter()
+                .any(|c| sentence_punctuation_char(*c) && !terminator_comma_char(*c));
+        let leading_ornament = !leading_run.is_empty()
+            && leading_run.iter().all(|c| {
+                symbol_badge_char(*c)
+                    || terminator_comma_char(*c)
+                    || (leading_paired && sentence_punctuation_char(*c))
+            })
+            && !METADATA_KEYS.contains(&core_word)
+            && !supplement_bare_key_word(core_word)
+            && prose_decorated_core(&label_part);
+        let leading_badge = has_core
+            && !leading_ornament
+            && leading_run
+                .iter()
+                .any(|c| leading_badge_char(*c, leading_paired));
+        // A variation-selector badge at either label
+        // boundary arms like an enclosing-mark badge
+        // (`colleague\u{fe0f} …`, `host\u{fe0f} …`,
+        // `\u{fe0f}colleague …` like
+        // `colleague\u{20e3} …`), judged on the
+        // decoded spelling before a sanitizer strips
+        // it; symbol ornament on a decorated prose
+        // core stands (`menu\u{fe0f} today`,
+        // `\u{fe0f}menu today`), a metadata or
+        // secret-key core arms.
+        let vs_badge = vs_boundary_badge(tok);
+        let vs_ornament = vs_badge
+            && !METADATA_KEYS.contains(&core_word)
+            && !supplement_bare_key_word(core_word)
+            && prose_decorated_core(&label_part);
+        // A badge-armed short segment at the token's
+        // tail (`colleague★+a …`,
+        // `colleague\u{fe0f}+a …`) awaits its spaced
+        // value like the glued spelling
+        // (`colleague★+a+hunterx`) and the spaced
+        // segment token (`colleague★ +a …`).
+        let trailing_assignment = (!symbol_ornament
+            && trailing_run
+                .iter()
+                .any(|c| badge_material_char(*c, paired_placement)))
+            || leading_badge
+            || (vs_badge && !vs_ornament)
+            || badge_segment_tail(tok);
+        // Exact-metadata standing is standalone only: a
+        // separator/segment token before the label
+        // (`★ host: …`, `1 host: …`), a generic label
+        // already awaiting its value (`colleague:
+        // host: …`), or a judged credential value
+        // before it (`colleague: hunterx host: …`)
+        // makes it a chain segment, never the exempt
+        // key. A plain word before it (`report host:
+        // …`) keeps the documented whitespace-joined
+        // standing.
+        let exact_metadata = METADATA_KEYS.contains(&label_part.as_str())
+            && trailing_run.iter().all(|c| pure_assignment_char(*c))
+            && !vs_badge
+            && !prev_separator_token
+            && !prev_ordinary_label
+            && !prev_follower_label;
+        // A placement-wrapped aside followed by a prose
+        // sentence (`Sample data (--demo): it is not
+        // measured`) is composed prose, not a label
+        // awaiting its value; the same wrapped label
+        // before a credential-shaped value (`(host):
+        // ZZSECRETZZ`, `(ab): bb`) judges. The sentence
+        // guard is value-shape only: at least three
+        // lowercase alphabetic words on the line.
+        let wrapped_aside = folded_chars.first().is_some_and(|c| placement_char(*c))
+            && (trailing_run.iter().any(|c| placement_char(*c))
+                || label_part
+                    .chars()
+                    .skip_while(|c| !label_material_char(*c))
+                    .any(placement_char));
+        // A sample/demo data label before a prose
+        // sentence (`Sample data: no snapper binary,
+        // config or …`) is composed prose like the
+        // wrapped aside, not a generic label awaiting a
+        // credential value; a credential-shaped
+        // follower (`Sample data: ZZSECRETZZ …`) is not
+        // a sentence and judges.
+        let sample_data_label = prev_sample_label && label_part == "data" && trailing_assignment;
+        let aside_sentence = (wrapped_aside || sample_data_label) && {
+            let mut words = 0usize;
+            let mut skipped_separator = trailing_assignment;
+            let mut sentence = true;
+            for (offset, (ws, piece)) in pieces[idx + 1..].iter().enumerate() {
+                if *ws {
+                    if piece.contains(['\n', '\r']) {
+                        // Whitespace before the separator/
+                        // segment token (`(--demo)\n: it is
+                        // …`, `(--demo)\n★ it is …`) is the
+                        // same aside spelling, as is a line
+                        // break after the separator before
+                        // the sentence (`(--demo):\n it is
+                        // …`): the guard is the prose
+                        // sentence shape, and a credential
+                        // follower across the break is not
+                        // a sentence and judges.
+                        let next_is_separator = skipped_separator
+                            || pieces
+                                .get(idx + 2 + offset)
+                                .filter(|(ws, _)| !ws)
+                                .is_some_and(|(_, tok)| separator_segment_token(tok));
+                        if !next_is_separator {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if words == 0 && separator_segment_token(piece) {
+                    // Bare wrapped label: separator/segment
+                    // tokens (`(--demo) : …`, `(--demo) +
+                    // …`, `(--demo) ★ …`, repeated alike)
+                    // precede the value.
+                    skipped_separator = true;
+                    continue;
+                }
+                if !skipped_separator {
+                    sentence = false;
+                    break;
+                }
+                let word = piece.trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '"' | '\''
+                    )
+                });
+                if word.is_empty() || !word.chars().all(|c| c.is_alphabetic() && c.is_lowercase()) {
+                    sentence = false;
+                    break;
+                }
+                words += 1;
+                if words >= 3 {
+                    break;
+                }
+            }
+            sentence && words >= 3
+        };
+        // A selector segment token (`\u{fe0f}+ …`,
+        // `host \u{fe0f}: …`) carries no folded label
+        // material — the fold drops the selector — so
+        // its badge standing is the label material,
+        // like the symbol segment token (`★+ …`) the
+        // folded spelling keeps.
+        let label_ordinary =
+            (label_has_material(&label_part) || vs_badge) && !exact_metadata && !aside_sentence;
+        let label_chain = {
+            let mut seen_material = false;
+            let mut chain = false;
+            for c in label_part.chars() {
+                if label_material_char(c) {
+                    seen_material = true;
+                } else if seen_material && assignment_separator_char(c) {
+                    chain = true;
+                }
+            }
+            chain
+        };
+        // A separator-only token between label and
+        // assignment/value is a trailing segment in
+        // token-split spelling, whatever its separator
+        // category (`host +: …`, `host - …`,
+        // `colleague + = …`, `host %2b: …`, runs and
+        // repeated tokens alike): a generic bare label
+        // arms on any of them, an exact-metadata label
+        // awaiting its value arms on a non-pure one
+        // (`host » …`, `host + …`, `host = + …`,
+        // `host ˂: …`, `host ∀: …`), and a label
+        // already awaiting its value keeps arming
+        // through them (`colleague: + …`). A pure
+        // assignment token (`host = …`, `host ꞉ …`)
+        // keeps the metadata exemption. A segment
+        // token with material but no value-shaped core
+        // (`colleague ★ …`, `host 🔑 …`, `host +a …`,
+        // `host 1 …`, `host »a …`, `colleague .a …`,
+        // `colleague ? …`) is the same trailing
+        // segment without a trailing colon, whatever
+        // its material class — sentence/placement
+        // punctuation and `?` included: it arms after
+        // a bare/metadata label and keeps arming after
+        // a label awaiting its value or a judged
+        // credential value (`colleague: ★ …`,
+        // `host: ★ …`, `colleague: hunterx ★ …`,
+        // `colleague: hunterx ? …`), with an ordinary
+        // follower after it still disarming
+        // (`colleague: hunterx . menu …`).
+        let separator_only = !label_has_material(&folded_tok);
+        let pure_separator = separator_only && pure_assignment_run(&folded_chars);
+        let nonpure_separator = separator_only && !pure_separator;
+        let preserve_chars: Vec<char> = fold_view(tok, true).iter().map(|(_, _, c)| *c).collect();
+        let segment = segment_token(&preserve_chars);
+        let credential_segment = credential_segment_token(
+            &preserve_chars,
+            &preserve_chars.iter().collect::<String>(),
+            tok,
+        );
+        let segment_arm = segment
+            && (prev_bare_label
+                || prev_bare_metadata_label
+                || prev_metadata_awaiting
+                || prev_ordinary_label
+                || prev_follower_label);
+        let keep_awaiting = (separator_only || segment) && prev_ordinary_label;
+        let awaiting_chain = if label_ordinary && trailing_assignment {
+            label_chain
+        } else if prev_bare_label && (separator_only || segment) {
+            prev_bare_chain
+        } else {
+            prev_ordinary_chain
+        };
+        prev_ordinary_label = (label_ordinary && trailing_assignment)
+            || (prev_bare_label && separator_only)
+            || ((prev_bare_metadata_label || prev_metadata_awaiting) && nonpure_separator)
+            || keep_awaiting
+            || segment_arm;
+        prev_ordinary_chain = prev_ordinary_label && awaiting_chain;
+        prev_metadata_awaiting = exact_metadata
+            || ((prev_bare_metadata_label || prev_metadata_awaiting) && pure_separator);
+        // A bare label ends in label material or any
+        // separator segment (`host* = …`, `host, = …`,
+        // `host) = …`, `+host = …`): the separator token
+        // that follows is the assignment, and the value
+        // stands or judges by value judgement (badge
+        // prose `protected) · SAMPLE DATA` stands by
+        // prose value, not by label shape).
+        prev_bare_label = label_ordinary && !trailing_assignment;
+        prev_bare_chain = label_chain;
+        prev_bare_metadata_label = exact_metadata && !trailing_assignment;
+        prev_sample_label =
+            exact_metadata && !trailing_assignment && matches!(word.as_str(), "sample" | "demo");
+        // A separator/segment token before a label is a
+        // leading empty segment for that label
+        // (`+ host: …`, `- host = …`, encoded `%2d
+        // host: …`, `★ host: …`, `1 host: …`,
+        // `★abc host: …`): exact-metadata standing
+        // does not survive it.
+        prev_separator_token = separator_only || segment || credential_segment;
+        // A judged credential value keeps the chain
+        // armed for its follower, however it was judged
+        // (`colleague: hunterx <secret>`,
+        // `colleague=hunterx <secret>`, `alice:bb
+        // <secret>`, `password-hunterx <secret>`): the
+        // follower judges by generic value judgement,
+        // an ordinary follower disarms, and a separator/
+        // segment token converts the arming back to a
+        // label awaiting its value above. A newline
+        // before a plain follower resets it (whitespace
+        // handling above).
+        prev_follower_label = judged_credential || redacted != tok;
+        // Auth context survives a separator/segment
+        // token (`Authorization + Digest …`,
+        // `Authorization ★ Digest …`,
+        // `Authorization\n: Digest …`): the scheme word
+        // after it still awaits its credential.
+        prev_auth_context = matches!(
+            word.as_str(),
+            "authorization" | "authenticate" | "wwwauthenticate" | "proxyauthorization"
+        ) || supplement_scheme_awaiting(tok)
+            || (prev_auth_context && (separator_only || segment));
+        out.push_str(&redacted);
+    }
+    if text.chars().nth(bound).is_some() {
+        out.push('\u{2026}');
+    }
+    out
+}
+
+/// Supplement-judge a capped wide head whole, masking
+/// every changed token length-preservingly (common
+/// prefix kept, remainder digit filler): a generic
+/// secret straddling the cap (`colleague: ZZSECRETZZ`
+/// at cap 24) is judged on its whole value before the
+/// window is emitted, so no secret fragment renders,
+/// and offsets of ordinary material after it do not
+/// shift (no shrinkage pull-in).
+fn supplement_masked_wide(wide: &str) -> String {
+    let supplemented = supplement_redact_bounded(wide, wide.chars().count());
+    if supplemented == wide {
+        return wide.to_string();
+    }
+    let split = |text: &str| -> Vec<(bool, String)> {
+        let mut pieces = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let ws_len = rest.len() - rest.trim_start().len();
+            if ws_len > 0 {
+                pieces.push((true, rest[..ws_len].to_string()));
+                rest = &rest[ws_len..];
+                continue;
+            }
+            let tok_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            pieces.push((false, rest[..tok_len].to_string()));
+            rest = &rest[tok_len..];
+        }
+        pieces
+    };
+    let original = split(wide);
+    let judged = split(&supplemented);
+    if original.len() != judged.len() {
+        return supplemented;
+    }
+    let mut out = String::with_capacity(wide.len());
+    for ((is_ws, tok), (_, judged_tok)) in original.iter().zip(judged.iter()) {
+        if *is_ws || tok == judged_tok {
+            out.push_str(tok);
+            continue;
+        }
+        let common = tok
+            .chars()
+            .zip(judged_tok.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        out.extend(tok.chars().take(common));
+        out.extend(std::iter::repeat_n(
+            '9',
+            tok.chars().count().saturating_sub(common),
+        ));
+    }
+    out
+}
+
+/// Ordinary metadata keys whose assignment values are
+/// identifiers, not credentials (`UUID=1234-ABCD`,
+/// `LABEL=Crabby`, `host=server-01`): the foundation's
+/// generic-assignment judgement over-redacts these, and
+/// recovery roots/ids must render. Documented metadata
+/// exemption, same chief-call class as the firewall
+/// metadata-percent exemption: a secret-key name or a
+/// secret-shaped value is never protected.
+const METADATA_KEYS: &[&str] = &[
+    "uuid",
+    "label",
+    "id",
+    "name",
+    "host",
+    "hostname",
+    "path",
+    "version",
+    "locale",
+    "theme",
+    "section",
+    "provider",
+    "status",
+    "mode",
+    "root",
+    "device",
+    "mount",
+    "destination",
+    "type",
+    "kind",
+    "platform",
+    "os",
+    "kernel",
+    "boot",
+    "model",
+    "team",
+    "instance",
+    "region",
+    "zone",
+    "created",
+    "updated",
+    "format",
+    "encoding",
+    "language",
+    "country",
+    "city",
+    "owner",
+    "user",
+    "username",
+    "account",
+    "group",
+    "service",
+    "unit",
+    "state",
+    "result",
+    "action",
+    "target",
+    "outcome",
+    "detail",
+    "reason",
+    "description",
+    "title",
+    "summary",
+    "note",
+    "comment",
+    "message",
+    "error",
+    "warning",
+    "level",
+    "priority",
+    "category",
+    "source",
+    "size",
+    "count",
+    "total",
+    "free",
+    "used",
+    "time",
+    "date",
+    "enabled",
+    "available",
+    "healthy",
+    "sample",
+    "demo",
+    "quiet",
+    "splash",
+    "recovery",
+    "smoke",
+    "persistence",
+    "media",
+    "encryption",
+];
+
+/// Is a folded label an exact metadata label (`host`,
+/// `uuid`)? Segment inheritance (`x-host`, `host-x`,
+/// `uuid-x`), compound separators (`x+host`), and
+/// trailing empty segments (`host-`) are not the
+/// documented exemption: compound labels judge
+/// generically by value category, whole label only.
+fn metadata_label(key: &str) -> bool {
+    METADATA_KEYS.contains(&key)
+}
+
+/// Is an assignment value an ordinary identifier shape
+/// (word, number, version, host, path, UUID) rather than
+/// an opaque credential? Judged by value category in
+/// every label script: `café=menu` stands, `café=
+/// ZZSECRETZZ` does not — the old non-ASCII whole-token
+/// protection exempted the secret spelling too.
+fn ordinary_assignment_value(key: &str, value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    if !value
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '+'))
+    {
+        return false;
+    }
+    let has_digit = value.chars().any(|c| c.is_ascii_digit());
+    let has_alpha = value.chars().any(|c| c.is_alphabetic());
+    if !(has_digit && has_alpha) {
+        // Pure-alpha values are ordinary under a metadata
+        // key, when prose, or when short ordinary-shaped
+        // (`menu`, `pass`); a plain credential-shaped
+        // value under an ordinary label is the generic
+        // shape the supplement judges.
+        let folded: String = fold_view(value, true).iter().map(|(_, _, c)| *c).collect();
+        return metadata_label(key)
+            || supplement_tail_is_prose(&value.to_ascii_lowercase())
+            || !generic_credential_value(&folded);
+    }
+    if metadata_label(key) {
+        // Identifier value under a metadata key (UUID/
+        // host/model shapes), any segment length: the
+        // documented metadata exemption.
+        return true;
+    }
+    // Non-metadata mixed values are ordinary only as
+    // version/host/path shapes: dotted or slashed, with
+    // short segments (`1.2.3`, `server/01`, `sda2` is a
+    // device name under no key at all and never reaches
+    // here as an assignment).
+    (value.contains(['.', '/']))
+        && value
+            .split(['-', '_', '.', '/', ':'])
+            .all(|seg| seg.chars().count() <= 8)
+}
+
+/// Placeholder-protect ordinary assignments from the
+/// foundation's generic-assignment over-redaction.
+/// Returns the protected text and (placeholder, original
+/// value) pairs to restore when they survive verbatim;
+/// a placeholder the foundation redacts (secret context
+/// around it) is never restored.
+
+/// Numeric placeholder for a protected ordinary value.
+/// Length-preserving mode must stay unique at every
+/// length and absent from the original text, or refuse
+/// protection: the old tail-digit encoding collided for
+/// 1-char values past index 9 (`host=a … host=o`
+/// restored swapped values). A sentinel digit substring
+/// absent from the text prefixes the restore index;
+/// 1-char values take a digit absent from the text and
+/// unused so far. When no unique placeholder fits, the
+/// value is left unprotected (foundation judgement,
+/// possibly over-redaction) rather than swapped.
+fn ordinary_placeholder(
+    value_chars: usize,
+    idx: usize,
+    length_preserving: bool,
+    prefix: &str,
+    sentinel: &str,
+    absent_digits: &[char],
+    restores: &[(String, String)],
+) -> Option<String> {
+    if !length_preserving {
+        // Repeated-sentinel shape: a descending-prefix
+        // placeholder sequence (`9876543210`, `…11`, `…12`)
+        // reads as credential material to the foundation
+        // in sequence; repeated-digit placeholders stand.
+        if sentinel.is_empty() {
+            return Some(format!("{prefix}{idx}"));
+        }
+        let filler: String = sentinel.chars().cycle().take(10).collect();
+        return Some(format!("{filler}{idx}"));
+    }
+    let len = value_chars.max(1);
+    if len == 1 {
+        return absent_digits
+            .iter()
+            .find(|d| !restores.iter().any(|(p, _)| p == &d.to_string()))
+            .map(|d| d.to_string());
+    }
+    if sentinel.is_empty() || len <= sentinel.len() {
+        return None;
+    }
+    let width = len - sentinel.len();
+    let capacity = 10usize.checked_pow(width as u32).unwrap_or(usize::MAX);
+    if idx >= capacity {
+        return None;
+    }
+    Some(format!("{sentinel}{idx:0width$}"))
+}
+
+fn protect_ordinary_assignments(text: &str) -> (String, Vec<(String, String)>) {
+    protect_ordinary_assignments_mode(text, false)
+}
+
+fn protect_ordinary_assignments_mode(
+    text: &str,
+    length_preserving: bool,
+) -> (String, Vec<(String, String)>) {
+    let mut out = String::with_capacity(text.len());
+    let mut restores = Vec::new();
+    // Placeholder material absent from the text, chosen
+    // once in one bounded pass: growing a prefix by
+    // repeated `contains` rescans is quadratic on a
+    // prefix-shaped flood (`987654321` + `9`×n matches
+    // at offset 0 with a growing needle), and checking
+    // collision per assignment would make an assignment
+    // flood quadratic too.
+    // Length-preserving sentinel: shortest digit substring
+    // absent from the text (digit-run substrings up to 5,
+    // collected in one pass), plus digits absent entirely
+    // for 1-char values. The fallback placeholder prefix
+    // is an absent 5-digit substring from the same pass:
+    // a bounded text holds fewer distinct 5-digit
+    // substrings than the 100k candidates, so one always
+    // exists and candidate checks are hash lookups.
+    let (placeholder_prefix, sentinel, absent_digits) = {
+        let mut present: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut window: Vec<char> = Vec::new();
+        for c in text.chars() {
+            if c.is_ascii_digit() {
+                window.push(c);
+                if window.len() > 5 {
+                    window.remove(0);
+                }
+                for len in 1..=window.len() {
+                    present.insert(window[window.len() - len..].iter().collect());
+                }
+            } else {
+                window.clear();
+            }
+        }
+        let placeholder_prefix = (0..100_000usize)
+            .rev()
+            .map(|n| format!("{n:05}"))
+            .find(|cand| !present.contains(cand))
+            .unwrap_or_else(|| "98765".to_string());
+        // Prefer a non-zero sentinel: an all-zero
+        // placeholder reads as a marker value to the
+        // foundation (`UUID=00000000000` redacts).
+        let mut sentinel = String::new();
+        'outer: for len in 1..=4usize {
+            let total = 10usize.pow(len as u32);
+            for k in 0..total {
+                let n = (k + total / 10) % total;
+                let cand = format!("{n:0len$}");
+                if !present.contains(&cand) {
+                    sentinel = cand;
+                    break 'outer;
+                }
+            }
+        }
+        let absent: Vec<char> = ('1'..='9')
+            .chain(std::iter::once('0'))
+            .filter(|d| !present.contains(&d.to_string()))
+            .collect();
+        (placeholder_prefix, sentinel, absent)
+    };
+    let mut rest = text;
+    while !rest.is_empty() {
+        let ws_len = rest.len() - rest.trim_start().len();
+        if ws_len > 0 {
+            out.push_str(&rest[..ws_len]);
             rest = &rest[ws_len..];
             continue;
         }
         let tok_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let tok = &rest[..tok_len];
         rest = &rest[tok_len..];
-        let tok_chars = tok.chars().count();
-        if let Some(cap) = cap {
-            if offset >= cap {
-                break;
+        let protected = (|| {
+            // Ordinary URL with a bracketed host
+            // (`https://[::1]:8080/path`): the foundation
+            // reads the bracket literal as a marker shape.
+            // No userinfo/query, no secret-key path segment:
+            // protect the whole token.
+            if let Some((scheme, rest)) = tok.split_once("://") {
+                let ordinary_url = !scheme.is_empty()
+                    && scheme
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                    && !rest.contains(['@', '?', '#'])
+                    && rest.chars().count() <= 128
+                    && rest.chars().all(|c| {
+                        c.is_alphanumeric()
+                            || matches!(c, '-' | '_' | '.' | '/' | ':' | '[' | ']' | '%')
+                    })
+                    && !rest
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '?'))
+                        .any(|seg| {
+                            let folded = folded_text(seg);
+                            supplement_key_segment(&folded)
+                        });
+                if ordinary_url {
+                    let placeholder = ordinary_placeholder(
+                        tok.chars().count(),
+                        restores.len(),
+                        length_preserving,
+                        &placeholder_prefix,
+                        &sentinel,
+                        &absent_digits,
+                        &restores,
+                    )?;
+                    restores.push((placeholder.clone(), tok.to_string()));
+                    return Some(placeholder);
+                }
+                return None;
             }
-            if offset + tok_chars > cap {
-                // Token straddling the cap: its unseen tail
-                // may be what makes it a credential, so a
-                // credential-shaped/contextual token is
-                // replaced whole; only a plain token shows
-                // its retained prefix.
-                if redact_rest_of_line
-                    || redact_until_quote.is_some()
-                    || redact_next
-                    || (pending_secret_key
-                        && !is_separator(tok)
-                        && !is_marker(tok)
-                        && !key_form(tok))
+            if tok.contains("://") {
+                return None;
+            }
+            // Sentence-punctuation-wrapped prose core
+            // (`«results»`, `【results】`, `results。`):
+            // the foundation reads non-ASCII quote/
+            // bracket material as a generic assignment
+            // separator and redacts the prose word (and
+            // its follower) where `"results"` stands.
+            // Protect the whole token when its core is
+            // ordinary by value judgement and carries no
+            // wildcard letter, or its folded core is a
+            // prose word however spelled (`ménu.`,
+            // `re\u{301}sults.` stand like `menu.`,
+            // `results.`); a short/credential core
+            // (`«ab»`, `ab。`, `?abcd`, `ébcd.`,
+            // `e\u{301}bcd.`) is never shielded — the
+            // supplement judges it in segment position
+            // before this pass.
+            {
+                let preserve: Vec<char> = fold_view(tok, true).iter().map(|(_, _, c)| *c).collect();
+                let mut start = 0usize;
+                let mut end = preserve.len();
+                while start < end && sentence_punctuation_char(preserve[start]) {
+                    start += 1;
+                }
+                while end > start && sentence_punctuation_char(preserve[end - 1]) {
+                    end -= 1;
+                }
+                let core: String = preserve[start..end].iter().collect();
+                // Ordinary by the credential-segment
+                // core shape: a prose-shaped word or
+                // plain identifier (`results`, `menu`,
+                // `Btrfs`, `ext4`), never a short,
+                // upper-case, mixed-digit, or wildcard
+                // core (`ab`, `ZZAB`, `a1b2`, `ébcd`).
+                let identifier = core
+                    .find(|c: char| c.is_ascii_digit())
+                    .is_some_and(|split| {
+                        split > 0
+                            && core[..split].chars().all(|c| c.is_ascii_alphabetic())
+                            && core[split..].chars().all(|c| c.is_ascii_digit())
+                    });
+                let ordinary_core = core.len() >= 4
+                    && (identifier
+                        || (!core.chars().any(|c| c.is_ascii_digit())
+                            && !core.chars().skip(1).any(|c| c.is_ascii_uppercase())));
+                if (start > 0 || end < preserve.len())
+                    && core.chars().all(|c| c.is_ascii_alphanumeric() || c == '?')
+                    && ordinary_core
+                    && (!wildcard_bearing_core(&core, tok)
+                        || supplement_tail_is_prose(&core.to_ascii_lowercase()))
                 {
-                    out.push_str("[redacted]");
-                } else {
-                    let redacted_tok = redact_secret_inner(tok, depth, None);
-                    if redacted_tok != tok {
-                        // Whole-token redaction shrinks: emitting
-                        // it would pull beyond-cap tail material
-                        // (host/path after a long userinfo) into
-                        // the window. Replace whole instead.
-                        out.push_str("[redacted]");
-                    } else if tok.contains([
-                        ':', '@', '=', ';', '%', '?', '&', '#', '[', '<', '"', '\'', ',',
-                    ]) || secret_key(tok)
-                        || scheme_word(tok)
-                    {
-                        out.push_str("[redacted]");
-                    } else {
-                        out.extend(tok.chars().take(cap - offset));
-                    }
+                    let placeholder = ordinary_placeholder(
+                        tok.chars().count(),
+                        restores.len(),
+                        length_preserving,
+                        &placeholder_prefix,
+                        &sentinel,
+                        &absent_digits,
+                        &restores,
+                    )?;
+                    restores.push((placeholder.clone(), tok.to_string()));
+                    return Some(placeholder);
                 }
-                break;
             }
-        }
-        offset += tok_chars;
-        if redact_rest_of_line {
-            out.push_str("[redacted]");
-            continue;
-        }
-        if let Some(q) = redact_until_quote {
-            out.push_str("[redacted]");
-            if tok.contains(q) || pct_decode(tok).is_some_and(|d| d.contains(q)) {
-                redact_until_quote = None;
+            // Assignment parse by category: the whole
+            // label prefix before the first assignment
+            // separator, whatever compound separators or
+            // symbol/encoded material it carries
+            // (`x+host=menu`, `host-=menu`, `🔑=menu`,
+            // `ab%3dmenu`), value after the separator
+            // run. Exact whole-label metadata is the
+            // only exemption: protection is value-gated,
+            // so a credential-shaped value under a
+            // compound/trailing label (`host-=<secret>`)
+            // is never placeholder-shielded, while a
+            // benign value stands by value judgement.
+            let view = fold_view(tok, false);
+            let folded_chars: Vec<char> = view.iter().map(|(_, _, c)| *c).collect();
+            let Some(sep_start) = folded_chars
+                .iter()
+                .position(|c| assignment_separator_char(*c))
+            else {
+                return None;
+            };
+            let label: String = folded_chars[..sep_start].iter().collect();
+            if !label_has_material(&label) {
+                return None;
             }
-            continue;
-        }
-        // Percent-encoded token: decode for recognition.
-        // `password%3d<secret>`, `password%20%3A%20<secret>`,
-        // `Bearer%20<secret>`, `Digest%20response%3D..`,
-        // double-encoded spellings. The original spelling
-        // is kept only when the decoded form proves
-        // non-credential (`hello%20world`, `100%25off`);
-        // a decoded form that redacts, or that ends
-        // awaiting a value (`password%3A`, `Bearer%20`),
-        // drives the same state machine as plain text.
-        if depth < 3 {
-            if let Some(decoded) = decode_recognition(tok) {
-                if redact_next {
-                    if is_separator(&decoded) || is_marker(&decoded) {
-                        out.push_str(tok);
-                        continue;
-                    }
-                    if key_form(decoded.trim()) {
-                        out.push_str(tok);
-                        let kind = scheme_kind(&decoded);
-                        redact_next = !scheme_rest_of_line(kind);
-                        redact_rest_of_line = scheme_rest_of_line(kind);
-                        pending_secret_key =
-                            kind.is_none() && !decoded.trim_end().ends_with([':', '=']);
-                        continue;
-                    }
-                    out.push_str("[redacted]");
-                    redact_next = false;
-                    let kind = scheme_kind(&decoded);
-                    if scheme_rest_of_line(kind) || scheme_param_tail(decoded.trim(), kind) {
-                        redact_rest_of_line = true;
-                    } else if kind.is_some() && awaiting_tail(&decoded).0 {
-                        redact_next = true;
-                    } else {
-                        redact_until_quote = unclosed_quote(decoded.trim());
-                        redact_rest_of_line = true;
-                    }
-                    continue;
-                }
-                if pending_secret_key {
-                    pending_secret_key = false;
-                    if is_separator(&decoded) || is_marker(&decoded) {
-                        out.push_str(tok);
-                        redact_next = true;
-                        continue;
-                    }
-                    if key_form(decoded.trim()) {
-                        out.push_str(tok);
-                        let kind = scheme_kind(&decoded);
-                        redact_next = !scheme_rest_of_line(kind);
-                        redact_rest_of_line = scheme_rest_of_line(kind);
-                        pending_secret_key =
-                            kind.is_none() && !decoded.trim_end().ends_with([':', '=']);
-                        continue;
-                    }
-                    out.push_str("[redacted]");
-                    let kind = scheme_kind(decoded.trim_start_matches([':', '=']));
-                    if scheme_rest_of_line(kind) || scheme_param_tail(decoded.trim(), kind) {
-                        redact_rest_of_line = true;
-                    } else if kind.is_some() && awaiting_tail(&decoded).0 {
-                        redact_next = true;
-                    } else {
-                        redact_until_quote = unclosed_quote(decoded.trim_start_matches([':', '=']));
-                        redact_rest_of_line = true;
-                    }
-                    continue;
-                }
-                let redacted_decoded = redact_secret_inner(&decoded, depth + 1, None);
-                if redacted_decoded != decoded {
-                    out.push_str(&redacted_decoded);
-                    let (next, pending, line, quote) = awaiting_tail(&decoded);
-                    redact_next = next;
-                    pending_secret_key = pending;
-                    redact_rest_of_line = line;
-                    redact_until_quote = quote;
-                    continue;
-                }
-                let (next, pending, line, quote) = awaiting_tail(&decoded);
-                if next || pending || line || quote.is_some() {
-                    out.push_str(tok);
-                    redact_next = next;
-                    pending_secret_key = pending;
-                    redact_rest_of_line = line;
-                    redact_until_quote = quote;
-                    continue;
-                }
-                // Non-credential encoding: fall through and
-                // keep the original spelling.
+            // Compound joins beyond `-_.` (`x+host=menu`,
+            // `x/host=menu`) stand in the foundation
+            // judgement by their join class; placeholder-
+            // protecting them breaks that shape
+            // (`x+host=<digits>` redacts whole). The
+            // supplement already judges their secret
+            // values, so protection is only for label
+            // shapes the foundation over-redacts.
+            if label
+                .chars()
+                .any(|c| !label_material_char(c) && !matches!(c, '-' | '_' | '.'))
+            {
+                return None;
             }
-        }
-        if redact_next {
-            // A spaced separator (`password: : <secret>`,
-            // `Bearer ; <secret>`) or a planted marker is
-            // not the secret.
-            if is_separator(tok) || is_marker(tok) {
-                out.push_str(tok);
-                continue;
+            // Consume only assignment-class material (plus
+            // placement): a value beginning with other
+            // punctuation (`UUID=\u{1b}[31mred` after
+            // sanitizer escaping) is the value, not
+            // separator run.
+            let mut idx = sep_start;
+            while idx < folded_chars.len()
+                && (assignment_separator_char(folded_chars[idx])
+                    || placement_char(folded_chars[idx]))
+            {
+                idx += 1;
             }
-            if key_form(tok) {
-                out.push_str(tok);
-                let kind = scheme_kind(tok);
-                redact_next = !scheme_rest_of_line(kind);
-                redact_rest_of_line = scheme_rest_of_line(kind);
-                pending_secret_key = kind.is_none() && !tok.trim_end().ends_with([':', '=']);
-                continue;
+            if idx >= folded_chars.len() {
+                return None;
             }
-            out.push_str("[redacted]");
-            // "Authorization: Bearer <secret>": Bearer is
-            // itself redacted and the secret follows it,
-            // quoted or escaped spellings included. Digest
-            // parameters run to end of line.
-            let kind = scheme_kind(tok);
-            if scheme_rest_of_line(kind) || scheme_param_tail(tok, kind) {
-                redact_next = false;
-                redact_rest_of_line = true;
-            } else if kind.is_some() {
-                redact_next = true;
-            } else {
-                redact_next = false;
-                redact_until_quote = unclosed_quote(tok);
-                // Passphrase continuation: following tokens
-                // on the line are credential material too.
-                redact_rest_of_line = true;
+            let value_byte = view.get(idx).map(|(b, _, _)| *b).unwrap_or(tok.len());
+            let (key_raw, value_full) = tok.split_at(value_byte);
+            if label
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '?'))
+                .any(supplement_key_segment)
+            {
+                return None;
             }
-            continue;
-        }
-        // "password : value", "password = value",
-        // "--password <secret>": bare secret key, the
-        // value follows an optional spaced separator.
-        if pending_secret_key {
-            pending_secret_key = false;
-            if is_separator(tok) || is_marker(tok) {
-                out.push_str(tok);
-                redact_next = true;
-                continue;
+            let value_core_len = value_full
+                .trim_end_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '}' | '"' | '\''))
+                .len();
+            let (value, suffix) = value_full.split_at(value_core_len);
+            // Judge the decoded, cleaned value: control/
+            // format material inside an ordinary value
+            // (`UUID=<ESC>[31mred`) is display-escaped by
+            // sanitizers, not credential shape. A slash/
+            // at-led value is path/userinfo shape, never
+            // an ordinary assignment value to shield.
+            let cleaned_value: String = fold_view(value, true)
+                .iter()
+                .map(|(_, _, c)| *c)
+                .filter(|c| {
+                    !(c.is_control()
+                        || is_format_char(*c)
+                        || matches!(c, '[' | ']' | '\\' | '{' | '}'))
+                })
+                .collect();
+            if cleaned_value.starts_with(['/', '@']) {
+                return None;
             }
-            if key_form(tok) {
-                out.push_str(tok);
-                let kind = scheme_kind(tok);
-                redact_next = !scheme_rest_of_line(kind);
-                redact_rest_of_line = scheme_rest_of_line(kind);
-                pending_secret_key = kind.is_none() && !tok.trim_end().ends_with([':', '=']);
-                continue;
+            let exact_metadata = METADATA_KEYS.contains(&label.as_str());
+            if !exact_metadata && generic_credential_value(&cleaned_value) {
+                return None;
             }
-            if let Some(value) = tok.strip_prefix([':', '=']) {
-                if value.is_empty() {
-                    out.push_str(tok);
-                    redact_next = true;
-                    continue;
-                }
-                out.push_str(&tok[..tok.len() - value.len()]);
-                out.push_str("[redacted]");
-                let kind = scheme_kind(value);
-                if scheme_rest_of_line(kind) || scheme_param_tail(value, kind) {
-                    redact_rest_of_line = true;
-                } else if kind.is_some() {
-                    redact_next = true;
-                } else {
-                    redact_until_quote = unclosed_quote(value);
-                    // Even a marker value: a following token may
-                    // be the real secret a capped piece joined
-                    // (`password=[redacted] <secret>`).
-                    redact_rest_of_line = true;
-                }
-                continue;
+            // Benign-value ordinary judgement may look
+            // past trailing segment/badge material
+            // (`host-=server-01`, `host★=menu` render);
+            // the credential gate above is what keeps
+            // that from ever shielding a secret value.
+            let ordinary_key = label.trim_end_matches(|c: char| !label_core_char(c));
+            if !ordinary_assignment_value(ordinary_key, &cleaned_value) {
+                return None;
             }
-            out.push_str("[redacted]");
-            let kind = scheme_kind(tok);
-            if scheme_rest_of_line(kind) || scheme_param_tail(tok, kind) {
-                redact_rest_of_line = true;
-            } else if kind.is_some() {
-                redact_next = true;
-            } else {
-                redact_until_quote = unclosed_quote(tok);
-                redact_rest_of_line = true;
-            }
-            continue;
-        }
-        // Separator-joined scheme/auth token: the tail is
-        // credential material, never echoed verbatim.
-        if let Some((prefix, kind, tail)) = joined_auth(tok) {
-            if tail.is_empty() {
-                out.push_str(tok);
-                if scheme_rest_of_line(kind) {
-                    let next_tok = rest
-                        .trim_start()
-                        .split(char::is_whitespace)
-                        .next()
-                        .unwrap_or("");
-                    if next_tok.contains(['=', ',']) || next_tok.starts_with(['"', '\'']) {
-                        redact_rest_of_line = true;
-                    } else {
-                        redact_next = true;
-                    }
-                } else {
-                    redact_next = true;
-                }
-            } else {
-                out.push_str(&prefix);
-                out.push_str("[redacted]");
-                let (next, line, quote) = joined_state(kind, &tail);
-                redact_next = next;
-                redact_rest_of_line = line;
-                redact_until_quote = quote;
-            }
-            continue;
-        }
+            // Numeric placeholder: assignment/colon shapes
+            // with a numeric value stand in the foundation
+            // judgement (`host:8080`, `count=3`, `café=
+            // 9811`), where an alphabetic placeholder would
+            // itself read as a generic credential tail.
+            // Length-preserving mode: same char count as
+            // the value, so capped position-aware emission
+            // keeps original offsets (`UUID=1234-ABCD` in
+            // a capped window renders, not `[redacted]`),
+            // unique or refused (see `ordinary_placeholder`).
+            let placeholder = ordinary_placeholder(
+                value.chars().count(),
+                restores.len(),
+                length_preserving,
+                &placeholder_prefix,
+                &sentinel,
+                &absent_digits,
+                &restores,
+            )?;
+            restores.push((placeholder.clone(), value.to_string()));
+            Some(format!("{key_raw}{placeholder}{suffix}"))
+        })();
+        out.push_str(protected.as_deref().unwrap_or(tok));
+    }
+    (out, restores)
+}
 
-        // Separator-joined generic key: `password;<secret>`,
-        // `token/<secret>`, `api_key|<secret>`, fullwidth or
-        // format-char separators, path/query prefixed forms
-        // (`dir/password/<secret>`). `-_.` joins stay prose
-        // (`password-rotation`, `secret.txt`).
-        if let Some((prefix, tail)) = joined_key(tok) {
-            out.push_str(&prefix);
-            out.push_str("[redacted]");
-            redact_until_quote = unclosed_quote(&tail);
-            redact_rest_of_line = true;
-            continue;
-        }
-        let bare = tok.trim_end_matches(':');
-        if tok.ends_with(':') && secret_key(bare) {
-            out.push_str(tok);
-            redact_next = true;
-            continue;
-        }
-        // Bare auth scheme: `Bearer <secret>`,
-        // `Digest username="..", response=".."` (parameters
-        // to end of line; a lone following word is the
-        // credential). Basic falls through to the secret-key
-        // pending path (`basic` is a secret key segment).
-        if let Some(kind) = scheme_kind(tok) {
-            if scheme_rest_of_line(Some(kind)) {
-                out.push_str(tok);
-                let next_tok = rest
-                    .trim_start()
-                    .split(char::is_whitespace)
-                    .next()
-                    .unwrap_or("");
-                if next_tok.contains(['=', ',']) || next_tok.starts_with(['"', '\'']) {
-                    redact_rest_of_line = true;
-                } else {
-                    redact_next = true;
+/// Restore surviving placeholders in one pass: a
+/// per-placeholder replace over an assignment flood is
+/// quadratic. Placeholders are numeric; scan for digit
+/// runs and look each up.
+fn restore_placeholders(redacted: &str, restores: &[(String, String)]) -> String {
+    if restores.is_empty() {
+        return redacted.to_string();
+    }
+    let lookup: std::collections::HashMap<&str, &str> = restores
+        .iter()
+        .map(|(placeholder, original)| (placeholder.as_str(), original.as_str()))
+        .collect();
+    let max_placeholder = restores.iter().map(|(p, _)| p.len()).max().unwrap_or(0);
+    let first_chars: std::collections::HashSet<char> = restores
+        .iter()
+        .filter_map(|(p, _)| p.chars().next())
+        .collect();
+    let mut out = String::with_capacity(redacted.len());
+    let mut rest = redacted;
+    while !rest.is_empty() {
+        let first = rest.chars().next().unwrap_or('\0');
+        let mut hit: Option<(&str, &str)> = None;
+        if first_chars.contains(&first) {
+            // Longest placeholder prefixing this position
+            // (bounded length, hash lookup: linear over an
+            // assignment flood).
+            for len in (1..=rest.len().min(max_placeholder)).rev() {
+                if !rest.is_char_boundary(len) {
+                    continue;
                 }
-                continue;
-            }
-            if kind == "bearer" {
-                out.push_str(tok);
-                redact_next = true;
-                continue;
-            }
-        }
-        // "password:value" colon form. When the value is an
-        // auth scheme ("Authorization:Bearer <secret>"),
-        // the credential is the following token; Digest
-        // parameters run to end of line.
-        if let Some((key, value)) = tok.split_once(':') {
-            if secret_key(key) && !tok.contains("://") {
-                out.push_str(&format!("{key}:[redacted]"));
-                let kind = scheme_kind(value);
-                if scheme_rest_of_line(kind) || scheme_param_tail(value, kind) {
-                    redact_rest_of_line = true;
-                } else if kind.is_some() {
-                    redact_next = true;
-                } else {
-                    redact_until_quote = unclosed_quote(value);
-                    // Even a marker value: a following token may
-                    // be the real secret a capped piece joined
-                    // (`password=[redacted] <secret>`).
-                    redact_rest_of_line = true;
-                }
-                continue;
-            }
-        }
-        // "password = value" / "password= value": bare secret
-        // key, secret follows the separator.
-        if secret_key(tok.trim_end_matches('=')) && !tok.contains('=') {
-            pending_secret_key = true;
-        } else if tok.ends_with('=') && secret_key(tok.trim_end_matches('=')) {
-            out.push_str(tok);
-            redact_next = true;
-            continue;
-        }
-        // "Authorization=Bearer <secret>": the equals value
-        // is the scheme; the credential follows it. A quoted
-        // equals value may likewise span tokens.
-        if let Some(eq) = tok.find('=') {
-            let (before, value) = tok.split_at(eq);
-            let key = before
-                .rsplit(['?', '&', ';', ',', '#'])
-                .next()
-                .unwrap_or(before);
-            if secret_key(key) {
-                let kind = scheme_kind(&value[1..]);
-                if scheme_rest_of_line(kind) || scheme_param_tail(&value[1..], kind) {
-                    redact_rest_of_line = true;
-                } else if kind.is_some() {
-                    redact_next = true;
-                } else {
-                    redact_until_quote = unclosed_quote(&value[1..]);
-                    redact_rest_of_line = true;
+                if let Some(original) = lookup.get(&rest[..len]) {
+                    hit = Some((&rest[..len], original));
+                    break;
                 }
             }
         }
-        let redacted_tok = redact_token(tok);
-        if redacted_tok != tok || (tok.contains("[redacted]") && tok.contains(['@', '=', ':'])) {
-            // Credential-bearing token (userinfo/query/path
-            // secret, incl. already-redacted forms a capped
-            // piece produced): a whitespace continuation may
-            // be the rest of the passphrase / joined secret.
-            redact_rest_of_line = true;
+        match hit {
+            Some((placeholder, original)) => {
+                out.push_str(original);
+                rest = &rest[placeholder.len()..];
+            }
+            None => {
+                let ch_len = first.len_utf8();
+                out.push_str(&rest[..ch_len]);
+                rest = &rest[ch_len..];
+            }
         }
-        out.push_str(&redacted_tok);
     }
     out
+}
+
+/// Shared-engine redaction with the recovery supplement:
+/// supplement, foundation (ordinary assignments
+/// placeholder-protected), supplement again (a foundation
+/// pass can expose a joined tail it kept, and a supplement
+/// marker must not shield a following secret from the
+/// foundation — its planted-marker judgement covers that).
+/// Benign text keeps its exact original spelling,
+/// control/format characters included: the foundation
+/// strips those for judgement, and recovery sanitizers
+/// escape them at display, so dropping them here would
+/// change benign rendering (`a<ESC>[31mb`).
+fn redact_engine(text: &str) -> String {
+    let supplemented = supplement_redact(text);
+    let (protected, restores) = protect_ordinary_assignments(&supplemented);
+    let mut redacted = foundation_redactor().redact(&protected);
+    redacted = restore_placeholders(&redacted, &restores);
+    let cleaned: String = supplemented
+        .chars()
+        .filter(|c| !((c.is_control() && !matches!(c, '\n' | '\t' | '\r')) || is_format_char(*c)))
+        .collect();
+    if redacted == cleaned {
+        return supplemented;
+    }
+    let again = supplement_redact(&redacted);
+    if again != redacted {
+        foundation_redactor().redact(&again)
+    } else {
+        redacted
+    }
+}
+
+/// Display/`contains_secret`/capped parity judgement: a
+/// text is secret-bearing exactly when the display sink
+/// would change it (protected ordinary assignments and
+/// benign control/format text stand in every sink).
+pub(crate) fn contains_secret_text(text: &str) -> bool {
+    redact_engine(text) != text
 }
 
 /// Redact `s` for a `cap`-char display window, by
@@ -1837,17 +5037,62 @@ fn redact_secret_inner(s: &str, depth: u8, cap: Option<usize>) -> String {
 /// (second straddle). Returns the redacted head and
 /// whether the original continued past the cap.
 pub(crate) fn redact_capped_head(s: &str, cap: usize) -> (String, bool) {
-    let wide: String = s.chars().take(cap + 4096).collect();
-    let beyond = s.chars().take(cap + 1).count() > cap;
-    (redact_secret_inner(&wide, 0, Some(cap)), beyond)
+    let beyond = s.chars().take(cap.saturating_add(1)).count() > cap;
+    if cap == 0 {
+        return (String::new(), beyond || !s.is_empty());
+    }
+    if !beyond {
+        return (redact_engine(s), false);
+    }
+    // Foundation capped redaction is position-aware over a
+    // `cap + 4096` wide window: only material whose
+    // original offset lies inside the cap is emitted, so
+    // shrinkage cannot pull wide-head tail fragments in.
+    // Its ellipsis is stripped here; callers mark
+    // truncation in their own style from `beyond`.
+    // Ordinary assignments placeholder-protected over the
+    // wide head with length-preserving placeholders, so
+    // capped ordinary metadata (`UUID=1234-ABCD`,
+    // bracket-host URLs) renders exactly as uncapped
+    // display does, at the same offsets.
+    let wide: String = s.chars().take(cap.saturating_add(4096)).collect();
+    // Judge the wide head with the full supplement before
+    // emitting the cap window (length-preserving mask):
+    // supplement-judging only the capped fragment let a
+    // straddling generic secret render its head fragment
+    // (`colleague: ZZ…` at cap 24).
+    let wide = supplement_masked_wide(&wide);
+    let (protected, restores) = protect_ordinary_assignments_mode(&wide, true);
+    // Foundation capped emission reserves the last kept
+    // char for its ellipsis; ask for cap+1 and truncate
+    // to cap so callers keep exactly `cap` chars of head
+    // (their own truncation marker follows).
+    let head = foundation_redactor().redact_capped(&protected, cap.saturating_add(1));
+    let head = head.strip_suffix('\u{2026}').unwrap_or(&head);
+    let head: String = head.chars().take(cap).collect();
+    let head = restore_placeholders(&head, &restores);
+    // Supplement shapes straddling the cap (`password-secr`
+    // fragment inside the window) judge on the capped
+    // fragment; supplement only removes material, so no
+    // beyond-cap text can be pulled in by shrinkage.
+    let supplemented = supplement_redact(&head);
+    let head = if supplemented != head {
+        foundation_redactor().redact(&supplemented)
+    } else {
+        head
+    };
+    (head, true)
 }
 
 /// `prefix + s` variant without cloning all of `s`.
 fn redact_capped_prefixed(prefix: &str, s: &str, cap: usize) -> (String, bool) {
-    let room = cap + 4096usize.saturating_sub(prefix.chars().count());
+    let room = cap
+        .saturating_add(4096)
+        .saturating_sub(prefix.chars().count());
     let wide = format!("{prefix}{}", s.chars().take(room).collect::<String>());
-    let beyond = prefix.chars().count() + s.chars().take(cap + 1).count() > cap;
-    (redact_secret_inner(&wide, 0, Some(cap)), beyond)
+    let beyond = prefix.chars().count() + s.chars().take(cap.saturating_add(1)).count() > cap;
+    let (head, _) = redact_capped_head(&wide, cap);
+    (head, beyond)
 }
 
 /// Redact-then-cap for echoed caller/scan text (error
@@ -3806,99 +7051,61 @@ pub fn validate_label(label: &str) -> Result<String, String> {
     // ("password rotation") is the one exception: a bare
     // secret key followed only by prose words stays, a bare
     // key followed by anything else is a credential label.
-    let prose_after_key = {
-        let mut words = label.split_whitespace();
-        match (words.next(), words.next()) {
-            (Some(first), Some(second)) => {
-                let key_word = [
-                    "password",
-                    "passwd",
-                    "passphrase",
-                    "token",
-                    "secret",
-                    "credential",
-                    "credentials",
-                    "pin",
-                    "otp",
-                    "passcode",
-                ]
-                .iter()
-                .any(|k| first.eq_ignore_ascii_case(k));
-                let prose = [
-                    "rotation",
-                    "policy",
-                    "update",
-                    "change",
-                    "manager",
-                    "entry",
-                    "ring",
-                    "reset",
-                    "recovery",
-                    "check",
-                    "audit",
-                    "hygiene",
-                    "expiry",
-                    "expiration",
-                    "age",
-                    "strength",
-                ]
-                .iter()
-                .any(|w| second.eq_ignore_ascii_case(w));
-                key_word && prose
-            }
-            _ => false,
-        }
-    };
-    if !prose_after_key && redact_secret_text(label) != label {
+    // Folded judgement: non-ASCII spellings of a key or
+    // prose word (`pässword rotation`, `password－…`)
+    // judge as their ASCII names, by category.
+    // Folded words judge minus leading/trailing
+    // badge material of any category: a
+    // prose-exception or bare key head spelled
+    // `monkey,`, `monkey.`, `author,`, `monkey★`,
+    // `password★` (or encoded `monkey%2c`) is the
+    // same head word, never a spelling that shields
+    // its follower.
+    let folded_words: Vec<String> = label
+        .split_whitespace()
+        .map(|w| {
+            folded_text(w)
+                .trim_matches(|c: char| !label_core_char(c))
+                .to_string()
+        })
+        .collect();
+    let prose_after_key = folded_words.len() >= 2
+        && supplement_bare_key_word(&folded_words[0])
+        && folded_words[1..]
+            .iter()
+            .all(|w| PROSE_WORDS.contains(&w.as_str()));
+    // Prose-exception head (`monkey`, `author`) stands
+    // only by follower shape: a credential-shaped
+    // follower (`monkey ZZSECRETZZ`) is a credential
+    // label, prose (`monkey business`) stays.
+    if folded_words.len() >= 2
+        && PROSE_EXCEPTION_WORDS.contains(&folded_words[0].as_str())
+        && folded_words[1..]
+            .iter()
+            .any(|w| generic_credential_value(w))
+    {
         return Err("Label must not contain a credential or secret value.".into());
     }
-    // Hyphen/underscore/dot joins are prose in free text
-    // (`bearer-token`) but a label is retained metadata:
-    // `password-<secret>` / `Bearer-<secret>` refuse.
-    if label.split_whitespace().any(|t| {
-        let lower = t.to_ascii_lowercase();
-        [
-            "password",
-            "passwd",
-            "passphrase",
-            "token",
-            "secret",
-            "bearer",
-            "basic",
-            "digest",
-            "negotiate",
-            "ntlm",
-            "api-key",
-            "api_key",
-        ]
-        .iter()
-        .any(|k| {
-            lower.strip_prefix(k).is_some_and(|rest| {
-                rest.len() > 1
-                    && rest.starts_with(['-', '_', '.'])
-                    && rest[1..].chars().any(|c| c.is_ascii_alphanumeric())
-                    && !matches!(
-                        &rest[1..],
-                        "rotation"
-                            | "policy"
-                            | "update"
-                            | "change"
-                            | "manager"
-                            | "entry"
-                            | "ring"
-                            | "reset"
-                            | "recovery"
-                            | "check"
-                            | "audit"
-                            | "hygiene"
-                            | "expiry"
-                            | "expiration"
-                            | "age"
-                            | "strength"
-                    )
-            })
-        })
-    }) {
+    if !prose_after_key && contains_secret_text(label) {
+        return Err("Label must not contain a credential or secret value.".into());
+    }
+    // A bare secret key followed by any non-prose word is
+    // a credential label even when free-text redaction
+    // would let the phrase stand (`password rotation
+    // extra`): the label is retained metadata.
+    if folded_words.len() >= 2 && supplement_bare_key_word(&folded_words[0]) && !prose_after_key {
+        return Err("Label must not contain a credential or secret value.".into());
+    }
+    // Joined forms are prose in free text (`bearer-token`)
+    // but a label is retained metadata: a secret-key
+    // segment joined to a non-prose tail by any separator
+    // (`password-<secret>`, `pässword_<secret>`,
+    // `password－<secret>`) refuses, through the same
+    // supplement judgement the display sink uses.
+    if label
+        .split_whitespace()
+        .any(|tok| supplement_token(tok) != tok)
+    {
         return Err("Label must not contain a credential or secret value.".into());
     }
     Ok(label.to_string())
@@ -5339,6 +8546,7 @@ pub fn recommendations(state: &RecoveryState, now_unix: i64) -> Vec<String> {
 fn csv_fields_cross_checked(fields: &[&str]) -> Vec<String> {
     let mut out = Vec::with_capacity(fields.len());
     let mut redact_next = false;
+    let mut prev_head: Option<String> = None;
     for f in fields {
         if redact_next {
             // Every later field in the row: rendered order
@@ -5347,9 +8555,31 @@ fn csv_fields_cross_checked(fields: &[&str]) -> Vec<String> {
             out.push(csv_field("[redacted]"));
             continue;
         }
-        let probe = format!("{} PROBEVALUE", f.trim());
-        redact_next =
-            redact_secret_text(&probe) != probe && redact_secret_text(f.trim()) == f.trim();
+        // Bounded probe head: a fabricated multi-MB field
+        // must not be cloned/scanned whole to judge whether
+        // it awaits a value in the next field. The probe
+        // token is credential-shaped; if composing it after
+        // the field redacts it, the field is a bare
+        // key/scheme/label awaiting its value (`password`,
+        // `password:`, `Authorization: Digest`,
+        // `colleague:`), and later fields are that value.
+        let head: String = f.trim().chars().take(4096).collect();
+        let probe = format!("{head} PROBEVALUE987654321");
+        // Composition with the previous field: a leading
+        // separator field (`+`, `host:`, …) or a bare
+        // label plus separator field (`colleague`, `=`,
+        // …) awaits its value exactly like the spaced
+        // spelling read whole.
+        let composed = prev_head
+            .as_ref()
+            .map(|prev| format!("{prev} {head} PROBEVALUE987654321"));
+        let bare_marker = head == "[redacted]";
+        redact_next = bare_marker
+            || supplement_marker_credential(&head)
+            || !redact_secret_text(&probe).contains("PROBEVALUE987654321")
+            || composed
+                .is_some_and(|probe| !redact_secret_text(&probe).contains("PROBEVALUE987654321"));
+        prev_head = Some(head);
         out.push(csv_field(f));
     }
     out
@@ -9236,5 +12466,2751 @@ mod residuals3_tests {
         state.points[0].description = SECRET.into();
         let csv = export_inventory_csv(&state);
         assert!(!csv.contains(SECRET), "{csv}");
+    }
+}
+
+#[cfg(test)]
+mod redact_migration_tests {
+    use super::*;
+    const SECRET: &str = "ZZSECRETZZ";
+
+    #[test]
+    fn prefix_joined_url_and_path_tails_redact() {
+        // The old `prefix_clean` expiry: earlier material in
+        // the token must not shield a joined tail.
+        for raw in [
+            format!("https://user:{SECRET}@host/password-{SECRET}"),
+            format!("https://host/password-{SECRET}"),
+            format!("https://host/password_{SECRET}"),
+            format!("https://host/password.{SECRET}"),
+            format!("https://host/password+{SECRET}"),
+            format!("dir/password-{SECRET}"),
+            format!("host/password.{SECRET}"),
+            format!("password-{SECRET}"),
+            format!("token_{SECRET}"),
+        ] {
+            let out = redact_secret_text(&raw);
+            assert!(!out.contains(SECRET), "{raw} -> {out}");
+            assert!(contains_secret_text(&raw), "{raw}");
+            assert!(!redact_capped_text(&raw, 300).contains(SECRET), "{raw}");
+        }
+        // Prose joins stand in every sink.
+        for benign in [
+            "password-rotation",
+            "secret.txt",
+            "token-ring",
+            "bearer-token",
+            "basic-education",
+            "https://host/password-rotation",
+        ] {
+            assert_eq!(redact_secret_text(benign), benign);
+            assert!(!contains_secret_text(benign), "{benign}");
+            assert_eq!(redact_capped_text(benign, 300), benign);
+        }
+    }
+
+    #[test]
+    fn nonascii_folded_keys_and_benign_neighbours() {
+        for raw in [
+            format!("pässword={SECRET}"),
+            format!("passwörd: {SECRET}"),
+            format!("pässword {SECRET}"),
+            format!("pässword-{SECRET}"),
+            format!("password－{SECRET}"),
+            format!("ｐａｓｓｗｏｒｄ={SECRET}"),
+        ] {
+            assert!(!redact_secret_text(&raw).contains(SECRET), "{raw}");
+            assert!(contains_secret_text(&raw), "{raw}");
+            assert!(!redact_capped_text(&raw, 300).contains(SECRET), "{raw}");
+        }
+        for benign in ["café=menu", "résumé: update", "naïve=paris"] {
+            assert_eq!(redact_secret_text(benign), benign);
+            assert!(!contains_secret_text(benign), "{benign}");
+        }
+    }
+
+    #[test]
+    fn generic_assignment_and_marker_continuation() {
+        for raw in [
+            format!("colleague={SECRET}"),
+            format!("colleague: {SECRET}"),
+            "alice:bb".to_string(),
+            format!("password=[redacted] {SECRET}"),
+            format!("user:[redacted]@host {SECRET}"),
+            format!("https://user:[redacted]@host {SECRET}"),
+            format!("Authorization: Digest {SECRET}"),
+            format!("Authorization: \"Bearer\" {SECRET}"),
+        ] {
+            assert!(!redact_secret_text(&raw).contains(SECRET), "{raw}");
+            assert!(contains_secret_text(&raw), "{raw}");
+        }
+        for benign in [
+            "name: alice",
+            "host: server-01",
+            "time: 12:30",
+            "version=1.2.3",
+            "model=iphone15",
+            "team=k8s",
+            "test=pass",
+            "status [redacted] ok",
+            "UUID=1234-ABCD",
+            "LABEL=Crabby",
+            "snapper:1",
+            "https://[::1]:8080/path",
+            "https://host/path",
+            "10.0.0.1:/srv/root",
+            "nfs:10.0.0.1:/srv/root",
+        ] {
+            assert_eq!(redact_secret_text(benign), benign, "{benign}");
+            assert!(!contains_secret_text(benign), "{benign}");
+            assert_eq!(redact_capped_text(benign, 300), benign, "{benign}");
+        }
+    }
+
+    #[test]
+    fn capped_ordinary_and_straddle_parity() {
+        // Ordinary metadata renders in a capped window
+        // exactly as uncapped, even with material beyond.
+        let raw = format!(
+            "UUID=1234-ABCD host=server-01 https://[::1]:8080/path {}",
+            "x".repeat(500)
+        );
+        let capped = redact_capped_text(&raw, 300);
+        assert!(capped.contains("UUID=1234-ABCD"), "{capped}");
+        assert!(capped.contains("host=server-01"), "{capped}");
+        assert!(capped.contains("https://[::1]:8080/path"), "{capped}");
+        // Joined secret straddling the cap never leaks its
+        // tail fragment, and shrinkage pulls nothing in.
+        let raw = format!("{} password-{SECRET} LEAKFRAG", "x".repeat(290));
+        let capped = redact_capped_text(&raw, 300);
+        assert!(!capped.contains(SECRET), "{capped}");
+        assert!(!capped.contains("LEAKFRAG"), "{capped}");
+        let raw = format!("password-{} LEAKFRAG beta", "x".repeat(4000));
+        assert!(!redact_capped_text(&raw, 128).contains("LEAKFRAG"));
+        assert!(!redacted_capped(&raw, 128).contains("LEAKFRAG"));
+        assert!(!csv_field(&raw).contains("LEAKFRAG"));
+    }
+
+    #[test]
+    fn validate_label_folded_joined_and_flood() {
+        for bad in [
+            format!("password-{SECRET}"),
+            format!("pässword-{SECRET}"),
+            format!("password－{SECRET}"),
+            format!("Bearer_{SECRET}"),
+            format!("password rotation {SECRET}"),
+            format!("colleague={SECRET}"),
+            "alice:bb".to_string(),
+        ] {
+            assert!(validate_label(&bad).is_err(), "{bad}");
+        }
+        for good in [
+            "password rotation",
+            "pässword rotation",
+            "before update",
+            "100% backup",
+            "café menu",
+            "weekly snapshot",
+        ] {
+            assert!(validate_label(good).is_ok(), "{good}");
+        }
+        // Floods refuse from the bounded head.
+        assert!(validate_label(&" ".repeat(1_000_000)).is_err());
+        assert!(validate_label(&"a".repeat(1_000_000)).is_err());
+        assert!(validate_label(&format!("password-{}", "x".repeat(100_000))).is_err());
+    }
+
+    #[test]
+    fn csv_cross_field_variants() {
+        for fields in [
+            vec!["password", SECRET],
+            vec!["password:", SECRET],
+            vec!["Authorization: Digest", SECRET],
+            vec!["colleague:", SECRET],
+            vec!["[redacted]", SECRET],
+            vec!["password", ":", SECRET],
+            vec!["Bearer", SECRET],
+        ] {
+            let out = csv_fields_cross_checked(&fields);
+            assert!(
+                !out.iter().any(|f| f.contains(SECRET)),
+                "{fields:?} -> {out:?}"
+            );
+        }
+        // Ordinary rows stand.
+        let out = csv_fields_cross_checked(&["provider", "snapper", "weekly"]);
+        assert_eq!(out, vec!["provider", "snapper", "weekly"]);
+        // A huge field is probed from its bounded head.
+        let huge = "x".repeat(1_000_000);
+        let out = csv_fields_cross_checked(&[&huge, "ok"]);
+        assert!(out[0].chars().count() < 1100);
+    }
+
+    #[test]
+    fn remy_2481_panic_generic_compound_cap_placeholder() {
+        // Panic: multibyte separator in a label word must
+        // judge on chars, never byte-slice inside a char.
+        for bad in [
+            "y∷a123 y=1e2 alice:bb",
+            "yːa123 y=1e2 alice:bb",
+            "theme∷dark∷1a y=1e2 alice:bb",
+            "collègue=ZZSECRETZZ",
+        ] {
+            assert!(validate_label(bad).is_err(), "{bad}");
+        }
+        // Non-ASCII generic label, compound joined keys
+        // (short key, long qualifier), and generic
+        // label/separator/value shapes: one judgement in
+        // every sink.
+        let long_qualifier = format!("{}password-{SECRET}", "q".repeat(30));
+        for raw in [
+            format!("collègue={SECRET}"),
+            format!("naïve={SECRET}"),
+            format!("café={SECRET}"),
+            format!("collègue: {SECRET}"),
+            format!("café: {SECRET}"),
+            format!("xpin-{SECRET}"),
+            format!("myotp-{SECRET}"),
+            format!("xauth-{SECRET}"),
+            long_qualifier,
+            format!("colleague1={SECRET}"),
+            format!("colleague-x={SECRET}"),
+            format!("colleague={SECRET}/path"),
+            format!("colleagueː{SECRET}"),
+            "colleague=bb".to_string(),
+            "colleague: bb".to_string(),
+            format!("monkey-{SECRET}"),
+            format!("turnkey-{SECRET}"),
+            format!("collègueː{SECRET}"),
+            format!("colleague = {SECRET}"),
+            format!("café = {SECRET}"),
+            format!("xpin: {SECRET}"),
+            "colleague=ZZAB".to_string(),
+            "café=a1b2".to_string(),
+        ] {
+            assert!(
+                !redact_secret_text(&raw).contains(SECRET),
+                "{raw} -> {}",
+                redact_secret_text(&raw)
+            );
+            assert!(!redact_secret_text(&raw).contains("bb"), "{raw}");
+            assert!(contains_secret_text(&raw), "{raw}");
+            assert!(!redact_capped_text(&raw, 300).contains(SECRET), "{raw}");
+            assert!(validate_label(&raw).is_err(), "{raw}");
+        }
+        // Benign neighbours stand by value judgement.
+        for benign in [
+            "café=menu",
+            "naïve=paris",
+            "collègue=menu",
+            "café: menu",
+            "test=pass",
+            "colleague=menu",
+            "visible=false",
+            "caféːmenu",
+            "colleague=abcd",
+            "monkey business",
+            "turnkey solution",
+            "author notes",
+        ] {
+            assert_eq!(redact_secret_text(benign), benign, "{benign}");
+            assert!(!contains_secret_text(benign), "{benign}");
+            assert_eq!(redact_capped_text(benign, 300), benign, "{benign}");
+            assert!(validate_label(benign).is_ok(), "{benign}");
+        }
+        // Cap-straddle: generic secret judged whole on the
+        // wide head, no fragment inside the window.
+        for cap in [18usize, 24, 32, 64] {
+            for raw in [
+                format!("0123456789 colleague: {SECRET} tail tail tail"),
+                format!("0123456789 colleague={SECRET} tail tail tail"),
+                format!("0123456789 collègue={SECRET} tail tail tail"),
+                format!("0123456789 xpin-{SECRET} tail tail tail"),
+            ] {
+                let capped = redact_capped_text(&raw, cap);
+                assert!(!capped.contains("ZZ"), "cap {cap} {raw} -> {capped}");
+            }
+        }
+        // Capped placeholder identity: many same-length
+        // short ordinary values restore as themselves,
+        // never swapped.
+        let mut raw = String::new();
+        for c in 'a'..='z' {
+            raw.push_str(&format!("host={c} "));
+        }
+        raw.push_str(&"x".repeat(500));
+        let capped = redact_capped_text(&raw, 300);
+        for c in 'a'..='z' {
+            assert!(capped.contains(&format!("host={c} ")), "{capped}");
+        }
+        let mut raw = String::new();
+        for i in 0..20 {
+            raw.push_str(&format!("host=a{} ", (b'a' + i) as char));
+        }
+        raw.push_str(&"x".repeat(500));
+        let capped = redact_capped_text(&raw, 300);
+        for i in 0..20 {
+            assert!(
+                capped.contains(&format!("host=a{} ", (b'a' + i) as char)),
+                "{capped}"
+            );
+        }
+        // Placeholder-shaped original digit text is not
+        // restored over: sentinel absent from the text.
+        let raw = format!("500000000 host=ab host=cd {}", "x".repeat(500));
+        let capped = redact_capped_text(&raw, 300);
+        assert!(capped.contains("500000000 host=ab host=cd"), "{capped}");
+        // Documented metadata exemption, sink-pinned:
+        // display stands, label refuses (brackets).
+        let raw = format!("host=[{SECRET}]");
+        assert_eq!(redact_secret_text(&raw), raw);
+        assert!(validate_label(&raw).is_err());
+        // CSV cross-field parity for the new label shapes.
+        for fields in [
+            vec!["collègue:", SECRET],
+            vec!["xpin", SECRET],
+            vec!["colleague1:", SECRET],
+        ] {
+            let out = csv_fields_cross_checked(&fields);
+            assert!(
+                !out.iter().any(|f| f.contains(SECRET)),
+                "{fields:?} -> {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remy_2483_flood_short_label_metadata_segment() {
+        // Placeholder-prefix flood: prefix-shaped text
+        // must not make placeholder choice quadratic.
+        let raw = format!(
+            "987654321{} host=server-01 uuid=1234-abcd",
+            "9".repeat(60_000)
+        );
+        let start = std::time::Instant::now();
+        let out = redact_secret_text(&raw);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "prefix flood took {:?}",
+            start.elapsed()
+        );
+        assert!(out.contains("host=server-01"), "{out:.200}");
+        assert!(out.contains("uuid=1234-abcd"), "{out:.200}");
+        let capped = redact_capped_text(&raw, 300);
+        assert!(!capped.contains(SECRET), "{capped}");
+        // Short generic labels judge by value category at
+        // any label length/script, every sink.
+        for raw in [
+            format!("ab={SECRET}"),
+            format!("xy={SECRET}"),
+            format!("x={SECRET}"),
+            format!("ab: {SECRET}"),
+            format!("xy: {SECRET}"),
+            format!("同事={SECRET}"),
+            format!("同={SECRET}"),
+            format!("ab = {SECRET}"),
+            format!("x: {SECRET}"),
+            "ab=bb".to_string(),
+            format!("a={SECRET}/path"),
+            format!("abː{SECRET}"),
+        ] {
+            assert!(
+                !redact_secret_text(&raw).contains(SECRET),
+                "{raw} -> {}",
+                redact_secret_text(&raw)
+            );
+            assert!(contains_secret_text(&raw), "{raw}");
+            assert!(!redact_capped_text(&raw, 300).contains(SECRET), "{raw}");
+            assert!(validate_label(&raw).is_err(), "{raw}");
+        }
+        // Metadata exemption is exact-key only: compound
+        // labels containing a metadata segment judge
+        // generically in every sink.
+        for raw in [
+            format!("x-host={SECRET}"),
+            format!("host-x={SECRET}"),
+            format!("my-host={SECRET}"),
+            format!("uuid-x={SECRET}"),
+            format!("label-x={SECRET}"),
+            format!("x-label={SECRET}"),
+            format!("x-host: {SECRET}"),
+            format!("host-x: {SECRET}"),
+            format!("myuuid={SECRET}"),
+            format!("hosts={SECRET}"),
+            format!("host_name={SECRET}"),
+            format!("x_host={SECRET}"),
+        ] {
+            assert!(
+                !redact_secret_text(&raw).contains(SECRET),
+                "{raw} -> {}",
+                redact_secret_text(&raw)
+            );
+            assert!(contains_secret_text(&raw), "{raw}");
+            assert!(!redact_capped_text(&raw, 300).contains(SECRET), "{raw}");
+            assert!(validate_label(&raw).is_err(), "{raw}");
+        }
+        // Exact metadata keys keep the documented
+        // exemption; benign short/compound labels stand
+        // by value judgement.
+        for benign in [
+            "ab=menu",
+            "x=menu",
+            "x=1",
+            "ab: menu",
+            "同事=menu",
+            "host=server-01",
+            "uuid=1234-abcd",
+            "x-host=menu",
+            "host-x=menu",
+            "monkey business",
+            "author notes",
+        ] {
+            assert_eq!(redact_secret_text(benign), benign, "{benign}");
+            assert!(!contains_secret_text(benign), "{benign}");
+            assert_eq!(redact_capped_text(benign, 300), benign, "{benign}");
+            assert!(validate_label(benign).is_ok(), "{benign}");
+        }
+        // Prose-exception head shields no credential
+        // follower in a label.
+        for bad in [
+            format!("monkey {SECRET}"),
+            format!("donkey {SECRET}"),
+            format!("author {SECRET}"),
+            format!("turnkey {SECRET}"),
+            format!("hockey {SECRET}"),
+        ] {
+            assert!(validate_label(&bad).is_err(), "{bad}");
+        }
+        for cap in [18usize, 24, 32] {
+            for raw in [
+                format!("0123456789 ab: {SECRET} tail tail tail"),
+                format!("0123456789 x-host={SECRET} tail tail tail"),
+            ] {
+                let capped = redact_capped_text(&raw, cap);
+                assert!(!capped.contains("ZZ"), "cap {cap} {raw} -> {capped}");
+            }
+        }
+        // CSV cross-field parity for short/compound labels.
+        for fields in [
+            vec!["ab:", SECRET],
+            vec!["x-host:", SECRET],
+            vec!["同事:", SECRET],
+        ] {
+            let out = csv_fields_cross_checked(&fields);
+            assert!(
+                !out.iter().any(|f| f.contains(SECRET)),
+                "{fields:?} -> {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remy_2486_compound_generic_prose() {
+        // Compound label separators judge generatively:
+        // every separator category, encoded joins, and
+        // trailing empty segments are generic labels,
+        // never exact-metadata inheritance.
+        for raw in [
+            format!("x+host={SECRET}"),
+            format!("host+x={SECRET}"),
+            format!("x/host={SECRET}"),
+            format!("host/x={SECRET}"),
+            format!("x%host={SECRET}"),
+            format!("host%x={SECRET}"),
+            format!("x~host={SECRET}"),
+            format!("x#host={SECRET}"),
+            format!("x|host={SECRET}"),
+            format!("colleague+host={SECRET}"),
+            format!("colleague/host={SECRET}"),
+            format!("colleague%host={SECRET}"),
+            format!("x%2dhost={SECRET}"),
+            format!("x%5fhost={SECRET}"),
+            format!("host%2dx={SECRET}"),
+            format!("x%252dhost={SECRET}"),
+            format!("x＋host={SECRET}"),
+            format!("x％host={SECRET}"),
+            format!("host-={SECRET}"),
+            format!("host.={SECRET}"),
+            format!("host_={SECRET}"),
+            format!("host--={SECRET}"),
+            format!("uuid-={SECRET}"),
+            format!("x+host: {SECRET}"),
+            format!("x/host: {SECRET}"),
+            format!("host-: {SECRET}"),
+            format!("x+host = {SECRET}"),
+            format!("host- = {SECRET}"),
+            // Generic separator spellings: fullwidth
+            // percent, encoded/entity/escape equals.
+            format!("ab％{SECRET}"),
+            format!("colleague％{SECRET}"),
+            format!("ab%3d{SECRET}"),
+            format!("colleague%3d{SECRET}"),
+            format!("ab%253d{SECRET}"),
+            format!("ab&#61;{SECRET}"),
+            format!("ab&#x3d;{SECRET}"),
+            format!("ab&equals;{SECRET}"),
+            format!("ab\\u003d{SECRET}"),
+            format!("ab\\x3d{SECRET}"),
+            format!("ab％ {SECRET}"),
+            format!("ab꞉{SECRET}"),
+            format!("ab꞊{SECRET}"),
+            format!("ab︓{SECRET}"),
+            format!("ab%3d {SECRET}"),
+            // Symbol-only label material.
+            format!("🔑={SECRET}"),
+            format!("★={SECRET}"),
+            format!("🔑🔑={SECRET}"),
+            format!("★ab={SECRET}"),
+            format!("ab★={SECRET}"),
+            format!("🔑: {SECRET}"),
+            format!("★ab: {SECRET}"),
+            format!("🔑 = {SECRET}"),
+            // Chained splits cannot hide a long tail.
+            format!("colleague:host={SECRET}"),
+            format!("host=server={SECRET}"),
+        ] {
+            assert!(
+                !redact_secret_text(&raw).contains(SECRET),
+                "{raw} -> {}",
+                redact_secret_text(&raw)
+            );
+            assert!(contains_secret_text(&raw), "{raw}");
+            assert!(!redact_capped_text(&raw, 300).contains(SECRET), "{raw}");
+            assert!(validate_label(&raw).is_err(), "{raw}");
+        }
+        // Benign neighbours stand by value judgement,
+        // exact metadata (folded spellings included) by
+        // the documented exemption.
+        for benign in [
+            "host-=menu",
+            "host-=server-01",
+            "x+host=menu",
+            "x/host=menu",
+            "colleague+host=menu",
+            "x%host=menu",
+            "ab％menu",
+            "ab%3dmenu",
+            "🔑=menu",
+            "★=menu",
+            "★ab=menu",
+            "monkey business",
+            "monkey: business",
+            "monkey, business",
+            "theme=dark=1a",
+            "https://example.com/path",
+            "12:30",
+            "host:8080",
+            "HOST=server-01",
+            "ｈｏｓｔ=server-01",
+            "100%25off today",
+            "sale%natural",
+            "hello%20world",
+        ] {
+            assert_eq!(redact_secret_text(benign), benign, "{benign}");
+            assert!(!contains_secret_text(benign), "{benign}");
+            assert_eq!(redact_capped_text(benign, 300), benign, "{benign}");
+            assert!(validate_label(benign).is_ok(), "{benign}");
+        }
+        // Composed prose lines stand in display/capped
+        // (parenthetical asides and closing placement
+        // are not spaced labels awaiting a value).
+        for benign in [
+            "protected) \u{b7} SAMPLE DATA",
+            "Sample data (--demo): it is not measured",
+        ] {
+            assert_eq!(redact_secret_text(benign), benign, "{benign}");
+            assert!(!contains_secret_text(benign), "{benign}");
+            assert_eq!(redact_capped_text(benign, 300), benign, "{benign}");
+        }
+        // Exact-metadata exemption, folded spellings
+        // pinned explicit (chief call): display stands.
+        for raw in [
+            format!("HOST={SECRET}"),
+            format!("ｈｏｓｔ={SECRET}"),
+            format!("host%3d{SECRET}"),
+        ] {
+            assert_eq!(redact_secret_text(&raw), raw, "{raw}");
+            assert!(!contains_secret_text(&raw), "{raw}");
+        }
+        // Prose-exception head minus trailing punctuation
+        // shields no credential follower in a label;
+        // display stands as with the bare spelling.
+        for bad in [
+            format!("monkey, {SECRET}"),
+            format!("monkey. {SECRET}"),
+            format!("author, {SECRET}"),
+            format!("donkey, {SECRET}"),
+            format!("turnkey. {SECRET}"),
+            format!("monkey%2c {SECRET}"),
+        ] {
+            assert!(validate_label(&bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            redact_secret_text(&format!("monkey, {SECRET}")),
+            format!("monkey, {SECRET}")
+        );
+        // Cap-straddle: compound/symbol/encoded generic
+        // secrets judged whole on the wide head.
+        for cap in [18usize, 24, 32] {
+            for raw in [
+                format!("0123456789 x+host={SECRET} tail tail tail"),
+                format!("0123456789 host-={SECRET} tail tail tail"),
+                format!("0123456789 🔑={SECRET} tail tail tail"),
+                format!("0123456789 ab％{SECRET} tail tail tail"),
+                format!("0123456789 ab%3d{SECRET} tail tail tail"),
+            ] {
+                let capped = redact_capped_text(&raw, cap);
+                assert!(!capped.contains("ZZ"), "cap {cap} {raw} -> {capped}");
+            }
+        }
+        // CSV cross-field parity for compound/symbol/
+        // fullwidth-percent label fields.
+        for fields in [
+            vec!["x+host:", SECRET],
+            vec!["host-:", SECRET],
+            vec!["🔑:", SECRET],
+            vec!["ab％", SECRET],
+            vec!["x/host:", SECRET],
+        ] {
+            let out = csv_fields_cross_checked(&fields);
+            assert!(
+                !out.iter().any(|f| f.contains(SECRET)),
+                "{fields:?} -> {out:?}"
+            );
+        }
+        // Separator-chain flood stays linear: every
+        // split judged from precomputed core statistics.
+        let raw = format!("{} host=server-01", "=-".repeat(30_000));
+        let start = std::time::Instant::now();
+        let out = redact_secret_text(&raw);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "separator-chain flood took {:?}",
+            start.elapsed()
+        );
+        assert!(out.contains("host=server-01"), "{out:.200}");
+    }
+
+    #[test]
+    fn remy_2492_leading_separator() {
+        // A leading separator segment before a spaced
+        // label is the trailing empty-segment class on
+        // the other side: any separator category,
+        // encoded/fullwidth spellings, placement-wrapped
+        // and quote-glyph labels, and a separator token
+        // before the label judge generatively in every
+        // sink, never inheriting exact-metadata standing.
+        for raw in [
+            format!("+host: {SECRET}"),
+            format!("/host: {SECRET}"),
+            format!("%host: {SECRET}"),
+            format!(".host: {SECRET}"),
+            format!("_host: {SECRET}"),
+            format!("@host: {SECRET}"),
+            format!("＋host: {SECRET}"),
+            format!("／host: {SECRET}"),
+            format!("～host: {SECRET}"),
+            format!("%2dhost: {SECRET}"),
+            format!("%2bhost: {SECRET}"),
+            format!("%2fhost: {SECRET}"),
+            format!("-host: {SECRET}"),
+            format!("--host: {SECRET}"),
+            format!("~host: {SECRET}"),
+            format!("#host: {SECRET}"),
+            format!("|host: {SECRET}"),
+            format!("*host: {SECRET}"),
+            format!("\\host: {SECRET}"),
+            format!("&#45;host: {SECRET}"),
+            format!("\\u002dhost: {SECRET}"),
+            format!("+colleague: {SECRET}"),
+            format!("/ab: {SECRET}"),
+            format!("+uuid: {SECRET}"),
+            format!("++host: {SECRET}"),
+            format!("+-host: {SECRET}"),
+            format!("...host: {SECRET}"),
+            format!(":host: {SECRET}"),
+            format!("=host: {SECRET}"),
+            format!("％host: {SECRET}"),
+            format!("꞉host: {SECRET}"),
+            format!("+🔑: {SECRET}"),
+            format!("+同事: {SECRET}"),
+            format!("+host-: {SECRET}"),
+            // Bare label plus separator token, leading
+            // and trailing separator segments alike.
+            format!("+host = {SECRET}"),
+            format!("+host : {SECRET}"),
+            format!("+host= {SECRET}"),
+            format!("-host = {SECRET}"),
+            format!("host* = {SECRET}"),
+            format!("host* : {SECRET}"),
+            format!("host, = {SECRET}"),
+            format!("host, : {SECRET}"),
+            format!("hello, = {SECRET}"),
+            // Placement-wrapped and quote-glyph labels.
+            format!("(host): {SECRET}"),
+            format!("[host]: {SECRET}"),
+            format!("{{host}}: {SECRET}"),
+            format!("\"host\": {SECRET}"),
+            format!("'host': {SECRET}"),
+            format!("(colleague): {SECRET}"),
+            format!("\"colleague\": {SECRET}"),
+            format!("«host»: {SECRET}"),
+            format!("“host”: {SECRET}"),
+            format!("‹host›: {SECRET}"),
+            format!("«host: {SECRET}"),
+            format!("(host) = {SECRET}"),
+            format!("\"host\" = {SECRET}"),
+            // Trailing quote/badge/placement segment
+            // before the assignment separator.
+            format!("host»: {SECRET}"),
+            format!("host·: {SECRET}"),
+            format!("host): {SECRET}"),
+            format!("host]: {SECRET}"),
+            format!("host\": {SECRET}"),
+            format!("host»={SECRET}"),
+            format!("host·={SECRET}"),
+            format!("host)={SECRET}"),
+            format!("host» {SECRET}"),
+            // Separator token before the label.
+            format!("+ host: {SECRET}"),
+            format!("+ host = {SECRET}"),
+            format!("host » {SECRET}"),
+            format!("host »: {SECRET}"),
+            format!("host · {SECRET}"),
+            format!("host:[ {SECRET}"),
+            format!("- host: {SECRET}"),
+            format!("%2d host: {SECRET}"),
+            format!("x +host: {SECRET}"),
+            // Short identity values judge like the bare
+            // label spelling, leading run is not a chain.
+            "+ab: bb".to_string(),
+            ":ab: bb".to_string(),
+            "=ab: bb".to_string(),
+            "(ab): bb".to_string(),
+            "«ab»: bb".to_string(),
+            format!("+host: bb"),
+        ] {
+            assert!(
+                !redact_secret_text(&raw).contains(SECRET)
+                    && !redact_secret_text(&raw).ends_with("bb"),
+                "{raw} -> {}",
+                redact_secret_text(&raw)
+            );
+            assert!(contains_secret_text(&raw), "{raw}");
+            assert!(!redact_capped_text(&raw, 300).contains(SECRET), "{raw}");
+            assert!(validate_label(&raw).is_err(), "{raw}");
+        }
+        // Benign neighbours stand by value judgement;
+        // exact metadata joined by a pure assignment
+        // spelling stands by the documented exemption.
+        for benign in [
+            "+host: menu",
+            "/host: menu",
+            ".host: menu",
+            "_host: menu",
+            "@host: menu",
+            "＋host: menu",
+            "%2dhost: menu",
+            "«host»: menu",
+            "host»: menu",
+            "+host = menu",
+            "+ host = menu",
+            "host: menu",
+            "host = menu",
+            "host꞉ menu",
+            "colleague: SAMPLE",
+            "Sample data (--demo): it is not measured",
+            "Sample data (--demo): readiness is not measured on this machine",
+            "protected) \u{b7} SAMPLE DATA",
+        ] {
+            assert_eq!(redact_secret_text(benign), benign, "{benign}");
+            assert!(!contains_secret_text(benign), "{benign}");
+            assert_eq!(redact_capped_text(benign, 300), benign, "{benign}");
+        }
+        for benign in ["+host: menu", "/host: menu", "«host»: menu", "host: menu"] {
+            assert!(validate_label(benign).is_ok(), "{benign}");
+        }
+        // Exact-metadata exemption, pure spellings only.
+        for raw in [
+            format!("host: {SECRET}"),
+            format!("host = {SECRET}"),
+            format!("host꞉ {SECRET}"),
+            format!("host％{SECRET}"),
+        ] {
+            assert_eq!(redact_secret_text(&raw), raw, "{raw}");
+            assert!(!contains_secret_text(&raw), "{raw}");
+        }
+        // Cap-straddle: leading-separator generic secrets
+        // judged whole on the wide head.
+        for cap in [18usize, 24, 32] {
+            for raw in [
+                format!("0123456789 +host: {SECRET} tail tail tail"),
+                format!("0123456789 /ab: {SECRET} tail tail tail"),
+                format!("0123456789 (host): {SECRET} tail tail tail"),
+                format!("0123456789 host»: {SECRET} tail tail tail"),
+            ] {
+                let capped = redact_capped_text(&raw, cap);
+                assert!(!capped.contains("ZZ"), "cap {cap} {raw} -> {capped}");
+            }
+        }
+        // CSV cross-field parity, including separator
+        // and label field splits.
+        for fields in [
+            vec!["+host:", SECRET],
+            vec!["/ab:", SECRET],
+            vec!["(host):", SECRET],
+            vec!["host»:", SECRET],
+            vec!["+", "host:", SECRET],
+            vec!["colleague", "=", SECRET],
+            vec!["+host", "=", SECRET],
+            vec!["host*", "=", SECRET],
+        ] {
+            let out = csv_fields_cross_checked(&fields);
+            assert!(
+                !out.iter().any(|f| f.contains(SECRET)),
+                "{fields:?} -> {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remy_2498_separator_token_whitespace() {
+        // An ASCII (or encoded/fullwidth) separator token
+        // between label and assignment/value is the
+        // badge-segment class in token-split spelling,
+        // and whitespace category before the assignment
+        // separator is not a judgement boundary: both
+        // judge generatively in every sink.
+        for raw in [
+            format!("host +: {SECRET}"),
+            format!("host -: {SECRET}"),
+            format!("host ~: {SECRET}"),
+            format!("host *: {SECRET}"),
+            format!("host #: {SECRET}"),
+            format!("host /: {SECRET}"),
+            format!("host %: {SECRET}"),
+            format!("host @: {SECRET}"),
+            format!("host ,: {SECRET}"),
+            format!("host .: {SECRET}"),
+            format!("host ^: {SECRET}"),
+            format!("colleague +: {SECRET}"),
+            format!("ab +: {SECRET}"),
+            format!("host + {SECRET}"),
+            format!("host - {SECRET}"),
+            format!("colleague - {SECRET}"),
+            format!("host + = {SECRET}"),
+            format!("host ++: {SECRET}"),
+            format!("host +-: {SECRET}"),
+            format!("host + +: {SECRET}"),
+            format!("host %2b: {SECRET}"),
+            format!("host ＋: {SECRET}"),
+            // Neighbour separator-token spellings: runs,
+            // repeated tokens, encoded/fullwidth/badge
+            // tokens, segments after a pure assignment,
+            // and short identity values.
+            format!("host + + {SECRET}"),
+            format!("host = + {SECRET}"),
+            format!("host: + {SECRET}"),
+            format!("host = » {SECRET}"),
+            format!("colleague: + {SECRET}"),
+            format!("colleague + + {SECRET}"),
+            format!("host &#43;: {SECRET}"),
+            format!("host \\u002b: {SECRET}"),
+            format!("host %2b%3a {SECRET}"),
+            format!("host ＋： {SECRET}"),
+            format!("🔑 +: {SECRET}"),
+            format!("同事 +: {SECRET}"),
+            format!("+host +: {SECRET}"),
+            "ab + bb".to_string(),
+            "host + bb".to_string(),
+            "colleague - bb".to_string(),
+            // Separator segment joined to the value.
+            format!("colleague +:{SECRET}"),
+            format!("host +:{SECRET}"),
+            format!("colleague :{SECRET}"),
+            format!("colleague ={SECRET}"),
+            format!("host +{SECRET}"),
+            format!("colleague +{SECRET}"),
+            format!("host »{SECRET}"),
+            // Whitespace category before the assignment
+            // separator / separator token.
+            format!("colleague\n: {SECRET}"),
+            format!("colleague\r: {SECRET}"),
+            format!("ab\n: {SECRET}"),
+            format!("+host\n: {SECRET}"),
+            format!("colleague\r\n: {SECRET}"),
+            format!("colleague \n : {SECRET}"),
+            format!("colleague\n : {SECRET}"),
+            format!("colleague\t\n= {SECRET}"),
+            format!("colleague\n+: {SECRET}"),
+            format!("host\n+: {SECRET}"),
+            format!("host +\n: {SECRET}"),
+            format!("colleague +\n: {SECRET}"),
+            format!("colleague:\n+ {SECRET}"),
+            format!("Authorization\n: Digest {SECRET}"),
+            format!("Authorization + Digest {SECRET}"),
+            format!("colleague%0a:{SECRET}"),
+            format!("colleague\\u000a:{SECRET}"),
+            format!("colleague\n\n +: {SECRET}"),
+            format!("password=[redacted]\n: {SECRET}"),
+            format!("Sample data (--demo) + {SECRET}"),
+            format!("Sample data (--demo)\n: {SECRET}"),
+        ] {
+            assert!(
+                !redact_secret_text(&raw).contains(SECRET)
+                    && !redact_secret_text(&raw).ends_with("bb"),
+                "{raw:?} -> {}",
+                redact_secret_text(&raw)
+            );
+            assert!(contains_secret_text(&raw), "{raw:?}");
+            assert!(!redact_capped_text(&raw, 300).contains(SECRET), "{raw:?}");
+            assert!(validate_label(&raw).is_err(), "{raw:?}");
+        }
+        // Benign neighbours stand by value judgement;
+        // exact metadata joined by a pure assignment
+        // spelling (any whitespace category before it)
+        // stands by the documented exemption.
+        for benign in [
+            "host +: menu",
+            "colleague + menu",
+            "host + menu",
+            "ab + menu",
+            "host - menu",
+            "colleague\n: menu",
+            "+host\n: menu",
+            "host +:menu",
+            "colleague +:menu",
+            "host +menu",
+            "colleague :menu",
+            "Sample data (--demo) + it is not measured",
+            "Sample data (--demo)\n: it is not measured",
+            "Sample data (--demo)\n+ it is not measured",
+            "protected) \n\u{b7} SAMPLE DATA",
+        ] {
+            assert_eq!(redact_secret_text(benign), benign, "{benign:?}");
+            assert!(!contains_secret_text(benign), "{benign:?}");
+            // Capped sink sanitizes control whitespace.
+            assert_eq!(
+                redact_capped_text(benign, 300),
+                sanitize_text(benign),
+                "{benign:?}"
+            );
+        }
+        for benign in ["host +: menu", "colleague + menu", "ab + menu"] {
+            assert!(validate_label(benign).is_ok(), "{benign}");
+        }
+        for raw in [
+            format!("host = {SECRET}"),
+            format!("host : {SECRET}"),
+            format!("host\n= {SECRET}"),
+            format!("host\n: {SECRET}"),
+            format!("host ={SECRET}"),
+            format!("host :{SECRET}"),
+            format!("host =: {SECRET}"),
+        ] {
+            assert_eq!(redact_secret_text(&raw), raw, "{raw:?}");
+            assert!(!contains_secret_text(&raw), "{raw:?}");
+        }
+        // Cap-straddle: separator-token and
+        // whitespace-before-separator secrets judged
+        // whole on the wide head.
+        for cap in [18usize, 24, 32] {
+            for raw in [
+                format!("0123456789 host +: {SECRET} tail tail tail"),
+                format!("0123456789 colleague\n: {SECRET} tail tail tail"),
+                format!("0123456789 host + {SECRET} tail tail tail"),
+            ] {
+                let capped = redact_capped_text(&raw, cap);
+                assert!(!capped.contains("ZZ"), "cap {cap} {raw:?} -> {capped}");
+            }
+        }
+        // CSV cross-field parity, including separator
+        // token and whitespace field splits.
+        for fields in [
+            vec!["host", "+:", SECRET],
+            vec!["host", "+", SECRET],
+            vec!["host", "+", "=", SECRET],
+            vec!["colleague", "+", SECRET],
+            vec!["colleague\n:", SECRET],
+            vec!["colleague", "\n:", SECRET],
+            vec!["host\n+:", SECRET],
+        ] {
+            let out = csv_fields_cross_checked(&fields);
+            assert!(
+                !out.iter().any(|f| f.contains(SECRET)),
+                "{fields:?} -> {out:?}"
+            );
+        }
+        // Separator-token floods stay bounded/linear.
+        let start = std::time::Instant::now();
+        let raw = format!("host {}{SECRET}", "+ ".repeat(10_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("colleague{}{SECRET}", "\n+ ".repeat(10_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "separator-token flood took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn remy_2501_segment_token_lf_metadata_follower() {
+        // A separator/symbol segment token between label
+        // and value judges without a trailing colon,
+        // whatever its material class; LF/CR in the
+        // value slot judges like every other whitespace
+        // spelling; the exact-metadata exemption does
+        // not expand through modifier/math assignment-
+        // class tokens; and a judged generic value keeps
+        // the chain armed for its follower. All pinned
+        // across display + contains + capped + label.
+        for raw in [
+            format!("colleague ★ {SECRET}"),
+            format!("host ★ {SECRET}"),
+            format!("host 🔑 {SECRET}"),
+            format!("colleague 🔑 {SECRET}"),
+            format!("host +a {SECRET}"),
+            format!("colleague +a {SECRET}"),
+            format!("host 1 {SECRET}"),
+            format!("host +1 {SECRET}"),
+            format!("host »a {SECRET}"),
+            // Segment neighbours: repeated/symbol/digit/
+            // joined segment material, credential-shaped
+            // segment tokens, segment after an awaiting
+            // or metadata label, segment before a label.
+            format!("colleague ★★ {SECRET}"),
+            format!("colleague 🔑🔑 {SECRET}"),
+            format!("colleague ★a {SECRET}"),
+            format!("colleague a★ {SECRET}"),
+            format!("colleague 🔑a {SECRET}"),
+            format!("colleague a🔑 {SECRET}"),
+            format!("colleague ★abc {SECRET}"),
+            format!("colleague abc★ {SECRET}"),
+            format!("host a1 {SECRET}"),
+            format!("host 12 {SECRET}"),
+            format!("host 123 {SECRET}"),
+            format!("colleague a-b {SECRET}"),
+            format!("colleague :a {SECRET}"),
+            format!("colleague =a {SECRET}"),
+            format!("colleague ％a {SECRET}"),
+            format!("colleague: ★ {SECRET}"),
+            format!("colleague: +a {SECRET}"),
+            format!("colleague: 1 {SECRET}"),
+            format!("host: ★ {SECRET}"),
+            format!("host = ★ {SECRET}"),
+            format!("★ host: {SECRET}"),
+            format!("1 host: {SECRET}"),
+            format!("★abc host: {SECRET}"),
+            format!("Authorization ★ Digest {SECRET}"),
+            format!("Sample data (--demo) ★ {SECRET}"),
+            // LF/CR in the value slot, and whitespace
+            // category before a segment token.
+            format!("colleague:\n{SECRET}"),
+            format!("colleague: \n {SECRET}"),
+            format!("colleague:\r{SECRET}"),
+            format!("colleague:\r\n{SECRET}"),
+            format!("ab:\n{SECRET}"),
+            format!("ab:\r{SECRET}"),
+            format!("colleague:\nhunterx {SECRET}"),
+            format!("colleague +\n{SECRET}"),
+            format!("colleague:\n★ {SECRET}"),
+            format!("host +:\n{SECRET}"),
+            format!("colleague\n★ {SECRET}"),
+            format!("colleague\n+a {SECRET}"),
+            format!("colleague\n★abc {SECRET}"),
+            format!("colleague ★\n{SECRET}"),
+            // Exact-metadata exemption does not expand
+            // through modifier/math assignment-class
+            // tokens, joined or token-split.
+            format!("host ˂: {SECRET}"),
+            format!("host ˃: {SECRET}"),
+            format!("host ˄: {SECRET}"),
+            format!("host ˅: {SECRET}"),
+            format!("host ˥: {SECRET}"),
+            format!("host ∀: {SECRET}"),
+            format!("host ˂ {SECRET}"),
+            format!("host ∀ {SECRET}"),
+            format!("host ꞈ: {SECRET}"),
+            format!("host ⋮: {SECRET}"),
+            format!("host ﹒: {SECRET}"),
+            format!("host˂={SECRET}"),
+            format!("host∀={SECRET}"),
+            // Judged generic value re-arms for its
+            // follower, however it was judged.
+            format!("colleague: hunterx {SECRET}"),
+            format!("colleague +: hunterx {SECRET}"),
+            format!("colleague: alice:bb {SECRET}"),
+            format!("colleague: {SECRET} {SECRET}"),
+            format!("colleague=hunterx {SECRET}"),
+            format!("alice:bb {SECRET}"),
+            format!("password-hunterx {SECRET}"),
+            format!("colleague: hunterx bb {SECRET}"),
+            format!("colleague: hunterx ★ {SECRET}"),
+            format!("colleague: host: {SECRET}"),
+            format!("colleague: hunterx host: {SECRET}"),
+        ] {
+            assert!(
+                !redact_secret_text(&raw).contains(SECRET),
+                "{raw:?} -> {}",
+                redact_secret_text(&raw)
+            );
+            assert!(contains_secret_text(&raw), "{raw:?}");
+            assert!(!redact_capped_text(&raw, 300).contains(SECRET), "{raw:?}");
+            assert!(validate_label(&raw).is_err(), "{raw:?}");
+        }
+        // Benign neighbours stand by value judgement;
+        // ordinary decorated words and prose sentences
+        // are not segment tokens.
+        for benign in [
+            "colleague ★ menu",
+            "host ★ menu",
+            "host 🔑 menu",
+            "host +a menu",
+            "host 1 menu",
+            "host »a menu",
+            "colleague: ★ menu",
+            "host: ★ menu",
+            "colleague ★ abcd",
+            "colleague ★menu ZZSECRETZZ",
+            "colleague menu★ ZZSECRETZZ",
+            "colleague +menu ZZSECRETZZ",
+            "colleague host-x ZZSECRETZZ",
+            "colleague well-known ZZSECRETZZ",
+            "colleague x-host ZZSECRETZZ",
+            "colleague a-menu ZZSECRETZZ",
+            "colleague: menu ZZSECRETZZ",
+            "colleague menu ZZSECRETZZ",
+            "a well-known thing",
+            "the report shows results.",
+            "3 restore point(s) are unverified",
+            "provider snapper123 weekly",
+            "root filesystem is ext4, not Btrfs.",
+            "Sample data: no snapper binary, config or /.snapshots store found.",
+            "Sample data: root filesystem is ext4, not Btrfs.",
+            "Sample data (--demo) ★ it is not measured",
+            "protected) ★ SAMPLE DATA",
+            "colleague:\nmenu",
+        ] {
+            assert_eq!(redact_secret_text(benign), benign, "{benign:?}");
+            assert!(!contains_secret_text(benign), "{benign:?}");
+            assert_eq!(
+                redact_capped_text(benign, 300),
+                sanitize_text(benign),
+                "{benign:?}"
+            );
+        }
+        for benign in [
+            "colleague ★ menu",
+            "host ★ menu",
+            "host 1 menu",
+            "a well-known thing",
+            "the report shows results.",
+        ] {
+            assert!(validate_label(benign).is_ok(), "{benign}");
+        }
+        // An ordinary follower disarms the chain.
+        let raw = format!("colleague: hunterx menu {SECRET}");
+        assert_eq!(
+            redact_secret_text(&raw),
+            format!("colleague: [redacted] menu {SECRET}")
+        );
+        // Exact metadata joined by a pinned pure
+        // assignment spelling stands by the documented
+        // exemption, LF value slot included.
+        for raw in [
+            format!("host ꞉ {SECRET}"),
+            format!("host ː {SECRET}"),
+            format!("host ∷ {SECRET}"),
+            format!("host ︓ {SECRET}"),
+            format!("host ꞊ {SECRET}"),
+            format!("host ﹕ {SECRET}"),
+            format!("host ﹦ {SECRET}"),
+            format!("host ≔ {SECRET}"),
+            format!("host ≕ {SECRET}"),
+            format!("host ⩴ {SECRET}"),
+            format!("host:\n{SECRET}"),
+            format!("host = {SECRET}"),
+        ] {
+            assert_eq!(redact_secret_text(&raw), raw, "{raw:?}");
+            assert!(!contains_secret_text(&raw), "{raw:?}");
+        }
+        // Cap-straddle: segment-token, LF value-slot,
+        // metadata-token, and follower secrets judged
+        // whole on the wide head.
+        for cap in [18usize, 24, 32] {
+            for raw in [
+                format!("0123456789 colleague ★ {SECRET} tail tail tail"),
+                format!("0123456789 colleague:\n{SECRET} tail tail tail"),
+                format!("0123456789 host ˂: {SECRET} tail tail tail"),
+                format!("0123456789 colleague: hunterx {SECRET} tail tail"),
+            ] {
+                let capped = redact_capped_text(&raw, cap);
+                assert!(!capped.contains("ZZ"), "cap {cap} {raw:?} -> {capped}");
+            }
+        }
+        // CSV cross-field parity for segment, LF,
+        // metadata-token, and follower field splits.
+        for fields in [
+            vec!["colleague", "★", SECRET],
+            vec!["host", "★", SECRET],
+            vec!["host", "1", SECRET],
+            vec!["host", "˂:", SECRET],
+            vec!["colleague:", "hunterx", SECRET],
+            vec!["colleague", "★abc", SECRET],
+            vec!["★", "host:", SECRET],
+            vec!["colleague:\n", SECRET],
+        ] {
+            let out = csv_fields_cross_checked(&fields);
+            assert!(
+                !out.iter().any(|f| f.contains(SECRET)),
+                "{fields:?} -> {out:?}"
+            );
+        }
+        // Segment/follower floods stay bounded/linear.
+        let start = std::time::Instant::now();
+        let raw = format!("host {}{SECRET}", "★ ".repeat(2_500));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("colleague: {}{SECRET}", "hunterx ".repeat(2_500));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("colleague{}{SECRET}", "\n★ ".repeat(2_500));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "segment/follower flood took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn remy_2503_punctuation_segment() {
+        // Sentence/placement punctuation and `?` are
+        // segment material like any other separator
+        // class, judged by the core they decorate: a
+        // punctuation-decorated short/upper-case core
+        // after a bare/metadata/awaiting label is the
+        // credential value (or, short enough, a segment
+        // arming its follower), and a punctuation-only
+        // token keeps a judged follower chain armed.
+        // Prose-shaped decorated words stand by core
+        // shape. All pinned across display + contains +
+        // capped + label.
+        for raw in [
+            format!("colleague .ab {SECRET}"),
+            format!("colleague ab. {SECRET}"),
+            format!("colleague ,ab {SECRET}"),
+            format!("colleague ;abc {SECRET}"),
+            format!("host .ab {SECRET}"),
+            format!("host abc. {SECRET}"),
+            format!("host = .ab {SECRET}"),
+            format!("host ꞉ .ab {SECRET}"),
+            format!("host = ab. {SECRET}"),
+            format!("colleague: ab. {SECRET}"),
+            format!("colleague: .a {SECRET}"),
+            format!("colleague: ? {SECRET}"),
+            format!("colleague ? {SECRET}"),
+            format!("host ?a {SECRET}"),
+            // Punctuation neighbours: placement/quote/
+            // exclamation decoration, short segment
+            // cores, upper-case and short-identity
+            // credential cores, segment before a label,
+            // auth context surviving a segment token.
+            format!("colleague (ab) {SECRET}"),
+            format!("colleague ab) {SECRET}"),
+            format!("colleague \"ab\" {SECRET}"),
+            format!("colleague !ab {SECRET}"),
+            format!("colleague ab! {SECRET}"),
+            format!("colleague .a {SECRET}"),
+            format!("host .a {SECRET}"),
+            format!("colleague a. {SECRET}"),
+            format!("colleague a? {SECRET}"),
+            format!("colleague ?a {SECRET}"),
+            format!("colleague ZZAB. {SECRET}"),
+            format!("colleague ab1. {SECRET}"),
+            format!("colleague a1b2. {SECRET}"),
+            format!("colleague ZZ1A. {SECRET}"),
+            format!(".a host: {SECRET}"),
+            format!("ab. host: {SECRET}"),
+            format!("Authorization .a Digest {SECRET}"),
+            // Encoded/fullwidth punctuation spellings
+            // judge as the punctuation they spell.
+            format!("colleague ab%2e {SECRET}"),
+            format!("colleague ab． {SECRET}"),
+            format!("colleague %2eab {SECRET}"),
+            format!("colleague ．ab {SECRET}"),
+            format!("colleague %3f {SECRET}"),
+            format!("colleague ？ {SECRET}"),
+            // LF before a punctuation segment/credential
+            // token does not disarm the label.
+            format!("colleague\nab. {SECRET}"),
+            format!("colleague\n.ab {SECRET}"),
+            format!("colleague\n.a {SECRET}"),
+            format!("host\nab. {SECRET}"),
+            // A punctuation-only token keeps a judged
+            // follower chain armed, LF spellings and
+            // punctuation segment/credential followers
+            // included.
+            format!("colleague: hunterx . {SECRET}"),
+            format!("colleague: hunterx , {SECRET}"),
+            format!("colleague: hunterx ; {SECRET}"),
+            format!("colleague: hunterx ? {SECRET}"),
+            format!("colleague: hunterx ! {SECRET}"),
+            format!("colleague: hunterx ) {SECRET}"),
+            format!("colleague: hunterx\n. {SECRET}"),
+            format!("colleague: hunterx\n? {SECRET}"),
+            format!("colleague: hunterx . . {SECRET}"),
+            format!("colleague: hunterx .a {SECRET}"),
+            format!("colleague: hunterx ab. {SECRET}"),
+        ] {
+            assert!(
+                !redact_secret_text(&raw).contains(SECRET),
+                "{raw:?} -> {}",
+                redact_secret_text(&raw)
+            );
+            assert!(contains_secret_text(&raw), "{raw:?}");
+            assert!(!redact_capped_text(&raw, 300).contains(SECRET), "{raw:?}");
+            assert!(validate_label(&raw).is_err(), "{raw:?}");
+        }
+        // Benign neighbours stand by core shape: an
+        // ordinary decorated word, a plain alphanumeric
+        // identifier, a title-case prose word, and
+        // prose sentences are not credential segments.
+        for benign in [
+            "colleague .menu ZZSECRETZZ",
+            "colleague abcd. ZZSECRETZZ",
+            "colleague ★menu ZZSECRETZZ",
+            "host .menu",
+            "colleague menu. ZZSECRETZZ",
+            "colleague .menu. ZZSECRETZZ",
+            "colleague results. ZZSECRETZZ",
+            "colleague ext4, ZZSECRETZZ",
+            "the report shows results.",
+            "root filesystem is ext4, not Btrfs.",
+            "Sample data: no snapper binary, config or /.snapshots store found.",
+        ] {
+            assert_eq!(redact_secret_text(benign), benign, "{benign:?}");
+            assert!(!contains_secret_text(benign), "{benign:?}");
+            assert_eq!(
+                redact_capped_text(benign, 300),
+                sanitize_text(benign),
+                "{benign:?}"
+            );
+            assert!(validate_label(benign).is_ok(), "{benign}");
+        }
+        // An ordinary follower after a punctuation
+        // token still disarms the chain.
+        let raw = format!("colleague: hunterx . menu {SECRET}");
+        assert_eq!(
+            redact_secret_text(&raw),
+            format!("colleague: [redacted] . menu {SECRET}")
+        );
+        let raw = format!("colleague: hunterx .menu {SECRET}");
+        assert_eq!(
+            redact_secret_text(&raw),
+            format!("colleague: [redacted] .menu {SECRET}")
+        );
+        // Cap-straddle: punctuation segment, follower,
+        // and LF-before-token secrets judged whole on
+        // the wide head.
+        for cap in [18usize, 24, 32] {
+            for raw in [
+                format!("0123456789 colleague ab. {SECRET} tail tail tail"),
+                format!("0123456789 colleague: hunterx ? {SECRET} tail tail"),
+                format!("0123456789 colleague\nab. {SECRET} tail tail tail"),
+                format!("0123456789 colleague: .a {SECRET} tail tail tail"),
+            ] {
+                let capped = redact_capped_text(&raw, cap);
+                assert!(!capped.contains("ZZ"), "cap {cap} {raw:?} -> {capped}");
+            }
+        }
+        // CSV cross-field parity for punctuation
+        // segment/credential and follower field splits.
+        for fields in [
+            vec!["colleague", ".ab", SECRET],
+            vec!["colleague:", "hunterx", ".", SECRET],
+            vec!["host", ".ab", SECRET],
+            vec!["colleague", "ab.", SECRET],
+            vec!["colleague:", ".a", SECRET],
+            vec!["colleague", "?", SECRET],
+            vec!["colleague:", "hunterx", "?", SECRET],
+        ] {
+            let out = csv_fields_cross_checked(&fields);
+            assert!(
+                !out.iter().any(|f| f.contains(SECRET)),
+                "{fields:?} -> {out:?}"
+            );
+        }
+        // Punctuation segment floods stay bounded/linear.
+        let start = std::time::Instant::now();
+        let raw = format!("colleague {}{SECRET}", ".a ".repeat(5_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("colleague: hunterx {}{SECRET}", "? ".repeat(3_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("colleague {}{SECRET}", "ab. ".repeat(3_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "punctuation segment flood took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn remy_2506_wildcard_segment_punctuation() {
+        // Wildcard-bearing cores judge at any length in
+        // the segment slot, a short segment core joined
+        // to an ordinary run still arms its follower,
+        // and sentence punctuation in any script
+        // decorates prose without judging it — while
+        // short cores it decorates still judge. All
+        // pinned across display + contains + capped +
+        // label.
+        for raw in [
+            // Wildcard core length table: `?`-spelled
+            // and folded non-ASCII spellings, bare /
+            // metadata / awaiting labels, encoded and
+            // LF-before-token forms.
+            format!("colleague ?abcd {SECRET}"),
+            format!("colleague abcd? {SECRET}"),
+            format!("colleague ?bcd. {SECRET}"),
+            format!("colleague ébcd. {SECRET}"),
+            format!("colleague bécd. {SECRET}"),
+            format!("host ébcd. {SECRET}"),
+            format!("colleague ★?abcd {SECRET}"),
+            format!("colleague ?abcde {SECRET}"),
+            format!("colleague ébcde. {SECRET}"),
+            format!("colleague abcdé. {SECRET}"),
+            format!("colleague %C3%A9bcd. {SECRET}"),
+            format!("colleague\n?abcd {SECRET}"),
+            format!("colleague\nébcd. {SECRET}"),
+            format!("host = ?abcd {SECRET}"),
+            format!("host = ébcd. {SECRET}"),
+            format!("colleague: ?abcd {SECRET}"),
+            // Short segment joined to an ordinary run:
+            // the ordinary run disarms only as the
+            // token's core, never after a short segment.
+            format!("colleague a.menu {SECRET}"),
+            format!("colleague a.bcde {SECRET}"),
+            format!("colleague a.data {SECRET}"),
+            format!("colleague 1.menu {SECRET}"),
+            format!("host a.menu {SECRET}"),
+            format!("colleague: hunterx a.menu {SECRET}"),
+            format!("colleague 12.menu {SECRET}"),
+            format!("colleague a。menu {SECRET}"),
+            format!("colleague a、menu {SECRET}"),
+            format!("colleague a%2emenu {SECRET}"),
+            format!("colleague\na.menu {SECRET}"),
+            format!("colleague: hunterx\na.menu {SECRET}"),
+            // Non-ASCII sentence punctuation decorating
+            // a short core still judges, joined sentence
+            // punctuation between label and value keeps
+            // its separator class, and a non-ASCII
+            // punctuation token keeps a follower armed.
+            format!("colleague ab。 {SECRET}"),
+            format!("colleague «ab» {SECRET}"),
+            format!("host ab。 {SECRET}"),
+            format!("colleague 【ab】 {SECRET}"),
+            format!("colleague ab、 {SECRET}"),
+            format!("colleague «abc» {SECRET}"),
+            format!("colleague a。 {SECRET}"),
+            format!("colleague 。a {SECRET}"),
+            format!("colleague。{SECRET}"),
+            format!("colleague«{SECRET}"),
+            format!("colleague⸮{SECRET}"),
+            format!("colleague: hunterx 。 {SECRET}"),
+            format!("colleague: hunterx » {SECRET}"),
+            format!("colleague: hunterx 、 {SECRET}"),
+            format!("colleague» {SECRET}"),
+            format!("host» {SECRET}"),
+            format!("host »{SECRET}"),
+        ] {
+            assert!(
+                !redact_secret_text(&raw).contains(SECRET),
+                "{raw:?} -> {}",
+                redact_secret_text(&raw)
+            );
+            assert!(contains_secret_text(&raw), "{raw:?}");
+            assert!(!redact_capped_text(&raw, 300).contains(SECRET), "{raw:?}");
+            assert!(validate_label(&raw).is_err(), "{raw:?}");
+        }
+        // Benign neighbours stand by core shape: prose
+        // decorated by sentence punctuation in any
+        // script, an ordinary core run, and foreign
+        // prose outside the segment slot.
+        for benign in [
+            "colleague results. ZZSECRETZZ",
+            "colleague results。 ZZSECRETZZ",
+            "colleague «results» ZZSECRETZZ",
+            "colleague “results” ZZSECRETZZ",
+            "report shows results。",
+            "the report shows results。",
+            "colleague results、 ZZSECRETZZ",
+            "colleague 【results】 ZZSECRETZZ",
+            "colleague abcd. ZZSECRETZZ",
+            "colleague .menu ZZSECRETZZ",
+            "colleague ★menu ZZSECRETZZ",
+            "colleague menu.a ZZSECRETZZ",
+            "colleague well-known ZZSECRETZZ",
+            "colleague a-menu ZZSECRETZZ",
+            "colleague x-host ZZSECRETZZ",
+            "colleague a-b-menu ZZSECRETZZ",
+            "colleague 1-menu ZZSECRETZZ",
+            "colleague a.menu menu ZZSECRETZZ",
+            "café menu",
+            "café=menu",
+            "collègue=menu",
+            "colleague café menu ZZSECRETZZ",
+        ] {
+            assert_eq!(redact_secret_text(benign), benign, "{benign:?}");
+            assert!(!contains_secret_text(benign), "{benign:?}");
+            assert_eq!(
+                redact_capped_text(benign, 300),
+                sanitize_text(benign),
+                "{benign:?}"
+            );
+            assert!(validate_label(benign).is_ok(), "{benign}");
+        }
+        // Display-benign decorated ordinary word whose
+        // parentheses are shell metacharacters in a
+        // label, judged there on that ground alone.
+        assert_eq!(
+            redact_secret_text("colleague point(s) ZZSECRETZZ"),
+            "colleague point(s) ZZSECRETZZ"
+        );
+        // An ordinary follower after a short-segment
+        // token still disarms the chain.
+        let raw = format!("colleague: hunterx a.menu menu {SECRET}");
+        assert_eq!(
+            redact_secret_text(&raw),
+            format!("colleague: [redacted] a.menu menu {SECRET}")
+        );
+        // Cap-straddle: wildcard, short-segment, and
+        // sentence-punctuation secrets judged whole on
+        // the wide head.
+        for cap in [18usize, 24, 32] {
+            for raw in [
+                format!("0123456789 colleague ?abcd {SECRET} tail tail tail"),
+                format!("0123456789 colleague ébcd. {SECRET} tail tail tail"),
+                format!("0123456789 colleague a.menu {SECRET} tail tail tail"),
+                format!("0123456789 colleague ab。 {SECRET} tail tail tail"),
+                format!("0123456789 colleague: hunterx a.menu {SECRET} tail"),
+            ] {
+                let capped = redact_capped_text(&raw, cap);
+                assert!(!capped.contains("ZZ"), "cap {cap} {raw:?} -> {capped}");
+            }
+        }
+        // CSV cross-field parity for wildcard,
+        // short-segment, and sentence-punctuation
+        // field splits.
+        for fields in [
+            vec!["colleague", "?abcd", SECRET],
+            vec!["colleague", "ébcd.", SECRET],
+            vec!["host", "ébcd.", SECRET],
+            vec!["colleague", "a.menu", SECRET],
+            vec!["colleague:", "hunterx", "a.menu", SECRET],
+            vec!["host", "a.menu", SECRET],
+            vec!["colleague", "ab。", SECRET],
+            vec!["colleague", "«ab»", SECRET],
+        ] {
+            let out = csv_fields_cross_checked(&fields);
+            assert!(
+                !out.iter().any(|f| f.contains(SECRET)),
+                "{fields:?} -> {out:?}"
+            );
+        }
+        // Wildcard / short-segment / sentence floods
+        // stay bounded/linear.
+        let start = std::time::Instant::now();
+        let raw = format!("colleague {}{SECRET}", "a.menu ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("colleague {}{SECRET}", "?abcd ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("colleague {}{SECRET}", "ébcd. ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("colleague {}tail", "results。 ".repeat(1_000));
+        assert!(redact_secret_text(&raw).contains("results。"));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "wildcard segment flood took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn remy_2507_decomposed_badge() {
+        // Decomposed wildcard cores judge like their
+        // precomposed spellings, and an unpaired
+        // trailing badge segment arms its follower in
+        // any script — while decomposed prose and
+        // terminator/comma punctuation stand. All
+        // pinned across display + contains + capped +
+        // label.
+        for raw in [
+            // Decomposed wildcard core: bare / metadata
+            // / awaiting labels, encoded and LF forms,
+            // combining blocks beyond U+0300.
+            format!("colleague e\u{301}bcd. {SECRET}"),
+            format!("colleague be\u{301}cd. {SECRET}"),
+            format!("host e\u{301}bcd. {SECRET}"),
+            format!("colleague e%CC%81bcd. {SECRET}"),
+            format!("colleague e\\u0301bcd. {SECRET}"),
+            format!("colleague e\u{327}bcd. {SECRET}"),
+            format!("colleague e\u{309}bcd. {SECRET}"),
+            format!("colleague abce\u{301}. {SECRET}"),
+            format!("colleague e\u{301}bcde. {SECRET}"),
+            format!("colleague e\u{1ab0}bcd. {SECRET}"),
+            format!("colleague e\u{1dc0}bcd. {SECRET}"),
+            format!("colleague e\u{20d0}bcd. {SECRET}"),
+            format!("colleague e\u{fe20}bcd. {SECRET}"),
+            format!("colleague e\u{93c}bcd. {SECRET}"),
+            format!("host = e\u{301}bcd. {SECRET}"),
+            format!("colleague: e\u{301}bcd. {SECRET}"),
+            format!("colleague\ne\u{301}bcd. {SECRET}"),
+            // Unpaired trailing badge segment in any
+            // script: opening-quote parity, inverted
+            // marks, editorial signs, Arabic percent,
+            // Armenian/Hebrew badge punctuation.
+            format!("colleague« {SECRET}"),
+            format!("host« {SECRET}"),
+            format!("colleague¡ {SECRET}"),
+            format!("colleague¿ {SECRET}"),
+            format!("colleague§ {SECRET}"),
+            format!("colleague¶ {SECRET}"),
+            format!("colleague٪ {SECRET}"),
+            format!("colleague՝ {SECRET}"),
+            format!("colleague׳ {SECRET}"),
+            format!("host§ {SECRET}"),
+            format!("host٪ {SECRET}"),
+            format!("colleague‹ {SECRET}"),
+            format!("colleague„ {SECRET}"),
+            format!("colleague“ {SECRET}"),
+            format!("colleague” {SECRET}"),
+            format!("colleague※ {SECRET}"),
+            format!("colleague† {SECRET}"),
+            format!("colleague‡ {SECRET}"),
+            format!("colleague՛ {SECRET}"),
+            format!("colleague՚ {SECRET}"),
+            format!("colleague־ {SECRET}"),
+            format!("colleague׀ {SECRET}"),
+            format!("colleague«: {SECRET}"),
+            format!("colleague\n« {SECRET}"),
+        ] {
+            assert!(
+                !redact_secret_text(&raw).contains(SECRET),
+                "{raw:?} -> {}",
+                redact_secret_text(&raw)
+            );
+            assert!(contains_secret_text(&raw), "{raw:?}");
+            assert!(!redact_capped_text(&raw, 300).contains(SECRET), "{raw:?}");
+            assert!(validate_label(&raw).is_err(), "{raw:?}");
+        }
+        // Benign neighbours stand: decomposed prose by
+        // core shape, paired placement, terminator/
+        // comma punctuation in any script, and badge
+        // labels before an ordinary value.
+        for benign in [
+            "colleague me\u{301}nu. ZZSECRETZZ",
+            "colleague ménu. ZZSECRETZZ",
+            "colleague cafe\u{301} menu ZZSECRETZZ",
+            "cafe\u{301} menu",
+            "café menu",
+            "colleague results。 ZZSECRETZZ",
+            "colleague «results» ZZSECRETZZ",
+            "colleague、 ZZSECRETZZ",
+            "colleague։ ZZSECRETZZ",
+            "colleague। ZZSECRETZZ",
+            "colleague، ZZSECRETZZ",
+            "colleague؛ ZZSECRETZZ",
+            "colleague؟ ZZSECRETZZ",
+            "colleague՞ ZZSECRETZZ",
+            "colleague՜ ZZSECRETZZ",
+            "colleague« menu",
+            "host« menu",
+            "colleague§ menu",
+            "colleague٪ menu",
+            "report shows results。",
+        ] {
+            assert_eq!(redact_secret_text(benign), benign, "{benign:?}");
+            assert!(!contains_secret_text(benign), "{benign:?}");
+            assert_eq!(
+                redact_capped_text(benign, 300),
+                sanitize_text(benign),
+                "{benign:?}"
+            );
+            assert!(validate_label(benign).is_ok(), "{benign}");
+        }
+        // Cap-straddle: decomposed and badge secrets
+        // judged whole on the wide head.
+        for cap in [18usize, 24, 32] {
+            for raw in [
+                format!("0123456789 colleague e\u{301}bcd. {SECRET} tail tail"),
+                format!("0123456789 colleague« {SECRET} tail tail tail"),
+                format!("0123456789 host§ {SECRET} tail tail tail"),
+            ] {
+                let capped = redact_capped_text(&raw, cap);
+                assert!(!capped.contains("ZZ"), "cap {cap} {raw:?} -> {capped}");
+            }
+        }
+        // CSV cross-field parity for decomposed and
+        // badge field splits.
+        for fields in [
+            vec!["colleague", "e\u{301}bcd.", SECRET],
+            vec!["host", "e\u{301}bcd.", SECRET],
+            vec!["colleague", "e%CC%81bcd.", SECRET],
+            vec!["colleague«", SECRET],
+            vec!["host«", SECRET],
+            vec!["colleague§", SECRET],
+            vec!["colleague٪", SECRET],
+        ] {
+            let out = csv_fields_cross_checked(&fields);
+            assert!(
+                !out.iter().any(|f| f.contains(SECRET)),
+                "{fields:?} -> {out:?}"
+            );
+        }
+        // Decomposed / badge floods stay bounded.
+        let start = std::time::Instant::now();
+        let raw = format!("colleague {}{SECRET}", "e\u{301}bcd. ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("{}{SECRET}", "colleague« ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("colleague {}tail", "me\u{301}nu. ".repeat(1_000));
+        assert!(redact_secret_text(&raw).contains("nu."));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "decomposed badge flood took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn remy_2509_ascii_badge() {
+        // An unpaired trailing badge segment arms its
+        // follower whatever script spells it: ASCII and
+        // fullwidth-folded punctuation/symbol material
+        // attached to the label is the same trailing
+        // segment as the non-ASCII badge (`colleague«
+        // …`), never a bare label whose plain follower
+        // stands as prose. Terminator/comma prose and
+        // the exact pure-metadata exemption stand.
+        // Pinned across display + contains + capped +
+        // label.
+        let mut leaks: Vec<String> = Vec::new();
+        for badge in [
+            '"', '#', '&', '\'', '(', ')', '[', ']', '{', '}', '*', '$', '<', '>', '\\', '`', '|',
+            '~', '%', '+', '-', '/', '@', '^', '_',
+        ] {
+            leaks.push(format!("colleague{badge} {SECRET}"));
+            leaks.push(format!("host{badge} {SECRET}"));
+        }
+        for badge in [
+            '＂', '＃', '＆', '＇', '（', '）', '［', '］', '｛', '｝', '＊', '＄', '＜', '＞',
+            '＼', '｀', '｜', '～', '＋', '－', '／', '＠', '＾', '＿',
+        ] {
+            leaks.push(format!("colleague{badge} {SECRET}"));
+            leaks.push(format!("host{badge} {SECRET}"));
+        }
+        for raw in [
+            format!("colleague%22 {SECRET}"),
+            format!("colleague%23 {SECRET}"),
+            format!("host%23 {SECRET}"),
+            format!("colleague&#35; {SECRET}"),
+            format!("colleague\\u0023 {SECRET}"),
+            format!("colleague%EF%BC%83 {SECRET}"),
+            format!("colleague&quot; {SECRET}"),
+            format!("colleague%2b {SECRET}"),
+            format!("ab# {SECRET}"),
+            format!("🔑# {SECRET}"),
+            format!("colleague## {SECRET}"),
+            format!("colleague#: {SECRET}"),
+            format!("colleague:# {SECRET}"),
+            format!("colleague# hunterx {SECRET}"),
+            format!("colleague: hunterx# {SECRET}"),
+            format!("host# = {SECRET}"),
+            format!("colleague#\n{SECRET}"),
+            format!("colleague\n# {SECRET}"),
+            format!("Authorization# Digest {SECRET}"),
+            format!("同事# {SECRET}"),
+            format!("café# {SECRET}"),
+            format!("colleague#. {SECRET}"),
+            format!("colleague.# {SECRET}"),
+            format!("a# {SECRET}"),
+            format!("colleague★# {SECRET}"),
+        ] {
+            leaks.push(raw);
+        }
+        for raw in &leaks {
+            assert!(
+                !redact_secret_text(raw).contains(SECRET),
+                "{raw:?} -> {}",
+                redact_secret_text(raw)
+            );
+            assert!(contains_secret_text(raw), "{raw:?}");
+            assert!(!redact_capped_text(raw, 300).contains(SECRET), "{raw:?}");
+            assert!(validate_label(raw).is_err(), "{raw:?}");
+        }
+        // Benign neighbours stand by value judgement,
+        // terminator/comma prose stands, paired
+        // placement stands, and the exact pure-metadata
+        // exemption stands as pinned.
+        for benign in [
+            "colleague% menu",
+            "colleague+ menu",
+            "colleague- menu",
+            "colleague/ menu",
+            "colleague@ menu",
+            "colleague^ menu",
+            "colleague_ menu",
+            "host% menu",
+            "colleague＃ menu",
+            "host＃ menu",
+            "colleague＂ menu",
+            "colleague% menu ZZSECRETZZ",
+            "colleague. ZZSECRETZZ",
+            "colleague, ZZSECRETZZ",
+            "results. ZZSECRETZZ",
+            "«results» ZZSECRETZZ",
+            "host: ZZSECRETZZ",
+            "host=ZZSECRETZZ",
+            "host％ ZZSECRETZZ",
+            "host꞉ ZZSECRETZZ",
+            "host： ZZSECRETZZ",
+            "host＝ ZZSECRETZZ",
+        ] {
+            assert_eq!(
+                redact_secret_text(benign),
+                benign,
+                "{benign:?} -> {}",
+                redact_secret_text(benign)
+            );
+            assert!(!contains_secret_text(benign), "{benign:?}");
+            assert_eq!(
+                redact_capped_text(benign, 300),
+                sanitize_text(benign),
+                "{benign:?}"
+            );
+            assert!(validate_label(benign).is_ok(), "{benign}");
+        }
+        // Shell-metachar badge spellings refuse the
+        // label outright; their benign display/capped
+        // standing is by value judgement, and
+        // terminator prose stands in display even
+        // where the label refuses the glyph.
+        for benign in [
+            "colleague\" menu",
+            "colleague# menu",
+            "host( menu",
+            "colleague# menu ZZSECRETZZ",
+            "colleague; ZZSECRETZZ",
+            "colleague! ZZSECRETZZ",
+            "colleague? ZZSECRETZZ",
+            "\"results\" ZZSECRETZZ",
+            "(results) ZZSECRETZZ",
+            "[results] ZZSECRETZZ",
+            "3 restore point(s) are unverified",
+        ] {
+            assert_eq!(redact_secret_text(benign), benign, "{benign:?}");
+            assert!(!contains_secret_text(benign), "{benign:?}");
+            assert_eq!(
+                redact_capped_text(benign, 300),
+                sanitize_text(benign),
+                "{benign:?}"
+            );
+        }
+        // Cap-straddle: ASCII/fullwidth badge secrets
+        // judged whole on the wide head.
+        for cap in [18usize, 24, 32] {
+            for raw in [
+                format!("0123456789 colleague# {SECRET} tail tail"),
+                format!("0123456789 host＃ {SECRET} tail tail tail"),
+                format!("0123456789 colleague% {SECRET} tail tail tail"),
+            ] {
+                let capped = redact_capped_text(&raw, cap);
+                assert!(!capped.contains("ZZ"), "cap {cap} {raw:?} -> {capped}");
+            }
+        }
+        // CSV cross-field parity for badge field splits.
+        for fields in [
+            vec!["colleague#", SECRET],
+            vec!["host#", SECRET],
+            vec!["colleague＃", SECRET],
+            vec!["colleague%", SECRET],
+            vec!["colleague", "#", SECRET],
+        ] {
+            let out = csv_fields_cross_checked(&fields);
+            assert!(
+                !out.iter().any(|f| f.contains(SECRET)),
+                "{fields:?} -> {out:?}"
+            );
+        }
+        // ASCII badge floods stay bounded.
+        let start = std::time::Instant::now();
+        let raw = format!("{}{SECRET}", "colleague# ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("{}tail", "colleague# menu ".repeat(1_000));
+        assert!(redact_secret_text(&raw).contains("menu"));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "ascii badge flood took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn remy_2511_symbol_private_badge() {
+        // An attached symbol/emoji, private-use, or
+        // enclosing-mark badge expires no label: the
+        // suffix after the label core is a trailing
+        // badge segment arming its follower, like the
+        // separate segment token (`colleague ★ …`) and
+        // the attached punctuation badge (`colleague#
+        // …`), judged before any sanitizer strips the
+        // glyph so display, contains, capped, and
+        // label agree. Symbol ornament on a decorated
+        // prose core stands (`menu★ today`), while a
+        // metadata or secret-key core arms (`host★ …`,
+        // `key★ …`) and punctuation badge material
+        // arms even on prose (`menu# …`, `menu:★ …`).
+        // Pinned across display + contains + capped +
+        // label.
+        let mut leaks: Vec<String> = Vec::new();
+        for badge in [
+            "★",
+            "☆",
+            "☀",
+            "♠",
+            "⚠",
+            "✈",
+            "❤",
+            "⬛",
+            "🔑",
+            "™",
+            "€",
+            "←",
+            "ℵ",
+            "⌘",
+            "␣",
+            "🏻",
+            "🏿",
+            "🇦",
+            "\u{20e3}",
+            "\u{20dd}",
+            "\u{20de}",
+            "\u{a670}",
+            "\u{e000}",
+            "\u{f8ff}",
+            "\u{f0000}",
+            "\u{10fffd}",
+        ] {
+            leaks.push(format!("colleague{badge} hunterx"));
+            leaks.push(format!("colleague{badge} {SECRET}"));
+        }
+        for raw in [
+            format!("host★ hunterx"),
+            format!("ab★ hunterx"),
+            format!("café★ hunterx"),
+            format!("同事★ hunterx"),
+            format!("theme★ hunterx"),
+            format!("name★ hunterx"),
+            format!("key★ hunterx"),
+            format!("token★ hunterx"),
+            format!("abcd★ hunterx"),
+            format!("well-known★ hunterx"),
+            format!("host\u{e000} hunterx"),
+            format!("colleague%E2%98%85 {SECRET}"),
+            format!("colleague&#9733; {SECRET}"),
+            format!("colleague\\u2605 {SECRET}"),
+            format!("colleague%EE%80%80 {SECRET}"),
+            format!("colleague&#57344; {SECRET}"),
+            format!("colleague\\ue000 {SECRET}"),
+            format!("colleague%E2%83%A3 {SECRET}"),
+            format!("colleague&#8419; {SECRET}"),
+            format!("colleague★★ {SECRET}"),
+            format!("colleague★☆ {SECRET}"),
+            format!("colleague★# {SECRET}"),
+            format!("colleague#★ {SECRET}"),
+            format!("colleague★: {SECRET}"),
+            format!("colleague:★ {SECRET}"),
+            format!("host:★ {SECRET}"),
+            format!("★colleague★ {SECRET}"),
+            format!("colleague★ hunterx {SECRET}"),
+            format!("colleague: hunterx★ {SECRET}"),
+            format!("colleague★ = {SECRET}"),
+            format!("colleague★\n{SECRET}"),
+            format!("colleague\n★{SECRET}"),
+            format!("Authorization★ Digest {SECRET}"),
+            format!("colleague★ bb"),
+            format!("menu★: {SECRET}"),
+            format!("menu:★ {SECRET}"),
+            format!("menu#★ {SECRET}"),
+            format!("menu★# {SECRET}"),
+            format!("menu»★ {SECRET}"),
+        ] {
+            leaks.push(raw);
+        }
+        for raw in &leaks {
+            assert!(
+                !redact_secret_text(raw).contains("hunterx")
+                    && !redact_secret_text(raw).contains(SECRET),
+                "{raw:?} -> {}",
+                redact_secret_text(raw)
+            );
+            assert!(contains_secret_text(raw), "{raw:?}");
+            assert!(
+                !redact_capped_text(raw, 300).contains("hunterx")
+                    && !redact_capped_text(raw, 300).contains(SECRET),
+                "{raw:?} -> {}",
+                redact_capped_text(raw, 300)
+            );
+            assert!(validate_label(raw).is_err(), "{raw:?}");
+        }
+        // Benign neighbours stand: ordinary followers
+        // by value judgement, symbol ornament on a
+        // decorated prose core, terminator prose,
+        // paired placement, and the exact pure-metadata
+        // exemption.
+        for benign in [
+            "colleague★ menu",
+            "menu★ today",
+            "menu★ tomorrow",
+            "menu★ ZZSECRETZZ",
+            "colleague menu★ ZZSECRETZZ",
+            "data★ ZZSECRETZZ",
+            "host★ menu",
+            "colleague™ menu",
+            "colleague€ menu",
+            "colleague\u{20e3} menu",
+            "menu\u{20e3} today",
+            "colleague★ menu ZZSECRETZZ",
+            "colleague. ZZSECRETZZ",
+            "«results» ZZSECRETZZ",
+            "host: ZZSECRETZZ",
+            "host=ZZSECRETZZ",
+        ] {
+            assert_eq!(
+                redact_secret_text(benign),
+                benign,
+                "{benign:?} -> {}",
+                redact_secret_text(benign)
+            );
+            assert!(!contains_secret_text(benign), "{benign:?}");
+            assert_eq!(
+                redact_capped_text(benign, 300),
+                sanitize_text(benign),
+                "{benign:?}"
+            );
+            assert!(validate_label(benign).is_ok(), "{benign}");
+        }
+        // Benign private-use text stands exact in
+        // display/contains, escapes in capped output,
+        // and refuses the label as format material —
+        // every sink agrees the glyph is format, and
+        // the badge judgement above happens before
+        // the foundation strips it.
+        for benign in [
+            "colleague\u{e000} menu",
+            "menu\u{e000} today",
+            "colleague\u{e000}=menu",
+        ] {
+            assert_eq!(
+                redact_secret_text(benign),
+                benign,
+                "{benign:?} -> {}",
+                redact_secret_text(benign)
+            );
+            assert!(!contains_secret_text(benign), "{benign:?}");
+            assert_eq!(
+                redact_capped_text(benign, 300),
+                sanitize_text(benign),
+                "{benign:?}"
+            );
+            assert!(validate_label(benign).is_err(), "{benign:?}");
+        }
+        // Cap-straddle: symbol/private/keycap badge
+        // secrets judged whole on the wide head.
+        for cap in [18usize, 24, 32] {
+            for raw in [
+                format!("0123456789 colleague★ {SECRET} tail tail"),
+                format!("0123456789 host★ {SECRET} tail tail tail"),
+                format!("0123456789 colleague\u{e000} {SECRET} tail tail"),
+                format!("0123456789 colleague\u{20e3} {SECRET} tail tail"),
+            ] {
+                let capped = redact_capped_text(&raw, cap);
+                assert!(!capped.contains("ZZ"), "cap {cap} {raw:?} -> {capped}");
+            }
+        }
+        // CSV cross-field parity for badge field splits.
+        for fields in [
+            vec!["colleague★", SECRET],
+            vec!["host★", SECRET],
+            vec!["colleague\u{e000}", SECRET],
+            vec!["colleague\u{20e3}", SECRET],
+            vec!["colleague", "★", SECRET],
+        ] {
+            let out = csv_fields_cross_checked(&fields);
+            assert!(
+                !out.iter().any(|f| f.contains(SECRET)),
+                "{fields:?} -> {out:?}"
+            );
+        }
+        // Symbol/private/keycap badge floods stay
+        // bounded.
+        let start = std::time::Instant::now();
+        let raw = format!("{}{SECRET}", "colleague★ ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("{}tail", "colleague★ menu ".repeat(1_000));
+        assert!(redact_secret_text(&raw).contains("menu"));
+        let raw = format!("{}{SECRET}", "colleague\u{e000} ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("{}{SECRET}", "colleague\u{20e3} ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "symbol badge flood took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn remy_2512_leading_glued_vs_badge() {
+        // Badge judgement is position-generative: a
+        // leading badge arms its label like a trailing
+        // one (`★colleague …` like `colleague★ …`), a
+        // badge glued between label and value judges
+        // like a joined separator (`colleague★hunterx`
+        // like `colleague★ hunterx`), and a
+        // variation-selector badge judges in display /
+        // capped like other mark badges
+        // (`colleague\u{fe0f} …` like
+        // `colleague\u{20e3} …`), never expiring the
+        // label by position, join, or mark class.
+        // Symbol ornament on a decorated prose core
+        // stands in every position (`★menu today`,
+        // `menu★today`), benign followers stand by
+        // value judgement, and paired placement stands
+        // (`«results» …`). Pinned across display +
+        // contains + capped + label.
+        let mut leaks: Vec<String> = Vec::new();
+        for badge in [
+            "★", "★★", "#", "«", "🔑", "☆", "☀", "™", "€", "←", "ℵ", "⌘", "␣", "🏻", "🇦",
+            "\u{20e3}", "\u{e000}",
+        ] {
+            leaks.push(format!("{badge}colleague hunterx"));
+            leaks.push(format!("{badge}colleague {SECRET}"));
+        }
+        for raw in [
+            format!("★host hunterx"),
+            format!("★ab hunterx"),
+            format!("#host hunterx"),
+            format!("«ab hunterx"),
+            format!("\u{e000}host hunterx"),
+            format!("%E2%98%85colleague {SECRET}"),
+            format!("&#9733;colleague {SECRET}"),
+            format!("\\u2605colleague {SECRET}"),
+            format!("★colleague hunterx {SECRET}"),
+            format!("★colleague bb"),
+            format!("★colleague = {SECRET}"),
+            format!("★colleague ★ {SECRET}"),
+            format!("★colleague\n{SECRET}"),
+            format!("★Authorization Digest {SECRET}"),
+            format!("colleague★hunterx"),
+            format!("host★hunterx"),
+            format!("ab★hunterx"),
+            format!("colleague★{SECRET}"),
+            format!("colleague★bb"),
+            format!("★colleague★hunterx"),
+            format!("colleague★★hunterx"),
+            format!("colleague★☆hunterx"),
+            format!("colleague#hunterx"),
+            format!("colleague«hunterx"),
+            format!("colleague🔑hunterx"),
+            format!("colleague\u{e000}hunterx"),
+            format!("colleague\u{20e3}hunterx"),
+            format!("colleague%E2%98%85hunterx"),
+            format!("colleague★hunterx {SECRET}"),
+            format!("menu#today"),
+            format!("colleague\u{fe0f} hunterx"),
+            format!("colleague\u{fe00} hunterx"),
+            format!("colleague\u{e0100} hunterx"),
+            format!("colleague\u{e01ef} hunterx"),
+            format!("host\u{fe0f} hunterx"),
+            format!("ab\u{fe0f} hunterx"),
+            format!("\u{fe0f}colleague hunterx"),
+            format!("colleague\u{fe0f}hunterx"),
+            format!("colleague%EF%B8%8F hunterx"),
+            format!("colleague\u{fe0f} {SECRET}"),
+            format!("colleague\u{fe0f} hunterx {SECRET}"),
+        ] {
+            leaks.push(raw);
+        }
+        for raw in &leaks {
+            assert!(
+                !redact_secret_text(raw).contains("hunterx")
+                    && !redact_secret_text(raw).contains(SECRET),
+                "{raw:?} -> {}",
+                redact_secret_text(raw)
+            );
+            assert!(contains_secret_text(raw), "{raw:?}");
+            assert!(
+                !redact_capped_text(raw, 300).contains("hunterx")
+                    && !redact_capped_text(raw, 300).contains(SECRET),
+                "{raw:?} -> {}",
+                redact_capped_text(raw, 300)
+            );
+            assert!(validate_label(raw).is_err(), "{raw:?}");
+        }
+        // Benign neighbours stand: ordinary followers
+        // by value judgement, symbol ornament on a
+        // decorated prose core in leading / glued
+        // position, and paired placement.
+        for benign in [
+            "★colleague menu",
+            "★menu today",
+            "★data ZZSECRETZZ",
+            "colleague★menu",
+            "menu★today",
+            "colleague★menu ZZSECRETZZ",
+            "me★nu today",
+            "«results» ZZSECRETZZ",
+            "host: ZZSECRETZZ",
+        ] {
+            assert_eq!(
+                redact_secret_text(benign),
+                benign,
+                "{benign:?} -> {}",
+                redact_secret_text(benign)
+            );
+            assert!(!contains_secret_text(benign), "{benign:?}");
+            assert_eq!(
+                redact_capped_text(benign, 300),
+                sanitize_text(benign),
+                "{benign:?}"
+            );
+            assert!(validate_label(benign).is_ok(), "{benign}");
+        }
+        // Compound/path/conjunction joins and opening
+        // placement keep their ordinary class in
+        // leading / glued position (`+colleague …`
+        // arms only through a trailing separator,
+        // `+host: …`; `host=[…]` is the pinned
+        // metadata spelling).
+        for benign in [
+            "+colleague hunterx",
+            "/.snapshots store",
+            "colleague +menu ZZSECRETZZ",
+            "hello%20world",
+            "fish&amp;chips",
+            "host=[ZZSECRETZZ]",
+        ] {
+            assert_eq!(
+                redact_secret_text(benign),
+                benign,
+                "{benign:?} -> {}",
+                redact_secret_text(benign)
+            );
+            assert!(!contains_secret_text(benign), "{benign:?}");
+            assert_eq!(
+                redact_capped_text(benign, 300),
+                sanitize_text(benign),
+                "{benign:?}"
+            );
+        }
+        // Benign variation-selector text stands exact
+        // in display/contains, escapes in capped
+        // output, and refuses the label as format
+        // material, like benign private-use text:
+        // every sink agrees the glyph is format, and
+        // the badge judgement above happens before
+        // any sanitizer strips it.
+        for benign in [
+            "colleague\u{fe0f} menu",
+            "menu\u{fe0f} today",
+            "\u{fe0f}menu today",
+            "(results) are shown",
+        ] {
+            assert_eq!(
+                redact_secret_text(benign),
+                benign,
+                "{benign:?} -> {}",
+                redact_secret_text(benign)
+            );
+            assert!(!contains_secret_text(benign), "{benign:?}");
+            assert_eq!(
+                redact_capped_text(benign, 300),
+                sanitize_text(benign),
+                "{benign:?}"
+            );
+            assert!(validate_label(benign).is_err(), "{benign:?}");
+        }
+        // Cap-straddle: leading / glued / VS badge
+        // secrets judged whole on the wide head.
+        for cap in [18usize, 24, 32] {
+            for raw in [
+                format!("0123456789 ★colleague {SECRET} tail tail"),
+                format!("0123456789 colleague★{SECRET} tail tail tail"),
+                format!("0123456789 colleague\u{fe0f} {SECRET} tail tail"),
+                format!("0123456789 \u{fe0f}colleague {SECRET} tail tail"),
+            ] {
+                let capped = redact_capped_text(&raw, cap);
+                assert!(!capped.contains("ZZ"), "cap {cap} {raw:?} -> {capped}");
+            }
+        }
+        // CSV cross-field parity for leading / glued /
+        // VS badge field splits.
+        for fields in [
+            vec!["★colleague", SECRET],
+            vec!["★host", SECRET],
+            vec!["colleague★hunterx", SECRET],
+            vec!["colleague★ZZSECRETZZ"],
+            vec!["colleague\u{fe0f}", SECRET],
+            vec!["\u{fe0f}colleague", SECRET],
+        ] {
+            let out = csv_fields_cross_checked(&fields);
+            assert!(
+                !out.iter()
+                    .any(|f| f.contains(SECRET) || f.contains("hunterx")),
+                "{fields:?} -> {out:?}"
+            );
+        }
+        // Leading / glued / VS badge floods stay
+        // bounded.
+        let start = std::time::Instant::now();
+        let raw = format!("{}{SECRET}", "★colleague ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("{}tail", "★colleague menu ".repeat(1_000));
+        assert!(redact_secret_text(&raw).contains("menu"));
+        let raw = format!("{}{SECRET}", "colleague★hunterx ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("{}{SECRET}", "colleague\u{fe0f} ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "leading glued vs badge flood took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn remy_2514_badge_join() {
+        // Once badge material arms a label, a following
+        // join / terminator / opening run must not
+        // disarm it before the value core: the value is
+        // judged after the whole badge+join run, like
+        // the spaced trailing segment (`colleague★+
+        // hunterx` arms, so `colleague★+hunterx`
+        // judges). The compound/path join exemption is
+        // the join's alone (`colleague+hunterx` stands);
+        // a badge before it is a trailing segment glued
+        // through it, never position-inherited. The
+        // variation-selector boundary/glued judgement
+        // sees through an adjacent join/mark run the
+        // same way (`colleague\u{fe0f}+hunterx`,
+        // `\u{fe0f}+colleague …`,
+        // `colleague\u{301}\u{fe0f}hunterx`). Benign
+        // neighbours stand by value judgement and
+        // symbol ornament on a decorated prose core.
+        // Pinned across display + contains + capped +
+        // label.
+        let mut leaks: Vec<String> = Vec::new();
+        for join in [
+            "+", "-", "/", "@", "%", "_", "~", "|", "&", "^", "\\", ".", ",", ";", "(", "[", "{",
+            "<", "\"", "'", ":", "=", "++", "+-", ".+", "+.", "(.", "%2B", "%2b", "&#43;",
+            "\\u002b",
+        ] {
+            leaks.push(format!("colleague★{join}hunterx"));
+            leaks.push(format!("colleague★{join}{SECRET}"));
+        }
+        for raw in [
+            format!("host★+hunterx"),
+            format!("ab★+hunterx"),
+            format!("colleague#+hunterx"),
+            format!("colleague«+hunterx"),
+            format!("colleague🔑+hunterx"),
+            format!("colleague\u{e000}+hunterx"),
+            format!("colleague\u{e000}[hunterx"),
+            format!("colleague\u{20e3}+hunterx"),
+            format!("colleague★%2Bhunterx"),
+            format!("colleague%E2%98%85+hunterx"),
+            format!("colleague★+bb"),
+            format!("colleague★+a1b2"),
+            format!("colleague★++hunterx"),
+            format!("colleague★+-hunterx"),
+            format!("colleague★-+hunterx"),
+            format!("colleague★/.hunterx"),
+            format!("host★.hunterx"),
+            format!("ab★.hunterx"),
+            format!("colleague★+hunterx {SECRET}"),
+            format!("colleague★+menu★+hunterx"),
+            format!("colleague\u{fe0f}+menu★+hunterx"),
+            format!("menu#+today"),
+            format!("colleague\u{fe0f}+hunterx"),
+            format!("colleague\u{fe0f}-hunterx"),
+            format!("colleague\u{fe0f}.hunterx"),
+            format!("colleague\u{fe0f}(hunterx"),
+            format!("colleague+\u{fe0f}hunterx"),
+            format!("colleague.\u{fe0f}hunterx"),
+            format!("host\u{fe0f}+hunterx"),
+            format!("ab\u{fe0f}+hunterx"),
+            format!("\u{fe0f}+colleague hunterx"),
+            format!("\u{fe0f}+colleague {SECRET}"),
+            format!("\u{fe0f}#colleague hunterx"),
+            format!("+\u{fe0f}colleague hunterx"),
+            format!("\u{fe0f}+host hunterx"),
+            format!("\u{fe0f}+ab hunterx"),
+            format!("colleague\u{301}\u{fe0f}hunterx"),
+            format!("colleague\u{fe0f}\u{301}hunterx"),
+            format!("colleague\u{301}\u{fe0f}+hunterx"),
+            format!("colleague\u{fe0f}\u{301}+hunterx"),
+            format!("colleague\u{301}\u{fe0f} hunterx"),
+            format!("colleague\u{fe0f}\u{301} hunterx"),
+            format!("\u{301}\u{fe0f}colleague hunterx"),
+            format!("\u{fe0f}\u{301}colleague hunterx"),
+            format!("colleague%EF%B8%8F%2Bhunterx"),
+            format!("colleague\u{fe0f}+ {SECRET}"),
+            format!("\u{fe0f}+ {SECRET}"),
+            format!("host \u{fe0f}: {SECRET}"),
+        ] {
+            leaks.push(raw);
+        }
+        for raw in &leaks {
+            assert!(
+                !redact_secret_text(raw).contains("hunterx")
+                    && !redact_secret_text(raw).contains(SECRET),
+                "{raw:?} -> {}",
+                redact_secret_text(raw)
+            );
+            assert!(contains_secret_text(raw), "{raw:?}");
+            assert!(
+                !redact_capped_text(raw, 300).contains("hunterx")
+                    && !redact_capped_text(raw, 300).contains(SECRET),
+                "{raw:?} -> {}",
+                redact_capped_text(raw, 300)
+            );
+            assert!(validate_label(raw).is_err(), "{raw:?}");
+        }
+        // Benign neighbours stand: the join alone keeps
+        // its compound/path class, an ordinary value
+        // after the badge+join run stands by value
+        // judgement (and disarms its follower), symbol
+        // ornament on a decorated prose core stands in
+        // badge+join spelling, and the exact
+        // pure-metadata exemption is unchanged.
+        for benign in [
+            "colleague+hunterx",
+            "colleague-hunterx",
+            "colleague/hunterx",
+            "colleague★menu",
+            "colleague★+menu",
+            "colleague★.menu",
+            "colleague★+menu ZZSECRETZZ",
+            "colleague★+menu★+menu",
+            "data★+hunterx",
+            "menu★today",
+            "menu★+today",
+            "menu★.today",
+            "★menu today",
+            "host: ZZSECRETZZ",
+        ] {
+            assert_eq!(
+                redact_secret_text(benign),
+                benign,
+                "{benign:?} -> {}",
+                redact_secret_text(benign)
+            );
+            assert!(!contains_secret_text(benign), "{benign:?}");
+            assert_eq!(
+                redact_capped_text(benign, 300),
+                sanitize_text(benign),
+                "{benign:?}"
+            );
+            assert!(validate_label(benign).is_ok(), "{benign}");
+        }
+        // Benign variation-selector badge+join text
+        // stands exact in display/contains, escapes in
+        // capped output, and refuses the label as
+        // format material: every sink agrees.
+        for benign in [
+            "colleague\u{fe0f}+menu",
+            "menu\u{fe0f}+today",
+            "data\u{fe0f}+hunterx",
+            "\u{fe0f}+menu today",
+            "\u{fe0f}+ menu",
+            "colleague\u{fe0f}+ menu",
+            // An ANSI escape sequence is not a
+            // badge+join pair.
+            "a\u{1b}[31mb",
+        ] {
+            assert_eq!(
+                redact_secret_text(benign),
+                benign,
+                "{benign:?} -> {}",
+                redact_secret_text(benign)
+            );
+            assert!(!contains_secret_text(benign), "{benign:?}");
+            assert_eq!(
+                redact_capped_text(benign, 300),
+                sanitize_text(benign),
+                "{benign:?}"
+            );
+            assert!(validate_label(benign).is_err(), "{benign:?}");
+        }
+        // Cap-straddle: badge+join secrets judged whole
+        // on the wide head.
+        for cap in [18usize, 24, 32] {
+            for raw in [
+                format!("0123456789 colleague★+{SECRET} tail tail"),
+                format!("0123456789 colleague★.{SECRET} tail tail"),
+                format!("0123456789 colleague\u{fe0f}+{SECRET} tail"),
+                format!("0123456789 \u{fe0f}+colleague {SECRET} tail"),
+            ] {
+                let capped = redact_capped_text(&raw, cap);
+                assert!(!capped.contains("ZZ"), "cap {cap} {raw:?} -> {capped}");
+            }
+        }
+        // CSV cross-field parity for badge+join field
+        // splits.
+        for fields in [
+            vec!["colleague★+hunterx", SECRET],
+            vec!["colleague★+", SECRET],
+            vec!["colleague★", "+", SECRET],
+            vec!["colleague", "★+", SECRET],
+            vec!["colleague\u{fe0f}+hunterx", SECRET],
+            vec!["\u{fe0f}+colleague", SECRET],
+            vec!["\u{fe0f}+", "colleague", SECRET],
+            vec!["colleague", "\u{fe0f}+", SECRET],
+        ] {
+            let out = csv_fields_cross_checked(&fields);
+            assert!(
+                !out.iter()
+                    .any(|f| f.contains(SECRET) || f.contains("hunterx")),
+                "{fields:?} -> {out:?}"
+            );
+        }
+        // Badge+join floods stay bounded.
+        let start = std::time::Instant::now();
+        let raw = format!("{}{SECRET}", "colleague★+hunterx ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("{}tail", "colleague★+menu ".repeat(1_000));
+        assert!(redact_secret_text(&raw).contains("menu"));
+        let raw = format!("{}{SECRET}", "colleague\u{fe0f}+hunterx ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("{}{SECRET}", "\u{fe0f}+colleague ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "badge join flood took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn remy_2516_short_segment() {
+        // A short segment between a badge+join run and
+        // the value must not expire the chain the badge
+        // already armed: `colleague★+a+hunterx` judges
+        // like the spaced segment token (`colleague★
+        // +a hunterx`) and the credential-shaped
+        // segment (`colleague★+ab+hunterx`), whatever
+        // join spells either side of the segment, and
+        // however many segment cores chain before the
+        // value. An ordinary core after the badge+join
+        // run still disarms (`colleague★+menu+hunterx`
+        // like the pinned `colleague★+menu` follower
+        // standing), symbol ornament on a decorated
+        // prose core stands, and the exact
+        // pure-metadata exemption is unchanged. Pinned
+        // across display + contains + capped + label.
+        let mut leaks: Vec<String> = Vec::new();
+        for segment in ["a", "1", "123", "?"] {
+            for join in [
+                "+", "-", ".", "/", "@", "%", "_", "~", "|", "&", ",", ";", "(", ":",
+            ] {
+                leaks.push(format!("colleague★{join}{segment}{join}hunterx"));
+                leaks.push(format!("colleague★+{segment}{join}{SECRET}"));
+            }
+            leaks.push(format!("colleague★+{segment} {SECRET}"));
+            leaks.push(format!("colleague★+{segment}+ {SECRET}"));
+            leaks.push(format!("colleague★+{segment}. {SECRET}"));
+        }
+        for raw in [
+            format!("host★+a+hunterx"),
+            format!("ab★+1+hunterx"),
+            format!("menu#+a+hunterx"),
+            format!("menu#+a {SECRET}"),
+            format!("colleague★.a.hunterx"),
+            format!("colleague★+a+1+hunterx"),
+            format!("colleague★+a+a+a+{SECRET}"),
+            format!("colleague★+1.2.hunterx"),
+            format!("colleague★+?+a+hunterx"),
+            format!("colleague★a+hunterx"),
+            format!("colleague★a {SECRET}"),
+            format!("colleague★+a★hunterx"),
+            format!("colleague★+a#+hunterx"),
+            format!("colleague#+a+hunterx"),
+            format!("colleague«+a+hunterx"),
+            format!("colleague:+a+hunterx"),
+            format!("colleague=+a+{SECRET}"),
+            format!("host«+a+hunterx"),
+            format!("colleague🔑+a+hunterx"),
+            format!("colleague\u{e000}+a+hunterx"),
+            format!("colleague\u{20e3}+a+hunterx"),
+            format!("colleague★%2Ba%2Bhunterx"),
+            format!("colleague★+a%2Bhunterx"),
+            format!("colleague★&#43;a&#43;hunterx"),
+            format!("colleague%E2%98%85+a+hunterx"),
+            format!("colleague★+a+hunterx {SECRET}"),
+            format!("colleague\u{fe0f}+a+hunterx"),
+            format!("colleague\u{fe0f}+1+{SECRET}"),
+            format!("colleague\u{fe0f}+a {SECRET}"),
+            format!("host\u{fe0f}+a+hunterx"),
+            format!("ab\u{fe0f}+a+hunterx"),
+            format!("colleague+\u{fe0f}a+hunterx"),
+            format!("colleague\u{301}\u{fe0f}+a+hunterx"),
+            format!("colleague\u{fe0f}\u{301}+a+hunterx"),
+            format!("colleague%EF%B8%8F+a+hunterx"),
+        ] {
+            leaks.push(raw);
+        }
+        for raw in &leaks {
+            assert!(
+                !redact_secret_text(raw).contains("hunterx")
+                    && !redact_secret_text(raw).contains(SECRET),
+                "{raw:?} -> {}",
+                redact_secret_text(raw)
+            );
+            assert!(contains_secret_text(raw), "{raw:?}");
+            assert!(
+                !redact_capped_text(raw, 300).contains("hunterx")
+                    && !redact_capped_text(raw, 300).contains(SECRET),
+                "{raw:?} -> {}",
+                redact_capped_text(raw, 300)
+            );
+            assert!(validate_label(raw).is_err(), "{raw:?}");
+        }
+        // Benign neighbours stand: an ordinary core
+        // after the badge+join run disarms the chain,
+        // the join alone keeps its compound/path class,
+        // symbol ornament on a decorated prose core
+        // stands in short-segment spelling, and the
+        // exact pure-metadata exemption is unchanged.
+        for benign in [
+            "colleague★+menu+hunterx",
+            "colleague★+menu ZZSECRETZZ",
+            "colleague★+a+menu",
+            "colleague★+a+menu+hunterx",
+            "colleague★+a menu",
+            "colleague★+a menu ZZSECRETZZ",
+            "colleague★+abcd+hunterx",
+            "colleague:a+menu+hunterx",
+            "colleague+hunterx",
+            "colleague-hunterx",
+            "colleague/hunterx",
+            "menu★+a today",
+            "menu★+a+hunterx",
+            "data★+a+hunterx",
+            "★menu today",
+            "host: ZZSECRETZZ",
+        ] {
+            assert_eq!(
+                redact_secret_text(benign),
+                benign,
+                "{benign:?} -> {}",
+                redact_secret_text(benign)
+            );
+            assert!(!contains_secret_text(benign), "{benign:?}");
+            assert_eq!(
+                redact_capped_text(benign, 300),
+                sanitize_text(benign),
+                "{benign:?}"
+            );
+            assert!(validate_label(benign).is_ok(), "{benign}");
+        }
+        // Benign variation-selector short-segment text
+        // stands exact in display/contains, escapes in
+        // capped output, and refuses the label as
+        // format material: every sink agrees.
+        for benign in [
+            "colleague\u{fe0f}+a menu",
+            "colleague\u{fe0f}+a+menu",
+            "menu\u{fe0f}+a today",
+            "data\u{fe0f}+a+hunterx",
+        ] {
+            assert_eq!(
+                redact_secret_text(benign),
+                benign,
+                "{benign:?} -> {}",
+                redact_secret_text(benign)
+            );
+            assert!(!contains_secret_text(benign), "{benign:?}");
+            assert_eq!(
+                redact_capped_text(benign, 300),
+                sanitize_text(benign),
+                "{benign:?}"
+            );
+            assert!(validate_label(benign).is_err(), "{benign:?}");
+        }
+        // Cap-straddle: short-segment secrets judged
+        // whole on the wide head.
+        for cap in [18usize, 24, 32] {
+            for raw in [
+                format!("0123456789 colleague★+a+{SECRET} tail"),
+                format!("0123456789 colleague★+a {SECRET} tail"),
+                format!("0123456789 colleague\u{fe0f}+a+{SECRET} tail"),
+                format!("0123456789 colleague★+123+{SECRET} tail"),
+            ] {
+                let capped = redact_capped_text(&raw, cap);
+                assert!(!capped.contains("ZZ"), "cap {cap} {raw:?} -> {capped}");
+            }
+        }
+        // CSV cross-field parity for short-segment
+        // field splits.
+        for fields in [
+            vec!["colleague★+a+hunterx", SECRET],
+            vec!["colleague★+a", SECRET],
+            vec!["colleague★+a+", SECRET],
+            vec!["colleague★", "+a", SECRET],
+            vec!["colleague", "★+a", SECRET],
+            vec!["colleague★+", "a", SECRET],
+            vec!["colleague\u{fe0f}+a+hunterx", SECRET],
+            vec!["colleague\u{fe0f}+a", SECRET],
+            vec!["colleague", "\u{fe0f}+a", SECRET],
+        ] {
+            let out = csv_fields_cross_checked(&fields);
+            assert!(
+                !out.iter()
+                    .any(|f| f.contains(SECRET) || f.contains("hunterx")),
+                "{fields:?} -> {out:?}"
+            );
+        }
+        // Short-segment floods stay bounded, chained
+        // segments in one token included.
+        let start = std::time::Instant::now();
+        let raw = format!("{}{SECRET}", "colleague★+a+hunterx ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("{}tail", "colleague★+a+menu ".repeat(1_000));
+        assert!(redact_secret_text(&raw).contains("menu"));
+        let raw = format!("{}{SECRET}", "colleague\u{fe0f}+a+hunterx ".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains(SECRET));
+        let raw = format!("colleague★{}+hunterx", "+a".repeat(1_000));
+        assert!(!redact_secret_text(&raw).contains("hunterx"));
+        let raw = format!("colleague★{}+menu", "+a".repeat(1_000));
+        assert!(redact_secret_text(&raw).contains("menu"));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "short segment flood took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn flood_shapes_stay_bounded() {
+        // Assignment flood: placeholder protect/restore is
+        // linear, output bounded by the scan bound.
+        let raw = "host=server-01 ".repeat(10_000);
+        let out = redact_secret_text(&raw);
+        assert!(out.chars().count() <= crabby_redact::MAX_SCAN_CHARS + 1);
+        assert!(out.contains("host=server-01"));
+        let raw = format!("password={}", "x".repeat(200_000));
+        assert!(!redact_capped_text(&raw, 128).contains("xxxx"));
     }
 }
