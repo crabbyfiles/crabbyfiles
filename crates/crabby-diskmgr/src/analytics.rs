@@ -432,7 +432,7 @@ pub fn human_rate(bps: f64) -> String {
 
 // ---------- /proc/self/mountinfo ----------
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct MountInfo {
     pub mount_id: u32,
     pub parent_id: u32,
@@ -444,6 +444,27 @@ pub struct MountInfo {
     pub source: String,
     pub super_options: String,
 }
+// Manual Debug: derived Debug would print hand-built
+// source/options strings raw (userinfo, secret options).
+impl std::fmt::Debug for MountInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MountInfo")
+            .field("mount_id", &self.mount_id)
+            .field("parent_id", &self.parent_id)
+            .field("major_minor", &crate::debug_redacted(&self.major_minor))
+            .field("root", &crate::debug_redacted(&self.root))
+            .field("mount_point", &crate::debug_redacted(&self.mount_point))
+            .field("options", &crate::debug_redacted_options(&self.options))
+            .field("filesystem", &crate::debug_redacted(&self.filesystem))
+            .field("source", &crate::debug_redacted(&self.source))
+            .field(
+                "super_options",
+                &crate::debug_redacted_options(&self.super_options),
+            )
+            .finish()
+    }
+}
+
 impl MountInfo {
     /// A bind mount exposes a subdirectory of another mount.
     pub fn is_bind(&self) -> bool {
@@ -1203,11 +1224,11 @@ mod audit_disk3_tests {
         );
         assert!(!v[0].super_options.contains("abc"));
         assert!(!v[0].super_options.contains("xyz"));
-        assert!(v[0].super_options.contains("password=***"));
-        assert_eq!(v[0].source, "//***@server/share");
+        assert!(v[0].super_options.contains("password=[redacted]"));
+        assert_eq!(v[0].source, "//[redacted]@server/share");
         let v =
             parse_mountinfo("36 25 0:40 / /mnt rw shared:1 - nfs bob:secretpw@host:/export rw\n");
-        assert_eq!(v[0].source, "***@host:/export");
+        assert_eq!(v[0].source, "[redacted]@host:/export");
         // Contradictory pairs reject within a list; across
         // lists ro-over-rw is a legitimate read-only bind.
         for (opts, sup) in [
