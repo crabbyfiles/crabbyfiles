@@ -60,13 +60,13 @@ fn credential_sibling_field(s: &str) -> bool {
 
 /// Cross-field redaction for storage/snapshot construction:
 /// when one free-text field is a bare secret key word, a
-/// credential-shaped sibling is stored as `***` rather than
+/// credential-shaped sibling is stored as `[redacted]` rather than
 /// as the key's apparent value. Innocent pairs
 /// (`My Passport` / `NTFS`) are untouched: neither is a bare
 /// key, and `NTFS` is not credential-shaped.
 fn redact_credential_sibling(key_bare: bool, field: &mut Option<String>) {
     if key_bare && field.as_deref().is_some_and(credential_sibling_field) {
-        *field = Some("***".to_string());
+        *field = Some("[redacted]".to_string());
     }
 }
 
@@ -74,7 +74,7 @@ fn redact_credential_sibling(key_bare: bool, field: &mut Option<String>) {
 /// a bare secret key word (see [`redact_credential_sibling`]).
 fn debug_cross_redacted(key_bare: bool, value: &str) -> String {
     if key_bare && credential_sibling_field(value) {
-        "***".to_string()
+        "[redacted]".to_string()
     } else {
         crate::debug_redacted(value)
     }
@@ -977,7 +977,7 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
     // its warnings, and its volumes. Applying it to an owned
     // copy up front keeps every downstream use (claims,
     // duplicate warnings, partition/disk/volume fields)
-    // consistent; a redacted mount (`***`) is then simply
+    // consistent; a redacted mount (`[redacted]`) is then simply
     // non-canonical and untrusted, as any other bad mount.
     let infos_owned: Vec<DiskutilInfo> = infos
         .iter()

@@ -4683,9 +4683,12 @@ mod audit_disk_depth2_tests {
     fn mount_display_redacts_secrets() {
         assert_eq!(
             mounts_display(&["/mnt/token=hunter2secret".into()]),
-            "/mnt/token=***"
+            "/mnt/token=[redacted]"
         );
-        assert_eq!(disp("//alice:hunter2secret@host/share"), "//***@host/share");
+        assert_eq!(
+            disp("//alice:hunter2secret@host/share"),
+            "//[redacted]@host/share"
+        );
         assert_eq!(disp("/mnt/data"), "/mnt/data");
         assert_eq!(disp("My Passport"), "My Passport");
     }
