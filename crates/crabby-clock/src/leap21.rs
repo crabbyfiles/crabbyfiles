@@ -165,11 +165,11 @@ fn exp_neg_parts21(y: f64) -> (f64, i32) {
 }
 
 fn positive21(value: f64, hi: f64) -> bool {
-    finite_in21(value, f64::MIN_POSITIVE, hi)
+    foundation::text::positive(value, hi)
 }
 
 fn nonnegative21(value: f64, hi: f64) -> bool {
-    finite_in21(value, 0.0, hi)
+    foundation::text::nonnegative(value, hi)
 }
 
 fn probability21(value: f64) -> bool {
