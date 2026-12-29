@@ -3361,3 +3361,17 @@ mod residuals3_tests {
         assert_eq!(redacted_capped("short", 8), "short");
     }
 }
+
+#[cfg(test)]
+mod redact_migration_tests {
+    use super::*;
+
+    #[test]
+    fn capped_ordinary_and_joined_tail_parity() {
+        let raw = format!("host=server-01 {}", "x".repeat(500));
+        assert!(redacted_capped(&raw, 300).contains("host=server-01"));
+        let raw = format!("{} colleague=ZZSECRETZZ", "x".repeat(290));
+        assert!(!redacted_capped(&raw, 300).contains("ZZSECRETZZ"));
+        assert_eq!(redacted_capped("secret.txt", 300), "secret.txt");
+    }
+}
