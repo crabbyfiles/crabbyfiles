@@ -376,7 +376,7 @@ fn marker_shields_secret(text: &str) -> bool {
     while i < norm.len() {
         if let Some(marker_len) = placeholder_at(&norm, i) {
             let after = i + marker_len;
-            if marker_tail_is_secret(&norm, after) {
+            if marker_tail_is_secret(&norm, i, after) {
                 return true;
             }
             i = after;
@@ -410,7 +410,73 @@ const PLACEHOLDERS: &[&str] = &[
 /// Length of the placeholder at normalised index `i`, if
 /// any. Bare-word placeholders (`hidden`, `masked`) only
 /// count at a word boundary on both sides.
+fn is_marker_glyph(ch: char) -> bool {
+    // Marker material category: symbol glyphs that are
+    // neither wrappers (brackets/quotes/angle) nor
+    // structural separators (`= : ; , | / \ & ? @`).
+    // Whatever remains — ASCII `- # . _ + ~ * ! $ % ^`
+    // and every non-ASCII symbol — can spell a planted
+    // marker; a finite glyph list leaks its next glyph.
+    !ch.is_alphanumeric()
+        && !matches!(
+            ch,
+            ' ' | '\n'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '('
+                | ')'
+                | '<'
+                | '>'
+                | '"'
+                | '\''
+                | '`'
+                | '='
+                | ':'
+                | ';'
+                | ','
+                | '|'
+                | '/'
+                | '\\'
+                | '&'
+                | '?'
+                | '@'
+        )
+}
+
 fn placeholder_at(norm: &[Norm], i: usize) -> Option<usize> {
+    // Marker category, not a glyph list: a run of marker
+    // material (`---`, `###`, `...`, `___`, `+++`, `~~~`,
+    // `•••`, single `•`, mixed `•○•`) is a planted marker
+    // whatever glyphs spell it. The run alone is not
+    // secret; only a shielding tail arms, so benign
+    // `--config`, `### heading` and `••• report` stand
+    // via the tail judgement. A single ASCII glyph is
+    // joiner/sentence material (`password-rotation`), so
+    // an all-ASCII run needs multiplicity; a run carrying
+    // a non-ASCII symbol arms at any length. The scan is
+    // capped so a marker flood stays linear; the tail
+    // walk consumes the rest of the run as delimiters.
+    // Position is part of the category: a symbol run
+    // glued to label material or an assignment separator
+    // (`★ab=menu`, `🔑=menu`, `--config`) is label/badge
+    // material, not a marker — a marker run is delimited
+    // (space, structured delimiter, or end of text).
+    if norm.get(i).map(|n| is_marker_glyph(n.ch)).unwrap_or(false) {
+        let mut end = i;
+        let mut non_ascii = false;
+        while end < norm.len() && end - i < 64 && is_marker_glyph(norm[end].ch) {
+            non_ascii |= !norm[end].ch.is_ascii();
+            end += 1;
+        }
+        let delimited = end >= norm.len()
+            || norm[end].ch == ' '
+            || (is_marker_tail_delimiter(norm[end].ch) && !matches!(norm[end].ch, '=' | ':'));
+        if delimited && (non_ascii || end - i >= 2) {
+            return Some(end - i);
+        }
+    }
     PLACEHOLDERS
         .iter()
         .filter(|marker| starts_with_norm(norm, i, marker))
@@ -481,13 +547,34 @@ fn is_marker_tail_delimiter(ch: char) -> bool {
 /// is not a tail: the following token must be
 /// credential-shaped (digit+letter, symbol-bearing, or
 /// long), not merely a word.
-fn marker_tail_is_secret(norm: &[Norm], after: usize) -> bool {
+fn marker_tail_is_secret(norm: &[Norm], marker_start: usize, after: usize) -> bool {
     if after >= norm.len() {
         return false;
     }
+    // A symbol-run marker is punctuation material, not an
+    // explicit redaction word: a digit-only follower is a
+    // count (`… 99936 more`, `— 42 items`), not a PIN
+    // tail. Word/bracket markers (`[redacted] 123456`)
+    // keep the digit-tail arm, and credential position
+    // (`sid:--- 123456`) is judged in `parse_key_value`.
+    let mut symbol_only = norm
+        .get(marker_start)
+        .map(|n| is_marker_glyph(n.ch))
+        .unwrap_or(false);
+    let digit_only_tail = |pos: usize| {
+        let mut end = pos;
+        while end < norm.len() && norm[end].ch.is_ascii_digit() {
+            end += 1;
+        }
+        end > pos
+            && norm
+                .get(end)
+                .map(|n| !n.ch.is_alphanumeric())
+                .unwrap_or(true)
+    };
     // Glued suffix.
     if norm[after].ch.is_alphanumeric() {
-        return credential_shaped_token(norm, after);
+        return !(symbol_only && digit_only_tail(after)) && credential_shaped_token(norm, after);
     }
     let mut pos = after;
     // Bound the marker run: re-running an unbounded tail
@@ -520,10 +607,12 @@ fn marker_tail_is_secret(norm: &[Norm], after: usize) -> bool {
             if markers > 16 {
                 return true;
             }
+            symbol_only &= is_marker_glyph(norm[pos].ch);
             pos += marker_len;
 
             if pos < norm.len() && norm[pos].ch.is_alphanumeric() {
-                return credential_shaped_token(norm, pos);
+                return !(symbol_only && digit_only_tail(pos))
+                    && credential_shaped_token(norm, pos);
             }
             continue;
         }
@@ -542,7 +631,7 @@ fn marker_tail_is_secret(norm: &[Norm], after: usize) -> bool {
             return false;
         }
     }
-    credential_shaped_token(norm, pos)
+    !(symbol_only && digit_only_tail(pos)) && credential_shaped_token(norm, pos)
 }
 
 /// End of a shielding marker tail: walk the whole
@@ -1202,7 +1291,7 @@ fn match_secret(text: &str, norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize
     // The marker alone (or before benign prose) stands.
     if let Some(marker_len) = placeholder_at(norm, i) {
         let after = i + marker_len;
-        if marker_tail_is_secret(norm, after) {
+        if marker_tail_is_secret(norm, i, after) {
             let end = marker_tail_end(norm, after);
             return Some((i, end, end));
         }
@@ -1284,11 +1373,15 @@ fn match_email_at(norm: &[Norm], at: usize) -> Option<(usize, usize, usize)> {
     // still an address: fail closed on the bounded span
     // rather than bailing on its (unseen) first character.
     let over_bound = at - start >= 1024 && start > 0 && norm[start - 1].ch.is_alphanumeric();
-    if start == at
-        || norm[at - 1].ch == '.'
-        || (norm[start].ch == '.' && !over_bound)
-        || !norm[start..at].iter().any(|n| n.ch.is_alphanumeric())
-    {
+    // Malformed label material still judges: dot-final
+    // local (`alice.@…`), dot-initial local and
+    // dot/hyphen-initial host (`alice@.example.com`,
+    // `alice@-example.com`) are identity shapes with
+    // broken labels, not prose — label validity must not
+    // expire the judgement. Only the category (local
+    // material, `@`, host material) decides.
+    let _ = over_bound;
+    if start == at || !norm[start..at].iter().any(|n| n.ch.is_alphanumeric()) {
         return None;
     }
     let mut end = at + 1;
@@ -1302,10 +1395,7 @@ fn match_email_at(norm: &[Norm], at: usize) -> Option<(usize, usize, usize)> {
         end -= 1;
     }
     let host = &norm[at + 1..end];
-    if host.len() < 2
-        || !host.iter().any(|n| n.ch.is_alphanumeric())
-        || matches!(host[0].ch, '.' | '-')
-    {
+    if host.len() < 2 || !host.iter().any(|n| n.ch.is_alphanumeric()) {
         return None;
     }
     // Judged: extend the span to the real local-part start
@@ -1664,7 +1754,36 @@ fn match_bare_userinfo(norm: &[Norm], i: usize) -> Option<(usize, usize, usize)>
             || secret.len() >= 16
             || (has_digit && !has_letter && !has_symbol && secret.len() >= 6)
     };
-    if host.iter().any(|n| n.ch == '.')
+    // Defer only when the segment actually judges as an
+    // email: a malformed dotted host (`@.example.com`,
+    // `@-example.com`) or dot-final local (`tag.@…`) is
+    // rejected by the email matcher, so deferring there
+    // leaked the whole shape. Validity is the email
+    // category (non-empty labels, no leading/trailing
+    // dot/hyphen), not the dotted shape alone.
+    let email_judges = {
+        let local_start = segment
+            .iter()
+            .rposition(|n| matches!(n.ch, '=' | '&' | '?' | '#' | '|' | '+'))
+            .map(|k| k + 1)
+            .unwrap_or(0);
+        let local = &segment[local_start..];
+        let local_ok = !local.is_empty()
+            && local.iter().any(|n| n.ch.is_alphanumeric())
+            && !matches!(local.first().map(|n| n.ch), Some('.'))
+            && !matches!(local.last().map(|n| n.ch), Some('.'))
+            && local.iter().all(|n| is_email_local_char(n.ch));
+        let host_ok = host.iter().any(|n| n.ch == '.')
+            && host.split(|n| n.ch == '.').all(|label| {
+                !label.is_empty()
+                    && label.iter().any(|n| n.ch.is_alphanumeric())
+                    && !matches!(label.first().map(|n| n.ch), Some('-'))
+                    && !matches!(label.last().map(|n| n.ch), Some('-'))
+                    && label.iter().all(|n| n.ch.is_alphanumeric() || n.ch == '-')
+            });
+        local_ok && host_ok
+    };
+    if email_judges
         && matches!(segment[sep].ch, '=' | '&' | '?' | '#' | '|' | '+')
         && (!secret_shaped
             || secret
@@ -1802,6 +1921,16 @@ struct KeyClass {
     /// only `=`/`:` count as explicit separators, so
     /// `/run/media/user/USB` survives.
     identity: bool,
+    /// Weak qualifier keys (`api`, `auth`, `key`, `code`,
+    /// `sid`, `refresh`, `private`): credential position
+    /// arms on any non-stopword follower, letters-only
+    /// included; only the stopword follower stands
+    /// (`auth/login`). Ordinary path followers arm
+    /// fail-closed (benign conflict flagged in the PR).
+    path_weak: bool,
+    /// `api`/`refresh`/`private`: qualifier words whose
+    /// `=`/`:` stopword value is config (`api=true`).
+    qualifier_only: bool,
 }
 
 fn classify_key(
@@ -1857,6 +1986,8 @@ fn classify_key(
             qualifier_ok: true,
             plain_desktop: false,
             identity: false,
+            path_weak: false,
+            qualifier_only: false,
         });
     }
     // Digest context-only parameters: innocent names that
@@ -1883,6 +2014,8 @@ fn classify_key(
             qualifier_ok: true,
             plain_desktop: false,
             identity: false,
+            path_weak: false,
+            qualifier_only: false,
         });
     }
     // Exact table in a hash map: this runs at every word
@@ -2008,6 +2141,9 @@ fn classify_key(
                         "accesskeyid",
                         "mfa",
                         "twofactor",
+                        "api",
+                        "refresh",
+                        "private",
                     ][..],
                     KeyKind::Single,
                 ),
@@ -2066,6 +2202,9 @@ fn classify_key(
                 | "clientid"
                 | "privatekeyid"
                 | "accesskeyid"
+                | "api"
+                | "refresh"
+                | "private"
         );
         return Some(KeyClass {
             kind,
@@ -2076,6 +2215,11 @@ fn classify_key(
                 normalized,
                 "user" | "clientid" | "privatekeyid" | "accesskeyid"
             ),
+            path_weak: matches!(
+                normalized,
+                "key" | "auth" | "sid" | "code" | "api" | "refresh" | "private"
+            ),
+            qualifier_only: matches!(normalized, "api" | "refresh" | "private"),
         });
     }
     if normalized.ends_with("key")
@@ -2101,6 +2245,8 @@ fn classify_key(
             qualifier_ok: true,
             plain_desktop: false,
             identity: false,
+            path_weak: false,
+            qualifier_only: false,
         });
     }
     const SUFFIXES: &[(&str, KeyKind)] = &[
@@ -2126,6 +2272,7 @@ fn classify_key(
         ("pwd", KeyKind::Password),
         ("otp", KeyKind::Code),
         ("pin", KeyKind::Code),
+        ("sid", KeyKind::Single),
     ];
     // Suffix compounds cap at suffix + 16 qualifier bytes
     // (longest suffix 13), and every suffix ends in one of
@@ -2156,6 +2303,7 @@ fn classify_key(
                     | b"psk"
                     | b"pwd"
                     | b"pin"
+                    | b"sid"
             )
         )
     {
@@ -2212,6 +2360,8 @@ fn classify_key(
                 qualifier_ok,
                 plain_desktop: false,
                 identity: false,
+                path_weak: *suffix == "sid",
+                qualifier_only: false,
             });
         }
     }
@@ -2381,13 +2531,23 @@ fn secret_ish_value(norm: &[Norm], pos: usize, kind: KeyKind) -> bool {
 /// a strong signal, so a long non-stopword word fails
 /// closed even across the newline. Short next-line prose
 /// (`password=[redacted]\nWeekly`) survives.
-fn crossed_newline_long_tail(norm: &[Norm], pos: usize, kind: KeyKind) -> bool {
-    peek_word(norm, pos)
-        .map(|(start, end, word)| {
-            end - start >= 8 && !is_stopword(&word) && !is_stopword_digit_word(&word)
-        })
-        .unwrap_or(false)
-        && secret_ish_value(norm, pos, kind)
+fn crossed_newline_long_tail(norm: &[Norm], pos: usize, _kind: KeyKind) -> bool {
+    // Invariant, not a shape table: a non-stopword word
+    // of 7+ on the next line in credential position is
+    // the value whatever follows it on the line
+    // (`hunterl letters`, tab-terminated alike — tabs
+    // fold to spaces in the norm view) and whatever the
+    // key kind. Documented benign class: stopword lines
+    // and short prose (`Weekly`, `Weekly report`, 6)
+    // stand — a 6-letter secret on the line is the
+    // documented conflict this boundary accepts.
+    let Some((start, end, word)) = peek_word(norm, pos) else {
+        return false;
+    };
+    if is_stopword(&word) || is_stopword_digit_word(&word) {
+        return false;
+    }
+    end - start >= 7
 }
 
 fn skip_spaces(norm: &[Norm], mut pos: usize) -> usize {
@@ -2436,7 +2596,9 @@ fn html_tag_end(norm: &[Norm], pos: usize) -> Option<usize> {
         } else {
             match ch {
                 '>' => return Some(j + 1),
-                '\n' | '<' => return None,
+                // Multiline tags (`<code\nlang=…>`) are
+                // still tags; a nested `<` is not.
+                '<' => return None,
                 // Only an attribute value quote (after `=`)
                 // shields a `>`; a stray apostrophe does not.
                 '"' | '\''
@@ -2446,6 +2608,342 @@ fn html_tag_end(norm: &[Norm], pos: usize) -> Option<usize> {
                 }
                 _ => {}
             }
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Closing-tag span (`</code>`) at or after `after`, as
+/// `(close_start, close_end)`, plus whether the search
+/// ran past its bound. The search is bounded: repeated
+/// openers with no close (`<code>required` repeated)
+/// must not rescan to EOF at every opener. Past the
+/// bound the caller fails closed on the rest, so the
+/// scan is never repeated over the same content; a
+/// stopword wrapper longer than the bound arms as a
+/// documented benign conflict.
+fn wrapper_close(norm: &[Norm], after: usize) -> (Option<(usize, usize)>, bool) {
+    let bound = (after + 4096).min(norm.len());
+    let mut j = after;
+    while j + 1 < bound {
+        if norm[j].ch == '<' && norm[j + 1].ch == '/' {
+            let mut end = j + 2;
+            while end < bound && norm[end].ch != '>' && norm[end].ch != '<' {
+                end += 1;
+            }
+            if end < bound && norm[end].ch == '>' {
+                return (Some((j, end + 1)), false);
+            }
+            return (None, end >= bound && bound < norm.len());
+        }
+        j += 1;
+    }
+    (None, bound < norm.len())
+}
+
+/// Wrapper content in `start..end` is stopword prose
+/// only (`<code>field</code>`, `<!-- required -->`):
+/// the documented benign class. A stopword first word
+/// with further material inside the wrapper
+/// (`<code>field hunterletters</code>`) is not prose —
+/// the wrapper must not shield its tail.
+fn content_all_stopwords(norm: &[Norm], start: usize, end: usize) -> bool {
+    let mut pos = start;
+    let mut saw_word = false;
+    while pos < end {
+        if norm[pos].ch.is_alphanumeric() {
+            let Some((_, word_end, word)) = peek_word(norm, pos) else {
+                break;
+            };
+            if word != "cdata" && !is_stopword(&word) && !is_stopword_digit_word(&word) {
+                return false;
+            }
+            saw_word = true;
+            pos = word_end.min(end);
+        } else {
+            pos += 1;
+        }
+    }
+    saw_word
+}
+
+/// Any non-stopword word in `start..end` (count digits
+/// under four are count material, not a tail). Wrapper/
+/// YAML/comment material in credential position must not
+/// shield a non-stopword tail behind stopword prose:
+/// the invariant judges the whole material, not its
+/// first word.
+fn material_has_secret_word(norm: &[Norm], start: usize, end: usize) -> bool {
+    let mut pos = start;
+    while pos < end {
+        if norm[pos].ch.is_alphanumeric() {
+            let Some((_, word_end, word)) = peek_word(norm, pos) else {
+                break;
+            };
+            let count = word.chars().all(|c| c.is_ascii_digit()) && word.len() < 4;
+            if !count && !is_stopword(&word) && !is_stopword_digit_word(&word) {
+                return true;
+            }
+            pos = word_end.min(end);
+        } else {
+            pos += 1;
+        }
+    }
+    false
+}
+
+/// Non-stopword tail after a stopword wrapper, on the
+/// same line (`<code>field</code> hunterletters`,
+/// `<!-- required --> hunterletters`) or the next line
+/// (`<code>field</code>` then `hunterletters`): the
+/// wrapper does not expire the judgement, and the
+/// crossed-newline invariant applies exactly as the
+/// same-line tail. Stopword-only tail prose
+/// (`<code>field</code> required`, stopword next line)
+/// stands; an ordinary non-stopword next line arms
+/// fail-closed as a documented benign conflict. The
+/// next-line scan is bounded, failing closed past the
+/// bound. Returns the tail end to consume.
+fn wrapper_tail_end(norm: &[Norm], after: usize) -> Option<usize> {
+    let mut end = after;
+    while end < norm.len() && norm[end].ch != '\n' {
+        end += 1;
+    }
+    if material_has_secret_word(norm, after, end) {
+        return Some(end);
+    }
+    if end >= norm.len() {
+        return None;
+    }
+    let next_start = end + 1;
+    let mut next_end = next_start;
+    while next_end < norm.len() && norm[next_end].ch != '\n' && next_end - next_start < 4096 {
+        next_end += 1;
+    }
+    if next_end < norm.len() && norm[next_end].ch != '\n' {
+        return Some(norm.len());
+    }
+    if material_has_secret_word(norm, next_start, next_end) {
+        Some(next_end)
+    } else {
+        None
+    }
+}
+
+/// YAML block lines after the indicator line (whose
+/// newline is at `line_end`): block-scalar content is
+/// multi-line, so every following line judges, not
+/// just the first. Returns the end of the first line
+/// carrying a non-stopword word; stopword-only block
+/// prose to EOF stands. Bounded scan, failing closed
+/// on the rest past the bound; ordinary prose lines
+/// after a stopword block arm as a documented benign
+/// conflict.
+fn yaml_block_tail_end(norm: &[Norm], line_end: usize) -> Option<usize> {
+    if line_end >= norm.len() {
+        return None;
+    }
+    let bound = (line_end + 4096).min(norm.len());
+    let mut start = line_end + 1;
+    while start < norm.len() {
+        let mut end = start;
+        while end < bound && norm[end].ch != '\n' {
+            end += 1;
+        }
+        if material_has_secret_word(norm, start, end) {
+            return Some(end);
+        }
+        if end >= bound {
+            return if bound < norm.len() {
+                Some(norm.len())
+            } else {
+                None
+            };
+        }
+        start = end + 1;
+    }
+    None
+}
+
+/// Tag interior material (`<code title=hunterletters>`,
+/// `<code hunterletters=field>`): attribute names,
+/// values and bare attribute words in credential
+/// position judge like wrapper content; only the tag
+/// name itself is structure. Ordinary attribute names
+/// (`title=field`) arm fail-closed as a documented
+/// benign conflict. Stopword material stands.
+fn tag_material_secret(norm: &[Norm], start: usize, end: usize) -> bool {
+    let mut pos = start;
+    let mut first = true;
+    while pos < end {
+        if norm[pos].ch.is_alphanumeric() {
+            let Some((_, word_end, word)) = peek_word(norm, pos) else {
+                break;
+            };
+            let is_name = first;
+            first = false;
+            if !is_name && word != "cdata" && !is_stopword(&word) && !is_stopword_digit_word(&word)
+            {
+                return true;
+            }
+            pos = word_end.min(end);
+        } else {
+            pos += 1;
+        }
+    }
+    false
+}
+
+/// Stopword-content tag wrapper verdict: `Some(None)`
+/// stands only when tag attributes, content and the
+/// same-line tail are all stopword prose. Attribute
+/// material or a non-stopword tail arms whole
+/// (`<code title=hunterletters>field</code>`,
+/// `<code>field</code> hunterletters`). `None` means
+/// the content itself is the value (caller span).
+fn stopword_tag_wrapper(
+    norm: &[Norm],
+    tag_start: usize,
+    tag_end: usize,
+    content_start: usize,
+    close_start: usize,
+    close_end: usize,
+) -> Option<Option<(usize, usize, usize)>> {
+    if !content_all_stopwords(norm, content_start, close_start) {
+        return None;
+    }
+    if tag_material_secret(norm, tag_start, tag_end) {
+        return Some(Some((tag_start, close_end, close_end)));
+    }
+    if let Some(tail_end) = wrapper_tail_end(norm, close_end) {
+        return Some(Some((content_start, tail_end, tail_end)));
+    }
+    Some(None)
+}
+
+/// Bracket-spelled wrapper (`[code]hunterletters[/code]`,
+/// `(code)hunterletters(/code)`): wrapper material in
+/// credential position whatever brackets spell it.
+/// `Some(None)` is stopword content + stopword tail
+/// prose; content/tail material arms whole. A plain
+/// bracketed list (`[a, b]`) is not a wrapper: the
+/// opener must be a single word in brackets with
+/// content after it.
+fn bracket_wrapper_span(norm: &[Norm], pos: usize) -> Option<Option<(usize, usize, usize)>> {
+    bracket_wrapper_span_inner(norm, pos, false)
+}
+
+fn bracket_wrapper_span_inner(
+    norm: &[Norm],
+    pos: usize,
+    require_close: bool,
+) -> Option<Option<(usize, usize, usize)>> {
+    let (open, close) = match norm.get(pos).map(|n| n.ch) {
+        Some('[') => ('[', ']'),
+        Some('(') => ('(', ')'),
+        Some('{') => ('{', '}'),
+        _ => return None,
+    };
+    let (_, name_end, name) = peek_word(norm, pos + 1)?;
+    if norm.get(name_end).map(|n| n.ch) != Some(close) {
+        return None;
+    }
+    // Wrapper-name material judges like attribute-name
+    // material (`[hunterletters]field[/hunterletters]`):
+    // only a stopword name (`[code]`, `[field]`) is
+    // structure. Ordinary wrapper names arm fail-closed
+    // as a documented benign conflict. A single-char
+    // bracket name is list/plural material (`point(s)`),
+    // not a wrapper spelling: it cannot spell a secret,
+    // and secret content still arms whole.
+    let name_secret = name.len() > 1
+        && !is_stopword(&name)
+        && !is_stopword_digit_word(&name)
+        && !matches!(name.as_str(), "redacted" | "hidden" | "masked");
+    let content_start = name_end + 1;
+    if content_start >= norm.len() || norm[content_start].ch == '\n' {
+        return None;
+    }
+    // Closing bracket wrapper `[/code]` on the same
+    // line, bounded: repeated openers with no close
+    // (`[code]required` repeated) must not rescan the
+    // line at every opener. Past the bound fail closed
+    // on the rest so the scan is not repeated.
+    let bound = (content_start + 4096).min(norm.len());
+    let mut j = content_start;
+    let mut close_span = None;
+    while j + 1 < bound && norm[j].ch != '\n' {
+        if norm[j].ch == open && norm[j + 1].ch == '/' {
+            if let Some((_, close_name_end, _)) = peek_word(norm, j + 2) {
+                if norm.get(close_name_end).map(|n| n.ch) == Some(close) {
+                    close_span = Some((j, close_name_end + 1));
+                    break;
+                }
+            }
+        }
+        j += 1;
+    }
+    if close_span.is_none() && j >= bound && bound < norm.len() && norm[j].ch != '\n' {
+        return Some(Some((pos, norm.len(), norm.len())));
+    }
+    if require_close && close_span.is_none() && !name_secret {
+        return None;
+    }
+    let (content_end, after) = match close_span {
+        Some((close_start, close_end)) => (close_start, close_end),
+        None => {
+            let mut end = content_start;
+            while end < norm.len() && norm[end].ch != '\n' {
+                end += 1;
+            }
+            (end, end)
+        }
+    };
+    if content_end == content_start {
+        return None;
+    }
+    if content_all_stopwords(norm, content_start, content_end) {
+        if let Some(tail_end) = wrapper_tail_end(norm, after) {
+            return Some(Some((pos, tail_end, tail_end)));
+        }
+        if name_secret {
+            return Some(Some((pos, after, after)));
+        }
+        return Some(None);
+    }
+    Some(Some((pos, content_end, after)))
+}
+
+/// Symbol wrapper span (`⟦hunter secret⟧`) at `pos`:
+/// a marker-glyph opener with a marker-glyph closer on
+/// the same line and word content between. Wrapper
+/// material in credential position consumes its content
+/// whole, whatever glyphs spell the wrapper. Stopword-
+/// only content is prose. No closer, no wrapper.
+fn symbol_wrapper_span(norm: &[Norm], pos: usize) -> Option<Option<(usize, usize, usize)>> {
+    if !norm
+        .get(pos)
+        .map(|n| is_marker_glyph(n.ch))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let mut j = pos + 1;
+    let mut saw_word = false;
+    while j < norm.len() && norm[j].ch != '\n' {
+        if norm[j].ch.is_alphanumeric() {
+            saw_word = true;
+        } else if saw_word && is_marker_glyph(norm[j].ch) {
+            if content_all_stopwords(norm, pos, j) {
+                // Stopword content does not shield a
+                // non-stopword tail after the wrapper.
+                if let Some(tail_end) = wrapper_tail_end(norm, j + 1) {
+                    return Some(Some((pos, tail_end, tail_end)));
+                }
+                return Some(None);
+            }
+            return Some(Some((pos, j + 1, j + 1)));
         }
         j += 1;
     }
@@ -2462,6 +2960,54 @@ fn parse_key_value(
 ) -> Option<(usize, usize, usize)> {
     let mut pos = skip_spaces(norm, phrase_end);
     let mut wrapper_sep = false;
+    // Spaced symbol wrapper (`sid ⟦hunter secret⟧`):
+    // content whole is the value.
+    if pos > phrase_end {
+        if let Some(span) = symbol_wrapper_span(norm, pos) {
+            return span;
+        }
+        // Spaced marker opener without a closer
+        // (`sid ⟦hunter …`, supplement-consumed closer):
+        // separator material before a secret-ish value.
+        // Benign badge prose (`sid ★ menu`) keeps its
+        // class via the secret-ish gate.
+        if norm
+            .get(pos)
+            .map(|n| is_marker_glyph(n.ch))
+            .unwrap_or(false)
+        {
+            let mut after = pos;
+            while after < norm.len() && is_marker_glyph(norm[after].ch) {
+                after += 1;
+            }
+            let after = skip_spaces(norm, after);
+            if after < norm.len()
+                && norm[after].ch.is_alphanumeric()
+                && peek_word(norm, after)
+                    .map(|(_, _, w)| !is_stopword(&w) && !is_stopword_digit_word(&w))
+                    .unwrap_or(false)
+                && (secret_ish_value(norm, after, class.kind)
+                    || credential_shaped_token(norm, after))
+                // Digit-only follower is status/count
+                // material (`code - 200`), and supplement
+                // digit placeholders for ordinary tokens
+                // must not arm it.
+                && !norm[after..]
+                    .iter()
+                    .take_while(|n| !matches!(n.ch, ' ' | '\n'))
+                    .all(|n| n.ch.is_ascii_digit())
+            {
+                // Wrapper content whole to the line end:
+                // stopping at the first token strands the
+                // tail (`sid ⟦hunter hunter2`).
+                let mut end = after;
+                while end < norm.len() && norm[end].ch != '\n' {
+                    end += 1;
+                }
+                return Some((after, end, end));
+            }
+        }
+    }
     // Closing markup of a tagged key (`<b>password</b>: …`):
     // skip the tag only when an explicit separator or a
     // credential-shaped value follows it, so prose like
@@ -2470,12 +3016,40 @@ fn parse_key_value(
         let after = skip_spaces(norm, tag_end);
         // Tagged prose (`password <b>field</b> required`):
         // the `<` buried-separator path would otherwise
-        // eat the tag opener as a separator.
+        // eat the tag opener as a separator. Only
+        // stopword-only wrapper content is prose; a
+        // stopword first word with a tail inside the
+        // wrapper (`<code>field hunterletters</code>`)
+        // is the value whole.
         if peek_word(norm, after)
             .map(|(_, _, w)| is_stopword(&w))
             .unwrap_or(false)
         {
-            return None;
+            match wrapper_close(norm, after) {
+                (Some((close_start, close_end)), _) => {
+                    if content_all_stopwords(norm, after, close_start) {
+                        if tag_material_secret(norm, pos, tag_end) {
+                            return Some((pos, close_end, close_end));
+                        }
+                        if let Some(tail_end) = wrapper_tail_end(norm, close_end) {
+                            return Some((after, tail_end, tail_end));
+                        }
+                        return None;
+                    }
+                    return Some((after, close_start, close_end));
+                }
+                (None, true) => {
+                    return Some((after, norm.len(), norm.len()));
+                }
+                (None, false) => {
+                    if !content_all_stopwords(norm, after, norm.len())
+                        || tag_material_secret(norm, pos, tag_end)
+                    {
+                        return Some((after, norm.len(), norm.len()));
+                    }
+                    return None;
+                }
+            }
         }
         if matches!(
             norm.get(after).map(|n| n.ch),
@@ -2534,6 +3108,74 @@ fn parse_key_value(
     // survive.
     let identity_sep_ok =
         !class.identity || matches!(norm.get(pos).map(|n| n.ch), Some('=') | Some(':'));
+    // Weak qualifier keys (`api`, `auth`, `key`, `code`,
+    // `sid`, `refresh`, `private`) in credential position
+    // arm on any non-stopword follower, letters-only
+    // included (`api/hunterletters`, `api=hunterlet`):
+    // a length/shape table for the follower re-opens the
+    // letters-only leak every other arm fails closed on.
+    // Documented benign class is the stopword follower
+    // (`auth/login`, `api=true` stand). Ordinary path/
+    // config followers (`api/docs`, `key/values`,
+    // `code/review`, `api/v1`) now arm fail-closed —
+    // the benign conflict is flagged in the PR, not
+    // saved by a follower vocabulary/length exception.
+    if class.path_weak && pos == phrase_end {
+        // Slash/backslash segments (`api/hunterletters`,
+        // `api/hunterletters/extra`, `api//hunterletters`,
+        // `api/foo/bar`): every segment in credential
+        // position judges — a letters-only secret is
+        // exactly the segment that is not credential-
+        // shaped, so a multi-segment/slash-run exemption
+        // re-opens the leak one segment later. Only an
+        // all-stopword segment run stands (`auth/login`);
+        // ordinary path segments (`api/foo/bar`,
+        // `api///endpoint`) arm fail-closed, flagged as
+        // a benign conflict in the PR. The scan is
+        // bounded; past the bound it fails closed rather
+        // than rescanning a segment flood at every key.
+        if matches!(norm.get(pos).map(|n| n.ch), Some('/') | Some('\\')) {
+            let mut scan = pos;
+            let mut saw_word = false;
+            let mut all_stopword = true;
+            while scan < norm.len()
+                && scan - pos < 512
+                && !matches!(
+                    norm[scan].ch,
+                    ' ' | '\n' | ',' | ';' | '&' | '|' | '"' | '\'' | '`'
+                )
+            {
+                if norm[scan].ch.is_alphanumeric() {
+                    let Some((_, word_end, word)) = peek_word(norm, scan) else {
+                        break;
+                    };
+                    saw_word = true;
+                    if !is_stopword(&word) && !is_stopword_digit_word(&word) {
+                        all_stopword = false;
+                        break;
+                    }
+                    scan = word_end;
+                } else {
+                    scan += 1;
+                }
+            }
+            if saw_word && all_stopword && scan - pos < 512 {
+                return None;
+            }
+        }
+        // Qualifier-only keys (`api`/`refresh`/`private`)
+        // with `=`/`:` and a stopword value are config
+        // (`api=true` stands); any other value arms.
+        if matches!(norm.get(pos).map(|n| n.ch), Some('=') | Some(':')) && class.qualifier_only {
+            let tail = skip_spaces(norm, pos + 1);
+            if peek_word(norm, tail)
+                .map(|(_, _, w)| is_stopword(&w) || is_stopword_digit_word(&w))
+                .unwrap_or(false)
+            {
+                return None;
+            }
+        }
+    }
     let explicit = if wrapper_sep {
         true
     } else if identity_sep_ok
@@ -2544,7 +3186,15 @@ fn parse_key_value(
     } else if identity_sep_ok
         && pos < norm.len()
         && !norm[pos].ch.is_alphanumeric()
-        && !matches!(norm[pos].ch, ' ' | '-' | '_' | '.' | '"' | '\'' | '`')
+        && !matches!(norm[pos].ch, ' ' | '"' | '\'' | '`')
+        // Joiner material glued between key and follower
+        // (`api_menu`, `api﹍menu`, `password★menu`) is
+        // compound-name material, not an explicit
+        // separator: the join arm below gates it on a
+        // credential-shaped tail, whatever glyph spells
+        // the join. Structural separators (`= : / | ; ,`)
+        // are explicit credential position.
+        && !is_marker_glyph(norm[pos].ch)
         // A bracket opening a planted marker is not a
         // buried separator (`Bearer [redacted] SECRET`).
         && placeholder_at(norm, pos).is_none()
@@ -2566,17 +3216,18 @@ fn parse_key_value(
             }
         }
         true
-    } else if pos < norm.len() && matches!(norm[pos].ch, '-' | '.' | '/') && {
-        // Join runs (`password--x`, `token..x`), a join
-        // then space (`password- x`), and identity slash
-        // joins (`user/x`) — all gated on a
-        // credential-shaped, non-prose tail so
-        // `password-rotation`, `password-reset123` and
+    } else if pos < norm.len() && (is_marker_glyph(norm[pos].ch) || norm[pos].ch == '/') && {
+        // Join runs (`password--x`, `token..x`,
+        // `api﹍x`, `password★x`), a join then space
+        // (`password- x`), and identity slash joins
+        // (`user/x`) — all gated on a credential-shaped,
+        // non-prose tail so `password-rotation`,
+        // `api﹍menu`, `password-reset123` and
         // `/run/media/user/USB` survive. A bare `/` join
         // for non-identity keys is the buried separator
         // above; here it only adds the identity case.
         let mut tail = pos;
-        while tail < norm.len() && matches!(norm[tail].ch, '-' | '.' | '/') {
+        while tail < norm.len() && (is_marker_glyph(norm[tail].ch) || norm[tail].ch == '/') {
             tail += 1;
         }
         let tail = skip_spaces(norm, tail);
@@ -2602,6 +3253,10 @@ fn parse_key_value(
         // SECRET`, `password: : SECRET`, `Bearer ; SECRET`).
         loop {
             let next = skip_blank(norm, pos);
+            // Symbol wrapper (`password: ⟦hunter secret⟧`).
+            if let Some(span) = symbol_wrapper_span(norm, next) {
+                return span;
+            }
             // YAML block scalar (`password: >-\n  SECRET`,
             // `|`, `>+`, `|-2`): folded/literal marker with
             // optional chomping/indent indicators, then a
@@ -2609,26 +3264,118 @@ fn parse_key_value(
             // value). Without this the indicator itself was
             // consumed as the value and the secret on the
             // next line leaked.
+            // YAML block scalar (`password: >-\n  SECRET`,
+            // `|`, `>+`, `|-2`, `>- # comment\n  SECRET`,
+            // same-line `>- SECRET` / `>-SECRET`): the
+            // indicator in credential position makes what
+            // follows the value — comment line, same-line
+            // content, or next line alike. Same-line
+            // content arms whatever its shape (letters-only
+            // included); documented benign class is a
+            // stopword (`> required`) or count prose
+            // (`> 5 attempts`) after the indicator.
             let yaml_end = if next < norm.len() && matches!(norm[next].ch, '>' | '|') {
+                // Indicator category: chomping/indent
+                // material (`+`, `-`, digits) in any order
+                // or multiplicity (`>-`, `>-2-`, `>+9`,
+                // `|--`), then blank material — tabs fold
+                // to spaces in the norm view, so
+                // `>-\thunterletters` takes the same path
+                // as `>- hunterletters`.
                 let mut j = next + 1;
-                if j < norm.len() && matches!(norm[j].ch, '+' | '-') {
-                    j += 1;
-                }
-                if j < norm.len() && norm[j].ch.is_ascii_digit() {
-                    j += 1;
-                }
-                if j < norm.len() && matches!(norm[j].ch, '+' | '-') {
+                while j < norm.len()
+                    && (matches!(norm[j].ch, '+' | '-') || norm[j].ch.is_ascii_digit())
+                {
                     j += 1;
                 }
                 let after = skip_spaces(norm, j);
-                if after >= norm.len()
-                    || norm[after].ch == '\n'
-                    || (j > next + 1
-                        && after < norm.len()
-                        && norm[after].ch.is_alphanumeric()
-                        && credential_shaped_token(norm, after))
-                {
+                if after >= norm.len() || norm[after].ch == '\n' {
+                    // Block content is multi-line: a
+                    // stopword first block line does not
+                    // shield a secret line after it.
+                    if after < norm.len() {
+                        if let Some(end) = yaml_block_tail_end(norm, after) {
+                            return Some((next, end, end));
+                        }
+                        // Stopword-only block prose stands.
+                        return None;
+                    }
                     Some(j)
+                } else if norm[after].ch == '#' {
+                    // Comment to end of line, then the block
+                    // value on the next line. Bounded scan;
+                    // past the bound fail closed on the rest
+                    // (returned directly below) rather than
+                    // rescanning a hostile comment line at
+                    // every key inside it.
+                    let mut line_end = after;
+                    while line_end < norm.len()
+                        && norm[line_end].ch != '\n'
+                        && line_end - after < 4096
+                    {
+                        line_end += 1;
+                    }
+                    if line_end < norm.len() && norm[line_end].ch != '\n' {
+                        return Some((next, norm.len(), norm.len()));
+                    }
+                    // Non-stopword comment content is
+                    // credential position too
+                    // (`>- # hunterletters`): comment
+                    // material does not shield its tail.
+                    // Ordinary comment words arm fail-closed
+                    // under the invariant, flagged in the PR.
+                    if material_has_secret_word(norm, after, line_end) {
+                        // Consume comment and block lines
+                        // whole: stopping at the newline
+                        // strands the block value.
+                        let end = yaml_block_tail_end(norm, line_end).unwrap_or_else(|| {
+                            let mut end = line_end;
+                            if end < norm.len() {
+                                end += 1;
+                                while end < norm.len() && norm[end].ch != '\n' {
+                                    end += 1;
+                                }
+                            }
+                            end
+                        });
+                        return Some((after, end, end));
+                    }
+                    // Stopword comment + stopword-only
+                    // block lines is prose whole; a secret
+                    // block line at any depth arms.
+                    if let Some(end) = yaml_block_tail_end(norm, line_end) {
+                        return Some((after, end, end));
+                    }
+                    None
+                } else if norm[after].ch.is_alphanumeric() {
+                    // Stopword/count prose after the
+                    // indicator stands only when the whole
+                    // material is stopword/count: a
+                    // non-stopword tail (`> required
+                    // hunterletters`, `> 5 hunterletters`)
+                    // or a non-stopword next line
+                    // (`> required\n  hunterletters`) arms.
+                    // Bounded line scans; past the bound
+                    // fail closed.
+                    let mut line_end = after;
+                    while line_end < norm.len()
+                        && norm[line_end].ch != '\n'
+                        && line_end - after < 4096
+                    {
+                        line_end += 1;
+                    }
+                    if line_end < norm.len() && norm[line_end].ch != '\n' {
+                        return Some((next, norm.len(), norm.len()));
+                    }
+                    if material_has_secret_word(norm, after, line_end) {
+                        Some(j)
+                    } else if let Some(end) = yaml_block_tail_end(norm, line_end) {
+                        // Stopword/count line does not shield
+                        // a secret block line at any depth.
+                        return Some((after, end, end));
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -2654,33 +3401,146 @@ fn parse_key_value(
                 pos = next + 1;
             } else if let Some(tag_end) = html_tag_end(norm, next) {
                 // Markup wrapper around the value
-                // (`password: <code>SECRET</code>`); tagged
-                // prose after an explicit separator
-                // (`password: <code>field</code> required`)
-                // keeps the stopword gate.
-                let after = skip_spaces(norm, tag_end);
-                if peek_word(norm, after)
-                    .map(|(_, _, w)| is_stopword(&w))
-                    .unwrap_or(false)
-                {
-                    return None;
+                // (`password: <code>SECRET</code>`): the
+                // wrapper content whole is the value,
+                // whatever spells it. Only stopword-only
+                // content is tagged prose
+                // (`password: <code>field</code> required`
+                // stands); a stopword first word with a
+                // tail inside (`<code>field
+                // hunterletters</code>`) does not shield it.
+                let after = skip_blank(norm, tag_end);
+                if after < norm.len() {
+                    match wrapper_close(norm, after) {
+                        (Some((close_start, close_end)), _) => {
+                            if let Some(verdict) = stopword_tag_wrapper(
+                                norm,
+                                next,
+                                tag_end,
+                                after,
+                                close_start,
+                                close_end,
+                            ) {
+                                return verdict;
+                            }
+                            if close_start > after {
+                                return Some((after, close_start, close_end));
+                            }
+                        }
+                        (None, true) => {
+                            return Some((after, norm.len(), norm.len()));
+                        }
+                        (None, false) => {
+                            if content_all_stopwords(norm, after, norm.len())
+                                && !tag_material_secret(norm, next, tag_end)
+                            {
+                                return None;
+                            }
+                            return Some((after, norm.len(), norm.len()));
+                        }
+                    }
+                }
+                if after >= norm.len() {
+                    // No wrapped content: the tag name itself
+                    // is the value material (`password:
+                    // <hunterletters>`), unless it is a
+                    // stopword. Wrapper names alone in
+                    // credential position fail closed.
+                    let name_start = if norm.get(next + 1).map(|n| n.ch) == Some('/') {
+                        next + 2
+                    } else {
+                        next + 1
+                    };
+                    if peek_word(norm, name_start)
+                        .map(|(_, _, w)| {
+                            is_stopword(&w)
+                                || matches!(w.as_str(), "redacted" | "hidden" | "masked")
+                        })
+                        .unwrap_or(false)
+                    {
+                        // Placeholder tag (`password=
+                        // <redacted>`) stays idempotent.
+                        return None;
+                    }
+                    return Some((name_start, tag_end - 1, tag_end));
                 }
                 pos = tag_end;
-            } else if next + 2 < norm.len()
+            } else if norm.get(next).map(|n| n.ch) == Some('<')
+                && norm
+                    .get(next + 1)
+                    .map(|n| !matches!(n.ch, ' ' | '\n'))
+                    .unwrap_or(false)
+            {
+                // Wrapper material in credential position
+                // never expires the judgement, whatever
+                // spells it: tag-like past the bounded tag
+                // scan (long attributes), unclosed, and
+                // non-letter openers alike (`<!-- SECRET
+                // -->`, `<?SECRET?>`, `<![CDATA[SECRET]]>`).
+                // Consume through the wrapper close
+                // (`-->`, `]]>`, `?>`, else the first `>`);
+                // no close fails closed on the rest.
+                // Stopword-only content is the documented
+                // benign class (`<!-- required -->`).
+                let mut close_end = norm.len();
+                let mut j = next + 1;
+                while j < norm.len() {
+                    let rest = &norm[j..];
+                    let closer = (rest.len() >= 3
+                        && rest[0].ch == '-'
+                        && rest[1].ch == '-'
+                        && rest[2].ch == '>')
+                        || (rest.len() >= 3
+                            && rest[0].ch == ']'
+                            && rest[1].ch == ']'
+                            && rest[2].ch == '>')
+                        || (rest.len() >= 2 && rest[0].ch == '?' && rest[1].ch == '>');
+                    if closer {
+                        close_end = j + if rest[0].ch == '?' { 2 } else { 3 };
+                        break;
+                    }
+                    if norm[j].ch == '>'
+                        && !matches!(norm.get(next + 1).map(|n| n.ch), Some('!') | Some('?'))
+                    {
+                        // Plain tag-like wrapper: first `>`
+                        // ends the opener, content follows —
+                        // fail closed on the rest rather than
+                        // stranding it past the bound.
+                        break;
+                    }
+                    j += 1;
+                }
+                if matches!(norm.get(next + 1).map(|n| n.ch), Some('!') | Some('?')) {
+                    if content_all_stopwords(norm, next, close_end) {
+                        if let Some(tail_end) = wrapper_tail_end(norm, close_end) {
+                            return Some((next, tail_end, tail_end));
+                        }
+                        return None;
+                    }
+                    return Some((next, close_end, close_end));
+                }
+                return Some((next, norm.len(), norm.len()));
+            } else if next + 1 < norm.len()
                 && matches!(norm[next].ch, '`' | '~')
                 && norm[next + 1].ch == norm[next].ch
-                && norm[next + 2].ch == norm[next].ch
             {
-                // Markdown fence after the separator. The
+                // Markdown fence / quote run after the
+                // separator, whatever its multiplicity
+                // (``hunterletters``, ```hunterletters,
+                // ~~hunterletters~~): fence material in
+                // credential position must not expire the
+                // judgement at a run-length table. The
                 // fence-then-newline form
                 // (`password:\n```\nSECRET\n```) skips the
-                // fence line; an info string
-                // (```rust\nSECRET) likewise. But same-line
-                // content (`password: ```SECRET```) is the
-                // value: a closing fence on the line, or a
-                // credential-shaped token right after the
-                // opening fence, starts the value there
-                // instead of skipping the whole line.
+                // fence line and judges the block. Same-line
+                // content is the value whole with its block:
+                // an info-string-shaped secret
+                // (```hunterletters then a prose line) is
+                // indistinguishable from ```rust, so the
+                // invariant consumes content through the
+                // closing fence (or EOF) and flags the
+                // benign info-string conflict in the PR
+                // rather than exempting a single token.
                 let fence = norm[next].ch;
                 let mut run_end = next;
                 while run_end < norm.len() && norm[run_end].ch == fence {
@@ -2694,19 +3554,28 @@ fn parse_key_value(
                 while line_end < norm.len() && norm[line_end].ch != '\n' && line_end - next < 1024 {
                     line_end += 1;
                 }
-                let line_over_bound = line_end < norm.len() && norm[line_end].ch != '\n';
                 let content = skip_spaces(norm, run_end);
-                let closing_on_line = (content..line_end.saturating_sub(2)).any(|k| {
-                    norm[k].ch == fence && norm[k + 1].ch == fence && norm[k + 2].ch == fence
-                });
-                if content < line_end
-                    && (line_over_bound
-                        || closing_on_line
-                        || (norm[content].ch.is_alphanumeric()
-                            && credential_shaped_token(norm, content)))
-                {
-                    pos = content;
-                    break;
+                if content < line_end {
+                    // Consume through the closing fence run
+                    // (unbounded consumption, linear: the
+                    // caller resumes past it), else EOF.
+                    let mut end = content;
+                    let close_min = (run_end - next).min(3);
+                    while end < norm.len() {
+                        if norm[end].ch == fence {
+                            let mut run = end;
+                            while run < norm.len() && norm[run].ch == fence {
+                                run += 1;
+                            }
+                            if run - end >= close_min {
+                                return Some((content, run, run));
+                            }
+                            end = run;
+                            continue;
+                        }
+                        end += 1;
+                    }
+                    return Some((content, norm.len(), norm.len()));
                 }
                 pos = line_end;
             } else {
@@ -2779,6 +3648,40 @@ fn parse_key_value(
     if pos >= norm.len() {
         return None;
     }
+    // Implicit fence/quote run (`password
+    // ``hunterletters```): multiplicity does not expire
+    // the judgement outside explicit position either.
+    if pos + 1 < norm.len() && matches!(norm[pos].ch, '`' | '~') && norm[pos + 1].ch == norm[pos].ch
+    {
+        let fence = norm[pos].ch;
+        let mut content = pos;
+        while content < norm.len() && norm[content].ch == fence {
+            content += 1;
+        }
+        let content = skip_spaces(norm, content);
+        let mut end = content;
+        while end < norm.len() {
+            if norm[end].ch == fence {
+                let mut run = end;
+                while run < norm.len() && norm[run].ch == fence {
+                    run += 1;
+                }
+                if run - end >= 2 {
+                    if material_has_secret_word(norm, content, end) {
+                        return Some((content, run, run));
+                    }
+                    return None;
+                }
+                end = run;
+                continue;
+            }
+            end += 1;
+        }
+        if material_has_secret_word(norm, content, end) {
+            return Some((content, end, end));
+        }
+        return None;
+    }
     // Placeholder values are not trusted (residuals): a
     // planted `<redacted>`/`[hidden]`/`[redacted]`/`***`
     // must not shield the real secret behind it
@@ -2787,7 +3690,39 @@ fn parse_key_value(
     // following value span exactly as a real value would
     // be consumed; a following status/stopword keeps the
     // placeholder idempotent (`password=<redacted> entry`).
-    let placeholder_len = placeholder_at(norm, pos);
+    // Single ASCII marker material after an explicit
+    // separator (`sid:- hunterletters`, `sid:# …`,
+    // `sid:. …`, `sid:~ …`, spaced `sid: - …`) is a
+    // planted marker whatever its count: multiplicity
+    // is the bare-marker category, but credential
+    // position after a separator judges the glyph as
+    // marker material and its tail as the value.
+    // Benign status material stands via the tail
+    // judgement below (`code - 200` has no explicit
+    // separator and never reaches this arm).
+    let single_marker_len = if explicit
+        && placeholder_at(norm, pos).is_none()
+        && norm
+            .get(pos)
+            .map(|n| is_marker_glyph(n.ch))
+            .unwrap_or(false)
+    {
+        let mut end = pos;
+        while end < norm.len() && end - pos < 64 && is_marker_glyph(norm[end].ch) {
+            end += 1;
+        }
+        let delimited = end >= norm.len()
+            || matches!(norm[end].ch, ' ' | '\n')
+            || is_marker_tail_delimiter(norm[end].ch);
+        if delimited {
+            Some(end - pos)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let placeholder_len = placeholder_at(norm, pos).or(single_marker_len);
     if let Some(marker_len) = placeholder_len {
         // Advance past any run of planted markers,
         // wrappers, quotes and structured delimiters:
@@ -2857,6 +3792,11 @@ fn parse_key_value(
                     || (crossed_newline && crossed_newline_long_tail(norm, next, class.kind))
                     || credential_shaped_token(norm, next)));
         if !consume {
+            if single_marker_len.is_some() {
+                // Marker glyph with only stopword/count
+                // tail prose is punctuation, not a value.
+                return None;
+            }
             return Some((pos, after, after));
         }
         let mut end = if glued { after } else { next };
@@ -3043,6 +3983,11 @@ fn parse_key_value(
             }
         }
         return Some((content_start, end, next));
+    }
+    // Bracket-spelled wrapper before the list arm:
+    // `[code]hunterletters[/code]` content whole.
+    if let Some(span) = bracket_wrapper_span(norm, pos) {
+        return span;
     }
     // Bracketed list value: `password=[a, b]`,
     // `token={a; b}` — every element is credential
@@ -3287,6 +4232,29 @@ fn is_key_separator(ch: char) -> bool {
 /// the whole key, while `password hunter` still matches on
 /// the one-word prefix.
 fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, usize)> {
+    // A bracket-wrapper name is markup, not a key:
+    // `[code]field[/code] required` must not re-judge
+    // `code` inside the brackets.
+    if i > 0 && matches!(norm[i - 1].ch, '[' | '(' | '{') {
+        if let Some(span) = bracket_wrapper_span_inner(norm, i - 1, true) {
+            return span;
+        }
+    }
+    if i > 1 && norm[i - 1].ch == '/' && matches!(norm[i - 2].ch, '[' | '(' | '{') {
+        // Closing wrapper name (`[/code]`): markup, and
+        // any tail was judged at the opener.
+        let close = match norm[i - 2].ch {
+            '[' => ']',
+            '(' => ')',
+            _ => '}',
+        };
+        if peek_word(norm, i)
+            .map(|(_, word_end, _)| norm.get(word_end).map(|n| n.ch) == Some(close))
+            .unwrap_or(false)
+        {
+            return None;
+        }
+    }
     // A tag name is markup, not a key, when the tagged
     // content is prose: `password: <code>field</code>
     // required` must not re-judge `code` as a credential
@@ -3302,12 +4270,46 @@ fn match_key_value(norm: &[Norm], i: usize, ctx: &Ctx) -> Option<(usize, usize, 
     };
     if let Some(tag_start) = tag_start {
         if let Some(tag_end) = html_tag_end(norm, tag_start) {
-            let after = skip_spaces(norm, tag_end);
+            // Blank material, newline included: a stopword
+            // next line after a closing tag
+            // (`</code>` then `required`) is the tail the
+            // wrapper judgement already stood, not a value
+            // for the tag name re-judged as a key.
+            let after = skip_blank(norm, tag_end);
             if peek_word(norm, after)
                 .map(|(_, _, w)| is_stopword(&w))
                 .unwrap_or(false)
             {
-                return None;
+                // Stopword-only wrapper content is prose;
+                // a stopword first word with a tail inside
+                // (`<code>field hunterletters</code>`) is
+                // judged whole, not shielded by the tag.
+                match wrapper_close(norm, after) {
+                    (Some((close_start, close_end)), _) => {
+                        if let Some(verdict) = stopword_tag_wrapper(
+                            norm,
+                            tag_start,
+                            tag_end,
+                            after,
+                            close_start,
+                            close_end,
+                        ) {
+                            return verdict;
+                        }
+                        return Some((after, close_start, close_end));
+                    }
+                    (None, true) => {
+                        return Some((after, norm.len(), norm.len()));
+                    }
+                    (None, false) => {
+                        if content_all_stopwords(norm, after, norm.len())
+                            && !tag_material_secret(norm, tag_start, tag_end)
+                        {
+                            return None;
+                        }
+                        return Some((after, norm.len(), norm.len()));
+                    }
+                }
             }
         }
     }
@@ -3617,6 +4619,26 @@ fn match_token_shape(text: &str, norm: &[Norm], i: usize) -> Option<(usize, usiz
         // local-part start (no cap — capping the span left
         // most of a long account name standing; consumption
         // resumes at the token end, so this is not rescanned).
+        // A planted marker inside the judged token does
+        // not shield its tail whatever key precedes it
+        // (`theme:[redacted] hunter2`): extend over the
+        // shielding tail exactly as the bare-marker walk
+        // does. Benign tails (`theme:[redacted] report`)
+        // keep their class via the same tail judgement.
+        {
+            let mut at = i;
+            while at < real_end {
+                if let Some(marker_len) = placeholder_at(norm, at) {
+                    let after = at + marker_len;
+                    if marker_tail_is_secret(norm, at, after) {
+                        real_end = real_end.max(marker_tail_end(norm, after));
+                    }
+                    at = after;
+                } else {
+                    at += 1;
+                }
+            }
+        }
         let mut start = i;
         if core.contains('@') {
             while start > 0 && is_email_local_char(norm[start - 1].ch) {
@@ -5154,6 +6176,380 @@ mod tests {
             assert_eq!(redact(benign), benign, "benign changed: {benign:?}");
             assert!(!contains_secret(benign), "benign flagged: {benign:?}");
         }
+    }
+
+    /// Remy post-merge residuals on #1901 (fence/YAML/HTML/
+    /// bare-userinfo) and #1965 (planted marker, spaced
+    /// separator, glued follower, triple encoding, other
+    /// markers), judged by invariant in the foundation so
+    /// every consumer sink agrees: wrapper/comment/marker/
+    /// separator material in credential position never
+    /// expires the judgement, whatever glyphs spell it.
+    /// Benign standing is only the documented classes
+    /// pinned below (path segments, stopword/count prose,
+    /// tagged field prose, marker before prose).
+    #[test]
+    fn remy_1901_1965_foundation_residuals() {
+        let long_tag = format!(
+            "password: <code lang=\"{}>b\">hunterletters</code>",
+            "a".repeat(300)
+        );
+        let cases: Vec<String> = vec![
+            // #1901 same-line fence, no closing fence.
+            "password: ```hunterletters".into(),
+            "password: ```hunterletters\n".into(),
+            "password: ```!1hunterletters".into(),
+            "password: ```hunterletters\n```".into(),
+            "password:\n```rust\nhunterletters\n```".into(),
+            // #1901 YAML block scalar with comment / same-line.
+            "password: >- # comment\n  hunterletters".into(),
+            "password: |- # comment\n  hunterletters".into(),
+            "password: > # comment\n  hunterletters".into(),
+            "password: | # comment\n  hunterletters".into(),
+            "password: >- hunterletters".into(),
+            "password: >-hunterletters".into(),
+            "password: > hunterletters".into(),
+            // #1901 HTML wrapper past the bound / multiline.
+            long_tag,
+            "password: <code\nlang=\"x>y\">hunterletters</code>".into(),
+            "password: <code>field123</code>".into(),
+            "password: <hunterletters>".into(),
+            // #1901 bare userinfo, malformed dotted hosts.
+            "alice|tag@.example.com".into(),
+            "alice|tag.@example.com".into(),
+            "alice=tag@-example.com".into(),
+            "alice@-example.com".into(),
+            "alice.@example.com".into(),
+            // Crossed-newline marker tails: any length/kind.
+            "password=[redacted]\nhunterl".into(),
+            "pin=[redacted]\nhunterletters".into(),
+            "code=[redacted]\nhunterletters".into(),
+            // #1965 planted marker on percent-equals.
+            "sid%3D[redacted] hunter2".into(),
+            "api%3D[redacted] hunter2".into(),
+            "password%3d[redacted] hunter2".into(),
+            "sid%253D[redacted] hunter2".into(),
+            "/bin/x sid%3D[redacted] hunter2".into(),
+            // #1965 spaced separator + exact/qualifier key.
+            "api/ hunter2".into(),
+            "sid/ hunter2".into(),
+            "password/ hunter2".into(),
+            "token/ hunter2".into(),
+            "user/ hunter2".into(),
+            "auth/ hunter2".into(),
+            "key/ hunter2".into(),
+            "session/ hunter2".into(),
+            "cookie/ hunter2".into(),
+            "nonce/ hunter2".into(),
+            "refresh/ hunter2".into(),
+            "private/ hunter2".into(),
+            "bearer/ hunter2".into(),
+            "api / hunter2".into(),
+            "api \\ hunter2".into(),
+            "api %2F hunter2".into(),
+            "api %5C hunter2".into(),
+            "api %3A hunter2".into(),
+            "api /hunter2".into(),
+            "api/hunter2".into(),
+            // #1965 glued/joiner planted-marker followers.
+            "sid/[redacted]hunter2".into(),
+            "sid%3A[redacted]hunter2".into(),
+            "sid%3A[redacted],hunter2".into(),
+            "sid%3A[redacted];hunter2".into(),
+            "sid%3A[redacted]|hunter2".into(),
+            "sid%3A[redacted]&hunter2".into(),
+            "sid%3A[redacted]/hunter2".into(),
+            "sid%3A[redacted]\\hunter2".into(),
+            "sid%3A[redacted]=hunter2".into(),
+            "password/[redacted]hunter2".into(),
+            "api/[redacted]hunter2".into(),
+            // #1965 triple (and deeper) encoded separators,
+            // malformed joiners.
+            "mysid%25252Fhunter2".into(),
+            "mysid%25255Chunter2".into(),
+            "mysid%25253Dhunter2".into(),
+            "api%25252Fhunter2".into(),
+            "mysid%25253Ahunter2".into(),
+            "mysid%2525252Fhunter2".into(),
+            "mysid%hunter2".into(),
+            "mysid%zzhunter2".into(),
+            "mysid%26hunter2".into(),
+            // #1965 other-marker planted followers: any
+            // repeated-symbol marker glyph.
+            "sid%3A[REDACTED] hunter2".into(),
+            "sid%3A*** hunter2".into(),
+            "sid%3A\u{2022}\u{2022}\u{2022} hunter2".into(),
+            "sid:\u{2022}\u{2022}\u{2022} hunter2".into(),
+            "sid:\u{25cb}\u{25cb}\u{25cb} hunter2".into(),
+            // Marker under an innocent key shields nothing.
+            "theme%3A[redacted] hunter2".into(),
+            "theme:[redacted] hunter2".into(),
+            "[redacted] hunter2".into(),
+            // Non-ASCII key spelling, slash form.
+            "p\u{e4}ssword/hunter2".into(),
+            // #2622 marker category: ASCII/single/mixed
+            // marker material in credential position.
+            "sid:--- hunter2".into(),
+            "sid:--- 123456".into(),
+            "sid:### hunter2".into(),
+            "sid:... hunter2".into(),
+            "sid:___ hunter2".into(),
+            "sid:+++ hunter2".into(),
+            "sid:~~~ hunter2".into(),
+            "sid:\u{2022} hunter2".into(),
+            "sid:\u{2022}\u{25cb}\u{2022} hunter2".into(),
+            "sid:--- hunterletters".into(),
+            // #2622 weak-key letters-only values.
+            "api/hunterletters".into(),
+            "auth/hunterletters".into(),
+            "sid/hunterletters".into(),
+            "key/hunterletters".into(),
+            "code/hunterletters".into(),
+            "private/hunterletters".into(),
+            "refresh/hunterletters".into(),
+            "api=hunterlet".into(),
+            "api\u{fe4d}hunter2".into(),
+            "private=hunterlet".into(),
+            "refresh:hunterletabc".into(),
+            // #2622 wrapper stopword / non-tag wrappers.
+            "password: <code>field hunterletters</code>".into(),
+            "token: <code>field hunterletters</code>".into(),
+            "password <code>field hunterletters</code>".into(),
+            "<code>field hunterletters</code>".into(),
+            "password: <!-- hunterletters -->".into(),
+            "password: <?hunterletters?>".into(),
+            "password: <![CDATA[hunterletters]]>".into(),
+            "password: <!-- field hunterletters -->".into(),
+            "sid \u{27e6}hunter hunter2\u{27e7}".into(),
+            "sid \u{27e6}hunter hunter2".into(),
+            "password: \u{27e6}hunter hunter2\u{27e7}".into(),
+            // #2622 YAML indicator spelling: tab blank,
+            // extra chomping/indent material.
+            "password: >-\thunterletters".into(),
+            "password: >-2-\n  hunterletters".into(),
+            "password: >-- hunterletters".into(),
+            "password: |++9\n  hunterletters".into(),
+            // #2622 crossed-newline two-word / tab tail.
+            "password=[redacted]\nhunterl letters".into(),
+            "password=[redacted]\nhunterl\tletters".into(),
+            // #2622 fence info-string-shaped secret.
+            "password: ```hunterletters\nWeekly report".into(),
+            "password: ```rust\nhunterletters\n```".into(),
+            // #2625 weak-key later path segments: every
+            // segment in credential position judges.
+            "api/hunterletters/extra".into(),
+            "api//hunterletters".into(),
+            "auth//hunterlet".into(),
+            "key/hunterletters/values".into(),
+            "api/foo/hunterletters".into(),
+            "api\\hunterletters\\extra".into(),
+            "private//hunterletters//extra".into(),
+            // #2625 single ASCII marker after explicit sep.
+            "sid:- hunterletters".into(),
+            "sid:# hunterletters".into(),
+            "sid:. hunterletters".into(),
+            "sid:~ hunterletters".into(),
+            "sid: - hunterletters".into(),
+            "sid:+ hunterletters".into(),
+            "sid:_ hunterletters".into(),
+            "sid:* hunterletters".into(),
+            "password: - hunterletters".into(),
+            // #2625 stopword wrapper attributes/tail/bracket.
+            "password: <code title=hunterletters>field</code>".into(),
+            "password: <code title=\"hunterletters\">field</code>".into(),
+            "password: <code>field</code> hunterletters".into(),
+            "password: <!-- required --> hunterletters".into(),
+            "password: [code]hunterletters[/code]".into(),
+            "password: [code]field hunterletters[/code]".into(),
+            "password: (code)hunterletters(/code)".into(),
+            // #2625 YAML stopword/count/comment tail.
+            "password: > required hunterletters".into(),
+            "password: > 5 hunterletters".into(),
+            "password: >- # hunterletters\n  required".into(),
+            "password: > required\n  hunterletters".into(),
+            "password: > 5 attempts hunterletters".into(),
+            // #2625 fence/quote multiplicity.
+            "password: ``hunterletters``".into(),
+            "password: ``hunterletters".into(),
+            "password: ````hunterletters````".into(),
+            "password: ~~hunterletters~~".into(),
+            "password ``hunterletters``".into(),
+            "auth/login/hunterletters".into(),
+            "password: [code]hunterletters".into(),
+            "sid: - - hunterletters".into(),
+            // #2628 next-line tail after stopword wrapper.
+            "password: <code>field</code>\nhunterletters".into(),
+            "password: <!-- required -->\nhunterletters".into(),
+            "password: [code]field[/code]\nhunterletters".into(),
+            "password: \u{27e6}field\u{27e7}\nhunterletters".into(),
+            "password <code>field</code>\nhunterletters".into(),
+            "password: <code>field</code> required\nhunterletters".into(),
+            // #2628 YAML block content past first line.
+            "password: > required\n  required\n  hunterletters".into(),
+            "password: >- # required\n  required\n  hunterletters".into(),
+            "password: > 5 attempts\n  required\n  hunterletters".into(),
+            "password: >-\n  required\n  hunterletters".into(),
+            "password: |\n  field\n  required\n  hunterletters".into(),
+            // #2628 attribute-name / wrapper-name material.
+            "password: <code hunterletters=field>field</code>".into(),
+            "password: <code hunterletters>field</code>".into(),
+            "password: [hunterletters]field[/hunterletters]".into(),
+            "password: [hunterletters]field".into(),
+        ];
+        for case in &cases {
+            for out in [redact(case), redact_capped(case, 500)] {
+                assert!(!out.contains("hunter"), "leaked: {case:?} -> {out:?}");
+                assert!(
+                    !out.contains("example.com"),
+                    "host leaked: {case:?} -> {out:?}"
+                );
+                assert!(!out.contains("field123"), "leaked: {case:?} -> {out:?}");
+            }
+            assert!(contains_secret(case), "contains missed: {case:?}");
+            assert!(!is_clean_label(case), "label passed: {case:?}");
+        }
+        // Documented benign classes stand in every sink:
+        // path segments under weak keys, topic joins,
+        // stopword/count prose after YAML indicator,
+        // tagged field prose, marker before prose,
+        // stopword/short-prose crossed-newline lines.
+        for benign in [
+            "auth/login",
+            "api/required/field",
+            "sid: - required",
+            "password: [code]field[/code] required",
+            "3 restore point(s) are unverified",
+            "password: [code]field[/code]\nrequired",
+            "password: <code>field</code>\nrequired",
+            "password: <!-- required -->\nfield required",
+            "password: >- # required\n  required",
+            "password: > required\n  required\n  field required",
+            "password: >- # required\n  required\n  field",
+            "password: >-\n  required\n  field",
+            "user/profile",
+            "api=true",
+            "refresh=true",
+            "--config",
+            "\u{1f511}=menu",
+            "\u{2605}=menu",
+            "api\u{fe4d}menu today",
+            "/mnt/d0, /mnt/d1, \u{2026} and 99936 more",
+            "Crabby Recovery \u{2014} Linux \u{b7} readiness 42% (ready) \u{b7} SAMPLE DATA",
+            "Crabby Recovery \u{2014} Linux \u{b7} readiness 42% 9876543 \u{b7} SAMPLE DATA",
+            "Crabby Recovery 9 Linux 9 readiness 429 9999999 9 SAMPLE DATA",
+            "Crabby Recovery \u{2014} Linux \u{b7} readiness 70% (Partially covered) \u{b7} SAMPLE DATA",
+            "/mnt/d63, 9 and 99936 more",
+            "\u{2026} 99936 more",
+            "\u{2014} 123456 items",
+            "code - 200",
+            "Weekly scheduled snapshot timeshift 2026-12-26 12:30 2.1 GB",
+            "### heading",
+            "... report",
+            "password: <!-- required -->",
+            "password-reset/guide",
+            "password-rotation",
+            "/run/media/user/USB",
+            "password: <code>field</code> required",
+            "password <code>field</code> required",
+            "password: > required",
+            "password: > 5 attempts",
+            "password: >- required",
+            "\u{2022}\u{2022}\u{2022} report",
+            "[redacted] report",
+            "password=[redacted]\nWeekly report",
+            "password=[redacted]\nrequirements",
+            "session: GNOME",
+            "key findings",
+            "auth failed",
+        ] {
+            assert_eq!(redact(benign), benign, "benign changed: {benign:?}");
+            assert_eq!(
+                redact_capped(benign, 500),
+                benign,
+                "benign capped changed: {benign:?}"
+            );
+            assert!(!contains_secret(benign), "benign flagged: {benign:?}");
+        }
+        // Consumer extra-key redactors keep benign lines.
+        for benign in [
+            "/mnt/d0, /mnt/d1, \u{2026} and 99936 more",
+            "Crabby Recovery \u{2014} Linux \u{b7} readiness 42% (ready) \u{b7} SAMPLE DATA",
+        ] {
+            let r = Redactor::with_extra_keys(&["oauthcode", "authenticate"]);
+            assert_eq!(r.redact(benign), benign, "extra-key benign: {benign:?}");
+            assert!(!r.contains_secret(benign), "extra-key flagged: {benign:?}");
+        }
+        // Benign conflicts, flagged in the PR not saved
+        // by finite exceptions: ordinary path/config
+        // followers under weak keys and info-string fence
+        // content arm fail-closed under the invariant.
+        for conflict in [
+            "api/v1",
+            "docs/api/reference",
+            "key/values",
+            "code/review",
+            "api/docs",
+            "private/notes",
+            "refresh/rate",
+            "sid/values",
+            "api/foo/bar",
+            "api///endpoint",
+            "password: ```rust\nWeekly report\n```",
+            // Ordinary attribute names / wrapper names and
+            // ordinary next-line prose after a stopword
+            // wrapper arm fail-closed (Remy #2628).
+            "password: <code title=field>field</code> required",
+            "password: [info]field[/info] required",
+            "password: <code>field</code>\nWeekly report",
+        ] {
+            assert_ne!(redact(conflict), conflict, "conflict stood: {conflict:?}");
+            assert!(contains_secret(conflict), "conflict missed: {conflict:?}");
+            assert!(!is_clean_label(conflict), "conflict label: {conflict:?}");
+        }
+        // Hostile multiplicity stays bounded: long YAML
+        // comment, long HTML attribute, symbol-marker and
+        // fence floods fail closed without quadratic scans.
+        let start = std::time::Instant::now();
+        let _ = redact(&format!(
+            "password: >- # {}\n  hunterletters",
+            "x".repeat(20_000)
+        ));
+        let _ = redact(&format!(
+            "password: <code lang=\"{}\">hunterletters",
+            "a".repeat(20_000)
+        ));
+        let _ = redact(&"\u{2022}".repeat(20_000));
+        let _ = redact(&"-".repeat(20_000));
+        let _ = redact(&format!("sid:{} hunter2", "-".repeat(20_000)));
+        let _ = redact(&format!("password: <!-- {}", "x".repeat(20_000)));
+        let _ = redact(&format!("password: ```{}", "x".repeat(20_000)));
+        let _ = redact(&"```".repeat(5_000));
+        let _ = redact(&format!("api/ {}", "hunter2 ".repeat(5_000)));
+        let _ = redact(&format!("api{}", "/segment".repeat(5_000)));
+        let _ = redact(&format!("sid:- {}", "hunterletters ".repeat(5_000)));
+        let _ = redact(&format!(
+            "password: <code title={}>field</code> hunterletters",
+            "x".repeat(20_000)
+        ));
+        let _ = redact(&format!(
+            "password: > required {}",
+            "hunterletters ".repeat(5_000)
+        ));
+        let _ = redact(&"``".repeat(10_000));
+        let _ = redact(&format!("password: ``{}", "x".repeat(20_000)));
+        // #2628 repeated wrapper openers with no close
+        // must not rescan per opener.
+        let _ = redact(&"<code>required".repeat(5_000));
+        let _ = redact(&"[code]required".repeat(5_000));
+        let _ = redact(&format!("password: {}", "<code>required".repeat(5_000)));
+        let _ = redact(&format!("password: {}", "[code]required".repeat(5_000)));
+        let _ = contains_secret(&"<code>required".repeat(5_000));
+        let _ = contains_secret(&"[code]required".repeat(5_000));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "flood regression: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
