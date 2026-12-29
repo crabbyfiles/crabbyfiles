@@ -1527,7 +1527,7 @@ impl std::fmt::Debug for OperationPlan {
             if fp.len() == 16 && fp.bytes().all(|b| b.is_ascii_hexdigit()) {
                 format!("{}…(16 chars)", &fp[..4])
             } else {
-                "***".to_string()
+                "[redacted]".to_string()
             }
         }
         f.debug_struct("OperationPlan")
