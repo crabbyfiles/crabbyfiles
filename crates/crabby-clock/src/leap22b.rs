@@ -155,17 +155,7 @@ fn scaled_prod_div_exp22b(numerators: &[f64], denominators: &[f64], exp_offset: 
 /// large prefactor can bring the product back into range.
 #[allow(dead_code)]
 fn exp_neg_parts22b(y: f64) -> (f64, i32) {
-    if y == 0.0 {
-        return (1.0, 0);
-    }
-    if !(y < 1.0e6) {
-        // Decay beyond any prefactor's range: exactly 0
-        // after scaling, never NaN from an infinite y.
-        return (1.0, -2_000_000);
-    }
-    let q = -y / std::f64::consts::LN_2;
-    let exponent = q.floor();
-    ((q - exponent).exp2(), exponent as i32)
+    foundation::checksum::exp_neg_parts(y)
 }
 
 /// `log10(a / b)` / `log2(a / b)` for positive capped
