@@ -167,7 +167,11 @@ fn no_undo(app: &str) -> BusError {
 }
 
 fn arg_usize(args: &Json, key: &str) -> Result<usize, BusError> {
-    Ok(arg_u64(args, key)? as usize)
+    // Checked, not `as`: on 32-bit targets 2^32+1 would wrap
+    // to index 1 and mutate a different tab/file than named.
+    usize::try_from(arg_u64(args, key)?).map_err(|_| BusError::InvalidInput {
+        reason: format!("argument {key:?} out of range"),
+    })
 }
 
 /// Required pid argument. `as u32` would wrap 2^32+1 to
@@ -187,7 +191,14 @@ fn arg_i64(args: &Json, key: &str) -> Result<i64, BusError> {
         })
 }
 fn opt_usize(args: &Json, key: &str) -> Result<Option<usize>, BusError> {
-    Ok(opt_u64(args, key)?.map(|n| n as usize))
+    match opt_u64(args, key)? {
+        None => Ok(None),
+        Some(n) => usize::try_from(n)
+            .map(Some)
+            .map_err(|_| BusError::InvalidInput {
+                reason: format!("argument {key:?} out of range"),
+            }),
+    }
 }
 
 /// Optional finite number argument; a present non-number or
@@ -505,9 +516,16 @@ impl SemanticApp for TerminalApp {
             }
             "scroll_tab" => {
                 let index = arg_usize(args, "index")?;
-                let lines = opt_i64(args, "lines")?.ok_or_else(|| BusError::InvalidInput {
-                    reason: "missing integer argument \"lines\"".into(),
-                })? as isize;
+                // Clamp before the call (the facade clamps to
+                // the same bound): negating an unclamped
+                // i64::MIN for the undo payload panicked in
+                // debug and wrapped in release, so undo would
+                // scroll the same direction it meant to reverse.
+                let lines = opt_i64(args, "lines")?
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "missing integer argument \"lines\"".into(),
+                    })?
+                    .clamp(-100_000, 100_000) as isize;
                 self.api
                     .scroll_tab(index, lines, confirmed, now)
                     .map_err(classify)?;
@@ -593,7 +611,9 @@ impl SemanticApp for TerminalApp {
             }
             Some("scroll_tab") => {
                 let index = arg_usize(&token.payload, "index")?;
-                let lines = opt_i64(&token.payload, "lines")?.unwrap_or(0) as isize;
+                let lines = opt_i64(&token.payload, "lines")?
+                    .unwrap_or(0)
+                    .clamp(-100_000, 100_000) as isize;
                 self.api
                     .scroll_tab(index, lines, true, now)
                     .map_err(classify)?;
@@ -661,16 +681,20 @@ impl SemanticApp for TaskManagerApp {
             .collect();
         descriptors("task_manager", actions, &|name| match name {
             "system_summary" => Some(read(schema(&[]))),
-            "list_processes" => Some(read(schema(&[
+            // Sensitive, not plain read: when the host enables
+            // cmdline reads these verbs carry argv / Exec lines /
+            // unredacted paths, so `readonly` must not include
+            // them (same rule as read_cmdline/process_inspector).
+            "list_processes" => Some(sensitive_read(schema(&[
                 ("query", "string", false),
                 ("sort", "string", false),
                 ("descending", "boolean", false),
                 ("limit", "integer", false),
             ]))),
-            "process_detail" => Some(read(schema(&[("pid", "integer", true)]))),
+            "process_detail" => Some(sensitive_read(schema(&[("pid", "integer", true)]))),
             // Exec lines inside are withheld unless the host
             // enabled cmdline reads (facade-enforced + audited).
-            "list_startup_apps" => Some(read(schema(&[]))),
+            "list_startup_apps" => Some(sensitive_read(schema(&[]))),
             "health" => Some(read(schema(&[
                 ("cpu_pct", "number", false),
                 ("mem_pct", "number", false),
@@ -686,7 +710,7 @@ impl SemanticApp for TaskManagerApp {
                 ("limit", "integer", false),
             ]))),
             "history_series" => Some(read(schema(&[("limit", "integer", false)]))),
-            "process_report" => Some(read(schema(&[
+            "process_report" => Some(sensitive_read(schema(&[
                 ("pid", "integer", true),
                 ("include_paths", "boolean", false),
             ]))),
@@ -1468,7 +1492,7 @@ impl SemanticApp for TaskManagerApp {
                         .iter()
                         .map(|i| {
                             i.as_u64()
-                                .map(|n| n as u32)
+                                .and_then(|n| u32::try_from(n).ok())
                                 .ok_or_else(|| BusError::InvalidInput {
                                     reason: "cpus must be an array of integers".into(),
                                 })
@@ -1531,7 +1555,7 @@ impl SemanticApp for TaskManagerApp {
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
         match opt_str(&token.payload, "op")? {
             Some("resume_process") => {
-                let pid = arg_u64(&token.payload, "pid")? as u32;
+                let pid = arg_pid(&token.payload)?;
                 let name = arg_str(&token.payload, "expected_name")?;
                 let msg = self
                     .api
@@ -1543,9 +1567,13 @@ impl SemanticApp for TaskManagerApp {
                 ]))
             }
             Some("set_priority") => {
-                let pid = arg_u64(&token.payload, "pid")? as u32;
+                let pid = arg_pid(&token.payload)?;
                 let name = arg_str(&token.payload, "expected_name")?;
-                let nice = arg_i64(&token.payload, "nice")? as i32;
+                let nice = i32::try_from(arg_i64(&token.payload, "nice")?).map_err(|_| {
+                    BusError::InvalidInput {
+                        reason: "nice value out of range".into(),
+                    }
+                })?;
                 let change = self
                     .api
                     .set_priority(pid, name, nice, true, now)
@@ -1557,7 +1585,7 @@ impl SemanticApp for TaskManagerApp {
                 ]))
             }
             Some("set_efficiency_mode") => {
-                let pid = arg_u64(&token.payload, "pid")? as u32;
+                let pid = arg_pid(&token.payload)?;
                 let name = arg_str(&token.payload, "expected_name")?;
                 let enable = opt_bool_opt(&token.payload, "enable")?.unwrap_or(false);
                 let change = self
@@ -1571,14 +1599,14 @@ impl SemanticApp for TaskManagerApp {
                 ]))
             }
             Some("set_affinity") => {
-                let pid = arg_u64(&token.payload, "pid")? as u32;
+                let pid = arg_pid(&token.payload)?;
                 let name = arg_str(&token.payload, "expected_name")?;
                 let cpus: Vec<u32> = match opt_arr(&token.payload, "cpus")? {
                     Some(items) => items
                         .iter()
                         .map(|i| {
                             i.as_u64()
-                                .map(|n| n as u32)
+                                .and_then(|n| u32::try_from(n).ok())
                                 .ok_or_else(|| BusError::InvalidInput {
                                     reason: "cpus must be an array of integers".into(),
                                 })
@@ -2878,7 +2906,10 @@ impl SemanticApp for TextEditorApp {
                     .ok_or_else(|| BusError::Failed {
                         reason: "saved-file snapshot expired (too many later saves)".into(),
                     })?;
-                let (_, path, previous) = self.undo_files.remove(pos);
+                // Clone, do not remove yet: a refused/failed
+                // restore must keep the snapshot for a retry
+                // instead of losing the previous contents.
+                let (_, path, previous) = self.undo_files[pos].clone();
                 // The path came from a confined save; re-confine
                 // before writing.
                 let parent = confine_existing(
@@ -2889,6 +2920,21 @@ impl SemanticApp for TextEditorApp {
                 let target = parent.join(path.file_name().ok_or_else(|| BusError::Failed {
                     reason: "snapshot path has no file name".into(),
                 })?);
+                // Confining the parent is not enough: if the
+                // saved file was swapped for a symlink, writing
+                // through it would overwrite a target outside
+                // the write roots with snapshot bytes. Refuse
+                // symlinks and non-regular files outright.
+                if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(BusError::Failed {
+                            reason: format!(
+                                "refusing to restore through non-regular file {}",
+                                target.display()
+                            ),
+                        });
+                    }
+                }
                 match previous {
                     Some(bytes) => {
                         std::fs::write(&target, bytes).map_err(|e| BusError::Failed {
@@ -2899,6 +2945,7 @@ impl SemanticApp for TextEditorApp {
                         let _ = std::fs::remove_file(&target);
                     }
                 }
+                self.undo_files.remove(pos);
                 Ok(Json::obj(vec![("path", Json::s(target.to_string_lossy()))]))
             }
             _ => Err(no_undo("text_editor")),
@@ -4089,5 +4136,45 @@ mod wrong_type_arg_tests {
             .err()
             .unwrap();
         assert_eq!(err.code(), "invalid_input");
+    }
+
+    #[test]
+    fn cmdline_bearing_task_verbs_are_sensitive_reads() {
+        let caps = SuiteCapabilities::default();
+        let tasks = TaskManagerApp::new(&caps);
+        for name in [
+            "list_processes",
+            "process_detail",
+            "list_startup_apps",
+            "process_report",
+        ] {
+            let d = tasks
+                .descriptors()
+                .into_iter()
+                .find(|d| d.name == name)
+                .unwrap();
+            assert!(d.sensitive && !d.mutates, "{name}");
+        }
+        let d = tasks
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == "system_summary")
+            .unwrap();
+        assert!(!d.sensitive);
+    }
+
+    #[test]
+    fn undo_pid_wrap_fails_closed() {
+        let caps = SuiteCapabilities::default();
+        let mut tasks = TaskManagerApp::new(&caps);
+        let token = UndoToken {
+            description: "t".into(),
+            payload: Json::obj(vec![
+                ("op", Json::s("resume_process")),
+                ("pid", Json::Num(4294967297.0)),
+                ("expected_name", Json::s("x")),
+            ]),
+        };
+        assert!(tasks.undo(&token, 1).is_err());
     }
 }
