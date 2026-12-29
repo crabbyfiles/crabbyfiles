@@ -6,6 +6,24 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Android Browser 0.2.3: crash fixes (reader slice, gated)
+
+AI-assisted. No new dependencies.
+
+- Rust JNI engine now builds with `panic=unwind`
+  (`[profile.android-jni]`) so the `catch_unwind` boundary
+  returns null on a parser panic instead of aborting the app
+  process; desktop release keeps `panic=abort`.
+- `.so` linked with 16 KB max page size for Android 15+
+  16 KB-page devices.
+- Reader extraction moved off the UI thread (fetch + parse on
+  the fetch thread); fetch/reader/native-load failures are
+  caught as `Throwable` and shown as error pages, never
+  crashes.
+- Manifest now declares `ACCESS_NETWORK_STATE` as documented.
+- Version 0.2.3 (code 5). Device retest still owed.
+
+
 ### Android Crabby Browser first shell 2026-12-26
 
 - New `android/browser/` app (Browser is the Android priority):

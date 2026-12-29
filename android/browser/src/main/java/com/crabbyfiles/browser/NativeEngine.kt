@@ -6,10 +6,13 @@ package com.crabbyfiles.browser
  * are ByteArray in/out and return null on any failure.
  */
 object NativeEngine {
+    // Throwable, not just UnsatisfiedLinkError: a stale or
+    // misaligned .so can also surface as other LinkageErrors,
+    // and none of them may take the app process down.
     val available: Boolean = try {
         System.loadLibrary("crabby_browser_jni")
         true
-    } catch (_: UnsatisfiedLinkError) {
+    } catch (_: Throwable) {
         false
     }
 
@@ -21,7 +24,7 @@ object NativeEngine {
         if (!available) null
         else try {
             nativeNormalize(input.toByteArray(Charsets.UTF_8))?.toString(Charsets.UTF_8)
-        } catch (_: UnsatisfiedLinkError) {
+        } catch (_: Throwable) {
             null
         }
 
@@ -30,7 +33,7 @@ object NativeEngine {
         if (!available) null
         else try {
             nativeReader("$url\n$html".toByteArray(Charsets.UTF_8))?.toString(Charsets.UTF_8)
-        } catch (_: UnsatisfiedLinkError) {
+        } catch (_: Throwable) {
             null
         }
 
@@ -38,7 +41,7 @@ object NativeEngine {
         if (!available) "Rust engine unavailable (native library missing)"
         else try {
             nativeVersion()?.toString(Charsets.UTF_8) ?: "Rust engine unavailable"
-        } catch (_: UnsatisfiedLinkError) {
+        } catch (_: Throwable) {
             "Rust engine unavailable (native library missing)"
         }
 }

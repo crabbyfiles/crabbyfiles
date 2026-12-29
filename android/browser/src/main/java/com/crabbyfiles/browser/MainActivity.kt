@@ -499,7 +499,22 @@ class MainActivity : Activity() {
         progress.visibility = View.VISIBLE
         showMessage("Loading…", url)
         thread(name = "crabby-fetch") {
-            val result = fetch(url, allowPrivate)
+            // Fetch AND reader extraction run off the UI thread:
+            // parsing a real page on the UI thread froze the app
+            // (ANR / "keeps stopping" on device). Any failure in
+            // either step becomes an error page, never a crash.
+            val result = try {
+                fetch(url, allowPrivate)
+            } catch (e: Throwable) {
+                FetchResult.Err("${e.javaClass.simpleName}: ${e.message}")
+            }
+            val extracted = if (result is FetchResult.Ok) {
+                try {
+                    NativeEngine.reader(result.finalUrl, result.html)
+                } catch (_: Throwable) {
+                    null
+                }
+            } else null
             runOnUiThread {
                 // Drop stale completions: a newer navigation, tab
                 // switch, home, or a finishing activity owns the UI.
@@ -512,7 +527,6 @@ class MainActivity : Activity() {
                         tabs[tabIndex].url = result.finalUrl
                         omnibox.setText(result.finalUrl)
                         recordHistory(result.finalUrl)
-                        val extracted = NativeEngine.reader(result.finalUrl, result.html)
                         if (extracted == null) {
                             showMessage(
                                 "Engine unavailable",

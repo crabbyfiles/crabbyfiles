@@ -26,11 +26,17 @@ build() {
     target="$1"; abi="$2"; clang_prefix="$3"; linker_var="$4"
     # env(1) sets the computed CARGO_TARGET_*_LINKER name; a bare
     # VAR=$(...) prefix assignment with a computed name is invalid sh.
+    # --profile android-jni: panic=unwind so the JNI catch_unwind
+    # boundary works (workspace release is panic=abort, which
+    # turned any parser panic into an app-process abort).
+    # max-page-size=16384: 16 KB page-size Android 15+ devices
+    # refuse/crash 4 KB-aligned native libraries.
     env "CC=$TOOLCHAIN/${clang_prefix}${API}-clang" \
         "$linker_var=$TOOLCHAIN/${clang_prefix}${API}-clang" \
-        cargo build --release -p crabby-browser-jni --target "$target"
+        RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
+        cargo build --profile android-jni -p crabby-browser-jni --target "$target"
     mkdir -p "android/browser/src/main/jniLibs/$abi"
-    cp "target/$target/release/libcrabby_browser_jni.so" \
+    cp "target/$target/android-jni/libcrabby_browser_jni.so" \
         "android/browser/src/main/jniLibs/$abi/"
     # Strip is size-only; a trimmed NDK without llvm-objcopy must
     # not fail the build after a successful compile.

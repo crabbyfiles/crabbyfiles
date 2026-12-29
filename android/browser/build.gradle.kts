@@ -11,8 +11,8 @@ android {
         applicationId = "com.crabbyfiles.browser"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.2.2"
+        versionCode = 5
+        versionName = "0.2.3"
 
         // Rust engine .so is built per ABI into src/main/jniLibs/<abi>/
         // by android/browser/build-rust.sh (see README.md).
@@ -28,7 +28,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Release signing is Roshan-held (keystore never in repo).
+            // Release signing is maintainer-held (keystore never in repo).
             // F-Droid builds from source and signs with its own key;
             // direct APKs are signed locally with the release key.
         }
