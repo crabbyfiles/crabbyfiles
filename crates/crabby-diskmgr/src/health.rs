@@ -755,7 +755,16 @@ impl AtaSmart {
         if self.attributes.is_empty() {
             let mut reasons =
                 vec!["no SMART attributes in this table; health is unknown, not OK".to_string()];
-            reasons.extend(self.warnings.iter().map(|w| clean_reason_text(w)));
+            // Bounded assembly in every arm (Remy #2523):
+            // the empty-attributes arm must not bypass the
+            // warning cap below.
+            reasons.extend(self.warnings.iter().take(64).map(|w| clean_reason_text(w)));
+            if self.warnings.len() > 64 {
+                reasons.push(format!(
+                    "{} further SMART structural warnings not listed",
+                    self.warnings.len() - 64
+                ));
+            }
             return HealthAssessment {
                 verdict: HealthVerdict::Unknown,
                 reasons,
