@@ -2133,3 +2133,21 @@ mod residuals3_tests {
         assert!(!out.contains("SECRETVALUE"), "{out}");
     }
 }
+
+#[cfg(test)]
+mod redact_migration_tests {
+    use super::*;
+
+    #[test]
+    fn capped_ordinary_root_and_joined_tail_parity() {
+        assert_eq!(redact_root("UUID=1234-ABCD"), "UUID=1234-ABCD");
+        assert_eq!(
+            redact_root("https://[::1]:8080/path"),
+            "https://[::1]:8080/path"
+        );
+        let out = redact_cap(&format!("UUID=1234-ABCD {}", "x".repeat(500)), 300);
+        assert!(out.contains("UUID=1234-ABCD"), "{out}");
+        let out = redact_root("https://host/password-ZZSECRETZZ");
+        assert!(!out.contains("ZZSECRETZZ"), "{out}");
+    }
+}
