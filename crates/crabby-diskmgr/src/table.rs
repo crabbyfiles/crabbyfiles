@@ -41,19 +41,149 @@ pub struct TablePartition {
 // secret-shaped fields into logs. Field names/order match the
 // derives; only string fields are redacted, nested manual
 // Debugs compose.
-impl std::fmt::Debug for TablePartition {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+//
+// Cross-field judgement (the table residual): per-field
+// redaction alone leaves both halves of an assembled
+// credential (`name: "password"`, `type_name: "plainsecret"`),
+// so a bare secret key in any sibling string field judges the
+// plain/identity siblings, in either order, exactly as the
+// Partition/Disk Debugs in the crate root judge theirs.
+// Judgement scans only a bounded prefix of each field: the
+// redacted rendering caps at 4096 chars from an 8192-char scan
+// window, so a key past the prefix is never printed and cannot
+// assemble with a printed sibling, while a hostile multi-MB
+// field cannot make Debug scan or allocate without bound.
+// List rendering is likewise capped before materialising.
+const DEBUG_SCAN_CHARS: usize = 8192;
+const DEBUG_LIST_CAP: usize = 64;
+fn debug_scan_prefix(s: &str) -> &str {
+    match s.char_indices().nth(DEBUG_SCAN_CHARS) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+fn debug_bare_key(s: &str) -> bool {
+    crate::bare_key_field(debug_scan_prefix(s))
+}
+fn debug_bare_key_opt(v: &Option<String>) -> bool {
+    v.as_deref().is_some_and(debug_bare_key)
+}
+fn debug_list_bare(items: &[String]) -> bool {
+    // One past the rendered cap: the last rendered item's
+    // assembly neighbour is judged by the list renderer.
+    items
+        .iter()
+        .take(DEBUG_LIST_CAP + 1)
+        .any(|s| debug_bare_key(s))
+}
+/// Plain sibling beside a bare key: judged by the shared
+/// plain-sibling category (prose/validated shapes stand,
+/// credential-shaped material redacts), never a finite
+/// value list.
+fn debug_cross_plain(key_bare: bool, value: &str) -> String {
+    if key_bare && crate::plain_sibling_value_judged(debug_scan_prefix(value)) {
+        "[redacted]".to_string()
+    } else {
+        crate::debug_redacted(value)
+    }
+}
+/// Identity sibling (raw type, GUID, selected disk) beside a
+/// bare key: judged whatever its shape, even a canonical
+/// GUID or `0x83` type byte. That ordinary identity beside
+/// a bare-key sibling collapses fail-closed is a flagged
+/// benign conflict, not an exception.
+fn debug_cross_identity(key_bare: bool, value: &str) -> String {
+    if key_bare && debug_scan_prefix(value).chars().any(|c| !c.is_whitespace()) {
+        "[redacted]".to_string()
+    } else {
+        crate::debug_redacted(value)
+    }
+}
+fn debug_cross_identity_opt(key_bare: bool, value: &Option<String>) -> Option<String> {
+    value.as_deref().map(|v| debug_cross_identity(key_bare, v))
+}
+/// List sibling beside a bare key: the shared list renderer
+/// judges adjacent assembly inside the list; an external
+/// bare key additionally judges every rendered plain item.
+fn debug_cross_list(key_bare: bool, items: &[String]) -> Vec<String> {
+    let mut out = crate::debug_redacted_list(items);
+    if key_bare {
+        for (item, rendered) in items.iter().take(DEBUG_LIST_CAP).zip(out.iter_mut()) {
+            if crate::plain_sibling_value_judged(debug_scan_prefix(item)) {
+                *rendered = "[redacted]".to_string();
+            }
+        }
+    }
+    out
+}
+impl TablePartition {
+    fn any_bare_key(&self) -> bool {
+        debug_bare_key(&self.type_name)
+            || debug_bare_key(&self.raw_type)
+            || debug_bare_key(&self.name)
+            || debug_bare_key_opt(&self.unique_guid)
+    }
+    fn debug_fields(
+        &self,
+        external_bare: bool,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        let type_bare = debug_bare_key(&self.type_name);
+        let raw_bare = debug_bare_key(&self.raw_type);
+        let name_bare = debug_bare_key(&self.name);
+        let guid_bare = debug_bare_key_opt(&self.unique_guid);
         f.debug_struct("TablePartition")
             .field("index", &self.index)
-            .field("type_name", &crate::debug_redacted(&self.type_name))
-            .field("raw_type", &crate::debug_redacted(&self.raw_type))
+            .field(
+                "type_name",
+                &debug_cross_plain(
+                    external_bare || raw_bare || name_bare || guid_bare,
+                    &self.type_name,
+                ),
+            )
+            .field(
+                "raw_type",
+                &debug_cross_identity(
+                    external_bare || type_bare || name_bare || guid_bare,
+                    &self.raw_type,
+                ),
+            )
             .field("attributes", &self.attributes)
             .field("first_lba", &self.first_lba)
             .field("last_lba", &self.last_lba)
-            .field("name", &crate::debug_redacted(&self.name))
-            .field("unique_guid", &crate::debug_redacted_opt(&self.unique_guid))
+            .field(
+                "name",
+                &debug_cross_plain(
+                    external_bare || type_bare || raw_bare || guid_bare,
+                    &self.name,
+                ),
+            )
+            .field(
+                "unique_guid",
+                &debug_cross_identity_opt(
+                    external_bare || type_bare || raw_bare || name_bare,
+                    &self.unique_guid,
+                ),
+            )
             .field("bootable", &self.bootable)
             .finish()
+    }
+}
+impl std::fmt::Debug for TablePartition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.debug_fields(false, f)
+    }
+}
+/// A partition rendered inside its table, where a bare key
+/// in a table-level sibling (kind, disk GUID, warnings)
+/// judges its fields like an in-struct sibling.
+struct TablePartitionDebug<'a> {
+    part: &'a TablePartition,
+    external_bare: bool,
+}
+impl std::fmt::Debug for TablePartitionDebug<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.part.debug_fields(self.external_bare, f)
     }
 }
 impl TablePartition {
@@ -92,14 +222,62 @@ pub struct PartitionTable {
 }
 impl std::fmt::Debug for PartitionTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PartitionTable")
-            .field("kind", &crate::debug_redacted(self.kind))
-            .field("disk_guid", &crate::debug_redacted_opt(&self.disk_guid))
-            .field("gpt_geometry", &self.gpt_geometry)
-            .field("partitions", &self.partitions)
-            .field("header_crc_ok", &self.header_crc_ok)
+        // Bounded assembly: a hand-built partition list must
+        // not mint unbounded Debug, and only rendered
+        // partitions are scanned for a bare key — a key in a
+        // truncated partition is never printed, so it cannot
+        // assemble with a printed sibling.
+        let kind_bare = debug_bare_key(self.kind);
+        let guid_bare = debug_bare_key_opt(&self.disk_guid);
+        let warnings_bare = debug_list_bare(&self.warnings);
+        // Cross-partition assembly is the struct-list spelling
+        // of the same category: a bare key in one rendered
+        // partition judges plain siblings in the others, in
+        // either order. A partition's own bare key is judged
+        // in-struct, so it does not arm itself here.
+        let bare_partitions = self
+            .partitions
+            .iter()
+            .take(DEBUG_LIST_CAP)
+            .filter(|p| p.any_bare_key())
+            .count();
+        let partitions_bare = bare_partitions > 0;
+        let table_bare = kind_bare || guid_bare || warnings_bare;
+        let partitions: Vec<TablePartitionDebug<'_>> = self
+            .partitions
+            .iter()
+            .take(DEBUG_LIST_CAP)
+            .map(|part| TablePartitionDebug {
+                part,
+                external_bare: table_bare || bare_partitions > usize::from(part.any_bare_key()),
+            })
+            .collect();
+        let mut dbg = f.debug_struct("PartitionTable");
+        dbg.field(
+            "kind",
+            &debug_cross_plain(guid_bare || warnings_bare || partitions_bare, self.kind),
+        )
+        .field(
+            "disk_guid",
+            &debug_cross_identity_opt(
+                kind_bare || warnings_bare || partitions_bare,
+                &self.disk_guid,
+            ),
+        )
+        .field("gpt_geometry", &self.gpt_geometry)
+        .field("partitions", &partitions);
+        if self.partitions.len() > DEBUG_LIST_CAP {
+            dbg.field(
+                "partitions_truncated",
+                &format!("… and {} more", self.partitions.len() - DEBUG_LIST_CAP),
+            );
+        }
+        dbg.field("header_crc_ok", &self.header_crc_ok)
             .field("entries_crc_ok", &self.entries_crc_ok)
-            .field("warnings", &crate::debug_redacted_list(&self.warnings))
+            .field(
+                "warnings",
+                &debug_cross_list(kind_bare || guid_bare || partitions_bare, &self.warnings),
+            )
             .finish()
     }
 }
@@ -1378,11 +1556,30 @@ pub struct FstabEntry {
 }
 impl std::fmt::Debug for FstabEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Same cross-field category as TablePartition: a
+        // bare key in any field (or a rendered option)
+        // judges the plain siblings and the option list.
+        let spec_bare = debug_bare_key(&self.spec);
+        let mount_bare = debug_bare_key(&self.mount_point);
+        let fs_bare = debug_bare_key(&self.fs_type);
+        let options_bare = debug_list_bare(&self.options);
         f.debug_struct("FstabEntry")
-            .field("spec", &crate::debug_redacted(&self.spec))
-            .field("mount_point", &crate::debug_redacted(&self.mount_point))
-            .field("fs_type", &crate::debug_redacted(&self.fs_type))
-            .field("options", &crate::debug_redacted_list(&self.options))
+            .field(
+                "spec",
+                &debug_cross_plain(mount_bare || fs_bare || options_bare, &self.spec),
+            )
+            .field(
+                "mount_point",
+                &debug_cross_plain(spec_bare || fs_bare || options_bare, &self.mount_point),
+            )
+            .field(
+                "fs_type",
+                &debug_cross_plain(spec_bare || mount_bare || options_bare, &self.fs_type),
+            )
+            .field(
+                "options",
+                &debug_cross_list(spec_bare || mount_bare || fs_bare, &self.options),
+            )
             .field("dump", &self.dump)
             .field("pass", &self.pass)
             .finish()
@@ -1641,12 +1838,21 @@ pub struct DiskPrefs {
 }
 impl std::fmt::Debug for DiskPrefs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let theme_bare = debug_bare_key(&self.theme);
+        let locale_bare = debug_bare_key(&self.locale);
+        let selected_bare = debug_bare_key_opt(&self.selected_disk);
         f.debug_struct("DiskPrefs")
-            .field("theme", &crate::debug_redacted(&self.theme))
-            .field("locale", &crate::debug_redacted(&self.locale))
+            .field(
+                "theme",
+                &debug_cross_plain(locale_bare || selected_bare, &self.theme),
+            )
+            .field(
+                "locale",
+                &debug_cross_plain(theme_bare || selected_bare, &self.locale),
+            )
             .field(
                 "selected_disk",
-                &crate::debug_redacted_opt(&self.selected_disk),
+                &debug_cross_identity_opt(theme_bare || locale_bare, &self.selected_disk),
             )
             .field("show_pseudo", &self.show_pseudo)
             .finish()
@@ -3909,5 +4115,208 @@ mod remy_table_tests {
         assert_eq!(sector, 512);
         assert_eq!(t.kind, "hybrid");
         assert!(t.warnings.is_empty(), "{:?}", t.warnings);
+    }
+}
+
+#[cfg(test)]
+mod debug_cross_tests {
+    use super::*;
+    fn part(name: &str, type_name: &str) -> TablePartition {
+        TablePartition {
+            index: 1,
+            type_name: type_name.into(),
+            raw_type: "0x83".into(),
+            attributes: 0,
+            first_lba: 2048,
+            last_lba: 4095,
+            name: name.into(),
+            unique_guid: Some("12345678-1234-1234-1234-1234567890AB".into()),
+            bootable: false,
+        }
+    }
+    fn table(kind: &'static str, partitions: Vec<TablePartition>) -> PartitionTable {
+        PartitionTable {
+            kind,
+            disk_guid: Some("12345678-1234-1234-1234-1234567890AB".into()),
+            gpt_geometry: None,
+            partitions,
+            header_crc_ok: Some(true),
+            entries_crc_ok: Some(true),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn table_partition_cross_field_both_orders() {
+        // The residual shape, both orders, plus the raw-type
+        // and GUID fields spelling the bare key.
+        for p in [
+            part("password", "plainsecret"),
+            part("plainsecret", "password"),
+            TablePartition {
+                raw_type: "password".into(),
+                ..part("plainsecret", "Linux filesystem")
+            },
+            TablePartition {
+                unique_guid: Some("password".into()),
+                ..part("menu today", "plainsecret")
+            },
+        ] {
+            let dbg = format!("{p:?}");
+            assert!(!dbg.contains("plainsecret"), "{dbg}");
+            assert!(dbg.contains("[redacted]"), "{dbg}");
+        }
+        // Identity siblings beside a bare key collapse
+        // fail-closed (flagged benign conflict): the ordinary
+        // raw type byte does not stand beside `password`.
+        let dbg = format!("{:?}", part("password", "menu today"));
+        assert!(!dbg.contains("0x83"), "{dbg}");
+        // Filesystem vocabulary beside a bare key likewise
+        // (flagged conflict, the NTFS class), while ordinary
+        // prose beside it stands.
+        for type_name in ["Linux filesystem", "NTFS", "GPT"] {
+            let dbg = format!("{:?}", part("password", type_name));
+            assert!(!dbg.contains(type_name), "{dbg}");
+        }
+        assert!(dbg.contains("menu today"), "{dbg}");
+        // Benign neighbours stand exact.
+        for (name, type_name) in [
+            ("BOOTCAMP", "Microsoft Basic Data"),
+            ("EFI", "EFI System"),
+            ("menu today", "Linux filesystem"),
+        ] {
+            let dbg = format!("{:?}", part(name, type_name));
+            assert!(dbg.contains(name), "{dbg}");
+            assert!(dbg.contains(type_name), "{dbg}");
+            assert!(dbg.contains("0x83"), "{dbg}");
+        }
+    }
+
+    #[test]
+    fn partition_table_cross_field_and_bound() {
+        // Table-level bare key judges partition fields and
+        // warning items; prose warning stands.
+        let mut t = table("password", vec![part("plainsecret", "Linux filesystem")]);
+        t.warnings = vec!["plainsecret".into(), "menu today".into()];
+        let dbg = format!("{t:?}");
+        assert!(!dbg.contains("plainsecret"), "{dbg}");
+        assert!(dbg.contains("menu today"), "{dbg}");
+        // Partition bare key judges table siblings: warning
+        // plain item redacts, ordinary kind collapses
+        // fail-closed (flagged benign conflict).
+        let mut t = table("GPT", vec![part("password", "Linux filesystem")]);
+        t.warnings = vec!["plainsecret".into(), "menu today".into()];
+        let dbg = format!("{t:?}");
+        assert!(!dbg.contains("plainsecret"), "{dbg}");
+        assert!(!dbg.contains("\"GPT\""), "{dbg}");
+        assert!(dbg.contains("menu today"), "{dbg}");
+        // Disk GUID / warning spelling the bare key judges
+        // partition fields.
+        let mut t = table("GPT", vec![part("menu today", "plainsecret")]);
+        t.disk_guid = Some("password".into());
+        assert!(!format!("{t:?}").contains("plainsecret"));
+        let mut t = table("GPT", vec![part("plainsecret", "Linux filesystem")]);
+        t.warnings = vec!["password".into()];
+        assert!(!format!("{t:?}").contains("plainsecret"));
+        // Cross-partition assembly, both orders: a bare key
+        // in one rendered partition judges plain fields in
+        // the other.
+        for parts in [
+            vec![
+                part("password", "menu today"),
+                part("plainsecret", "Linux filesystem"),
+            ],
+            vec![
+                part("plainsecret", "Linux filesystem"),
+                part("password", "menu today"),
+            ],
+        ] {
+            let dbg = format!("{:?}", table("GPT", parts));
+            assert!(!dbg.contains("plainsecret"), "{dbg}");
+        }
+        // Benign table stands.
+        let dbg = format!(
+            "{:?}",
+            table("GPT", vec![part("BOOTCAMP", "Microsoft Basic Data")])
+        );
+        assert!(dbg.contains("\"GPT\""), "{dbg}");
+        assert!(dbg.contains("BOOTCAMP"), "{dbg}");
+        // Bounded assembly: a hostile partition flood renders
+        // the capped head plus the truncation note, in time.
+        let parts: Vec<TablePartition> = (0..20_000)
+            .map(|i| TablePartition {
+                index: i,
+                name: format!("part{i}"),
+                ..part("menu today", "Linux filesystem")
+            })
+            .collect();
+        let t = table("GPT", parts);
+        let start = std::time::Instant::now();
+        let dbg = format!("{t:?}");
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        assert!(dbg.contains("partitions_truncated"), "{dbg:.200}");
+        assert!(dbg.contains("19936 more"), "{dbg:.200}");
+        assert!(!dbg.contains("part19999"), "tail rendered");
+        assert!(dbg.len() < 64 * 1024, "{}", dbg.len());
+        // Warning flood likewise bounded by the list cap.
+        let mut t = table("GPT", vec![part("BOOTCAMP", "Microsoft Basic Data")]);
+        t.warnings = (0..20_000).map(|i| format!("warning{i}")).collect();
+        let dbg = format!("{t:?}");
+        assert!(dbg.contains("more"), "{dbg:.200}");
+        assert!(!dbg.contains("warning19999"), "tail rendered");
+    }
+
+    #[test]
+    fn fstab_and_prefs_cross_field() {
+        let benign = FstabEntry {
+            spec: "/dev/sda1".into(),
+            mount_point: "/data".into(),
+            fs_type: "ext4".into(),
+            options: vec!["rw".into(), "relatime".into()],
+            dump: 0,
+            pass: 2,
+        };
+        let dbg = format!("{benign:?}");
+        for needle in ["/dev/sda1", "/data", "ext4", "rw", "relatime"] {
+            assert!(dbg.contains(needle), "{needle}: {dbg}");
+        }
+        for entry in [
+            FstabEntry {
+                spec: "password".into(),
+                mount_point: "plainsecret".into(),
+                ..benign.clone()
+            },
+            FstabEntry {
+                options: vec!["password".into(), "plainsecret".into(), "rw".into()],
+                ..benign.clone()
+            },
+        ] {
+            let dbg = format!("{entry:?}");
+            assert!(!dbg.contains("plainsecret"), "{dbg}");
+        }
+        let prefs = DiskPrefs {
+            theme: "password".into(),
+            locale: "en".into(),
+            selected_disk: Some("/dev/sda".into()),
+            show_pseudo: false,
+        };
+        let dbg = format!("{prefs:?}");
+        assert!(!dbg.contains("/dev/sda"), "{dbg}");
+        let dbg = format!("{:?}", DiskPrefs::default());
+        assert!(dbg.contains("glass") && dbg.contains("\"en\""), "{dbg}");
+    }
+
+    #[test]
+    fn debug_huge_field_bounded() {
+        // A multi-MB field neither scans nor renders without
+        // bound, and a bare key at its head still judges the
+        // sibling.
+        let mut p = part("menu today", "plainsecret");
+        p.name = format!("password {}", "x".repeat(1_000_000));
+        let start = std::time::Instant::now();
+        let dbg = format!("{p:?}");
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        assert!(!dbg.contains("plainsecret"), "{dbg:.200}");
+        assert!(dbg.len() < 32 * 1024, "{}", dbg.len());
     }
 }
