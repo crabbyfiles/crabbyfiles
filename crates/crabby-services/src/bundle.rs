@@ -2197,6 +2197,48 @@ mod tests {
     use crate::demo_services;
 
     #[test]
+    fn consumer_alignment_named_shapes_bundle_pipeline() {
+        // Consumer alignment against the merged
+        // foundation: the two named services failure
+        // shapes redact through this bundle pipeline
+        // (auth supplement, then the shared redactor,
+        // redact-before-cap) in both exec and text
+        // modes. The named unit tests call the
+        // unitfiles exec redactor directly, bypassing
+        // the supplement; reconciling that direct
+        // path (and the lib callers that use it
+        // without the supplement) is outside this
+        // file and flagged for a claim expansion,
+        // not papered over here.
+        for exec in [
+            "/bin/app --api_key=sekrit --private-key sekrit2 Authorization: Bearer sekrit3 https://user:sekrit4@example.test/x",
+            "/bin/x Authorization: Digest username=\"u\", response=\"hunter2\", nonce=\"abc\"",
+            "/bin/x --header=Authorization:Digest response=hunter2",
+        ] {
+            for capped_exec in [true, false] {
+                let out = redact_display_capped(exec, 512, capped_exec);
+                assert!(!out.contains("sekrit"), "{exec:?} -> {out:?}");
+                assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+                assert!(out.contains(REDACTED_MARKER), "{exec:?} -> {out:?}");
+            }
+        }
+        // Benign neighbours stand exact through the
+        // same pipeline.
+        for innocent in [
+            "/bin/x --verbose",
+            "/bin/x --mode=akia",
+            "/bin/x https://host/a%253Ab",
+            "/bin/x monkey=banana",
+        ] {
+            assert_eq!(
+                redact_display_capped(innocent, 512, true),
+                innocent,
+                "innocent changed"
+            );
+        }
+    }
+
+    #[test]
     fn prefs_roundtrip_and_garbage() {
         let p = Prefs {
             theme: Some(ThemeChoice::Dark),
