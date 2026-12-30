@@ -1648,14 +1648,7 @@ fn token_hash(token: &str) -> String {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for i in 0..a.len() {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
+    foundation::checksum::constant_time_eq(a, b)
 }
 
 /// Random hex from the OS RNG (foundation's audited path:
