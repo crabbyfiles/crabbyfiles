@@ -491,14 +491,27 @@ pub fn slash_secret_key(k: &str) -> bool {
 }
 
 /// Redact credential-looking ExecStart arguments before display.
-/// Delegated to the shared `crabby-redact` foundation (which
-/// harvested this crate's exec semantics); local engine deleted.
+/// The direct sink routes through the unified bundle pipeline
+/// (sanitize-wide, auth supplement, guarded shared redactor,
+/// redact-before-cap, retained-region verify) so no caller can
+/// bypass the supplement or the verify repair by reaching for
+/// this entry point instead of the display pipeline.
 #[cfg(test)]
 pub(crate) fn redact_exec(exec: &str) -> String {
     redact_exec_capped(exec, 512)
 }
 
 pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
+    redact_display_capped(exec, cap, true)
+}
+
+/// Guarded shared-redactor stage of the bundle pipeline:
+/// consumer placeholder guards around the `crabby-redact`
+/// foundation (which harvested this crate's exec semantics).
+/// Callers must apply the auth supplement first; the bundle
+/// pipeline is the only production caller, and every other
+/// sink goes through [`redact_exec_capped`] above.
+pub(crate) fn redact_exec_capped_guarded(exec: &str, cap: usize) -> String {
     // Bound the scan input: the output is capped at `cap`,
     // so scan a window `cap + 8192` chars (the display
     // pipeline's scan-extra margin) rather than unbounded
@@ -606,7 +619,7 @@ pub(crate) fn redact_exec_capped(exec: &str, cap: usize) -> String {
                     })
                 {
                     let head = toks[..i].join(" ");
-                    let out = redact_exec_capped(&head, cap);
+                    let out = redact_exec_capped_guarded(&head, cap);
                     return format!("{} {}", out.trim_end(), tail.join(" "))
                         .chars()
                         .take(cap)
@@ -5246,6 +5259,50 @@ mod services_depth2_tests {
         // Ordinary words containing token-ish substrings survive.
         assert!(redact_exec("/bin/x --mode=akia").contains("akia"));
         assert!(redact_exec("/bin/x https://host/a%253Ab").contains("a%253Ab"));
+    }
+
+    #[test]
+    fn consumer_alignment_direct_sink_routes_through_pipeline() {
+        // The direct unitfiles sink judges the named
+        // shapes exactly as the bundle pipeline does:
+        // supplement (Digest response) and verify
+        // repair (multi-secret exec line) included,
+        // redact-before-cap at the direct cap.
+        for exec in [
+            "/bin/app --api_key=sekrit --private-key sekrit2 Authorization: Bearer sekrit3 https://user:sekrit4@example.test/x",
+            "/bin/x Authorization: Digest username=\"u\", response=\"hunter2\", nonce=\"abc\"",
+            "/bin/x --header=Authorization:Digest response=hunter2",
+        ] {
+            for out in [redact_exec(exec), redact_exec_capped(exec, 512)] {
+                assert!(!out.contains("sekrit"), "{exec:?} -> {out:?}");
+                assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+                assert!(out.contains("[redacted]"), "{exec:?} -> {out:?}");
+            }
+        }
+        // A benign assignment filler behind a planted
+        // marker does not launder a bare item behind
+        // it at the direct sink either; benign
+        // assignments alone stand with neighbours.
+        for tail in ["&y=2&hunter2", ",y=2&hunter2", ";y=2&hunter2"] {
+            let planted = format!("/bin/x https://host/x?a=1&token=[redacted]{tail}");
+            for out in [redact_exec(&planted), redact_exec_capped(&planted, 512)] {
+                assert!(!out.contains("hunter2"), "{planted:?} -> {out:?}");
+            }
+        }
+        let benign = redact_exec("/bin/x https://host/x?a=1&token=[redacted]&y=2&z=3");
+        assert!(
+            benign.contains("a=1") && benign.contains("y=2"),
+            "{benign:?}"
+        );
+        // Benign neighbours stand exact at the direct sink.
+        for innocent in [
+            "/bin/x --verbose",
+            "/bin/x --mode=akia",
+            "/bin/x https://host/a%253Ab",
+            "/bin/x monkey=banana",
+        ] {
+            assert_eq!(redact_exec(innocent), innocent, "innocent changed");
+        }
     }
 
     #[test]

@@ -615,27 +615,37 @@ fn marker_residue(text: &str) -> bool {
         if suffix.is_empty() || suffix.starts_with('@') {
             continue;
         }
-        if let Some(rest) = suffix.strip_prefix([',', ';']) {
-            if rest.is_empty() || rest.starts_with(REDACTED_MARKER) {
-                continue;
-            }
-            // A following list assignment (`…,nonce=…`,
-            // `;theme=dark`) is a separate item, judged on
-            // its own; a bare word after the delimiter is
-            // glued residue (`token=[redacted],hunter`).
-            let key_len = rest
-                .find(['=', ':'])
-                .filter(|&p| {
+        if suffix.starts_with([',', ';', '&']) {
+            // Judge every following list/query item, not
+            // only the first: a benign assignment filler
+            // (`&y=2`, `,theme=dark`, `;nonce=…`) is a
+            // separate item standing on its own, but it
+            // does not launder a bare item behind it in
+            // the same token
+            // (`token=[redacted]&y=2&hunter`,
+            // `token=[redacted],y=2;hunter`). Any bare
+            // alphanumeric item anywhere behind the
+            // marker, whatever delimiter spelling joins
+            // the items, is glued residue; empty items
+            // and punctuation-only items stand.
+            for item in suffix[1..].split([',', ';', '&']) {
+                if item.is_empty() || item.starts_with(REDACTED_MARKER) {
+                    continue;
+                }
+                let assignment = item.find(['=', ':']).is_some_and(|p| {
                     p > 0
-                        && rest[..p]
+                        && item[..p]
                             .chars()
                             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                })
-                .unwrap_or(0);
-            if key_len > 0 {
-                continue;
+                });
+                if assignment {
+                    continue;
+                }
+                if item.chars().any(|c| c.is_alphanumeric()) {
+                    return true;
+                }
             }
-            return true;
+            continue;
         }
         // Closing punctuation only (`)`, `",`, `].`) is fine;
         // anything alphanumeric in the suffix is residue.
@@ -748,7 +758,8 @@ fn scan_consumed_secret(scrubbed: &str, probed: &str, placeholder: &str) -> bool
 /// uncapped, and report whether live material was consumed.
 fn fragment_consumes_secret(scrubbed: &str, placeholder: &str) -> bool {
     let supplemented = redact_auth_supplement(scrubbed);
-    let probed = crate::unitfiles::redact_exec_capped(&supplemented, scan_cap_for(&supplemented));
+    let probed =
+        crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap_for(&supplemented));
     // The supplement stage can itself consume the secret
     // (nonce=…, userinfo, JWT) before the shared redactor
     // runs; judge the combined output against the input.
@@ -978,7 +989,8 @@ fn context_hits_for(text: &str) -> Vec<(usize, usize, bool)> {
     let placeholder = placeholder_for(text);
     let scrubbed = text.replace(REDACTED_MARKER, &placeholder);
     let supplemented = redact_auth_supplement(&scrubbed);
-    let probed = crate::unitfiles::redact_exec_capped(&supplemented, scan_cap_for(&supplemented));
+    let probed =
+        crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap_for(&supplemented));
     marker_context_hits(text, &scrubbed, &probed, &placeholder)
 }
 
@@ -1033,7 +1045,8 @@ fn probe_reasons(text: &str) -> ProbeReasons {
     let placeholder = placeholder_for(&cleaned);
     let scrubbed = cleaned.replace(REDACTED_MARKER, &placeholder);
     let supplemented = redact_auth_supplement(&scrubbed);
-    let probed = crate::unitfiles::redact_exec_capped(&supplemented, scan_cap_for(&supplemented));
+    let probed =
+        crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap_for(&supplemented));
     reasons.consumed = scan_consumed_secret(&scrubbed, &probed, &placeholder);
     let hits = marker_context_hits(&cleaned, &scrubbed, &probed, &placeholder);
     reasons.context = !hits.is_empty();
@@ -1153,15 +1166,17 @@ fn redaction_candidate(text: &str) -> String {
     let cleaned = sanitize_wide(text, usize::MAX);
     let supplemented = redact_auth_supplement(&cleaned);
     let candidate_clean =
-        crate::unitfiles::redact_exec_capped(&supplemented, scan_cap_for(&supplemented));
+        crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap_for(&supplemented));
     if candidate_clean.contains(REDACTED_MARKER) {
         return candidate_clean;
     }
     let sentinel = sanitize_wide_sentinel(text, usize::MAX);
     if sentinel != cleaned {
         let supplemented = redact_auth_supplement(&sentinel);
-        let candidate_raw =
-            crate::unitfiles::redact_exec_capped(&supplemented, scan_cap_for(&supplemented));
+        let candidate_raw = crate::unitfiles::redact_exec_capped_guarded(
+            &supplemented,
+            scan_cap_for(&supplemented),
+        );
         if candidate_raw.contains(REDACTED_MARKER) {
             return candidate_raw;
         }
@@ -1562,7 +1577,7 @@ pub(crate) fn redact_display_capped(text: &str, cap: usize, exec: bool) -> Strin
     let scan_cap = cap.saturating_add(REDACT_SCAN_EXTRA);
     let window = sanitize_wide(text, scan_cap);
     let supplemented = redact_auth_supplement(&window);
-    let redacted = crate::unitfiles::redact_exec_capped(&supplemented, scan_cap);
+    let redacted = crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap);
     let chosen = if redacted.contains(REDACTED_MARKER) {
         redacted
     } else {
@@ -1572,7 +1587,7 @@ pub(crate) fn redact_display_capped(text: &str, cap: usize, exec: bool) -> Strin
         let sentinel = sanitize_wide_sentinel(text, scan_cap);
         let raw_redacted = if sentinel != window {
             let supplemented = redact_auth_supplement(&sentinel);
-            crate::unitfiles::redact_exec_capped(&supplemented, scan_cap)
+            crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap)
         } else {
             String::new()
         };
@@ -2195,6 +2210,129 @@ pub fn health(services: &[Service]) -> Health {
 mod tests {
     use super::*;
     use crate::demo_services;
+
+    #[test]
+    fn consumer_alignment_named_shapes_bundle_pipeline() {
+        // Consumer alignment against the merged
+        // foundation: the two named services failure
+        // shapes redact through this bundle pipeline
+        // (auth supplement, then the shared redactor,
+        // redact-before-cap) in both exec and text
+        // modes, and through the direct unitfiles
+        // sink, which now routes through this same
+        // pipeline instead of bypassing the
+        // supplement and verify repair.
+        for exec in [
+            "/bin/app --api_key=sekrit --private-key sekrit2 Authorization: Bearer sekrit3 https://user:sekrit4@example.test/x",
+            "/bin/x Authorization: Digest username=\"u\", response=\"hunter2\", nonce=\"abc\"",
+            "/bin/x --header=Authorization:Digest response=hunter2",
+        ] {
+            for capped_exec in [true, false] {
+                let out = redact_display_capped(exec, 512, capped_exec);
+                assert!(!out.contains("sekrit"), "{exec:?} -> {out:?}");
+                assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+                assert!(out.contains(REDACTED_MARKER), "{exec:?} -> {out:?}");
+            }
+        }
+        // Query neighbours survive the verify repair:
+        // only the credential value goes, in both
+        // modes, while a planted marker glued to a
+        // bare tail behind `&` still repairs whole.
+        for capped_exec in [true, false] {
+            let out = redact_display_capped(
+                "/bin/x https://host/x?a=1&token=hunter2&y=2",
+                512,
+                capped_exec,
+            );
+            assert!(out.contains("a=1") && out.contains("y=2"), "{out:?}");
+            assert!(!out.contains("hunter2"), "{out:?}");
+            let planted = redact_display_capped(
+                "/bin/x https://host/x?a=1&token=[redacted]&hunter2",
+                512,
+                capped_exec,
+            );
+            assert!(!planted.contains("hunter2"), "{planted:?}");
+        }
+        // A benign assignment filler behind a planted
+        // marker does not launder a bare item behind
+        // it: every following list/query item is
+        // judged, whatever delimiter spelling joins
+        // them, in both modes. Benign assignments
+        // alone behind the marker stand, with the
+        // query neighbours surviving.
+        for capped_exec in [true, false] {
+            for tail in [
+                "&y=2&hunter2",
+                ",y=2&hunter2",
+                ";y=2&hunter2",
+                "&y=2,hunter2",
+                "&y=2;hunter2",
+                "&y=2&z=3&hunter2",
+                "&y:2&hunter2",
+                "&y=2&&hunter2",
+                ",theme=dark,hunter2",
+                "&hunter2&y=2",
+                "&y=2&%68unter2",
+                "&y=[redacted]&hunter2",
+            ] {
+                let planted = redact_display_capped(
+                    &format!("/bin/x https://host/x?a=1&token=[redacted]{tail}"),
+                    512,
+                    capped_exec,
+                );
+                assert!(
+                    !planted.contains("hunter2"),
+                    "filler twin {tail:?} mode {capped_exec} -> {planted:?}"
+                );
+            }
+            for tail in ["&y=2", "&y=2&z=3", "&theme=dark&y=2"] {
+                let out = redact_display_capped(
+                    &format!("/bin/x https://host/x?a=1&token=[redacted]{tail}"),
+                    512,
+                    capped_exec,
+                );
+                assert!(
+                    out.contains("a=1") && out.contains("y=2"),
+                    "benign filler {tail:?} mode {capped_exec} -> {out:?}"
+                );
+            }
+        }
+        // Filler floods stay bounded and judged to
+        // the last item.
+        let flood = format!(
+            "/bin/x https://host/x?a=1&token=[redacted]{}&hunter2",
+            "&y=2".repeat(2_000)
+        );
+        let out = redact_display_capped(&flood, 100_000, true);
+        assert!(!out.contains("hunter2"), "flood -> {out:?}");
+        // Benign conflict, flagged not excepted:
+        // comma/semicolon assignment fillers behind
+        // the marker collapse fail-closed as list
+        // continuation of the credential value,
+        // unlike query `&` assignments above.
+        for capped_exec in [true, false] {
+            let out = redact_display_capped(
+                "/bin/x https://host/x?a=1&token=[redacted],y=2;z=3",
+                512,
+                capped_exec,
+            );
+            assert!(!out.contains("y=2"), "mode {capped_exec} -> {out:?}");
+        }
+        // Benign neighbours stand exact through the
+        // same pipeline.
+        for innocent in [
+            "/bin/x --verbose",
+            "/bin/x --mode=akia",
+            "/bin/x https://host/a%253Ab",
+            "/bin/x monkey=banana",
+        ] {
+            assert_eq!(
+                redact_display_capped(innocent, 512, true),
+                innocent,
+                "innocent changed"
+            );
+        }
+    }
 
     #[test]
     fn prefs_roundtrip_and_garbage() {
