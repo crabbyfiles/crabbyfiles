@@ -7847,7 +7847,7 @@ impl ComputedStyle {
     }
 }
 
-const BLOCK_TAGS: [&str; 38] = [
+const BLOCK_TAGS: [&str; 40] = [
     "html",
     "body",
     "div",
@@ -7886,6 +7886,11 @@ const BLOCK_TAGS: [&str; 38] = [
     "details",
     "summary",
     "hr",
+    // Legacy block boxes: <center> wraps whole table layouts
+    // on pre-CSS pages (Hacker News); treating it as inline
+    // flattened the table into inline text flow.
+    "center",
+    "caption",
 ];
 const NONE_TAGS: [&str; 12] = [
     "head", "title", "meta", "link", "script", "style", "noscript", "template", "base", "source",
@@ -7974,6 +7979,7 @@ fn ua_style(el: &Element, parent: &ComputedStyle) -> ComputedStyle {
         }
         "hr" => s.margin = [14.0, 0.0, 14.0, 0.0],
         "figure" => s.margin = [8.0, 0.0, 12.0, 0.0],
+        "center" => s.align = Align::Center,
         _ => {}
     }
     // Presentational attributes (pre-CSS pages).
@@ -11947,6 +11953,12 @@ pub enum Paint {
         w: f32,
         h: f32,
         alt: String,
+        /// Resolved image URL (`srcset` winner or `src`,
+        /// `data:` kept verbatim), when the element named one.
+        /// Shells that fetch/decode images themselves (Android
+        /// CBDL1 `ImageUrl`/`ImageBytes` ops) need the URL even
+        /// when no decoded pixels are loaded in-process.
+        url: Option<String>,
         image: Option<Arc<render::Image>>,
         z: i32,
         /// Ancestor overflow clip, if any (see [`ClipRect`]).
@@ -12269,6 +12281,7 @@ struct Atomic {
 enum AtomicKind {
     Image {
         alt: String,
+        url: Option<String>,
         image: Option<Arc<render::Image>>,
     },
     Control {
@@ -15653,6 +15666,7 @@ impl Ctx<'_> {
             radius: style.border_radius,
             kind: AtomicKind::Image {
                 alt: collapse_ws(el.attr("alt").unwrap_or("")),
+                url: image_url_for(el, &self.doc.base_url),
                 image,
             },
         }
@@ -16073,13 +16087,14 @@ impl Ctx<'_> {
             }))
         };
         match &atomic.kind {
-            AtomicKind::Image { alt, image } => {
+            AtomicKind::Image { alt, url, image } => {
                 self.items.push(Paint::Image {
                     x: x * self.zoom,
                     y: y * self.zoom,
                     w: w * self.zoom,
                     h: h * self.zoom,
                     alt: alt.clone(),
+                    url: url.clone(),
                     image: image.clone(),
                     z: self.z_key(1),
                     clip,

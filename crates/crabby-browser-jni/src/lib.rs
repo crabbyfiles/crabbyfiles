@@ -26,6 +26,10 @@
 //!   title "\n" body "\n\u{1}LINKS\u{1}\n" links
 //!   "\n\u{1}SCRIPTS\u{1}\n" report`
 //! - `nativeReader(url + "\n" + html)` — legacy reader-only path.
+//! - `nativeDisplayList(envelope + viewport trailer) -> CBDL1`
+//!   — rendered mode: external CSS + mobile JS + desktop
+//!   engine layout converted to the shell's display list
+//!   (see `display_list` module and RENDERING.md).
 //! - `nativeVersion()`
 //!
 //! The envelope is length-prefixed binary (`CBJS1` magic, u32
@@ -43,11 +47,14 @@
 //! GetByteArrayRegion 200, SetByteArrayRegion 208. No external
 //! dependencies.
 
+pub mod display_list;
+
 use crabby_browser::engine::{parse_html, Document, Node};
 use crabby_browser::js::{
     mobile_script_plan, run_document_scripts_mobile, MobileExternalScript, MobileScriptLimits,
     MobileScriptPlanEntry, ScriptReport,
 };
+pub use display_list::{display_list_from_html, Viewport};
 use std::ffi::c_void;
 
 /// Hard cap on HTML accepted from the shell (bytes). The shell
@@ -402,7 +409,7 @@ fn truncate(s: &str, max: usize) -> String {
 
 pub fn version_string() -> String {
     format!(
-        "crabby-browser-jni {} (pure-Rust engine, reader + bounded mobile JS)",
+        "crabby-browser-jni {} (pure-Rust engine, reader + bounded mobile JS + CBDL1 rendering)",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -540,6 +547,38 @@ fn reader_envelope(bytes: &[u8]) -> Option<String> {
         &env.headers,
         &env.external,
     ))
+}
+
+/// Rendered mode: CBJS1 envelope (with external scripts,
+/// exactly as the reader call) plus a 9-byte trailer —
+/// f32 BE viewportCssWidth, f32 BE devicePixelRatio, u8 dark.
+/// Returns CBDL1 bytes, or None to refuse (shell shows the
+/// reader). Trailer is split off before envelope parsing so
+/// the envelope's exact-end rule still holds for its prefix.
+fn display_list_envelope(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 9 || bytes.len() > MAX_ENVELOPE_BYTES + 9 {
+        return None;
+    }
+    let (envelope, trailer) = bytes.split_at(bytes.len() - 9);
+    let css_width = f32::from_be_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+    let dpr = f32::from_be_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+    let dark = match trailer[8] {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let viewport = Viewport::new(css_width, dpr, dark)?;
+    let env = parse_envelope(envelope, true)?;
+    // display_list_from_html runs the pipeline on its own
+    // big-stack thread (layout recursion vs JNI stack).
+    display_list_from_html(
+        &env.html,
+        &env.url,
+        &env.headers,
+        &env.external,
+        viewport,
+        true,
+    )
 }
 
 // ------------------------------------------------------------------ JNI
@@ -725,6 +764,26 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_browser_NativeEngine_nativeRe
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader_envelope(&bytes)));
     match out {
         Ok(Some(text)) if !text.is_empty() => write_bytes(env, text.as_bytes()),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_crabbyfiles_browser_NativeEngine_nativeDisplayList(
+    env: JNIEnv,
+    _this: JObject,
+    input: JByteArray,
+) -> JByteArray {
+    let Some(bytes) = read_bytes(env, input, MAX_ENVELOPE_BYTES + 9) else {
+        return std::ptr::null_mut();
+    };
+    // Panic boundary, same as every entry point: hostile HTML
+    // must return null to Kotlin, never unwind across JNI.
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        display_list_envelope(&bytes)
+    }));
+    match out {
+        Ok(Some(list)) if !list.is_empty() => write_bytes(env, &list),
         _ => std::ptr::null_mut(),
     }
 }
@@ -930,6 +989,27 @@ mod tests {
         let mut hostile = b"CBJS1".to_vec();
         hostile.extend_from_slice(&u32::MAX.to_be_bytes());
         assert!(reader_envelope(&hostile).is_none());
+    }
+
+    #[test]
+    fn display_list_envelope_trailer() {
+        let html = "<title>Hi</title><h1>Head</h1><p>Body text here.</p>";
+        let mut bytes = envelope("https://example.com/", &[], html, Some(&[]));
+        bytes.extend_from_slice(&390.0f32.to_be_bytes());
+        bytes.extend_from_slice(&2.625f32.to_be_bytes());
+        bytes.push(0);
+        let out = display_list_envelope(&bytes).expect("cbdl1");
+        assert_eq!(&out[..5], b"CBDL1");
+        // Bad dark byte / bad width / missing trailer refuse.
+        let mut bad = bytes.clone();
+        *bad.last_mut().unwrap() = 7;
+        assert!(display_list_envelope(&bad).is_none());
+        let mut bad = envelope("https://example.com/", &[], html, Some(&[]));
+        bad.extend_from_slice(&f32::NAN.to_be_bytes());
+        bad.extend_from_slice(&2.0f32.to_be_bytes());
+        bad.push(1);
+        assert!(display_list_envelope(&bad).is_none());
+        assert!(display_list_envelope(b"CBJS1").is_none());
     }
 
     #[test]

@@ -6,6 +6,37 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Browser Android: CBDL1 rendered-mode engine slice
+
+AI-assisted. No new dependencies, no WebView/Servo/Boa.
+
+- New JNI entry `nativeDisplayList`: CBJS1 envelope (same
+  page/script inputs as the reader) plus viewport width /
+  DPR / dark trailer returns a CBDL1 display list
+  (Rect/Text/ImageUrl/ImageBytes/LinkRegion/Clip ops) for
+  the Kotlin shell to paint on Canvas, or null to fall back
+  to reader mode. Pipeline: response security headers,
+  external stylesheets through the engine's guarded
+  subresource fetch (8 s deadline), bounded mobile JS,
+  then desktop-engine layout (CSS cascade incl.
+  external/inline/inline-style, block/inline/flex/grid/
+  table, wrapping, link regions) converted to ops inside
+  the shell parser's caps. Survey, approximations (font
+  metrics, image intrinsic size, fixed positioning,
+  controls painted not interactive) and gaps:
+  `crates/crabby-browser-jni/RENDERING.md`.
+- `Paint::Image` now carries the resolved image URL so
+  shells that fetch/decode images themselves can; desktop
+  paint is unchanged.
+- `<center>`/`<caption>` are block boxes in the UA style
+  (center also centers), so legacy table layouts wrapped
+  in `<center>` (Hacker News) lay out as tables instead of
+  flattening into inline text.
+- Fixture tests: example/HN/Wikipedia-like pages, CSS
+  selector/cascade subset, JS DOM mutation, data: images,
+  controls, dark mode + media queries, caps/hostile input.
+  Device proof on the Razr is still owed.
+
 ### Browser Android 0.3.0: bounded mobile JavaScript slice
 
 AI-assisted. No new dependencies, no WebView, no third-party
