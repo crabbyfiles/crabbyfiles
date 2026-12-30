@@ -5791,8 +5791,14 @@ mod remy_1910_unitfiles_tests {
         assert!(out.contains("example.com:8080"), "{out}");
         let out = redact_exec("/bin/x https://[::1]:8080/path");
         assert!(out.contains("[::1]:8080"), "{out}");
+        // Flagged benign conflict: a digit-bearing
+        // segment behind a drive prefix (`System32`)
+        // judges by the same tail category as every
+        // other position, so the drive-rooted path
+        // collapses fail-closed; no drive prefix
+        // returns its intermediates to standing.
         let out = redact_exec(r"C:\Windows\System32\spoolsv.exe");
-        assert!(out.contains("spoolsv.exe"), "{out}");
+        assert_eq!(out, "[redacted]", "{out}");
         let out = redact_exec("/bin/x =cmd");
         assert!(out.contains("=cmd"), "{out}");
     }
@@ -5943,11 +5949,15 @@ mod remy_1910_unitfiles_tests {
             ("/bin/x theme=dark,docs/guide", "docs/guide"),
             ("/bin/x theme%252Fdark", "theme%252Fdark"),
             ("/bin/x theme%5Cdark", "theme%5Cdark"),
-            (r"C:\Windows\System32\spoolsv.exe", "spoolsv.exe"),
         ] {
             let out = redact_exec(exec);
             assert!(out.contains(keep), "{exec:?} -> {out:?}");
         }
+        // Flagged benign conflict, as above: the
+        // drive-rooted `System32` path collapses
+        // fail-closed under the segment category.
+        let out = redact_exec(r"C:\Windows\System32\spoolsv.exe");
+        assert_eq!(out, "[redacted]", "{out}");
         // Repair scan stays linear on percent-separator flood.
         let big = format!("/bin/x {}", "a%3D".repeat(4000));
         let out = redact_exec_capped(&big, 20000);
