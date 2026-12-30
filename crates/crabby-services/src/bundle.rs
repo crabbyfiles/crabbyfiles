@@ -293,14 +293,263 @@ fn sanitize_wide(text: &str, cap: usize) -> String {
         .collect()
 }
 
-/// Supplemental auth-shape redaction the shared redactor does
-/// not cover: Digest auth parameters (`nonce=`/`opaque=` are
-/// not credential keys there, so a Digest header leaked its
-/// nonce/opaque after the scheme word consumed the one
-/// redaction), bare JWTs cut before the second dot, and URL
-/// authority userinfo cut before the `@`. Applied to the scan
-/// window before the shared redactor, never instead of it.
+/// Supplemental redaction stage of the bundle pipeline:
+/// the services-local auth shapes below, applied to the
+/// scan window before the guarded shared redactor, with
+/// the shared supplement home in `crabby-redact` routed
+/// after the guarded stage (see `guarded_shared_stage`)
+/// and the local stage again after it so a shape the
+/// shared pass exposes (a Digest param behind a joined
+/// tail) still judges.
+///
+/// The shared pass routes at token level, gated on a
+/// supplement-key segment or badge/entity material in
+/// the token: that is the judgement services lacked
+/// (joined/badge/entity key spellings and the union
+/// supplement key set — `bindpw-…`, `password★…`,
+/// `authenticate=…` leaked through the local stage and
+/// the foundation alone). The shared phrase/generic
+/// judgement is not routed wholesale: it eats benign
+/// services neighbours the pipeline pins standing
+/// (`--verbose` after a program path, `monkey=banana`,
+/// query assignments behind a credential value), so
+/// phrase and generic-assignment judgement stays with
+/// the services pipeline and the foundation, and benign
+/// query assignments behind a shared-judged credential
+/// value are restored below. Ordinary prose and config
+/// neighbours stand exact (`menu today`, `theme=dark`,
+/// `colleague#menu`); an ordinary badge-joined word
+/// (`colleague★plainsecret`, `colleague#plainsecret`,
+/// a fragment tail like `frag#section`) arms
+/// fail-closed under the shared judgement, flagged
+/// benign conflicts, not excepted.
 pub(crate) fn redact_auth_supplement(text: &str) -> String {
+    redact_auth_supplement_local(text)
+}
+
+/// Guarded foundation stage plus the shared supplement
+/// home, in that order: the guarded stage's tail-hold
+/// preserves a benign tail behind a credential value
+/// (`token=… friendly`) only while the value is still
+/// live, so shared pre-redaction to a marker would let
+/// the foundation consume the tail as list continuation.
+/// Shared token judgement therefore runs on the guarded
+/// output (marker tokens stand, joined/badge/union
+/// shapes the foundation left now arm), then the local
+/// auth stage again for any shape the shared pass
+/// exposes.
+fn guarded_shared_stage(supplemented: &str, cap: usize) -> String {
+    let guarded = crate::unitfiles::redact_exec_capped_guarded(supplemented, cap);
+    let shared = shared_supplement_tokens(&guarded);
+    if shared == guarded {
+        guarded
+    } else {
+        redact_auth_supplement_local(&shared)
+    }
+}
+
+/// Shared supplement token judgement over `text`,
+/// preserving whitespace exactly. Each token judges
+/// once, so floods stay linear; a gated token past the
+/// shared scan bound collapses to the marker rather
+/// than standing unscanned. A marker inside a token
+/// does not shield the rest of it: the non-marker
+/// material either side judges on its own, so a
+/// planted or genuine marker behind a joined/badge
+/// credential shape (`bindpw-…&y=[redacted]`) cannot
+/// launder it, while benign marker neighbours
+/// (`theme=dark&y=[redacted]`) stand exact.
+fn shared_supplement_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let ws_len = rest
+            .char_indices()
+            .find(|(_, c)| !c.is_whitespace())
+            .map_or(rest.len(), |(idx, _)| idx);
+        if ws_len > 0 {
+            out.push_str(&rest[..ws_len]);
+            rest = &rest[ws_len..];
+            continue;
+        }
+        let tok_len = rest
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(rest.len(), |(idx, _)| idx);
+        out.push_str(&shared_supplement_token(&rest[..tok_len]));
+        rest = &rest[tok_len..];
+    }
+    out
+}
+
+fn shared_supplement_token(token: &str) -> String {
+    if token.contains(REDACTED_MARKER) {
+        // Judge the non-marker segments either side of
+        // every marker and reassemble: the marker stands,
+        // the material around it does not inherit its
+        // standing. Segments contain no marker, so this
+        // recurses once and stays linear in token length.
+        return token
+            .split(REDACTED_MARKER)
+            .map(shared_supplement_token)
+            .collect::<Vec<_>>()
+            .join(REDACTED_MARKER);
+    }
+    // Gate: a supplement-key segment in the folded token,
+    // or badge/entity/encoded material the shared token
+    // judgement folds before judging. A plain generic
+    // assignment (`monkey=banana`) and ordinary path or
+    // option tokens carry neither and stand untouched.
+    let folded = crabby_redact::supplement::folded_text(token);
+    // A key segment gates only in key position: material
+    // follows it in the token. A credential word standing
+    // as an ordinary assignment value (`q=password`)
+    // carries no tail to judge and stands.
+    let key_segment = {
+        let bytes = folded.as_bytes();
+        let mut i = 0;
+        let mut found = false;
+        while i < bytes.len() {
+            if !bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if crabby_redact::supplement::supplement_bare_key_word(&folded[start..i])
+                && folded[i..].chars().any(|c| c.is_alphanumeric())
+            {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    // Badge material is a punctuation/symbol glyph
+    // joining material segments, judged by category on
+    // the folded view, so literal, percent-encoded, and
+    // entity spellings of the same glyph gate alike
+    // (`colleague#…`, `colleague%23…`, `colleague&#35;…`,
+    // `colleague★…`): the shared judgement arms the
+    // ASCII badge joins (`# $ ) * > \ ] ^ \` }`) exactly
+    // as it arms the non-ASCII ones, and benign badge
+    // neighbours (`colleague#menu`, `theme#dark`) stand
+    // in that judgement. The ordinary glyph categories
+    // are not badges: assignment separators (`=`/`:` —
+    // the generic-assignment carve-out, `monkey=banana`),
+    // path/userinfo (`/`/`@`), query/list delimiters
+    // (`?`/`&`/`;`/`,`/`|`), and identifier joiners
+    // (`-`/`_`/`.`). A backslash in a path-shaped token
+    // (a drive path or several segments,
+    // `C:\Windows\System32\spoolsv.exe`) is a path
+    // separator, not a badge; a lone backslash joining a
+    // label to its tail (`colleague\plainsecret`) is.
+    // An accented or percent-encoded letter folds to
+    // word material, not a badge (`café=…`,
+    // `monk%65y=banana`).
+    let path_backslash = {
+        let bytes = folded.as_bytes();
+        folded.matches('\\').count() >= 2
+            || (bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\')
+    };
+    let badge_material = folded.chars().any(|c| {
+        !c.is_alphanumeric()
+            && !c.is_whitespace()
+            && !matches!(
+                c,
+                '=' | ':' | '/' | '@' | '?' | '&' | ';' | ',' | '|' | '-' | '_' | '.'
+            )
+            && !(c == '\\' && path_backslash)
+    });
+    if !key_segment && !badge_material {
+        return token.to_string();
+    }
+    if token.chars().take(65_537).count() > 65_536 {
+        return REDACTED_MARKER.to_string();
+    }
+    let judged = crabby_redact::supplement::supplement_token(token);
+    if judged == token || !judged.ends_with(REDACTED_MARKER) {
+        return judged;
+    }
+    // Restore benign query assignments the shared token
+    // judgement consumed behind the credential value
+    // (`token=…&y=2`): an assignment item with an
+    // ordinary key and a single material value stands on
+    // its own, exactly as the marker-residue judgement
+    // already rules behind a planted marker. A bare item,
+    // a credential-key item, or a value carrying a
+    // delimiter is not restored. Only an item the shared
+    // judgement actually consumed as a benign assignment
+    // resurrects: when the judged output still carries
+    // the item's assignment head, the judgement retained
+    // and judged that item itself — a quoted value it
+    // consumed (`&y="plainsecret"` judged to
+    // `&y="[redacted]`) must never come back through the
+    // restore. Restored items and judged heads are
+    // tracked in sets, so a many-distinct-items token
+    // restores in linear time, not by rescanning the
+    // output per item.
+    fn assignment_item(item: &str) -> Option<(&str, &str)> {
+        // Assignment separator spellings the pipeline
+        // already judges as assignment items behind a
+        // marker: plain, percent-encoded, and fullwidth
+        // equals.
+        if let Some(pair) = item.split_once('=') {
+            Some(pair)
+        } else if let Some(pos) = item.to_ascii_lowercase().find("%3d") {
+            Some((&item[..pos], &item[pos + 3..]))
+        } else {
+            item.split_once('\u{ff1d}')
+        }
+    }
+    let judged_heads: std::collections::HashSet<String> = judged
+        .split('&')
+        .skip(1)
+        .filter_map(|item| assignment_item(item).map(|(key, _)| key.to_string()))
+        .collect();
+    let mut restored_items: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut restored = judged;
+    for item in token.split('&').skip(1) {
+        let Some((key, value)) = assignment_item(item) else {
+            continue;
+        };
+        if judged_heads.contains(key) || !restored_items.insert(item) {
+            continue;
+        }
+        let key_folded = crabby_redact::supplement::folded_text(key);
+        let ordinary_key = !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && !crabby_redact::supplement::supplement_bare_key_word(&key_folded);
+        let material_value = (!value.is_empty()
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            || (value.len() >= 2
+                && matches!(value.as_bytes()[0], b'"' | b'\'')
+                && value.as_bytes()[value.len() - 1] == value.as_bytes()[0]
+                && !value[1..value.len() - 1].contains(value.chars().next().unwrap_or('"')));
+        if ordinary_key && material_value {
+            restored.push('&');
+            restored.push_str(item);
+        }
+    }
+    restored
+}
+
+/// Services-local supplemental auth-shape redaction:
+/// Digest auth parameters (`nonce=`/`opaque=` are not
+/// credential keys in the foundation, so a Digest header
+/// leaked its nonce/opaque after the scheme word consumed
+/// the one redaction), bare JWTs cut before the second
+/// dot, and URL authority userinfo cut before the `@`.
+fn redact_auth_supplement_local(text: &str) -> String {
     fn is_word_byte(b: u8) -> bool {
         b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
     }
@@ -1013,8 +1262,7 @@ fn scan_consumed_secret(scrubbed: &str, probed: &str, placeholder: &str) -> bool
 /// uncapped, and report whether live material was consumed.
 fn fragment_consumes_secret(scrubbed: &str, placeholder: &str) -> bool {
     let supplemented = redact_auth_supplement(scrubbed);
-    let probed =
-        crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap_for(&supplemented));
+    let probed = guarded_shared_stage(&supplemented, scan_cap_for(&supplemented));
     // The supplement stage can itself consume the secret
     // (nonce=…, userinfo, JWT) before the shared redactor
     // runs; judge the combined output against the input.
@@ -1244,8 +1492,7 @@ fn context_hits_for(text: &str) -> Vec<(usize, usize, bool)> {
     let placeholder = placeholder_for(text);
     let scrubbed = text.replace(REDACTED_MARKER, &placeholder);
     let supplemented = redact_auth_supplement(&scrubbed);
-    let probed =
-        crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap_for(&supplemented));
+    let probed = guarded_shared_stage(&supplemented, scan_cap_for(&supplemented));
     marker_context_hits(text, &scrubbed, &probed, &placeholder)
 }
 
@@ -1300,8 +1547,7 @@ fn probe_reasons(text: &str) -> ProbeReasons {
     let placeholder = placeholder_for(&cleaned);
     let scrubbed = cleaned.replace(REDACTED_MARKER, &placeholder);
     let supplemented = redact_auth_supplement(&scrubbed);
-    let probed =
-        crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap_for(&supplemented));
+    let probed = guarded_shared_stage(&supplemented, scan_cap_for(&supplemented));
     reasons.consumed = scan_consumed_secret(&scrubbed, &probed, &placeholder);
     let hits = marker_context_hits(&cleaned, &scrubbed, &probed, &placeholder);
     reasons.context = !hits.is_empty();
@@ -1420,18 +1666,14 @@ fn credential_probe(text: &str) -> bool {
 fn redaction_candidate(text: &str) -> String {
     let cleaned = sanitize_wide(text, usize::MAX);
     let supplemented = redact_auth_supplement(&cleaned);
-    let candidate_clean =
-        crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap_for(&supplemented));
+    let candidate_clean = guarded_shared_stage(&supplemented, scan_cap_for(&supplemented));
     if candidate_clean.contains(REDACTED_MARKER) {
         return candidate_clean;
     }
     let sentinel = sanitize_wide_sentinel(text, usize::MAX);
     if sentinel != cleaned {
         let supplemented = redact_auth_supplement(&sentinel);
-        let candidate_raw = crate::unitfiles::redact_exec_capped_guarded(
-            &supplemented,
-            scan_cap_for(&supplemented),
-        );
+        let candidate_raw = guarded_shared_stage(&supplemented, scan_cap_for(&supplemented));
         if candidate_raw.contains(REDACTED_MARKER) {
             return candidate_raw;
         }
@@ -1832,7 +2074,7 @@ pub(crate) fn redact_display_capped(text: &str, cap: usize, exec: bool) -> Strin
     let scan_cap = cap.saturating_add(REDACT_SCAN_EXTRA);
     let window = sanitize_wide(text, scan_cap);
     let supplemented = redact_auth_supplement(&window);
-    let redacted = crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap);
+    let redacted = guarded_shared_stage(&supplemented, scan_cap);
     let chosen = if redacted.contains(REDACTED_MARKER) {
         redacted
     } else {
@@ -1842,7 +2084,7 @@ pub(crate) fn redact_display_capped(text: &str, cap: usize, exec: bool) -> Strin
         let sentinel = sanitize_wide_sentinel(text, scan_cap);
         let raw_redacted = if sentinel != window {
             let supplemented = redact_auth_supplement(&sentinel);
-            crate::unitfiles::redact_exec_capped_guarded(&supplemented, scan_cap)
+            guarded_shared_stage(&supplemented, scan_cap)
         } else {
             String::new()
         };
@@ -3628,5 +3870,247 @@ mod remy_1910_bundle_tests {
             redact_display_text("theme/[redacted] news", 512),
             "theme/[redacted] news"
         );
+    }
+
+    #[test]
+    fn services_supplement_routes_shared_home() {
+        // Joined/badge/entity key spellings and union
+        // supplement keys arm through the shared
+        // supplement home in both modes and retained,
+        // where the local auth stage and foundation
+        // alone leaked them.
+        for shape in [
+            "bindpw-plainsecret",
+            "psk-plainsecret",
+            "seed-plainsecret",
+            "mnemonic-plainsecret",
+            "cred-plainsecret",
+            "oauth-plainsecret",
+            "authenticate=plainsecret",
+            "password-plainsecret",
+            "password\u{2605}plainsecret",
+            "colleague\u{2605}plainsecret",
+        ] {
+            for capped_exec in [true, false] {
+                let out = redact_display_capped(shape, 512, capped_exec);
+                assert!(
+                    !out.contains("plainsecret"),
+                    "{shape:?} mode {capped_exec} -> {out:?}"
+                );
+            }
+            let out = redact_retained(shape);
+            assert!(
+                !out.contains("plainsecret"),
+                "retained {shape:?} -> {out:?}"
+            );
+        }
+        // Benign neighbours stand exact: the shared
+        // phrase/generic judgement is not routed
+        // wholesale over services exec/text shapes.
+        for benign in [
+            "menu today",
+            "Linux filesystem",
+            "theme=dark",
+            "monkey=banana",
+            "/bin/app --verbose",
+            "keyboard menu",
+            "secretary menu",
+            "passwordless login",
+            "password-menu",
+            "token-ring",
+            "https://host/password-reset",
+            "https://host/theme/dark",
+        ] {
+            for capped_exec in [true, false] {
+                assert_eq!(
+                    redact_display_capped(benign, 512, capped_exec),
+                    benign,
+                    "benign {benign:?} mode {capped_exec}"
+                );
+            }
+        }
+        // Benign query assignments behind a shared-judged
+        // credential value survive; a bare tail behind
+        // them does not.
+        for capped_exec in [true, false] {
+            let out = redact_display_capped(
+                "/bin/x https://host/x?a=1&token=plainsecret&y=2&theme=dark",
+                512,
+                capped_exec,
+            );
+            assert!(
+                out.contains("a=1") && out.contains("y=2") && out.contains("theme=dark"),
+                "query neighbours mode {capped_exec} -> {out:?}"
+            );
+            assert!(!out.contains("plainsecret"), "{out:?}");
+            let planted = redact_display_capped(
+                "/bin/x https://host/x?a=1&token=plainsecret&y=2&plainsecret",
+                512,
+                capped_exec,
+            );
+            assert!(!planted.contains("plainsecret"), "{planted:?}");
+        }
+        // A marker inside the token does not shield the
+        // non-marker material either side of it, in
+        // either order; benign marker neighbours stand
+        // exact.
+        for shape in [
+            "bindpw-plainsecret&y=[redacted]",
+            "y=[redacted]&bindpw-plainsecret",
+            "password\u{2605}plainsecret&y=[redacted]",
+            "y=[redacted]&password\u{2605}plainsecret",
+            "colleague#plainsecret&y=[redacted]",
+            "bindpw-plainsecret[redacted]",
+            "[redacted]bindpw-plainsecret",
+        ] {
+            for capped_exec in [true, false] {
+                let out = redact_display_capped(shape, 512, capped_exec);
+                assert!(
+                    !out.contains("plainsecret"),
+                    "marker twin {shape:?} mode {capped_exec} -> {out:?}"
+                );
+            }
+            let out = redact_retained(shape);
+            assert!(
+                !out.contains("plainsecret"),
+                "retained marker twin {shape:?} -> {out:?}"
+            );
+        }
+        for benign in [
+            "theme=dark&y=[redacted]",
+            "a=1&y=[redacted]",
+            "token=[redacted]&y=2",
+            "colleague#menu&y=[redacted]",
+        ] {
+            for capped_exec in [true, false] {
+                assert_eq!(
+                    redact_display_capped(benign, 512, capped_exec),
+                    benign,
+                    "benign marker neighbour {benign:?} mode {capped_exec}"
+                );
+            }
+        }
+        // Restore resurrects only benign assignments the
+        // shared judgement consumed: a quoted value it
+        // judged never comes back, a benign quoted or
+        // unquoted assignment behind the credential does.
+        for shape in ["bindpw-aaa&y=\"plainsecret\"", "bindpw-aaa&y='plainsecret'"] {
+            for capped_exec in [true, false] {
+                let out = redact_display_capped(shape, 512, capped_exec);
+                assert!(
+                    !out.contains("plainsecret"),
+                    "quoted restore {shape:?} mode {capped_exec} -> {out:?}"
+                );
+            }
+            let out = redact_retained(shape);
+            assert!(
+                !out.contains("plainsecret"),
+                "retained quoted restore {shape:?} -> {out:?}"
+            );
+        }
+        for (shape, neighbour) in [
+            ("bindpw-aaa&y=2", "y=2"),
+            ("bindpw-aaa&y=\"2\"", "y=\"2\""),
+            ("bindpw-aaa&y='2'", "y='2'"),
+            ("bindpw-aaa&y=\"a|b\"", "y=\"a|b\""),
+        ] {
+            for capped_exec in [true, false] {
+                let out = redact_display_capped(shape, 512, capped_exec);
+                assert!(
+                    out.contains(neighbour),
+                    "benign restore {shape:?} mode {capped_exec} -> {out:?}"
+                );
+            }
+        }
+        // ASCII badge joins judge by category like their
+        // non-ASCII twins, literal and encoded; benign
+        // badge neighbours stand exact. Ordinary
+        // badge-joined words with a credential-shaped
+        // tail arm fail-closed, flagged conflicts.
+        for sep in ['#', '$', ')', '*', '>', '\\', ']', '^', '`', '}'] {
+            let shape = format!("colleague{sep}plainsecret");
+            for capped_exec in [true, false] {
+                let out = redact_display_capped(&shape, 512, capped_exec);
+                assert!(
+                    !out.contains("plainsecret"),
+                    "ascii badge {shape:?} mode {capped_exec} -> {out:?}"
+                );
+            }
+            let out = redact_retained(&shape);
+            assert!(
+                !out.contains("plainsecret"),
+                "retained ascii badge {shape:?} -> {out:?}"
+            );
+        }
+        for shape in [
+            "colleague%23plainsecret",
+            "colleague&#35;plainsecret",
+            "colleague&num;plainsecret",
+        ] {
+            for capped_exec in [true, false] {
+                let out = redact_display_capped(shape, 512, capped_exec);
+                assert!(
+                    !out.contains("plainsecret"),
+                    "encoded badge {shape:?} mode {capped_exec} -> {out:?}"
+                );
+            }
+        }
+        for benign in [
+            "colleague#menu",
+            "theme#dark",
+            "colleague$menu",
+            "colleague)menu",
+            "colleague*menu",
+            "colleague>menu",
+            "colleague\\menu",
+            "colleague]menu",
+            "colleague^menu",
+            "colleague`menu",
+            "colleague}menu",
+            "colleague!menu",
+            "colleague|menu",
+            "colleague~menu",
+            "colleague+menu",
+            "C:\\Windows\\System32\\spoolsv.exe",
+            "path\\to\\file",
+        ] {
+            for capped_exec in [true, false] {
+                assert_eq!(
+                    redact_display_capped(benign, 512, capped_exec),
+                    benign,
+                    "benign badge neighbour {benign:?} mode {capped_exec}"
+                );
+            }
+        }
+        // Floods stay bounded: joined-key tokens judge
+        // once each, linear.
+        let flood = "bindpw-plainsecret ".repeat(2_000);
+        let started = std::time::Instant::now();
+        let out = shared_supplement_tokens(&flood);
+        assert!(!out.contains("plainsecret"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "supplement flood rescanned: {:?}",
+            started.elapsed()
+        );
+        // A many-distinct-items token restores in linear
+        // time: judged heads and restored items are
+        // tracked in sets, not rescanned per item.
+        let mut distinct = String::from("bindpw-aaa");
+        for i in 0..8_000 {
+            distinct.push_str(&format!("&y{i}=2"));
+        }
+        let started = std::time::Instant::now();
+        let out = shared_supplement_tokens(&distinct);
+        assert!(out.contains("y7999=2"), "distinct restore tail lost");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "distinct-items restore rescanned: {:?}",
+            started.elapsed()
+        );
+        // A gated token past the shared scan bound
+        // collapses rather than standing unscanned.
+        let huge = format!("bindpw-{}", "a".repeat(70_000));
+        assert_eq!(shared_supplement_tokens(&huge), REDACTED_MARKER);
     }
 }
