@@ -16,6 +16,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -32,7 +33,11 @@ import kotlin.concurrent.thread
  * Native Android feel (framework Material theme, Material You
  * dynamic color on Android 12+, regular black dark surfaces),
  * own pure-Rust engine underneath (JNI reader extraction).
- * Honest limit, shown in-app: pages render as a reader view.
+ * Rendered mode paints an engine display list on Canvas
+ * (PageView, DISPLAY_LIST.md) with reader view as fallback
+ * and menu toggle. Honest limit, shown in-app: engine layout
+ * is not on Android yet, so real pages use reader view and
+ * only the labelled fixture renders.
  * A bounded slice of Crabby's own JavaScript runs before
  * extraction (inline + shell-fetched external classic scripts;
  * no script network/storage/cookies/navigation, no modules);
@@ -58,6 +63,18 @@ class MainActivity : Activity() {
     private lateinit var scroll: ScrollView
     private lateinit var progress: ProgressBar
     private lateinit var tabButton: TextView
+    private lateinit var pageView: PageView
+    private lateinit var pageImages: PageImages
+
+    // Rendered mode is preferred when the engine returns a
+    // display list; reader mode is the fallback and a menu
+    // toggle. Until the engine ships layout, real pages fall
+    // back to reader and only the labelled fixture renders.
+    private var preferRendered: Boolean
+        get() = prefs().getBoolean(KEY_RENDERED, true)
+        set(v) = prefs().edit().putBoolean(KEY_RENDERED, v).apply()
+    private var lastViewportCss = 0f
+    private var showingFixture = false
 
     private val dark: Boolean
         get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
@@ -152,11 +169,61 @@ class MainActivity : Activity() {
         }
         scroll = ScrollView(this).apply {
             addView(content)
+        }
+        pageImages = PageImages(
+            fetch = { url, allowPrivate ->
+                val deadline = System.nanoTime() + PER_READ_TIMEOUT_MS * 1_000_000L
+                when (val r = fetchBytes(
+                    url, allowPrivate, deadline,
+                    PageImages.MAX_IMAGE_BYTES, "image/*"
+                )) {
+                    is BytesResult.Ok -> r.bytes
+                    is BytesResult.Err -> null
+                }
+            },
+            onLoaded = { runOnUiThread { pageView.invalidateImage() } }
+        )
+        pageView = PageView(this).apply {
+            visibility = View.GONE
+            onLinkTap = { url -> openPageLink(url) }
+            onLinkLongPress = { url ->
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Link")
+                    .setMessage(url)
+                    .setPositiveButton("Open") { _, _ -> openPageLink(url) }
+                    .setNegativeButton("Cancel") { _, _ -> }
+                    .show()
+            }
+            imageProvider = { url, w, h ->
+                pageImages.bitmapFor(url, w, h, devicePixelRatio)
+            }
+            onViewportWidthChanged = { cssWidth ->
+                val changed = kotlin.math.abs(cssWidth - lastViewportCss) > 1f
+                lastViewportCss = cssWidth
+                if (changed && showingFixture &&
+                    pageView.visibility == View.VISIBLE
+                ) {
+                    showFixture(keepGeneration = true)
+                }
+                // Real pages: re-layout on rotation is owed by
+                // the engine slice; until then the list is
+                // painted at the width it was laid out for.
+            }
+        }
+        val contentArea = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
             )
+            addView(scroll, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            ))
+            addView(pageView, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            ))
         }
-        root.addView(scroll)
+        root.addView(contentArea)
 
         // Bottom bar: back / forward / home / tabs / bookmark.
         val bottomBar = LinearLayout(this).apply {
@@ -176,6 +243,11 @@ class MainActivity : Activity() {
         setContentView(root)
 
         if (!handleIntent(intent, pushHistory = false)) showHome()
+    }
+
+    override fun onDestroy() {
+        if (::pageImages.isInitialized) pageImages.shutdown()
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -326,15 +398,24 @@ class MainActivity : Activity() {
         setPadding(0, dp(10), 0, dp(10))
         isClickable = true
         setOnClickListener {
-            // Reader links show text only, not the destination:
-            // confirm before following one to a private/http target,
-            // including a hostname that resolves to a private address
-            // (same DNS-thread check as the intent path). A confirmed
-            // open may reach the LAN; an unconfirmed public open is
-            // navigated with allowPrivate=false so fetch re-checks
-            // DNS and fails closed on a rebind.
+            if (!confirmRisky) navigate(url, pushHistory = true)
+            else openPageLink(url)
+        }
+    }
+
+    /**
+     * Open a link from page content (reader row or rendered
+     * hit region) with the risky-target confirmation.
+     * Confirm before following one to a private/http target,
+     * including a hostname that resolves to a private address
+     * (same DNS-thread check as the intent path). A confirmed
+     * open may reach the LAN; an unconfirmed public open is
+     * navigated with allowPrivate=false so fetch re-checks
+     * DNS and fails closed on a rebind.
+     */
+    private fun openPageLink(url: String) {
             val parsed = try { URL(url) } catch (_: Exception) { null }
-            if (!confirmRisky || parsed == null) {
+            if (parsed == null) {
                 navigate(url, pushHistory = true)
             } else if (parsed.protocol == "http" || isPrivateHost(parsed.host)) {
                 confirmReaderLink(url, privateTarget = isPrivateHost(parsed.host))
@@ -353,7 +434,6 @@ class MainActivity : Activity() {
                     }
                 }
             }
-        }
     }
 
     private fun confirmReaderLink(url: String, privateTarget: Boolean) {
@@ -374,8 +454,46 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private fun showReaderSurface() {
+        showingFixture = false
+        pageView.visibility = View.GONE
+        scroll.visibility = View.VISIBLE
+    }
+
+    private fun showRendered(list: DisplayList) {
+        showingFixture = false
+        scroll.visibility = View.GONE
+        pageView.visibility = View.VISIBLE
+        pageView.setDisplayList(list)
+    }
+
+    /** Labelled fixture proving paint/scroll/tap without the
+     *  engine layout slice. Never presented as a fetched page. */
+    private fun showFixture(keepGeneration: Boolean = false) {
+        if (!keepGeneration) {
+            loadGeneration++
+            pushBack()
+        }
+        progress.visibility = View.GONE
+        tabs[current] = Tab("about:fixture", "Rendering demo (fixture)")
+        omnibox.setText("about:fixture")
+        val cssWidth = pageView.viewportCssWidth.takeIf { it > 0f }
+            ?: (resources.displayMetrics.widthPixels /
+                resources.displayMetrics.density)
+        lastViewportCss = cssWidth
+        pageImages.beginPage("https://example.com/", allowPrivate = false)
+        val list = DisplayList.parse(DisplayListFixture.build(cssWidth, dark))
+        if (list == null) {
+            showMessage("Fixture failed", "The fixture display list did not parse.")
+        } else {
+            showRendered(list)
+            showingFixture = true
+        }
+    }
+
     private fun showHome() {
         loadGeneration++
+        showReaderSurface()
         progress.visibility = View.GONE
         tabs[current] = Tab(HOME, "Home")
         omnibox.setText("")
@@ -386,8 +504,9 @@ class MainActivity : Activity() {
                 "Pages open in a clean reader view. A bounded slice of Crabby's own " +
                 "JavaScript runs first (inline and external classic scripts, strict " +
                 "caps, no script network or storage), so script-driven titles and " +
-                "text show up. Full page layout and module scripts are not here yet, " +
-                "and this app will not pretend otherwise."
+                "text show up. The Canvas rendering surface is in (menu: Rendering " +
+                "demo), but engine page layout is not here yet, so real pages " +
+                "use reader view and this app will not pretend otherwise."
         ))
         val bookmarks = (prefs().getStringSet(KEY_BOOKMARKS, emptySet()) ?: emptySet()).sorted()
         if (bookmarks.isNotEmpty()) {
@@ -404,6 +523,7 @@ class MainActivity : Activity() {
     }
 
     private fun showMessage(title: String, message: String) {
+        showReaderSurface()
         content.removeAllViews()
         content.addView(heading(title, 24f))
         content.addView(bodyText(message))
@@ -418,6 +538,7 @@ class MainActivity : Activity() {
         scriptNote: String? = null,
         consoleLines: List<String> = emptyList()
     ) {
+        showReaderSurface()
         content.removeAllViews()
         if (insecure) {
             content.addView(bodyText("⚠ Not secure — this page was loaded over http."))
@@ -514,6 +635,12 @@ class MainActivity : Activity() {
         omnibox.setText(url)
         progress.visibility = View.VISIBLE
         showMessage("Loading…", url)
+        val viewportCss = pageView.viewportCssWidth.takeIf { it > 0f }
+            ?: (resources.displayMetrics.widthPixels /
+                resources.displayMetrics.density)
+        val dpr = resources.displayMetrics.density
+        val darkNow = dark
+        val wantRendered = preferRendered
         thread(name = "crabby-fetch") {
             // Fetch, script fetching AND reader extraction run
             // off the UI thread: parsing a real page on the UI
@@ -527,12 +654,21 @@ class MainActivity : Activity() {
             } catch (e: Throwable) {
                 FetchResult.Err("${e.javaClass.simpleName}: ${e.message}")
             }
+            var displayList: DisplayList? = null
             val extracted = if (result is FetchResult.Ok) {
                 try {
                     val plan = NativeEngine.scriptPlan(
                         result.finalUrl, result.headers, result.html
                     ) ?: emptyList()
                     val external = fetchScripts(plan, result, deadlineNanos, generation)
+                    if (wantRendered) {
+                        // Null until the engine layout slice lands
+                        // (or if it refuses): reader fallback below.
+                        displayList = NativeEngine.displayList(
+                            result.finalUrl, result.headers, result.html,
+                            external, viewportCss, dpr, darkNow
+                        )
+                    }
                     NativeEngine.readerWithScripts(
                         result.finalUrl, result.headers, result.html, external
                     ) ?: NativeEngine.reader(result.finalUrl, result.html)
@@ -583,7 +719,20 @@ class MainActivity : Activity() {
                                 .filter { it.startsWith("console\t") }
                                 .map { it.substringAfter('\t') }
                             tabs[tabIndex].title = title
-                            if (body.isBlank()) {
+                            val dl = displayList
+                            if (dl != null && preferRendered) {
+                                val host = try {
+                                    URL(result.finalUrl).host
+                                } catch (_: Exception) { "" }
+                                pageImages.beginPage(
+                                    result.finalUrl,
+                                    allowPrivate = allowPrivate && isPrivateHost(host)
+                                )
+                                if (dl.title.isNotBlank()) {
+                                    tabs[tabIndex].title = dl.title
+                                }
+                                showRendered(dl)
+                            } else if (body.isBlank()) {
                                 showMessage(
                                     title,
                                     "This page gave the reader engine no readable text, " +
@@ -962,7 +1111,7 @@ class MainActivity : Activity() {
             .setItems(labels) { _, which ->
                 current = which
                 val tab = tabs[current]
-                if (tab.url == HOME) showHome() else load(tab.url)
+                when (tab.url) { HOME -> showHome(); "about:fixture" -> showFixture(); else -> load(tab.url) }
                 updateTabButton()
             }
             .setPositiveButton("New tab") { _, _ ->
@@ -976,7 +1125,7 @@ class MainActivity : Activity() {
                     tabs.removeAt(current)
                     current = current.coerceAtMost(tabs.lastIndex)
                     val tab = tabs[current]
-                    if (tab.url == HOME) showHome() else load(tab.url)
+                    when (tab.url) { HOME -> showHome(); "about:fixture" -> showFixture(); else -> load(tab.url) }
                     updateTabButton()
                 }
             }
@@ -988,12 +1137,32 @@ class MainActivity : Activity() {
     }
 
     private fun showMenu() {
-        val items = arrayOf("Reload", "Share page", "Open in other browser", "About")
+        val items = arrayOf(
+            "Reload",
+            if (preferRendered) "Reader view (fallback)" else "Rendered view",
+            "Rendering demo (fixture)",
+            "Share page", "Open in other browser", "About"
+        )
         AlertDialog.Builder(this)
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> if (tabs[current].url != HOME) load(tabs[current].url)
+                    0 -> if (tabs[current].url != HOME &&
+                        tabs[current].url != "about:fixture"
+                    ) load(tabs[current].url)
                     1 -> {
+                        preferRendered = !preferRendered
+                        Toast.makeText(
+                            this,
+                            if (preferRendered) {
+                                "Rendered view preferred (reader fallback)"
+                            } else "Reader view",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        val here = tabs[current].url
+                        if (here.startsWith("http")) load(here)
+                    }
+                    2 -> showFixture()
+                    3 -> {
                         if (!tabs[current].url.startsWith("http")) {
                             Toast.makeText(this, "Nothing to share yet", Toast.LENGTH_SHORT).show()
                             return@setItems
@@ -1004,7 +1173,7 @@ class MainActivity : Activity() {
                         }
                         startActivity(Intent.createChooser(send, "Share page"))
                     }
-                    2 -> try {
+                    4 -> try {
                         if (!tabs[current].url.startsWith("http")) {
                             Toast.makeText(this, "Nothing to open yet", Toast.LENGTH_SHORT).show()
                             return@setItems
@@ -1013,11 +1182,12 @@ class MainActivity : Activity() {
                     } catch (_: Exception) {
                         Toast.makeText(this, "No other browser found", Toast.LENGTH_SHORT).show()
                     }
-                    3 -> showMessage(
+                    5 -> showMessage(
                         "About Crabby Browser",
                         NativeEngine.version() + "\n\n" +
                             "Pure-Rust engine, Kotlin Android shell, Material You colors, " +
-                            "regular black dark mode. Reader view with a bounded slice " +
+                            "regular black dark mode. Canvas rendering surface with reader " +
+                            "fallback, plus a bounded slice " +
                             "of Crabby's own JavaScript (inline + external classic " +
                             "scripts; no script network/storage, no modules yet). " +
                             "No WebView, no telemetry, no account.\n\n" +
@@ -1056,6 +1226,7 @@ class MainActivity : Activity() {
     companion object {
         private const val HOME = "about:home"
         private const val KEY_BOOKMARKS = "bookmarks"
+        private const val KEY_RENDERED = "prefer_rendered"
         private const val KEY_HISTORY = "history"
         private const val MAX_FETCH_BYTES = 2 * 1024 * 1024
         private const val MAX_SCRIPTS = 24

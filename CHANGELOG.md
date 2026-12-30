@@ -6,7 +6,7 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
-### Browser Android: CBDL1 rendered-mode engine slice
+### Browser Android: rendered mode (CBDL1 engine + Canvas shell)
 
 AI-assisted. No new dependencies, no WebView/Servo/Boa.
 
@@ -36,6 +36,23 @@ AI-assisted. No new dependencies, no WebView/Servo/Boa.
   selector/cascade subset, JS DOM mutation, data: images,
   controls, dark mode + media queries, caps/hostile input.
   Device proof on the Razr is still owed.
+
+- New Android shell rendering surface: custom `PageView`
+  paints a display list on Canvas (rects, real-font text
+  runs, inline + URL images, link hit regions), touch
+  scrolling with fling, link tap/long-press hit-testing,
+  viewport-width/DPR handling, image fetch/decode/memory
+  cache under the existing redirect/LAN/cleartext policy
+  (mixed-content images refused). Reader mode stays as the
+  fallback and a menu toggle.
+- CBDL1 display-list protocol documented in
+  `android/browser/DISPLAY_LIST.md`; shell parser is
+  fail-closed with caps. A labelled in-app fixture
+  (menu → Rendering demo) also exercises paint/scroll/tap.
+- `android/browser/build-debug-apk.sh`: manual APK assembly
+  that dexes kotlin-stdlib and verifies
+  `kotlin/jvm/internal/Intrinsics` is in the dex (missing
+  stdlib previously crashed the app at startup).
 
 ### Browser Android 0.3.0: bounded mobile JavaScript slice
 

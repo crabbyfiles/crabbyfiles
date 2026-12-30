@@ -21,11 +21,20 @@ priority). Kotlin shell, pure-Rust engine, no WebView.
   deadline.
   CSP (meta + header) and SRI are enforced; one script
   failing never stops later scripts.
+- **Rendering surface:** `PageView` paints an engine display
+  list (CBDL1, see `DISPLAY_LIST.md`) on Canvas — rects,
+  real-font text runs, inline/URL images, link hit regions,
+  touch scroll + fling, viewport-width/DPR handling, image
+  fetch/decode/cache under the same redirect/LAN/cleartext
+  policy (mixed-content images refused). Reader mode is the
+  fallback and a menu toggle. Engine layout is not wired yet,
+  so real pages use reader mode; menu → "Rendering demo
+  (fixture)" proves paint/scroll/tap without the engine.
 - **Honest limits:** scripts get no JS-initiated network
   (`fetch`/dynamic `import()` reject), no storage, cookies,
   service worker, dialogs, history or navigation; module
-  scripts are skipped and counted. Reader view only — full
-  CSS layout is not on Android yet; the app says so in its UI.
+  scripts are skipped and counted. Full CSS layout is not on Android yet (rendering
+  surface + protocol are; engine layout is the next slice); the app says so in its UI.
   Sites that need modules, fetch-driven rendering, or layout
   will still show partial/no readable text.
 - **Features in this slice:** omnibox (URL or search), tabs,

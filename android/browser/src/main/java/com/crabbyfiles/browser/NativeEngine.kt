@@ -32,6 +32,7 @@ object NativeEngine {
     private external fun nativeReader(input: ByteArray): ByteArray?
     private external fun nativeScriptPlan(input: ByteArray): ByteArray?
     private external fun nativeReaderWithScripts(input: ByteArray): ByteArray?
+    private external fun nativeDisplayList(input: ByteArray): ByteArray?
     private external fun nativeVersion(): ByteArray?
 
     data class ScriptPlanEntry(val index: Int, val url: String)
@@ -102,6 +103,40 @@ object NativeEngine {
         else try {
             nativeReaderWithScripts(envelope(url, headers, html, external))
                 ?.toString(Charsets.UTF_8)
+        } catch (_: Throwable) {
+            null
+        }
+
+    /**
+     * Rendered mode: same CBJS1 envelope as [readerWithScripts]
+     * (scripts run first, DOM mutations included), then
+     * f32 viewportCssWidth, f32 devicePixelRatio, u8 dark(0/1)
+     * appended. Returns a parsed CBDL1 display list (see
+     * DISPLAY_LIST.md), or null when the engine has no layout
+     * yet / refuses / the symbol is absent in an older .so —
+     * the shell then shows reader mode. Never throws.
+     */
+    fun displayList(
+        url: String,
+        headers: List<Pair<String, String>>,
+        html: String,
+        external: List<ExternalScript>,
+        viewportCssWidth: Float,
+        devicePixelRatio: Float,
+        dark: Boolean
+    ): DisplayList? =
+        if (!available) null
+        else try {
+            val base = envelope(url, headers, html, external)
+            val bytes = ByteArrayOutputStream()
+            val out = DataOutputStream(bytes)
+            out.write(base)
+            out.writeFloat(viewportCssWidth)
+            out.writeFloat(devicePixelRatio)
+            out.writeByte(if (dark) 1 else 0)
+            out.flush()
+            nativeDisplayList(bytes.toByteArray())
+                ?.let { DisplayList.parse(it) }
         } catch (_: Throwable) {
             null
         }
