@@ -645,15 +645,17 @@ pub fn layout_to_cbdl1(
         w.link_region(*x, *y, *rw, *rh, href);
     }
 
+    // Canvas default is white even on a dark device: a page
+    // that set no body background is a light page (black
+    // default text), and painting it on a dark canvas made
+    // real pages black-on-black on the Razr. Dark-aware
+    // pages set a background via prefers-color-scheme,
+    // which propagates through layout.background.
     let background = layout
         .background
         .map(argb)
         .filter(|bg| bg >> 24 != 0)
-        .unwrap_or(if viewport.dark {
-            0xFF12_1212
-        } else {
-            0xFFFF_FFFF
-        });
+        .unwrap_or(0xFFFF_FFFF);
     let doc_height = layout.height.clamp(1.0, MAX_DOC_CSS);
     let mut out = Vec::with_capacity(w.ops.len() + 64);
     out.extend_from_slice(b"CBDL1");
@@ -1516,6 +1518,27 @@ mod tests {
             .collect();
         assert!(fills.contains(&0xFF11_2233), "{fills:08x?}");
         assert!(fills.contains(&0xFFFF_6600), "{fills:08x?}");
+    }
+
+
+    #[test]
+    fn dark_device_light_page_keeps_white_canvas() {
+        // No author background + default black text on a dark
+        // device must stay on a white canvas (Razr proof:
+        // example.com/Wikipedia rendered black-on-black).
+        let html = "<title>t</title><h1>Example Domain</h1><p>body text</p>";
+        let vp = Viewport::new(393.0, 2.75, true).unwrap();
+        let bytes =
+            display_list_from_html(html, "https://example.com/", &[], &[], vp, false).unwrap();
+        let p = parse(&bytes);
+        assert_eq!(p.bg, 0xFFFF_FFFF);
+        assert!(texts(&p).iter().any(|t| t.contains("Example Domain")));
+        // Author body background still wins on a dark device.
+        let html = "<html><head><title>t</title><style>body{background:#f0f0f2}</style></head><body><p>x</p></body></html>";
+        let vp = Viewport::new(393.0, 2.75, true).unwrap();
+        let bytes =
+            display_list_from_html(html, "https://example.com/", &[], &[], vp, false).unwrap();
+        assert_eq!(parse(&bytes).bg, 0xFFF0_F0F2);
     }
 
     #[test]

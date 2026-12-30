@@ -501,12 +501,13 @@ class MainActivity : Activity() {
         content.addView(heading("Crabby Browser", 30f))
         content.addView(bodyText(
             "Your own Rust engine, now on Android. No WebView, no telemetry, no account.\n\n" +
-                "Pages open in a clean reader view. A bounded slice of Crabby's own " +
-                "JavaScript runs first (inline and external classic scripts, strict " +
-                "caps, no script network or storage), so script-driven titles and " +
-                "text show up. The Canvas rendering surface is in (menu: Rendering " +
-                "demo), but engine page layout is not here yet, so real pages " +
-                "use reader view and this app will not pretend otherwise."
+                "Pages render with Crabby's own layout engine on a Canvas " +
+                "surface (real CSS, boxes, tables, links, images), with a clean " +
+                "reader view as fallback (menu toggles). A bounded slice of " +
+                "Crabby's own JavaScript runs first (inline and external classic " +
+                "scripts, strict caps, no script network or storage), so " +
+                "script-driven titles and text show up. JS-heavy web apps are " +
+                "still partial; this app will not pretend otherwise."
         ))
         val bookmarks = (prefs().getStringSet(KEY_BOOKMARKS, emptySet()) ?: emptySet()).sorted()
         if (bookmarks.isNotEmpty()) {
