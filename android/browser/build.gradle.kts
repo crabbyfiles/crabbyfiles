@@ -45,7 +45,14 @@ android {
 // Deliberately no third-party dependencies: framework Activity and
 // Material theme, Material You dynamic colors from the platform,
 // HttpURLConnection for fetch, Rust (JNI) for parsing. No WebView.
+// The Kotlin standard library is the one exception and must be
+// explicit: a manually packaged 0.3.0 APK whose dex omitted it
+// crashed on every launch with NoClassDefFoundError
+// kotlin.jvm.internal.Intrinsics (Razr, 2026-12-30). Any manual
+// (non-Gradle) packaging must likewise dex kotlin-stdlib.jar and
+// verify the dex contains kotlin/jvm/internal/Intrinsics.
 dependencies {
+    implementation(kotlin("stdlib"))
 }
 
 // The Rust engine .so must exist before packaging: a fresh

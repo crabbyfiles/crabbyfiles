@@ -49,6 +49,12 @@ android/browser/build-rust.sh          # .so per ABI into jniLibs/
 cd android && ./gradlew :browser:assembleDebug
 ```
 
+Manual (non-Gradle) packaging must dex `kotlin-stdlib.jar`
+alongside the app classes and verify the resulting dex contains
+`kotlin/jvm/internal/Intrinsics` before signing: a 0.3.0 APK
+packaged without it crashed on every launch
+(`NoClassDefFoundError`, Razr 2026-12-30).
+
 Distribution: F-Droid (builds from source) + direct APK from
 crabbyfiles.com. Play Store later (account/fee is a maintainer
 decision). The release signing keystore is maintainer-held and
