@@ -10305,8 +10305,15 @@ fn supplement_redact(text: &str, placeholder: &str) -> String {
             // encoded spelling is assignment context, not
             // the single hyphen/dot/slash prose spelling
             // weak judgement protects (`api-hunterx`,
-            // `/home/user/app` stand). Ordinary run cores
-            // stand (`api...endpoint`, `api///endpoint`).
+            // `/home/user/app` stand). Ordinary dotted
+            // run cores stand (`api...endpoint`); slash
+            // segments behind a weak key arm under the
+            // merged foundation invariant, so the
+            // ordinary path spellings `api///endpoint`
+            // and `api/foo/bar` redact fail-closed.
+            // That is a benign conflict, flagged and
+            // pinned as armed, not saved by a finite
+            // ordinary-path exception.
             let weak_separator_run = strength == KeyStrength::Weak
                 && (run_pos > 0 || sep_len > 1)
                 && !run_core.is_empty()
@@ -20361,7 +20368,6 @@ mod remy_mustfix_bundle_tests {
             "client - name",
             "master - branch",
             "api...endpoint",
-            "api///endpoint",
             "code=200",
             "code 200",
             "user profile",
@@ -20377,6 +20383,17 @@ mod remy_mustfix_bundle_tests {
             assert_eq!(redact_secret_tokens(innocent), innocent, "innocent changed");
             assert!(!contains_secret(innocent), "contains innocent {innocent:?}");
         }
+        // Benign conflict, explicit: an ordinary slash
+        // path behind the weak key `api` arms under the
+        // merged foundation invariant (every slash
+        // segment judges), so `api///endpoint` redacts
+        // fail-closed in display, contains and capped
+        // sinks. Neighbours above (`api=endpoint`,
+        // `api / endpoint`, `api...endpoint`,
+        // `/home/user/app`) still stand.
+        assert_eq!(redact_secret_tokens("api///endpoint"), "api/[redacted]");
+        assert!(contains_secret("api///endpoint"));
+        assert_eq!(redact_before_cap("api///endpoint", 300), "api/[redacted]");
     }
 
     #[test]
@@ -20715,7 +20732,6 @@ mod remy_mustfix_bundle_tests {
             "/usr/libexec/sshd-keygen-wrapper",
             "https://host/theme/dark",
             "/System/Volumes/Data/Applications/A.app",
-            "api/foo/bar",
             "password-reset",
             "token.txt",
             "hidden=true trail",
@@ -20730,6 +20746,18 @@ mod remy_mustfix_bundle_tests {
             assert_eq!(redact_secret_tokens(innocent), innocent, "innocent changed");
             assert!(!contains_secret(innocent), "contains innocent {innocent:?}");
         }
+        // Benign conflict, explicit: an ordinary slash
+        // path behind the weak key `api` arms under the
+        // merged foundation invariant (every slash
+        // segment judges), so `api/foo/bar` redacts
+        // fail-closed in display, contains and capped
+        // sinks. Neighbours above (`api=endpoint`,
+        // `theme/dark trail`, `foo/bar trail`,
+        // `/home/user/app`, `https://host/theme/dark`)
+        // still stand.
+        assert_eq!(redact_secret_tokens("api/foo/bar"), "api/[redacted]");
+        assert!(contains_secret("api/foo/bar"));
+        assert_eq!(redact_before_cap("api/foo/bar", 300), "api/[redacted]");
     }
 
     #[test]
