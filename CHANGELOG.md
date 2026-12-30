@@ -6,6 +6,40 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Browser Android 0.3.0: bounded mobile JavaScript slice
+
+AI-assisted. No new dependencies, no WebView, no third-party
+JS engine.
+
+- Crabby's own JS subset now runs on Android through JNI
+  (`js::run_document_scripts_mobile`): inline classic scripts
+  plus external classic scripts the Kotlin shell fetches
+  under its existing redirect/LAN/cleartext policy, in
+  document order with shared globals, before reader
+  extraction — script-driven title/text/link changes are
+  reflected in the reader. DOMContentLoaded/load and a
+  bounded microtask/timer drain run; console output is
+  captured and shown.
+- Strict caps, fail-closed: 24 scripts, 256 KiB per script,
+  1 MiB total script bytes, 1M interpreter steps per script, 1.5 s
+  script deadline, shared 30 s load deadline. One script
+  failing never stops later scripts. CSP (meta + response
+  header) and SRI are enforced, including CSP re-check
+  against the post-redirect script URL and nosniff/embedding
+  gates on supplied script responses.
+- Sandbox: no JS-initiated network (`fetch` and dynamic
+  `import()` reject), no local/session storage, Cache
+  Storage, cookies, service worker, BroadcastChannel/
+  MessageChannel/postMessage, dialogs (alert/confirm/prompt
+  are console-captured), history mutation or navigation.
+  Module scripts are skipped and counted, not executed.
+- Honest limit: reader view only, no full CSS layout yet;
+  module/fetch-driven/layout-dependent sites can still show
+  partial or no readable text. Android version 0.3.0
+  (versionCode 6). Device verification on the Razr is still
+  owed before this is called proven on hardware.
+
+
 ### Browser: modern-site matrix + subresource time budget
 
 AI-assisted. No new dependencies.

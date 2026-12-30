@@ -152,6 +152,61 @@ pub const MAX_STEPS: u64 = 5_000_000;
 pub const MAX_CALL_DEPTH: usize = 256;
 pub const MAX_SCRIPTS: usize = 64;
 pub const MAX_SCRIPT_BYTES: usize = 512 * 1024;
+
+/// Android first-slice script bounds. These are deliberately
+/// much tighter than desktop: the reader must stay responsive
+/// on a phone, and every external classic script is fetched by
+/// the Android shell before this runner sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MobileScriptLimits {
+    pub max_scripts: usize,
+    pub max_script_bytes: usize,
+    pub max_total_script_bytes: usize,
+    /// Interpreter steps per script (load drain gets its own
+    /// allowance); `deadline_ms` bounds the whole phase.
+    pub max_steps: u64,
+    pub deadline_ms: u64,
+}
+
+impl Default for MobileScriptLimits {
+    fn default() -> Self {
+        Self {
+            max_scripts: 24,
+            max_script_bytes: 256 * 1024,
+            max_total_script_bytes: 1024 * 1024,
+            max_steps: 1_000_000,
+            deadline_ms: 1_500,
+        }
+    }
+}
+
+/// One external classic script the Android shell is asked to
+/// fetch. `index` is the script element's document-order index
+/// among all `<script>` elements, so inline/external order is
+/// preserved exactly when the fetched bytes come back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MobileScriptPlanEntry {
+    pub index: usize,
+    pub url: String,
+}
+
+/// External classic-script bytes supplied by the Android shell.
+/// The shell owns fetching and its redirect/LAN/cleartext
+/// policy; this runner re-checks CSP against `final_url`,
+/// verifies SRI over the raw `bytes`, and only then decodes.
+/// A fetch failure is carried as `error` so the report can
+/// count it without executing anything.
+#[derive(Clone, Debug, Default)]
+pub struct MobileExternalScript {
+    pub index: usize,
+    pub final_url: String,
+    pub bytes: Vec<u8>,
+    pub error: Option<String>,
+    /// Response headers the shell captured (content type,
+    /// nosniff, CORP) so the runner can apply the same
+    /// nosniff/embedding gates as desktop before executing.
+    pub headers: Vec<(String, String)>,
+}
 const MAX_STRING: usize = 1024 * 1024;
 const MAX_ARRAY: usize = 1_000_000;
 /// Realistic header bounds, applied on every path that
@@ -4558,6 +4613,16 @@ pub struct Interp<'d> {
     console_truncated: bool,
     pub alerts: Vec<String>,
     pub navigation: Option<String>,
+    /// Android first-slice profile: page scripts may mutate
+    /// the DOM and use timers/promises/console, but get no
+    /// JS-initiated network, storage, cookies, service
+    /// worker, dialogs, or navigation. External classic
+    /// scripts are fetched by the Android shell under its
+    /// fetch policy and supplied to the runner; scripts
+    /// themselves cannot fetch more code or data.
+    mobile_sandbox: bool,
+    step_limit: u64,
+    deadline: Option<std::time::Instant>,
     steps: u64,
     depth: usize,
     eval_depth: usize,
@@ -4739,6 +4804,16 @@ impl<'d> Interp<'d> {
         Self::with_realm(doc, Realm::Page)
     }
 
+    fn new_mobile(doc: &'d mut Document, limits: MobileScriptLimits) -> Interp<'d> {
+        Self::with_realm_options(
+            doc,
+            Realm::Page,
+            true,
+            limits.max_steps,
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(limits.deadline_ms)),
+        )
+    }
+
     /// A service worker realm over a dummy document whose
     /// source/base URL is the worker script URL.
     fn new_worker(doc: &'d mut Document, scope: String, script_url: String) -> Interp<'d> {
@@ -4746,10 +4821,24 @@ impl<'d> Interp<'d> {
     }
 
     fn with_realm(doc: &'d mut Document, realm: Realm) -> Interp<'d> {
+        Self::with_realm_options(doc, realm, false, MAX_STEPS, None)
+    }
+
+    fn with_realm_options(
+        doc: &'d mut Document,
+        realm: Realm,
+        mobile_sandbox: bool,
+        step_limit: u64,
+        deadline: Option<std::time::Instant>,
+    ) -> Interp<'d> {
         // The engine fetch choke point offers controlled
         // requests to the worker fetch handler (installed once).
-        set_fetch_interceptor(sw_fetch_interceptor);
-        if matches!(realm, Realm::Page) {
+        // The mobile sandbox never installs it: no service
+        // worker realm or fetch interception exists there.
+        if !mobile_sandbox {
+            set_fetch_interceptor(sw_fetch_interceptor);
+        }
+        if matches!(realm, Realm::Page) && !mobile_sandbox {
             // Live-client registry (Leap-18): this document is
             // a client while it sits in a secure context.
             ensure_page_client(&doc.source_url.clone());
@@ -4765,6 +4854,9 @@ impl<'d> Interp<'d> {
             console_truncated: false,
             alerts: Vec::new(),
             navigation: None,
+            mobile_sandbox,
+            step_limit,
+            deadline,
             steps: 0,
             depth: 0,
             eval_depth: 0,
@@ -4773,9 +4865,7 @@ impl<'d> Interp<'d> {
             detached: Vec::new(),
             listeners: Vec::new(),
             next_listener_id: 1,
-            session_storage: std::rc::Rc::new(std::cell::RefCell::new(
-                SessionStorage::default(),
-            )),
+            session_storage: std::rc::Rc::new(std::cell::RefCell::new(SessionStorage::default())),
             timers: Vec::new(),
             microtasks: std::collections::VecDeque::new(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
@@ -4832,11 +4922,45 @@ impl<'d> Interp<'d> {
 
     fn tick(&mut self) -> JsResult<()> {
         self.steps += 1;
-        if self.steps > MAX_STEPS {
+        if self.steps > self.step_limit {
             return Err(throw_error(
                 "Error",
                 "script step budget exceeded (Crabby JS subset limit)".into(),
             ));
+        }
+        // Wall-clock backstop for work that does not tick
+        // often (large native string/array operations are
+        // separately capped). Checked periodically so the
+        // common path stays a counter increment.
+        if self.steps % 1024 == 0 {
+            if let Some(deadline) = self.deadline {
+                if std::time::Instant::now() >= deadline {
+                    return Err(throw_error(
+                        "Error",
+                        "script time budget exceeded (mobile JS limit)".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Mobile profile: the step cap is per script (and once
+    /// more for load-event/timer drain), while the wall-clock
+    /// deadline is global. One hostile script eating its whole
+    /// step budget must not starve every later script; the
+    /// deadline still bounds total CPU across all of them.
+    fn reset_step_budget(&mut self) {
+        if self.mobile_sandbox {
+            self.steps = 0;
+        }
+    }
+
+    fn check_deadline(&self) -> Result<(), String> {
+        if let Some(deadline) = self.deadline {
+            if std::time::Instant::now() >= deadline {
+                return Err("script time budget exceeded (mobile JS limit)".into());
+            }
         }
         Ok(())
     }
@@ -4892,6 +5016,9 @@ impl<'d> Interp<'d> {
             console_truncated: false,
             alerts: Vec::new(),
             navigation: None,
+            mobile_sandbox: false,
+            step_limit: MAX_STEPS,
+            deadline: None,
             steps: 0,
             depth: 0,
             eval_depth: 0,
@@ -4953,6 +5080,9 @@ impl<'d> Interp<'d> {
             console_truncated: false,
             alerts: Vec::new(),
             navigation: None,
+            mobile_sandbox: false,
+            step_limit: MAX_STEPS,
+            deadline: None,
             steps: 0,
             depth: 0,
             eval_depth: 0,
@@ -5613,7 +5743,9 @@ impl<'d> Interp<'d> {
 
     /// Run one script source in the shared global scope.
     pub fn run_source(&mut self, source: &str) -> Result<(), String> {
+        self.check_deadline()?;
         let stmts = parse_script(source).map_err(|e| format!("SyntaxError: {e}"))?;
+        self.check_deadline()?;
         hoist(&stmts, &self.globals.clone());
         match self.exec_stmts(&stmts, &self.globals.clone()) {
             Ok(()) => Ok(()),
@@ -5628,6 +5760,9 @@ impl<'d> Interp<'d> {
     /// Fire DOMContentLoaded/load, then drain microtasks and
     /// timers (each timer once, delay ignored -- labeled limit).
     pub fn finish_load(&mut self) -> Vec<String> {
+        if let Err(error) = self.check_deadline() {
+            return vec![error];
+        }
         let mut errors = Vec::new();
         for event in ["DOMContentLoaded", "load"] {
             let outcome = self.dispatch_core(
@@ -5669,6 +5804,10 @@ impl<'d> Interp<'d> {
     fn drain_all(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
         for _ in 0..100 {
+            if let Err(error) = self.check_deadline() {
+                errors.push(error);
+                break;
+            }
             if !self.drain_round(&mut errors) {
                 break;
             }
@@ -5681,6 +5820,12 @@ impl<'d> Interp<'d> {
     /// round. Returns whether anything ran. Shared by load
     /// finishing and `await`.
     fn drain_round(&mut self, errors: &mut Vec<String>) -> bool {
+        if let Err(error) = self.check_deadline() {
+            errors.push(error);
+            self.microtasks.clear();
+            self.timers.clear();
+            return false;
+        }
         let mut progressed = false;
         while let Some(task) = self.microtasks.pop_front() {
             progressed = true;
@@ -5707,6 +5852,10 @@ impl<'d> Interp<'d> {
             progressed = true;
             let timers = std::mem::take(&mut self.timers);
             for timer in timers {
+                if let Err(error) = self.check_deadline() {
+                    errors.push(error);
+                    break;
+                }
                 if let Err(Flow::Throw(value)) = self.call_value(&timer, Value::Window, &[]) {
                     errors.push(format!("timer: {}", describe_thrown(&value)));
                 }
@@ -6237,6 +6386,17 @@ impl<'d> Interp<'d> {
             }
             Expr::SuperMember(name) => self.super_member(name),
             Expr::Import(specifier) => {
+                if self.mobile_sandbox {
+                    return Ok(rejected_promise(Value::obj(vec![
+                        ("name".into(), Value::Str("TypeError".into())),
+                        (
+                            "message".into(),
+                            Value::Str(
+                                "dynamic import is disabled in the mobile JS sandbox".into(),
+                            ),
+                        ),
+                    ])));
+                }
                 let specifier = self.eval(specifier, env)?.to_js_string();
                 let referrer = self
                     .current_module_url
@@ -7737,6 +7897,9 @@ impl<'d> Interp<'d> {
         referrer: &str,
         nonce: Option<&str>,
     ) -> Result<Value, String> {
+        if self.mobile_sandbox {
+            return Err("module loading is disabled in the mobile JS sandbox".into());
+        }
         let resolved = resolve_module_url(specifier, referrer)?;
         // Modules are script loads: CSP script-src + mixed
         // content apply to the entry module and every import
@@ -9593,8 +9756,10 @@ impl<'d> Interp<'d> {
                         value.clone(),
                     );
                 }
-                if name == "cookie" {
+                if name == "cookie" && !self.mobile_sandbox {
                     // Real jar write; HttpOnly from script refused.
+                    // Mobile slice: writes are ignored (no cookie
+                    // jar is exposed to page scripts yet).
                     set_document_cookie(&self.doc.source_url.clone(), &value.to_js_string());
                 }
                 if name == "title" {
@@ -9614,7 +9779,9 @@ impl<'d> Interp<'d> {
             }
             Value::Window => {
                 if name == "location" {
-                    self.navigation = Some(value.to_js_string());
+                    if !self.mobile_sandbox {
+                        self.navigation = Some(value.to_js_string());
+                    }
                 } else if name.starts_with("on") && name.len() > 2 {
                     self.set_property_handler(
                         ListenerTarget::Global,
@@ -9628,7 +9795,7 @@ impl<'d> Interp<'d> {
                 Ok(())
             }
             Value::Location => {
-                if name == "href" {
+                if name == "href" && !self.mobile_sandbox {
                     self.navigation = Some(value.to_js_string());
                 }
                 Ok(())
@@ -9674,13 +9841,17 @@ impl<'d> Interp<'d> {
             _ => {
                 return match name {
                     "assign" | "replace" => Value::native(name, |interp, _t, args| {
-                        if let Some(target) = args.first() {
-                            interp.navigation = Some(target.to_js_string());
+                        if !interp.mobile_sandbox {
+                            if let Some(target) = args.first() {
+                                interp.navigation = Some(target.to_js_string());
+                            }
                         }
                         Ok(Value::Undefined)
                     }),
                     "reload" => Value::native("reload", |interp, _t, _a| {
-                        interp.navigation = Some(interp.doc.source_url.clone());
+                        if !interp.mobile_sandbox {
+                            interp.navigation = Some(interp.doc.source_url.clone());
+                        }
                         Ok(Value::Undefined)
                     }),
                     "toString" => {
@@ -9714,7 +9885,13 @@ impl<'d> Interp<'d> {
                 .next()
                 .map(Value::Element)
                 .unwrap_or(Value::Null),
-            "cookie" => Value::Str(document_cookie(&self.doc.source_url.clone())),
+            "cookie" => {
+                if self.mobile_sandbox {
+                    Value::Str(String::new())
+                } else {
+                    Value::Str(document_cookie(&self.doc.source_url.clone()))
+                }
+            }
             "referrer" => Value::Str(self.doc.referrer.clone()),
             "permissionsPolicy" => {
                 let policy = self.doc.permissions_policy.clone();
@@ -18317,18 +18494,30 @@ impl<'d> Interp<'d> {
             let mut navigator_pairs: Vec<(String, Value)> = vec![
                 (
                     "userAgent".into(),
-                    Value::Str(
-                        "Mozilla/5.0 (compatible; CrabbyBrowser/0.1; pure Rust JS subset)".into(),
-                    ),
+                    Value::Str(if self.mobile_sandbox {
+                        "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36 CrabbyBrowser/0.3 (pure Rust JS subset)".into()
+                    } else {
+                        "Mozilla/5.0 (compatible; CrabbyBrowser/0.1; pure Rust JS subset)".into()
+                    }),
                 ),
                 ("language".into(), Value::Str("en".into())),
                 (
                     "languages".into(),
                     Value::arr(vec![Value::Str("en".into())]),
                 ),
-                ("platform".into(), Value::Str("Crabby".into())),
+                (
+                    "platform".into(),
+                    Value::Str(
+                        if self.mobile_sandbox {
+                            "Linux armv8l"
+                        } else {
+                            "Crabby"
+                        }
+                        .into(),
+                    ),
+                ),
                 ("onLine".into(), Value::Bool(true)),
-                ("cookieEnabled".into(), Value::Bool(true)),
+                ("cookieEnabled".into(), Value::Bool(!self.mobile_sandbox)),
                 (
                     "hardwareConcurrency".into(),
                     Value::Num(
@@ -18337,11 +18526,15 @@ impl<'d> Interp<'d> {
                             .unwrap_or(1.0),
                     ),
                 ),
-                ("maxTouchPoints".into(), Value::Num(0.0)),
+                (
+                    "maxTouchPoints".into(),
+                    Value::Num(if self.mobile_sandbox { 5.0 } else { 0.0 }),
+                ),
                 ("vendor".into(), Value::Str("Crabby".into())),
                 ("product".into(), Value::Str("Gecko".into())),
             ];
             if matches!(self.realm, Realm::Page)
+                && !self.mobile_sandbox
                 && sw::is_secure_context(&self.doc.source_url.clone())
             {
                 navigator_pairs.push((
@@ -18452,48 +18645,82 @@ impl<'d> Interp<'d> {
                 }
                 Ok(Value::Undefined)
             };
-            set(
-                "history",
-                Value::obj(vec![
-                    (
-                        "back".into(),
-                        Value::native("back", |_i, _t, _a| Ok(Value::Undefined)),
-                    ),
-                    (
-                        "forward".into(),
-                        Value::native("forward", |_i, _t, _a| Ok(Value::Undefined)),
-                    ),
-                    (
-                        "go".into(),
-                        Value::native("go", |_i, _t, _a| Ok(Value::Undefined)),
-                    ),
-                    (
-                        "__crabby_get_state".into(),
-                        Value::native("state", move |_i, _t, _a| {
-                            Ok(state_getter.borrow().0.clone())
-                        }),
-                    ),
-                    (
-                        "__crabby_get_length".into(),
-                        Value::native("length", move |_i, _t, _a| {
-                            Ok(Value::Num(length_getter.borrow().1 as f64))
-                        }),
-                    ),
-                    ("scrollRestoration".into(), Value::Str("auto".into())),
-                    (
-                        "pushState".into(),
-                        Value::native("pushState", move |interp, _t, args| {
-                            apply_history(interp, &push_state, args, true)
-                        }),
-                    ),
-                    (
-                        "replaceState".into(),
-                        Value::native("replaceState", move |interp, _t, args| {
-                            apply_history(interp, &replace_state, args, false)
-                        }),
-                    ),
-                ]),
-            );
+            if self.mobile_sandbox {
+                // No history mutation in the mobile slice: the
+                // Android shell owns back/forward, and scripts
+                // must not rewrite the visible URL.
+                set(
+                    "history",
+                    Value::obj(vec![
+                        ("length".into(), Value::Num(1.0)),
+                        ("state".into(), Value::Null),
+                        ("scrollRestoration".into(), Value::Str("auto".into())),
+                        (
+                            "back".into(),
+                            Value::native("back", |_i, _t, _a| Ok(Value::Undefined)),
+                        ),
+                        (
+                            "forward".into(),
+                            Value::native("forward", |_i, _t, _a| Ok(Value::Undefined)),
+                        ),
+                        (
+                            "go".into(),
+                            Value::native("go", |_i, _t, _a| Ok(Value::Undefined)),
+                        ),
+                        (
+                            "pushState".into(),
+                            Value::native("pushState", |_i, _t, _a| Ok(Value::Undefined)),
+                        ),
+                        (
+                            "replaceState".into(),
+                            Value::native("replaceState", |_i, _t, _a| Ok(Value::Undefined)),
+                        ),
+                    ]),
+                );
+            } else {
+                set(
+                    "history",
+                    Value::obj(vec![
+                        (
+                            "back".into(),
+                            Value::native("back", |_i, _t, _a| Ok(Value::Undefined)),
+                        ),
+                        (
+                            "forward".into(),
+                            Value::native("forward", |_i, _t, _a| Ok(Value::Undefined)),
+                        ),
+                        (
+                            "go".into(),
+                            Value::native("go", |_i, _t, _a| Ok(Value::Undefined)),
+                        ),
+                        (
+                            "__crabby_get_state".into(),
+                            Value::native("state", move |_i, _t, _a| {
+                                Ok(state_getter.borrow().0.clone())
+                            }),
+                        ),
+                        (
+                            "__crabby_get_length".into(),
+                            Value::native("length", move |_i, _t, _a| {
+                                Ok(Value::Num(length_getter.borrow().1 as f64))
+                            }),
+                        ),
+                        ("scrollRestoration".into(), Value::Str("auto".into())),
+                        (
+                            "pushState".into(),
+                            Value::native("pushState", move |interp, _t, args| {
+                                apply_history(interp, &push_state, args, true)
+                            }),
+                        ),
+                        (
+                            "replaceState".into(),
+                            Value::native("replaceState", move |interp, _t, args| {
+                                apply_history(interp, &replace_state, args, false)
+                            }),
+                        ),
+                    ]),
+                );
+            }
         }
 
         let console_method = |level: &'static str| {
@@ -19046,12 +19273,19 @@ impl<'d> Interp<'d> {
         // ports, BroadcastChannel, structuredClone over the
         // shared clone graph. `MessagePort` itself is an
         // illegal constructor, per spec.
-        set("MessageChannel", ctor_object("MessageChannel", Vec::new()));
-        set("MessagePort", ctor_object("MessagePort", Vec::new()));
-        set(
-            "BroadcastChannel",
-            ctor_object("BroadcastChannel", Vec::new()),
-        );
+        if self.mobile_sandbox {
+            // No cross-context messaging in the mobile slice.
+            set("MessageChannel", Value::Undefined);
+            set("MessagePort", Value::Undefined);
+            set("BroadcastChannel", Value::Undefined);
+        } else {
+            set("MessageChannel", ctor_object("MessageChannel", Vec::new()));
+            set("MessagePort", ctor_object("MessagePort", Vec::new()));
+            set(
+                "BroadcastChannel",
+                ctor_object("BroadcastChannel", Vec::new()),
+            );
+        }
         set("MessageEvent", ctor_object("MessageEvent", Vec::new()));
         set(
             "structuredClone",
@@ -19061,7 +19295,7 @@ impl<'d> Interp<'d> {
         );
         set("onmessage", Value::Null);
         set("onmessageerror", Value::Null);
-        if matches!(self.realm, Realm::Page) {
+        if matches!(self.realm, Realm::Page) && !self.mobile_sandbox {
             // window.postMessage to this document. A service
             // worker global scope has no postMessage global.
             set(
@@ -19070,6 +19304,8 @@ impl<'d> Interp<'d> {
                     window_post_message(interp, args)
                 }),
             );
+        } else if self.mobile_sandbox {
+            set("postMessage", Value::Undefined);
         }
         set("Headers", ctor_object("Headers", Vec::new()));
         set("Response", ctor_object("Response", Vec::new()));
@@ -19146,8 +19382,15 @@ impl<'d> Interp<'d> {
             Value::native("alert", |interp, _t, args| {
                 // Bounded queue: a hostile page cannot grow
                 // memory with megabyte dialogs in a loop.
-                if interp.alerts.len() < 100 {
-                    let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                // Mobile slice shows no native dialog; the
+                // message is captured on the console channel.
+                let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                if interp.mobile_sandbox {
+                    interp.push_console(format!(
+                        "alert: {}",
+                        text.chars().take(4096).collect::<String>()
+                    ));
+                } else if interp.alerts.len() < 100 {
                     interp.alerts.push(text.chars().take(4096).collect());
                 }
                 Ok(Value::Undefined)
@@ -19172,7 +19415,9 @@ impl<'d> Interp<'d> {
                 timer_name,
                 Value::native(timer_name, |interp, _t, args| {
                     if let Some(callback) = args.first() {
-                        if matches!(callback, Value::Func(_) | Value::Native(_)) {
+                        if matches!(callback, Value::Func(_) | Value::Native(_))
+                            && (!interp.mobile_sandbox || interp.timers.len() < 256)
+                        {
                             interp.timers.push(callback.clone());
                         }
                     }
@@ -19227,20 +19472,30 @@ impl<'d> Interp<'d> {
         set(
             "confirm",
             Value::native("confirm", |interp, _t, args| {
-                interp.alerts.push(format!(
+                let message = format!(
                     "confirm: {} (answered Cancel - synchronous subset)",
                     args.first().map(|v| v.to_js_string()).unwrap_or_default()
-                ));
+                );
+                if interp.mobile_sandbox {
+                    interp.push_console(message);
+                } else if interp.alerts.len() < 100 {
+                    interp.alerts.push(message.chars().take(4096).collect());
+                }
                 Ok(Value::Bool(false))
             }),
         );
         set(
             "prompt",
             Value::native("prompt", |interp, _t, args| {
-                interp.alerts.push(format!(
+                let message = format!(
                     "prompt: {} (answered Cancel - synchronous subset)",
                     args.first().map(|v| v.to_js_string()).unwrap_or_default()
-                ));
+                );
+                if interp.mobile_sandbox {
+                    interp.push_console(message);
+                } else if interp.alerts.len() < 100 {
+                    interp.alerts.push(message.chars().take(4096).collect());
+                }
                 Ok(Value::Null)
             }),
         );
@@ -19389,6 +19644,15 @@ impl<'d> Interp<'d> {
         set(
             "fetch",
             Value::native("fetch", |interp, _t, args| {
+                if interp.mobile_sandbox {
+                    return Ok(rejected_promise(Value::obj(vec![
+                        ("name".into(), Value::Str("TypeError".into())),
+                        (
+                            "message".into(),
+                            Value::Str("fetch is disabled in the mobile JS sandbox".into()),
+                        ),
+                    ])));
+                }
                 // Synchronous fetch (labeled): the engine fetch is
                 // blocking, so the promise is already settled.
                 // Init is real: method/headers/body/redirect/
@@ -20319,20 +20583,29 @@ impl<'d> Interp<'d> {
         // profile); opaque origins get a per-load map.
         // sessionStorage is a separate per-load map retained
         // in the page runtime.
-        let origin = crate::storage::origin_for_url(&self.doc.source_url.clone());
-        set("localStorage", make_local_storage(origin));
-        set(
-            "sessionStorage",
-            make_session_storage(self.session_storage.clone()),
-        );
-        // Cache Storage exists in secure contexts in both
-        // realms (page + worker), partitioned by origin.
-        if sw::is_secure_context(&self.doc.source_url.clone()) {
-            if let Some(origin) = crate::storage::origin_for_url(&self.doc.source_url.clone()) {
-                set(
-                    "caches",
-                    cache_storage_object(&origin, &self.doc.base_url.clone()),
-                );
+        if self.mobile_sandbox {
+            // No storage or Cache Storage in the mobile slice:
+            // feature detection sees them absent, and no disk
+            // state is read or written for page scripts.
+            set("localStorage", Value::Undefined);
+            set("sessionStorage", Value::Undefined);
+            set("caches", Value::Undefined);
+        } else {
+            let origin = crate::storage::origin_for_url(&self.doc.source_url.clone());
+            set("localStorage", make_local_storage(origin));
+            set(
+                "sessionStorage",
+                make_session_storage(self.session_storage.clone()),
+            );
+            // Cache Storage exists in secure contexts in both
+            // realms (page + worker), partitioned by origin.
+            if sw::is_secure_context(&self.doc.source_url.clone()) {
+                if let Some(origin) = crate::storage::origin_for_url(&self.doc.source_url.clone()) {
+                    set(
+                        "caches",
+                        cache_storage_object(&origin, &self.doc.base_url.clone()),
+                    );
+                }
             }
         }
         if let Realm::Worker { scope, script_url } = self.realm.clone() {
@@ -20795,9 +21068,7 @@ impl SessionStorage {
     }
 }
 
-fn make_session_storage(
-    map: std::rc::Rc<std::cell::RefCell<SessionStorage>>,
-) -> Value {
+fn make_session_storage(map: std::rc::Rc<std::cell::RefCell<SessionStorage>>) -> Value {
     let (m1, m2, m3, m4, m5) = (map.clone(), map.clone(), map.clone(), map.clone(), map);
     storage_object(
         move |key| m1.borrow().map.get(key).cloned(),
@@ -20834,7 +21105,12 @@ fn object_keys(value: Option<&Value>) -> JsResult<Vec<String>> {
     match value {
         Some(Value::Object(pairs)) => {
             let pairs = pairs.borrow();
-            if pairs.iter().filter(|(k, _)| !k.starts_with("__crabby")).count() > MAX_ARRAY {
+            if pairs
+                .iter()
+                .filter(|(k, _)| !k.starts_with("__crabby"))
+                .count()
+                > MAX_ARRAY
+            {
                 return Err(object_result_cap_error());
             }
             Ok(pairs
@@ -20852,7 +21128,12 @@ fn object_keys(value: Option<&Value>) -> JsResult<Vec<String>> {
         }
         Some(other) => match collection_props(other) {
             Some(props) => {
-                if props.iter().filter(|(k, _)| !k.starts_with("__crabby")).count() > MAX_ARRAY {
+                if props
+                    .iter()
+                    .filter(|(k, _)| !k.starts_with("__crabby"))
+                    .count()
+                    > MAX_ARRAY
+                {
                     return Err(object_result_cap_error());
                 }
                 Ok(props
@@ -20905,7 +21186,12 @@ fn object_values(value: Option<&Value>) -> JsResult<Vec<Value>> {
     match value {
         Some(Value::Object(pairs)) => {
             let pairs = pairs.borrow();
-            if pairs.iter().filter(|(k, _)| !k.starts_with("__crabby")).count() > MAX_ARRAY {
+            if pairs
+                .iter()
+                .filter(|(k, _)| !k.starts_with("__crabby"))
+                .count()
+                > MAX_ARRAY
+            {
                 return Err(object_result_cap_error());
             }
             Ok(pairs
@@ -20923,7 +21209,12 @@ fn object_values(value: Option<&Value>) -> JsResult<Vec<Value>> {
         }
         Some(other) => match collection_props(other) {
             Some(props) => {
-                if props.iter().filter(|(k, _)| !k.starts_with("__crabby")).count() > MAX_ARRAY {
+                if props
+                    .iter()
+                    .filter(|(k, _)| !k.starts_with("__crabby"))
+                    .count()
+                    > MAX_ARRAY
+                {
                     return Err(object_result_cap_error());
                 }
                 Ok(props
@@ -21058,6 +21349,285 @@ fn collect_scripts(el: &Element, out: &mut Vec<ScriptTag>) {
             collect_scripts(child, out);
         }
     }
+}
+
+fn is_classic_script_type(type_attr: &str) -> bool {
+    matches!(
+        type_attr,
+        "" | "text/javascript"
+            | "application/javascript"
+            | "text/ecmascript"
+            | "application/ecmascript"
+    )
+}
+
+fn is_http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+/// External classic scripts the Android shell should fetch for
+/// the mobile slice, in document order. Modules and non-JS
+/// script types are not planned; CSP script-src/mixed-content
+/// and the http/https allowlist gate the plan itself, so the
+/// shell is never asked to fetch a script CSP would refuse.
+/// The runner re-checks everything against the final URL.
+pub fn mobile_script_plan(
+    doc: &Document,
+    limits: MobileScriptLimits,
+) -> Vec<MobileScriptPlanEntry> {
+    if !doc.csp.scripts_allowed() {
+        return Vec::new();
+    }
+    let mut scripts = Vec::new();
+    collect_scripts(&doc.root, &mut scripts);
+    let mut plan = Vec::new();
+    for (index, script) in scripts.iter().enumerate() {
+        if plan.len() >= limits.max_scripts {
+            break;
+        }
+        if !is_classic_script_type(&script.type_attr) {
+            continue;
+        }
+        let Some(src) = &script.src else { continue };
+        if src.trim().is_empty() {
+            continue;
+        }
+        let Some(resolved) = resolve_url(&doc.base_url, src) else {
+            continue;
+        };
+        let resolved = hsts_upgraded_url(&resolved);
+        if !is_http_url(&resolved) {
+            continue;
+        }
+        let Ok(url) = doc.csp.check_load(
+            ResourceKind::ScriptElem,
+            &doc.source_url,
+            &resolved,
+            script.nonce.as_deref(),
+        ) else {
+            continue;
+        };
+        if !is_http_url(&url) {
+            continue;
+        }
+        plan.push(MobileScriptPlanEntry { index, url });
+    }
+    plan
+}
+
+/// Run the Android first-slice script profile: inline classic
+/// scripts plus shell-supplied external classic scripts, in
+/// document order with shared globals, under tight script
+/// count/size/step/time caps. One script failing never stops
+/// later scripts. Scripts get DOM/document/window, console,
+/// timers, promises and events, but no JS-initiated network,
+/// storage, cookies, service worker, dialogs, history or
+/// navigation (see `mobile_sandbox` in `install_globals` and
+/// the property guards). DOMContentLoaded/load and a bounded
+/// microtask/timer drain run before returning, so common
+/// render-on-load scripts are reflected in the document the
+/// reader then extracts. This runner never fetches: external
+/// code arrives only through `external`, fetched by the shell
+/// under its own policy.
+pub fn run_document_scripts_mobile(
+    doc: &mut Document,
+    external: &[MobileExternalScript],
+    limits: MobileScriptLimits,
+) -> ScriptReport {
+    let mut scripts = Vec::new();
+    collect_scripts(&doc.root.clone(), &mut scripts);
+    let mut report = ScriptReport::default();
+    let mut interp = Interp::new_mobile(doc, limits);
+    let mut attempted = 0usize;
+    let mut total_bytes = 0usize;
+    let mut deadline_reported = false;
+
+    for (index, script) in scripts.iter().enumerate() {
+        if !is_classic_script_type(&script.type_attr) {
+            // Modules/dynamic import are a later slice; other
+            // types (JSON, templates) are not executable JS.
+            report.skipped += 1;
+            if script.type_attr == "module" {
+                report
+                    .errors
+                    .push("module scripts are not in the mobile JS slice yet".into());
+            }
+            continue;
+        }
+        if attempted >= limits.max_scripts {
+            report.skipped += 1;
+            continue;
+        }
+        if let Err(error) = interp.check_deadline() {
+            report.skipped += 1;
+            if !deadline_reported {
+                report.errors.push(error);
+                deadline_reported = true;
+            }
+            continue;
+        }
+        if !interp.doc.csp.scripts_allowed() {
+            report.skipped += 1;
+            report.errors.push(
+                "Content Security Policy sandbox blocked script execution (no allow-scripts)"
+                    .into(),
+            );
+            continue;
+        }
+
+        let code: String = match &script.src {
+            Some(src) => {
+                if src.trim().is_empty() {
+                    report.skipped += 1;
+                    continue;
+                }
+                let Some(supplied) = external.iter().find(|entry| entry.index == index) else {
+                    report.failed += 1;
+                    report
+                        .errors
+                        .push(format!("external script {src}: not fetched by the shell"));
+                    attempted += 1;
+                    continue;
+                };
+                if let Some(error) = &supplied.error {
+                    report.failed += 1;
+                    report
+                        .errors
+                        .push(format!("external script {src}: {error}"));
+                    attempted += 1;
+                    continue;
+                }
+                if !is_http_url(&supplied.final_url) {
+                    report.skipped += 1;
+                    report.errors.push(format!(
+                        "external script {src}: blocked non-http(s) final URL"
+                    ));
+                    attempted += 1;
+                    continue;
+                }
+                // CSP re-faces the final (post-redirect) URL.
+                if let Err(error) = interp.doc.csp.check_load(
+                    ResourceKind::ScriptElem,
+                    &interp.doc.source_url.clone(),
+                    &supplied.final_url,
+                    script.nonce.as_deref(),
+                ) {
+                    report.skipped += 1;
+                    report.errors.push(error);
+                    attempted += 1;
+                    continue;
+                }
+                if let Some(reason) = nosniff_block(&supplied.headers, NosniffKind::Script) {
+                    report.skipped += 1;
+                    report
+                        .errors
+                        .push(format!("external script {src}: {reason}"));
+                    attempted += 1;
+                    continue;
+                }
+                if let Some(reason) = interp.doc.embedding_block_for(
+                    &supplied.final_url,
+                    &supplied.headers,
+                    EmbedMode::NoCors,
+                ) {
+                    report.skipped += 1;
+                    report
+                        .errors
+                        .push(format!("external script {src}: {reason}"));
+                    attempted += 1;
+                    continue;
+                }
+                if supplied.bytes.len() > limits.max_script_bytes
+                    || total_bytes.saturating_add(supplied.bytes.len())
+                        > limits.max_total_script_bytes
+                {
+                    report.skipped += 1;
+                    report.errors.push(format!(
+                        "external script {src}: over the mobile script size cap"
+                    ));
+                    attempted += 1;
+                    continue;
+                }
+                if let Some(integrity) = &script.integrity {
+                    if let Err(error) =
+                        crate::web_security::verify_integrity(integrity, &supplied.bytes)
+                    {
+                        report.skipped += 1;
+                        report
+                            .errors
+                            .push(format!("external script {src}: {error}"));
+                        attempted += 1;
+                        continue;
+                    }
+                }
+                total_bytes += supplied.bytes.len();
+                String::from_utf8_lossy(&supplied.bytes).into_owned()
+            }
+            None => {
+                if !interp.doc.csp.allows_inline(
+                    ResourceKind::ScriptElem,
+                    script.nonce.as_deref(),
+                    &script.code,
+                ) {
+                    report.skipped += 1;
+                    report
+                        .errors
+                        .push("Content Security Policy blocked inline script".into());
+                    attempted += 1;
+                    continue;
+                }
+                if script.code.len() > limits.max_script_bytes
+                    || total_bytes.saturating_add(script.code.len()) > limits.max_total_script_bytes
+                {
+                    report.skipped += 1;
+                    report
+                        .errors
+                        .push("inline script over the mobile script size cap".into());
+                    attempted += 1;
+                    continue;
+                }
+                total_bytes += script.code.len();
+                script.code.clone()
+            }
+        };
+        if code.trim().is_empty() {
+            continue;
+        }
+        attempted += 1;
+        interp.reset_step_budget();
+        match interp.run_source(&code) {
+            Ok(()) => report.ran += 1,
+            Err(error) => {
+                report.failed += 1;
+                report.errors.push(error);
+            }
+        }
+    }
+
+    interp.reset_step_budget();
+    let load_errors = interp.finish_load();
+    report.errors.extend(load_errors);
+    report.console = interp.console.clone();
+    report.alerts = interp.alerts.len();
+    report.alert_messages = interp.alerts.clone();
+    report.listeners = interp.listener_count();
+    // Navigation is disabled in this profile; report it as
+    // absent even if a future surface records a request.
+    report.navigation = None;
+
+    if let Some(title_el) = doc.root.find_first("title") {
+        let title = collapse_ws(&title_el.text_content());
+        if !title.is_empty() {
+            doc.title = title;
+        }
+    }
+    doc.image_count = doc.root.count_tag("img");
+    doc.notes.retain(|note| !note.contains("script(s)"));
+    if let Some(note) = report.banner_note() {
+        doc.notes.insert(0, note);
+    }
+    report
 }
 
 /// Run every script in the document (inline + external `src=`,
@@ -23335,10 +23905,7 @@ fn data_view_method(this: Value, name: &str) -> Option<JsResult<Value>> {
         let at = to_length_arg(args.first());
         // Compare in f64 before casting: a huge `at` saturates
         // `as usize` and the addition then wraps.
-        if at < 0.0
-            || view_length < kind.bytes()
-            || at > (view_length - kind.bytes()) as f64
-        {
+        if at < 0.0 || view_length < kind.bytes() || at > (view_length - kind.bytes()) as f64 {
             return Err(throw_error(
                 "RangeError",
                 "offset is outside the bounds of the DataView".into(),
@@ -25251,8 +25818,7 @@ mod tests {
         // Direct import load (the graph path, past the entry
         // script gate) fails by name without network.
         let mut interp = Interp::new(&mut doc);
-        let err = match interp.load_module("https://invalid.example/m.js", "https://example.com/")
-        {
+        let err = match interp.load_module("https://invalid.example/m.js", "https://example.com/") {
             Ok(_) => panic!("module load past budget must fail"),
             Err(e) => e,
         };
@@ -30519,5 +31085,233 @@ mod tests {
         assert_eq!(report.failed, 0, "{:?}", report.errors);
         let text = doc.plain_text();
         assert!(text.contains("9|-é-x-|-é|\u{fffd}AB|\u{fffd}CD"), "{text}");
+    }
+
+    fn run_mobile(
+        html: &str,
+        external: &[MobileExternalScript],
+        limits: MobileScriptLimits,
+    ) -> (Document, ScriptReport) {
+        let mut doc = parse_html(html, "https://example.com/page.html");
+        let report = run_document_scripts_mobile(&mut doc, external, limits);
+        (doc, report)
+    }
+
+    #[test]
+    fn mobile_inline_external_dom_console_and_load_events() {
+        let html = "<html><head><title>Before</title>\
+            <script src=\"/lib.js\"></script></head><body>\
+            <h1 id=\"h\">before</h1><p id=\"p\">old</p>\
+            <script>document.title = window.__libTitle;\
+              document.getElementById('h').textContent = window.__libText;\
+              addEventListener('DOMContentLoaded', () => {\
+                const el = document.createElement('p');\
+                el.textContent = 'loaded content';\
+                document.body.appendChild(el);\
+              });\
+              setTimeout(() => {\
+                document.getElementById('p').textContent = 'timer content';\
+              }, 0);\
+              console.log('mobile console ready');</script></body></html>";
+        let mut doc = parse_html(html, "https://example.com/page.html");
+        let plan = mobile_script_plan(&doc, MobileScriptLimits::default());
+        assert_eq!(
+            plan,
+            vec![MobileScriptPlanEntry {
+                index: 0,
+                url: "https://example.com/lib.js".into()
+            }]
+        );
+        let external = vec![MobileExternalScript {
+            index: 0,
+            final_url: "https://example.com/lib.js".into(),
+            bytes: b"window.__libTitle = 'After'; window.__libText = 'external ran';".to_vec(),
+            error: None,
+            headers: vec![("content-type".into(), "text/javascript".into())],
+        }];
+        let report =
+            run_document_scripts_mobile(&mut doc, &external, MobileScriptLimits::default());
+        assert_eq!(report.ran, 2, "{:?}", report.errors);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert_eq!(doc.title, "After");
+        let text = doc.plain_text();
+        assert!(text.contains("external ran"), "{text}");
+        assert!(text.contains("loaded content"), "{text}");
+        assert!(text.contains("timer content"), "{text}");
+        assert!(
+            report
+                .console
+                .iter()
+                .any(|line| line.contains("mobile console ready")),
+            "{:?}",
+            report.console
+        );
+    }
+
+    #[test]
+    fn mobile_sandbox_has_no_network_storage_cookie_or_navigation() {
+        let html = page(
+            r#"
+            const out = [];
+            out.push(typeof localStorage, typeof sessionStorage, typeof caches);
+            out.push(typeof BroadcastChannel, typeof MessageChannel, typeof postMessage);
+            out.push('serviceWorker' in navigator, navigator.cookieEnabled);
+            document.cookie = 'session=secret';
+            out.push(JSON.stringify(document.cookie));
+            location.href = 'https://evil.example/';
+            location.assign('https://evil.example/2');
+            window.location = 'https://evil.example/3';
+            history.pushState({}, '', '/rewritten');
+            out.push(location.pathname);
+            fetch('https://evil.example/data')
+              .then(() => out.push('fetch-allowed'))
+              .catch((e) => out.push('fetch-blocked:' + e.name));
+            import('https://evil.example/mod.js')
+              .then(() => out.push('import-allowed'))
+              .catch((e) => out.push('import-blocked:' + e.name));
+            alert('hello dialog');
+            setTimeout(() => {
+              document.getElementById('h').textContent = out.join('|');
+            }, 0);
+            "#,
+        );
+        let (doc, report) = run_mobile(&html, &[], MobileScriptLimits::default());
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert_eq!(report.navigation, None);
+        assert_eq!(report.alerts, 0);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "undefined|undefined|undefined|undefined|undefined|undefined|false|false|\"\"|/page.html|fetch-blocked:TypeError|import-blocked:TypeError"
+            ),
+            "{text}"
+        );
+        assert!(
+            report
+                .console
+                .iter()
+                .any(|line| line.contains("alert: hello dialog")),
+            "{:?}",
+            report.console
+        );
+    }
+
+    #[test]
+    fn mobile_error_isolation_and_caps() {
+        // Error isolation: first script throws, second still runs.
+        let html = "<body><p id=\"x\">a</p>\
+            <script>missingFunction();</script>\
+            <script>document.getElementById('x').textContent = 'recovered';</script></body>";
+        let (doc, report) = run_mobile(html, &[], MobileScriptLimits::default());
+        assert_eq!(report.ran, 1);
+        assert_eq!(report.failed, 1);
+        assert!(doc.plain_text().contains("recovered"));
+
+        // Script-count cap.
+        let mut many = String::from("<body><p id=\"x\">a</p>");
+        for i in 0..5 {
+            many.push_str(&format!(
+                "<script>document.getElementById('x').textContent = 'run{i}';</script>"
+            ));
+        }
+        many.push_str("</body>");
+        let limits = MobileScriptLimits {
+            max_scripts: 2,
+            ..MobileScriptLimits::default()
+        };
+        let (doc, report) = run_mobile(&many, &[], limits);
+        assert_eq!(report.ran, 2, "{:?}", report.errors);
+        assert_eq!(report.skipped, 3);
+        assert!(doc.plain_text().contains("run1"));
+
+        // Per-script size cap.
+        let big = format!(
+            "<body><p id=\"x\">a</p><script>{}</script></body>",
+            "x".repeat(2048)
+        );
+        let limits = MobileScriptLimits {
+            max_script_bytes: 1024,
+            ..MobileScriptLimits::default()
+        };
+        let (_doc, report) = run_mobile(&big, &[], limits);
+        assert_eq!(report.ran, 0);
+        assert_eq!(report.skipped, 1);
+
+        // Step cap: an infinite loop fails closed and the
+        // following script still runs.
+        let html = "<body><p id=\"x\">a</p>\
+            <script>while (true) {}</script>\
+            <script>document.getElementById('x').textContent = 'after loop';</script></body>";
+        let limits = MobileScriptLimits {
+            max_steps: 10_000,
+            deadline_ms: 5_000,
+            ..MobileScriptLimits::default()
+        };
+        let (doc, report) = run_mobile(html, &[], limits);
+        assert_eq!(report.failed, 1, "{:?}", report.errors);
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        assert!(doc.plain_text().contains("after loop"));
+    }
+
+    #[test]
+    fn mobile_deadline_and_module_skip() {
+        let html = "<body><p id=\"x\">a</p>\
+            <script type=\"module\">document.getElementById('x').textContent = 'module';</script>\
+            <script>while (true) {}</script></body>";
+        let limits = MobileScriptLimits {
+            max_steps: u64::MAX,
+            deadline_ms: 50,
+            ..MobileScriptLimits::default()
+        };
+        let started = std::time::Instant::now();
+        let (doc, report) = run_mobile(html, &[], limits);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "deadline did not bound execution: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(report.skipped, 1, "{:?}", report.errors);
+        assert_eq!(report.failed, 1, "{:?}", report.errors);
+        assert!(!doc.plain_text().contains("module"));
+    }
+
+    #[test]
+    fn mobile_csp_and_sri_gate_external_scripts() {
+        // CSP script-src 'none' plans nothing and runs nothing.
+        let html = "<html><head><meta http-equiv=\"Content-Security-Policy\" \
+            content=\"script-src 'none'\"></head><body><p id=\"x\">a</p>\
+            <script src=\"/a.js\"></script>\
+            <script>document.getElementById('x').textContent = 'inline ran';</script>\
+            </body></html>";
+        let doc = parse_html(html, "https://example.com/page.html");
+        assert!(mobile_script_plan(&doc, MobileScriptLimits::default()).is_empty());
+        let (doc, report) = run_mobile(html, &[], MobileScriptLimits::default());
+        assert_eq!(report.ran, 0, "{:?}", report.errors);
+        assert!(!doc.plain_text().contains("inline ran"));
+
+        // SRI mismatch: supplied bytes must not execute.
+        let html = "<body><p id=\"x\">a</p>\
+            <script src=\"/a.js\" integrity=\"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"></script>\
+            </body>";
+        let external = vec![MobileExternalScript {
+            index: 0,
+            final_url: "https://example.com/a.js".into(),
+            bytes: b"document.getElementById('x').textContent = 'sri bypass';".to_vec(),
+            error: None,
+            headers: Vec::new(),
+        }];
+        let (doc, report) = run_mobile(html, &external, MobileScriptLimits::default());
+        assert_eq!(report.ran, 0, "{:?}", report.errors);
+        assert_eq!(report.skipped, 1);
+        assert!(!doc.plain_text().contains("sri bypass"));
+
+        // Missing supplied external script is a counted failure,
+        // and a later inline script still runs.
+        let html = "<body><p id=\"x\">a</p><script src=\"/missing.js\"></script>\
+            <script>document.getElementById('x').textContent = 'still ran';</script></body>";
+        let (doc, report) = run_mobile(html, &[], MobileScriptLimits::default());
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.ran, 1);
+        assert!(doc.plain_text().contains("still ran"));
     }
 }

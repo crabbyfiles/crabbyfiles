@@ -32,8 +32,11 @@ import kotlin.concurrent.thread
  * Native Android feel (framework Material theme, Material You
  * dynamic color on Android 12+, regular black dark surfaces),
  * own pure-Rust engine underneath (JNI reader extraction).
- * Honest limit, shown in-app: pages render as a reader view;
- * JavaScript and full CSS layout are not on Android yet.
+ * Honest limit, shown in-app: pages render as a reader view.
+ * A bounded slice of Crabby's own JavaScript runs before
+ * extraction (inline + shell-fetched external classic scripts;
+ * no script network/storage/cookies/navigation, no modules);
+ * full CSS layout is not on Android yet.
  * No WebView, no telemetry, no account.
  */
 class MainActivity : Activity() {
@@ -380,9 +383,11 @@ class MainActivity : Activity() {
         content.addView(heading("Crabby Browser", 30f))
         content.addView(bodyText(
             "Your own Rust engine, now on Android. No WebView, no telemetry, no account.\n\n" +
-                "First slice: pages open in a clean reader view. JavaScript and full " +
-                "page layout are coming — they are not here yet, and this app will not " +
-                "pretend otherwise."
+                "Pages open in a clean reader view. A bounded slice of Crabby's own " +
+                "JavaScript runs first (inline and external classic scripts, strict " +
+                "caps, no script network or storage), so script-driven titles and " +
+                "text show up. Full page layout and module scripts are not here yet, " +
+                "and this app will not pretend otherwise."
         ))
         val bookmarks = (prefs().getStringSet(KEY_BOOKMARKS, emptySet()) ?: emptySet()).sorted()
         if (bookmarks.isNotEmpty()) {
@@ -409,13 +414,18 @@ class MainActivity : Activity() {
         title: String,
         body: String,
         links: List<Pair<String, String>>,
-        insecure: Boolean = false
+        insecure: Boolean = false,
+        scriptNote: String? = null,
+        consoleLines: List<String> = emptyList()
     ) {
         content.removeAllViews()
         if (insecure) {
             content.addView(bodyText("⚠ Not secure — this page was loaded over http."))
         }
         content.addView(heading(title, 26f))
+        if (scriptNote != null) {
+            content.addView(bodyText(scriptNote))
+        }
         body.split("\n\n").filter { it.isNotBlank() }.forEach { block ->
             when {
                 block.startsWith("# ") -> content.addView(heading(block.drop(2), 24f))
@@ -427,6 +437,12 @@ class MainActivity : Activity() {
         if (links.isNotEmpty()) {
             content.addView(heading("Links", 20f))
             links.forEach { (text, url) -> content.addView(linkRow(text, url, confirmRisky = true)) }
+        }
+        if (consoleLines.isNotEmpty()) {
+            content.addView(heading("Script console", 20f))
+            consoleLines.take(10).forEach { line ->
+                content.addView(bodyText(line.take(300)))
+            }
         }
         scroll.scrollTo(0, 0)
     }
@@ -499,18 +515,27 @@ class MainActivity : Activity() {
         progress.visibility = View.VISIBLE
         showMessage("Loading…", url)
         thread(name = "crabby-fetch") {
-            // Fetch AND reader extraction run off the UI thread:
-            // parsing a real page on the UI thread froze the app
-            // (ANR / "keeps stopping" on device). Any failure in
-            // either step becomes an error page, never a crash.
+            // Fetch, script fetching AND reader extraction run
+            // off the UI thread: parsing a real page on the UI
+            // thread froze the app (ANR / "keeps stopping" on
+            // device). Any failure in any step becomes an error
+            // page, never a crash. One total deadline covers
+            // the page fetch and every external script fetch.
+            val deadlineNanos = System.nanoTime() + TOTAL_DEADLINE_MS * 1_000_000L
             val result = try {
-                fetch(url, allowPrivate)
+                fetch(url, allowPrivate, deadlineNanos)
             } catch (e: Throwable) {
                 FetchResult.Err("${e.javaClass.simpleName}: ${e.message}")
             }
             val extracted = if (result is FetchResult.Ok) {
                 try {
-                    NativeEngine.reader(result.finalUrl, result.html)
+                    val plan = NativeEngine.scriptPlan(
+                        result.finalUrl, result.headers, result.html
+                    ) ?: emptyList()
+                    val external = fetchScripts(plan, result, deadlineNanos, generation)
+                    NativeEngine.readerWithScripts(
+                        result.finalUrl, result.headers, result.html, external
+                    ) ?: NativeEngine.reader(result.finalUrl, result.html)
                 } catch (_: Throwable) {
                     null
                 }
@@ -538,20 +563,40 @@ class MainActivity : Activity() {
                             val head = parts[0]
                             val title = head.substringBefore("\n")
                             val body = head.substringAfter("\n", "")
-                            val links = (parts.getOrNull(1) ?: "")
+                            val tail = (parts.getOrNull(1) ?: "")
+                                .split("\n\u0001SCRIPTS\u0001\n", limit = 2)
+                            val links = tail[0]
                                 .lines().filter { it.contains('\t') }
                                 .map { it.substringBefore('\t') to it.substringAfter('\t') }
+                            val reportLines = (tail.getOrNull(1) ?: "").lines()
+                            val counts = reportLines.firstOrNull()
+                                ?.split('\t')?.mapNotNull { it.toIntOrNull() }
+                                ?: emptyList()
+                            val scriptNote = if (counts.size == 3 &&
+                                counts.sum() > 0
+                            ) {
+                                "Scripts: ${counts[0]} ran, ${counts[1]} failed, " +
+                                    "${counts[2]} skipped — bounded mobile JavaScript " +
+                                    "(no script network or storage)."
+                            } else null
+                            val consoleLines = reportLines.drop(1)
+                                .filter { it.startsWith("console\t") }
+                                .map { it.substringAfter('\t') }
                             tabs[tabIndex].title = title
                             if (body.isBlank()) {
                                 showMessage(
                                     title,
-                                    "This page gave the reader engine no readable text. " +
-                                        "It likely needs JavaScript, which is not on " +
-                                        "Android yet."
+                                    "This page gave the reader engine no readable text, " +
+                                        "even after the bounded mobile JavaScript slice. " +
+                                        "It likely needs fuller JavaScript or page " +
+                                        "layout than Android has yet." +
+                                        if (scriptNote != null) "\n\n$scriptNote" else ""
                                 )
                             } else showReader(
                                 title, body, links,
-                                insecure = result.finalUrl.startsWith("http://")
+                                insecure = result.finalUrl.startsWith("http://"),
+                                scriptNote = scriptNote,
+                                consoleLines = consoleLines
                             )
                         }
                     }
@@ -562,8 +607,22 @@ class MainActivity : Activity() {
     }
 
     private sealed class FetchResult {
-        data class Ok(val finalUrl: String, val html: String) : FetchResult()
+        data class Ok(
+            val finalUrl: String,
+            val html: String,
+            val headers: List<Pair<String, String>>
+        ) : FetchResult()
         data class Err(val message: String) : FetchResult()
+    }
+
+    private sealed class BytesResult {
+        data class Ok(
+            val finalUrl: String,
+            val bytes: ByteArray,
+            val headers: List<Pair<String, String>>,
+            val contentType: String?
+        ) : BytesResult()
+        data class Err(val message: String) : BytesResult()
     }
 
     private fun isHttpScheme(scheme: String?): Boolean =
@@ -642,41 +701,47 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Bounded fetch: http/https allowlist on the initial URL and
-     * every redirect hop, 2 MiB cap, 30 s total deadline (not just
-     * per-read), <=6 requests. Redirect policy: public -> private
-     * is blocked, https -> http downgrade is blocked (type the
-     * http address manually to accept cleartext, with the
-     * not-secure banner). [allowPrivate] is true only for
-     * user-typed/confirmed navigation.
+     * Bounded fetch shared by the page and its external
+     * scripts: http/https allowlist on the initial URL and
+     * every redirect hop, byte cap, shared total deadline
+     * (not just per-read), <=6 requests. Redirect policy:
+     * public -> private is blocked, https -> http downgrade
+     * is blocked. [allowPrivate] is true only for
+     * user-typed/confirmed navigation, or for scripts of a
+     * page that itself is on a private/local address.
      */
-    private fun fetch(url: String, allowPrivate: Boolean): FetchResult {
+    private fun fetchBytes(
+        url: String,
+        allowPrivate: Boolean,
+        deadlineNanos: Long,
+        maxBytes: Int,
+        accept: String
+    ): BytesResult {
         var currentUrl = url
-        val deadlineNanos = System.nanoTime() + TOTAL_DEADLINE_MS * 1_000_000L
         fun remainingMs(): Long =
             ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(0)
         repeat(6) { hop ->
             val parsed = try {
                 URL(currentUrl)
             } catch (e: Exception) {
-                return FetchResult.Err("Bad address: ${e.message}")
+                return BytesResult.Err("Bad address: ${e.message}")
             }
             if (!isHttpScheme(parsed.protocol)) {
-                return FetchResult.Err("Blocked non-http(s) address: ${parsed.protocol}")
+                return BytesResult.Err("Blocked non-http(s) address: ${parsed.protocol}")
             }
             val privateTarget = isPrivateHost(parsed.host) ||
                 (!allowPrivate && resolvesPrivate(parsed.host))
             if (privateTarget && !allowPrivate) {
-                return FetchResult.Err(
+                return BytesResult.Err(
                     "Blocked: ${parsed.host} is a private/local address. " +
                         "Type the address yourself if you meant to open it."
                 )
             }
-            if (remainingMs() <= 0) return FetchResult.Err("Timed out loading page.")
+            if (remainingMs() <= 0) return BytesResult.Err("Timed out loading page.")
             val conn = try {
                 parsed.openConnection() as HttpURLConnection
             } catch (e: Exception) {
-                return FetchResult.Err("Bad address: ${e.message}")
+                return BytesResult.Err("Bad address: ${e.message}")
             }
             try {
                 val timeout = minOf(PER_READ_TIMEOUT_MS, remainingMs()).toInt()
@@ -691,25 +756,25 @@ class MainActivity : Activity() {
                     "User-Agent",
                     "Mozilla/5.0 (Linux; Android ${Build.VERSION.RELEASE}; " +
                         "${Build.MODEL}) AppleWebKit/537.36 (KHTML, like Gecko) " +
-                        "Chrome/131.0.0.0 Mobile Safari/537.36 CrabbyBrowser/0.2"
+                        "Chrome/131.0.0.0 Mobile Safari/537.36 CrabbyBrowser/0.3"
                 )
-                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml")
+                conn.setRequestProperty("Accept", accept)
                 val code = conn.responseCode
                 if (code in intArrayOf(301, 302, 303, 307, 308)) {
                     val loc = conn.getHeaderField("Location")
-                        ?: return FetchResult.Err("Redirect without a destination (HTTP $code).")
+                        ?: return BytesResult.Err("Redirect without a destination (HTTP $code).")
                     val next = try {
                         URL(parsed, loc)
                     } catch (_: Exception) {
-                        return FetchResult.Err("Redirect to a bad address.")
+                        return BytesResult.Err("Redirect to a bad address.")
                     }
                     if (!isHttpScheme(next.protocol)) {
-                        return FetchResult.Err(
+                        return BytesResult.Err(
                             "Blocked redirect to non-http(s) address: ${next.protocol}"
                         )
                     }
                     if (parsed.protocol == "https" && next.protocol == "http") {
-                        return FetchResult.Err(
+                        return BytesResult.Err(
                             "Blocked https-to-http downgrade redirect. " +
                                 "Type the http address yourself to accept cleartext."
                         )
@@ -724,7 +789,7 @@ class MainActivity : Activity() {
                     if (!currentPrivate &&
                         (isPrivateHost(next.host) || resolvesPrivate(next.host))
                     ) {
-                        return FetchResult.Err(
+                        return BytesResult.Err(
                             "Blocked redirect from a public page to a " +
                                 "private/local address (${next.host})."
                         )
@@ -732,19 +797,14 @@ class MainActivity : Activity() {
                     currentUrl = next.toString()
                     return@repeat
                 }
-                if (code !in 200..299) return FetchResult.Err("HTTP $code from $currentUrl")
-                val type = conn.contentType?.substringBefore(';')?.trim()?.lowercase()
-                if (type != null && type.isNotEmpty() &&
-                    type !in setOf("text/html", "application/xhtml+xml", "text/plain")
-                ) {
-                    return FetchResult.Err("Unsupported content type: $type")
-                }
+                if (code !in 200..299) return BytesResult.Err("HTTP $code from $currentUrl")
+                val headers = securityHeaders(conn)
                 val bytes = conn.inputStream.use { input ->
-                    val buf = ByteArray(MAX_FETCH_BYTES + 1)
+                    val buf = ByteArray(maxBytes + 1)
                     var total = 0
-                    while (total <= MAX_FETCH_BYTES) {
+                    while (total <= maxBytes) {
                         if (remainingMs() <= 0) {
-                            return FetchResult.Err("Timed out loading page.")
+                            return BytesResult.Err("Timed out loading page.")
                         }
                         // Re-clamp per read so a drip-feed cannot block
                         // one final read past the total deadline.
@@ -754,26 +814,141 @@ class MainActivity : Activity() {
                         if (n < 0) break
                         total += n
                     }
-                    if (total > MAX_FETCH_BYTES) {
-                        return FetchResult.Err("Page is larger than 2 MiB; refused.")
+                    if (total > maxBytes) {
+                        return BytesResult.Err(
+                            "Response is larger than ${maxBytes / 1024} KiB; refused."
+                        )
                     }
                     buf.copyOf(total)
                 }
-                val charset = conn.contentType
-                    ?.substringAfter("charset=", "")?.trim()?.ifEmpty { null } ?: "UTF-8"
-                val html = try {
-                    String(bytes, charset(charset))
-                } catch (_: Exception) {
-                    String(bytes, Charsets.UTF_8)
-                }
-                return FetchResult.Ok(currentUrl, html)
+                return BytesResult.Ok(currentUrl, bytes, headers, conn.contentType)
             } catch (e: Exception) {
-                return FetchResult.Err("${e.javaClass.simpleName}: ${e.message}")
+                return BytesResult.Err("${e.javaClass.simpleName}: ${e.message}")
             } finally {
                 conn.disconnect()
             }
         }
-        return FetchResult.Err("Too many redirects.")
+        return BytesResult.Err("Too many redirects.")
+    }
+
+    /** Response headers Rust needs for CSP/security policy and
+     *  script nosniff/embedding gates. Everything else (cookies
+     *  included) stays in the shell and is never passed on. */
+    private fun securityHeaders(conn: HttpURLConnection): List<Pair<String, String>> {
+        val wanted = setOf(
+            "content-security-policy",
+            "referrer-policy",
+            "cross-origin-opener-policy",
+            "cross-origin-embedder-policy",
+            "cross-origin-resource-policy",
+            "permissions-policy",
+            "x-frame-options",
+            "x-content-type-options",
+            "content-type"
+        )
+        val out = mutableListOf<Pair<String, String>>()
+        conn.headerFields.forEach { (name, values) ->
+            val lower = name?.lowercase() ?: return@forEach
+            if (lower in wanted) {
+                values.forEach { value -> out.add(lower to value) }
+            }
+        }
+        return out.take(32)
+    }
+
+    private fun fetch(
+        url: String,
+        allowPrivate: Boolean,
+        deadlineNanos: Long
+    ): FetchResult =
+        when (val result = fetchBytes(
+            url, allowPrivate, deadlineNanos, MAX_FETCH_BYTES,
+            "text/html,application/xhtml+xml"
+        )) {
+            is BytesResult.Err -> FetchResult.Err(result.message)
+            is BytesResult.Ok -> {
+                val type = result.contentType?.substringBefore(';')?.trim()?.lowercase()
+                if (type != null && type.isNotEmpty() &&
+                    type !in setOf("text/html", "application/xhtml+xml", "text/plain")
+                ) {
+                    FetchResult.Err("Unsupported content type: $type")
+                } else {
+                    val charset = result.contentType
+                        ?.substringAfter("charset=", "")?.trim()?.ifEmpty { null } ?: "UTF-8"
+                    val html = try {
+                        String(result.bytes, charset(charset))
+                    } catch (_: Exception) {
+                        String(result.bytes, Charsets.UTF_8)
+                    }
+                    FetchResult.Ok(result.finalUrl, html, result.headers)
+                }
+            }
+        }
+
+    /**
+     * Fetch the external classic scripts Rust planned, in
+     * order, under the same policy as the page plus script
+     * caps (24 scripts, 256 KiB each, 1 MiB total, shared
+     * load deadline). Private script targets are allowed
+     * only when the page itself is private/local; a public
+     * page's scripts can never reach the LAN. Failures are
+     * returned as error records so Rust can count them
+     * without executing anything. A stale generation stops
+     * fetching further scripts.
+     */
+    private fun fetchScripts(
+        plan: List<NativeEngine.ScriptPlanEntry>,
+        page: FetchResult.Ok,
+        deadlineNanos: Long,
+        generation: Int
+    ): List<NativeEngine.ExternalScript> {
+        if (plan.isEmpty()) return emptyList()
+        val pageHost = try { URL(page.finalUrl).host } catch (_: Exception) { "" }
+        val pagePrivate = isPrivateHost(pageHost) || resolvesPrivate(pageHost)
+        val out = mutableListOf<NativeEngine.ExternalScript>()
+        var totalBytes = 0
+        for (entry in plan.take(MAX_SCRIPTS)) {
+            if (generation != loadGeneration) break
+            if (System.nanoTime() >= deadlineNanos) {
+                out.add(
+                    NativeEngine.ExternalScript(
+                        entry.index, entry.url, ByteArray(0),
+                        "timed out before script fetch", emptyList()
+                    )
+                )
+                continue
+            }
+            when (val result = fetchBytes(
+                entry.url, pagePrivate, deadlineNanos, MAX_SCRIPT_BYTES,
+                "text/javascript,application/javascript,*/*;q=0.1"
+            )) {
+                is BytesResult.Err -> out.add(
+                    NativeEngine.ExternalScript(
+                        entry.index, entry.url, ByteArray(0),
+                        result.message, emptyList()
+                    )
+                )
+                is BytesResult.Ok -> {
+                    if (totalBytes + result.bytes.size > MAX_TOTAL_SCRIPT_BYTES) {
+                        out.add(
+                            NativeEngine.ExternalScript(
+                                entry.index, result.finalUrl, ByteArray(0),
+                                "over the total mobile script size cap", result.headers
+                            )
+                        )
+                    } else {
+                        totalBytes += result.bytes.size
+                        out.add(
+                            NativeEngine.ExternalScript(
+                                entry.index, result.finalUrl, result.bytes,
+                                null, result.headers
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return out
     }
 
     // ------------------------------------------------------------ tabs/menu/store
@@ -842,8 +1017,10 @@ class MainActivity : Activity() {
                         "About Crabby Browser",
                         NativeEngine.version() + "\n\n" +
                             "Pure-Rust engine, Kotlin Android shell, Material You colors, " +
-                            "regular black dark mode. Reader slice first: no JavaScript " +
-                            "on Android yet. No WebView, no telemetry, no account.\n\n" +
+                            "regular black dark mode. Reader view with a bounded slice " +
+                            "of Crabby's own JavaScript (inline + external classic " +
+                            "scripts; no script network/storage, no modules yet). " +
+                            "No WebView, no telemetry, no account.\n\n" +
                             "Free and open source (MIT). F-Droid + direct APK."
                     )
                 }
@@ -881,6 +1058,9 @@ class MainActivity : Activity() {
         private const val KEY_BOOKMARKS = "bookmarks"
         private const val KEY_HISTORY = "history"
         private const val MAX_FETCH_BYTES = 2 * 1024 * 1024
+        private const val MAX_SCRIPTS = 24
+        private const val MAX_SCRIPT_BYTES = 256 * 1024
+        private const val MAX_TOTAL_SCRIPT_BYTES = 1024 * 1024
         private const val PER_READ_TIMEOUT_MS = 15_000L
         private const val TOTAL_DEADLINE_MS = 30_000L
     }

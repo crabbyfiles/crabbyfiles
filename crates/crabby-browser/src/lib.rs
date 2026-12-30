@@ -567,9 +567,10 @@ pub use import_export::{
 };
 pub use js::{
     dispatch_page_event, dispatch_page_event_detailed, dispatch_scroll_events,
-    drain_page_animations, run_document_scripts, run_document_scripts_with_runtime,
-    sw_drop_all_worker_realms, DispatchOutcome, ElementScrollMetrics, EventDetailValue,
-    PageRuntime, ScriptReport, ScrollRequest,
+    drain_page_animations, mobile_script_plan, run_document_scripts, run_document_scripts_mobile,
+    run_document_scripts_with_runtime, sw_drop_all_worker_realms, DispatchOutcome,
+    ElementScrollMetrics, EventDetailValue, MobileExternalScript, MobileScriptLimits,
+    MobileScriptPlanEntry, PageRuntime, ScriptReport, ScrollRequest,
 };
 pub use library::{
     clean_display_text, clean_sha256, clean_validator, filename_from_url, history_day_label,

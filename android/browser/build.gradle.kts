@@ -11,8 +11,8 @@ android {
         applicationId = "com.crabbyfiles.browser"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "0.2.3"
+        versionCode = 6
+        versionName = "0.3.0"
 
         // Rust engine .so is built per ABI into src/main/jniLibs/<abi>/
         // by android/browser/build-rust.sh (see README.md).

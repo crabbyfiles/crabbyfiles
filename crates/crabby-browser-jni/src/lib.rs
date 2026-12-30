@@ -1,20 +1,40 @@
 //! Android JNI bridge for Crabby Browser.
 //!
 //! The Kotlin shell (`android/browser/`) owns Android UI, lifecycle,
-//! permissions and the HTTP fetch; this crate owns parsing. It runs
-//! the *same* pure-Rust engine the desktop browser runs
-//! (`crabby_browser::engine::parse_html`) and returns a reader
-//! extraction: title, readable text blocks and resolved links.
-//! No WebView, no JavaScript on Android yet — that limit is stated
-//! in the app UI, not hidden.
+//! permissions and HTTP fetching; this crate owns parsing and the
+//! bounded mobile JavaScript slice. It runs the *same* pure-Rust
+//! engine the desktop browser runs (`crabby_browser::engine::
+//! parse_html` + `crabby_browser::js`) and returns a reader
+//! extraction: title, readable text blocks, resolved links and a
+//! script report. No WebView and no third-party JS engine.
+//!
+//! Mobile JS slice: inline classic scripts plus external classic
+//! scripts the shell fetched under its redirect/LAN/cleartext
+//! policy, in document order, under tight count/size/step/time
+//! caps. Scripts can mutate the DOM before reader extraction and
+//! use console/timers/promises/events; they get no JS-initiated
+//! network, storage, cookies, service worker, dialogs, history or
+//! navigation. Modules and dynamic import are not in this slice.
 //!
 //! Surface (Kotlin: `NativeEngine.kt`, `ByteArray` in/out, `null`
 //! on any failure):
 //! - `nativeNormalize(input) -> url` — omnibox text to a URL
 //!   (bare host gets https, anything else becomes a search).
-//! - `nativeReader(url + "\n" + html) -> title "\n" body
-//!   "\n\u{1}LINKS\u{1}\n" (text "\t" href "\n")*`
-//! - `nativeVersion() -> "crabby-browser-jni 0.2.0 ..."`
+//! - `nativeScriptPlan(envelope) -> (index "\t" url "\n")*` —
+//!   external classic scripts for the shell to fetch.
+//! - `nativeReaderWithScripts(envelope + external scripts) ->
+//!   title "\n" body "\n\u{1}LINKS\u{1}\n" links
+//!   "\n\u{1}SCRIPTS\u{1}\n" report`
+//! - `nativeReader(url + "\n" + html)` — legacy reader-only path.
+//! - `nativeVersion()`
+//!
+//! The envelope is length-prefixed binary (`CBJS1` magic, u32
+//! big-endian lengths): page URL, response security headers,
+//! HTML, and for the reader call each supplied external script
+//! (index, final URL, error, response headers, raw bytes). Raw
+//! bytes let Rust verify SRI before decoding. Every length is
+//! bounds-checked; malformed input returns `null`, never a
+//! partial parse.
 //!
 //! JNI is called through the stable `JNINativeInterface` vtable
 //! (indices per the JNI spec, same technique as
@@ -23,7 +43,11 @@
 //! GetByteArrayRegion 200, SetByteArrayRegion 208. No external
 //! dependencies.
 
-use crabby_browser::engine::{parse_html, Node};
+use crabby_browser::engine::{parse_html, Document, Node};
+use crabby_browser::js::{
+    mobile_script_plan, run_document_scripts_mobile, MobileExternalScript, MobileScriptLimits,
+    MobileScriptPlanEntry, ScriptReport,
+};
 use std::ffi::c_void;
 
 /// Hard cap on HTML accepted from the shell (bytes). The shell
@@ -33,6 +57,15 @@ pub const MAX_HTML_BYTES: usize = 4 * 1024 * 1024;
 /// shell allocate unbounded text.
 pub const MAX_BODY_CHARS: usize = 200_000;
 pub const MAX_LINKS: usize = 500;
+/// Envelope caps. HTML and script bytes dominate; headers and
+/// URLs are small by construction in the shell and refused
+/// here if a hostile/buggy caller exceeds them.
+pub const MAX_ENVELOPE_BYTES: usize = MAX_HTML_BYTES + 1024 * 1024 + 2 * 1024 * 1024;
+const MAX_URL_BYTES: usize = 8192;
+const MAX_HEADER_COUNT: usize = 32;
+const MAX_HEADER_NAME_BYTES: usize = 128;
+const MAX_HEADER_VALUE_BYTES: usize = 64 * 1024;
+const MAX_EXTERNAL_SCRIPTS: usize = 64;
 
 /// Omnibox normalization: explicit scheme passes through, a
 /// bare host (contains a dot, no spaces) gets https, anything
@@ -218,10 +251,65 @@ const BLOCK_TAGS: &[&str] = &[
     "summary",
 ];
 
+/// External classic scripts the shell should fetch for this
+/// page, after response security headers (CSP etc.) are
+/// applied. Empty when CSP forbids scripts or none qualify.
+pub fn script_plan(
+    html: &str,
+    url: &str,
+    headers: &[(String, String)],
+) -> Vec<MobileScriptPlanEntry> {
+    let mut doc = parse_html(html, url);
+    doc.apply_response_security_headers(headers);
+    mobile_script_plan(&doc, MobileScriptLimits::default())
+}
+
+/// Reader extraction with the mobile JS slice: apply response
+/// security headers, run bounded inline + shell-supplied
+/// external classic scripts, then extract from the mutated DOM
+/// so script-driven title/text/link changes are reflected.
+/// The script report (counts, bounded console, bounded errors)
+/// is appended after a `\u{1}SCRIPTS\u{1}` marker.
+pub fn reader_extract_with_scripts(
+    html: &str,
+    url: &str,
+    headers: &[(String, String)],
+    external: &[MobileExternalScript],
+) -> String {
+    let mut doc = parse_html(html, url);
+    doc.apply_response_security_headers(headers);
+    let report = run_document_scripts_mobile(&mut doc, external, MobileScriptLimits::default());
+    let mut out = reader_extract_doc(&doc, url);
+    append_script_report(&mut out, &report);
+    out
+}
+
+fn append_script_report(out: &mut String, report: &ScriptReport) {
+    out.push_str("\n\u{1}SCRIPTS\u{1}\n");
+    out.push_str(&format!(
+        "{}\t{}\t{}\n",
+        report.ran, report.failed, report.skipped
+    ));
+    for line in report.console.iter().take(20) {
+        out.push_str("console\t");
+        out.push_str(&sanitize(line, 500));
+        out.push('\n');
+    }
+    for line in report.errors.iter().take(20) {
+        out.push_str("error\t");
+        out.push_str(&sanitize(line, 500));
+        out.push('\n');
+    }
+}
+
 /// Reader extraction from parsed DOM. Iterative walk (hostile
 /// nesting must not overflow the stack), bounded output.
 pub fn reader_extract(html: &str, url: &str) -> String {
     let doc = parse_html(html, url);
+    reader_extract_doc(&doc, url)
+}
+
+fn reader_extract_doc(doc: &Document, url: &str) -> String {
     let title = if doc.title.trim().is_empty() {
         sanitize(url, 300)
     } else {
@@ -294,7 +382,14 @@ pub fn reader_extract(html: &str, url: &str) -> String {
 }
 
 fn collapse(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    // Control characters become spaces first: page text must
+    // never carry the reader protocol's \u{1} marker into the
+    // body and inject fake LINKS/SCRIPTS sections.
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -307,9 +402,144 @@ fn truncate(s: &str, max: usize) -> String {
 
 pub fn version_string() -> String {
     format!(
-        "crabby-browser-jni {} (pure-Rust engine, reader slice)",
+        "crabby-browser-jni {} (pure-Rust engine, reader + bounded mobile JS)",
         env!("CARGO_PKG_VERSION")
     )
+}
+
+// ---------------------------------------------------------- envelope
+
+struct Envelope {
+    url: String,
+    headers: Vec<(String, String)>,
+    html: String,
+    external: Vec<MobileExternalScript>,
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        let slice = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+    fn u32(&mut self) -> Option<u32> {
+        let b = self.take(4)?;
+        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn field(&mut self, cap: usize) -> Option<&'a [u8]> {
+        let len = self.u32()? as usize;
+        if len > cap {
+            return None;
+        }
+        self.take(len)
+    }
+    fn text(&mut self, cap: usize) -> Option<String> {
+        std::str::from_utf8(self.field(cap)?)
+            .ok()
+            .map(|s| s.to_string())
+    }
+    fn headers(&mut self) -> Option<Vec<(String, String)>> {
+        let count = self.u32()? as usize;
+        if count > MAX_HEADER_COUNT {
+            return None;
+        }
+        let mut headers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let name = self.text(MAX_HEADER_NAME_BYTES)?;
+            let value = self.text(MAX_HEADER_VALUE_BYTES)?;
+            headers.push((name, value));
+        }
+        Some(headers)
+    }
+}
+
+/// Parse the shell envelope. `with_external` selects the
+/// reader form (external script records follow the HTML);
+/// the plan form must end exactly after the HTML. Trailing
+/// bytes are refused in both forms.
+fn parse_envelope(bytes: &[u8], with_external: bool) -> Option<Envelope> {
+    if bytes.len() > MAX_ENVELOPE_BYTES {
+        return None;
+    }
+    let mut cur = Cursor { bytes, pos: 0 };
+    if cur.take(5)? != b"CBJS1" {
+        return None;
+    }
+    let url = cur.text(MAX_URL_BYTES)?;
+    let headers = cur.headers()?;
+    let html = cur.text(MAX_HTML_BYTES)?;
+    let mut external = Vec::new();
+    if with_external {
+        let limits = MobileScriptLimits::default();
+        let count = cur.u32()? as usize;
+        if count > MAX_EXTERNAL_SCRIPTS {
+            return None;
+        }
+        let mut total_script_bytes = 0usize;
+        for _ in 0..count {
+            let index = cur.u32()? as usize;
+            if index > 100_000 {
+                return None;
+            }
+            let final_url = cur.text(MAX_URL_BYTES)?;
+            let error_text = cur.text(1024)?;
+            let script_headers = cur.headers()?;
+            let script_bytes = cur.field(limits.max_script_bytes)?.to_vec();
+            total_script_bytes = total_script_bytes.checked_add(script_bytes.len())?;
+            if total_script_bytes > limits.max_total_script_bytes {
+                return None;
+            }
+            external.push(MobileExternalScript {
+                index,
+                final_url,
+                bytes: script_bytes,
+                error: if error_text.is_empty() {
+                    None
+                } else {
+                    Some(error_text)
+                },
+                headers: script_headers,
+            });
+        }
+    }
+    if cur.pos != bytes.len() {
+        return None;
+    }
+    Some(Envelope {
+        url,
+        headers,
+        html,
+        external,
+    })
+}
+
+fn script_plan_envelope(bytes: &[u8]) -> Option<String> {
+    let env = parse_envelope(bytes, false)?;
+    let plan = script_plan(&env.html, &env.url, &env.headers);
+    let mut out = String::new();
+    for entry in plan {
+        out.push_str(&entry.index.to_string());
+        out.push('\t');
+        out.push_str(&sanitize_href(&entry.url));
+        out.push('\n');
+    }
+    Some(out)
+}
+
+fn reader_envelope(bytes: &[u8]) -> Option<String> {
+    let env = parse_envelope(bytes, true)?;
+    Some(reader_extract_with_scripts(
+        &env.html,
+        &env.url,
+        &env.headers,
+        &env.external,
+    ))
 }
 
 // ------------------------------------------------------------------ JNI
@@ -464,6 +694,42 @@ pub unsafe extern "system" fn Java_com_crabbyfiles_browser_NativeEngine_nativeRe
 }
 
 #[no_mangle]
+pub unsafe extern "system" fn Java_com_crabbyfiles_browser_NativeEngine_nativeScriptPlan(
+    env: JNIEnv,
+    _this: JObject,
+    input: JByteArray,
+) -> JByteArray {
+    let Some(bytes) = read_bytes(env, input, MAX_ENVELOPE_BYTES) else {
+        return std::ptr::null_mut();
+    };
+    // Panic boundary, same as every entry point: hostile HTML
+    // must return null to Kotlin, never unwind across JNI.
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        script_plan_envelope(&bytes)
+    }));
+    match out {
+        Ok(Some(text)) => write_bytes(env, text.as_bytes()),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_crabbyfiles_browser_NativeEngine_nativeReaderWithScripts(
+    env: JNIEnv,
+    _this: JObject,
+    input: JByteArray,
+) -> JByteArray {
+    let Some(bytes) = read_bytes(env, input, MAX_ENVELOPE_BYTES) else {
+        return std::ptr::null_mut();
+    };
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader_envelope(&bytes)));
+    match out {
+        Ok(Some(text)) if !text.is_empty() => write_bytes(env, text.as_bytes()),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "system" fn Java_com_crabbyfiles_browser_NativeEngine_nativeVersion(
     env: JNIEnv,
     _this: JObject,
@@ -560,5 +826,124 @@ mod tests {
         // the point is no stack overflow / panic on hostile input.
         let out = reader_extract(&html, "https://example.com/");
         assert!(out.starts_with('t'));
+    }
+
+    fn envelope(
+        url: &str,
+        headers: &[(&str, &str)],
+        html: &str,
+        external: Option<&[MobileExternalScript]>,
+    ) -> Vec<u8> {
+        fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+            out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            out.extend_from_slice(bytes);
+        }
+        fn header_list(out: &mut Vec<u8>, headers: &[(&str, &str)]) {
+            out.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+            for (name, value) in headers {
+                field(out, name.as_bytes());
+                field(out, value.as_bytes());
+            }
+        }
+        let mut out = b"CBJS1".to_vec();
+        field(&mut out, url.as_bytes());
+        header_list(&mut out, headers);
+        field(&mut out, html.as_bytes());
+        if let Some(external) = external {
+            out.extend_from_slice(&(external.len() as u32).to_be_bytes());
+            for script in external {
+                out.extend_from_slice(&(script.index as u32).to_be_bytes());
+                field(&mut out, script.final_url.as_bytes());
+                field(&mut out, script.error.as_deref().unwrap_or("").as_bytes());
+                let headers: Vec<(&str, &str)> = script
+                    .headers
+                    .iter()
+                    .map(|(n, v)| (n.as_str(), v.as_str()))
+                    .collect();
+                header_list(&mut out, &headers);
+                field(&mut out, &script.bytes);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn mobile_js_dom_mutation_reflected_in_reader() {
+        let html = "<html><head><title>Before</title>\
+            <script src=\"/lib.js\"></script></head><body>\
+            <h1 id=\"h\">before</h1><p id=\"p\">old text</p>\
+            <script>document.title = 'After';\
+              document.getElementById('h').textContent = window.__lib;\
+              const a = document.createElement('a');\
+              a.href = '/next'; a.textContent = 'next page';\
+              document.body.appendChild(a);\
+              console.log('reader console');</script></body></html>";
+        let url = "https://example.com/page";
+        let plan_bytes = envelope(url, &[], html, None);
+        let plan = script_plan_envelope(&plan_bytes).expect("plan");
+        assert_eq!(plan, "0\thttps://example.com/lib.js\n");
+        let external = vec![MobileExternalScript {
+            index: 0,
+            final_url: "https://example.com/lib.js".into(),
+            bytes: b"window.__lib = 'external headline';".to_vec(),
+            error: None,
+            headers: vec![("content-type".into(), "text/javascript".into())],
+        }];
+        let out = reader_envelope(&envelope(url, &[], html, Some(&external)))
+            .expect("reader with scripts");
+        assert!(out.starts_with("After\n"), "{out}");
+        assert!(out.contains("# external headline"), "{out}");
+        assert!(out.contains("next page\thttps://example.com/next"), "{out}");
+        assert!(out.contains("\u{1}SCRIPTS\u{1}\n2\t0\t0\n"), "{out}");
+        assert!(out.contains("console\tlog: reader console"), "{out}");
+    }
+
+    #[test]
+    fn mobile_js_no_network_and_error_isolation_in_reader() {
+        let html = "<title>t</title><p id=\"x\">before</p><p id=\"y\">waiting</p>\
+            <script>fetch('https://evil.example/').catch(() => {\
+              document.getElementById('x').textContent = 'fetch blocked';\
+            }); localStorage.setItem('k', 'v');</script>\
+            <script>document.getElementById('y').textContent = 'recovered';</script>";
+        let out = reader_extract_with_scripts(html, "https://example.com/", &[], &[]);
+        // localStorage is undefined in the sandbox, so script 1
+        // fails after queueing the fetch rejection; the
+        // microtask and script 2 still run.
+        assert!(out.contains("fetch blocked"), "{out}");
+        assert!(out.contains("recovered"), "{out}");
+        assert!(out.contains("\u{1}SCRIPTS\u{1}\n1\t1\t0\n"), "{out}");
+    }
+
+    #[test]
+    fn envelope_rejects_malformed_input() {
+        assert!(script_plan_envelope(b"").is_none());
+        assert!(script_plan_envelope(b"CBJS1").is_none());
+        assert!(reader_envelope(b"XXXXX123456").is_none());
+        let mut good = envelope("https://example.com/", &[], "<title>t</title>", Some(&[]));
+        assert!(reader_envelope(&good).is_some());
+        good.push(0);
+        assert!(reader_envelope(&good).is_none(), "trailing bytes refused");
+        // Plan form must not carry external records.
+        let plan_form = envelope("https://example.com/", &[], "<title>t</title>", Some(&[]));
+        assert!(script_plan_envelope(&plan_form).is_none());
+        // Oversized field length refused without allocation.
+        let mut hostile = b"CBJS1".to_vec();
+        hostile.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(reader_envelope(&hostile).is_none());
+    }
+
+    #[test]
+    fn csp_header_gates_plan_and_inline() {
+        let html = "<title>t</title><p id=\"x\">before</p>\
+            <script src=\"/a.js\"></script>\
+            <script>document.getElementById('x').textContent = 'ran';</script>";
+        let headers = vec![(
+            "content-security-policy".to_string(),
+            "script-src 'none'".to_string(),
+        )];
+        assert!(script_plan(html, "https://example.com/", &headers).is_empty());
+        let out = reader_extract_with_scripts(html, "https://example.com/", &headers, &[]);
+        assert!(!out.contains("ran"), "{out}");
+        assert!(out.contains("before"), "{out}");
     }
 }
