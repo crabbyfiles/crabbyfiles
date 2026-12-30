@@ -15030,6 +15030,12 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
     let supplemented = strip_join_clean(&supplemented);
     let mut out = foundation_redactor().redact(&supplemented);
     out = out.replace(&supplement_placeholder, crabby_redact::REDACTED);
+    // Shared supplement home, routed after the local
+    // supplement and the foundation so a marker either
+    // stage produced cannot shield joined/badge/union
+    // material behind it, and benign tails the local
+    // pipeline preserved keep their standing.
+    out = shared_supplement_tokens(&out);
     if protected.is_empty() {
         return out;
     }
@@ -15064,6 +15070,152 @@ pub(crate) fn redact_secret_tokens(text: &str) -> String {
     }
     restored.push_str(rest);
     restored
+}
+
+/// Shared supplement token judgement over `text`,
+/// preserving whitespace exactly: the shared home in
+/// `crabby-redact` routed at token level, gated on a
+/// supplement-key segment in key position, badge
+/// material, or a path chain in the folded token.
+/// That is the judgement the firewall-local supplement
+/// lacked (the union supplement key set joined by a
+/// residue delimiter, `bindpw-…&y=2`, and a credential
+/// tail behind a backslash chain,
+/// `colleague\\menu\\hunter2`, stood through the local
+/// supplement and the foundation alone). The shared
+/// phrase/generic judgement is not routed wholesale:
+/// a plain generic assignment (`monkey=banana`) and
+/// ordinary prose carry no gate and stand untouched,
+/// and benign badge/path neighbours
+/// (`colleague#menu`, `theme#dark`, `path/to/file`,
+/// `https://host/theme/dark`) stand exact in the
+/// shared judgement itself. A marker inside a token
+/// does not shield the rest of it: the non-marker
+/// material either side judges on its own, while
+/// benign marker neighbours (`theme=dark&y=[redacted]`)
+/// stand exact. Each token judges once, so floods
+/// stay linear; a gated token past the shared scan
+/// bound collapses to the marker rather than standing
+/// unscanned.
+fn shared_supplement_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let ws_len = rest
+            .char_indices()
+            .find(|(_, c)| !c.is_whitespace())
+            .map_or(rest.len(), |(idx, _)| idx);
+        if ws_len > 0 {
+            out.push_str(&rest[..ws_len]);
+            rest = &rest[ws_len..];
+            continue;
+        }
+        let tok_len = rest
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(rest.len(), |(idx, _)| idx);
+        out.push_str(&shared_supplement_token(&rest[..tok_len]));
+        rest = &rest[tok_len..];
+    }
+    out
+}
+
+fn shared_supplement_token(token: &str) -> String {
+    if let Some((before, after)) = token.split_once(crabby_redact::REDACTED) {
+        // Judge either side of every marker and
+        // reassemble: the marker stands, the material
+        // around it does not inherit its standing.
+        // Segments contain no marker, so this recurses
+        // once per marker and stays linear.
+        let mut judged = shared_supplement_token(before);
+        judged.push_str(crabby_redact::REDACTED);
+        judged.push_str(&shared_supplement_token(after));
+        return judged;
+    }
+    // Fast path: a plain ASCII token carrying only
+    // assignment/path/identifier glyphs has no badge,
+    // backslash, delimiter, or encoded material, so no
+    // gate below can fire (`x=hunterx` floods judge in
+    // the local pipeline alone).
+    if token.is_ascii()
+        && token.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'=' | b':' | b'/' | b'@' | b'-' | b'_' | b'.')
+        })
+    {
+        return token.to_string();
+    }
+    let folded = crabby_redact::supplement::folded_text(token);
+    // A key segment gates only in key position:
+    // material follows it in the token. A credential
+    // word standing as an ordinary assignment value
+    // carries no tail to judge here.
+    let key_segment = {
+        let bytes = folded.as_bytes();
+        let mut i = 0;
+        let mut found = false;
+        while i < bytes.len() {
+            if !bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if crabby_redact::supplement::supplement_bare_key_word(&folded[start..i])
+                && folded[i..].chars().any(|c| c.is_alphanumeric())
+            {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    // Badge material is a punctuation/symbol glyph
+    // joining material segments, judged by category
+    // on the folded view, so literal, percent-encoded,
+    // and entity spellings of the same glyph gate
+    // alike. The ordinary glyph categories are not
+    // badges: assignment separators, path/userinfo,
+    // query/list delimiters, and identifier joiners.
+    // Colon-like separators are assignment-separator
+    // category, like `:` itself: an ordinary segmented
+    // pair behind one (`y\u{2237}abc`, `alice\u{2f8}smith`)
+    // is the local supplement's pinned benign standing,
+    // not badge material.
+    let badge_material = folded.chars().any(|c| {
+        !c.is_alphanumeric()
+            && !c.is_whitespace()
+            && !colon_like_separator(c)
+            && !matches!(
+                c,
+                '=' | ':' | '/' | '@' | '?' | '&' | ';' | ',' | '|' | '-' | '_' | '.'
+            )
+    });
+    // A backslash chain gates on its joiner category:
+    // a credential tail behind one arms in the shared
+    // judgement, benign path segments stand. A slash
+    // chain is the local supplement's own judgement
+    // (`api/foo` arms, `y:zz/w` stands), and a key
+    // segment joined only by an identifier joiner
+    // (`token-ready`) is ordinary status vocabulary:
+    // the key gate fires only with badge, backslash,
+    // or delimiter material in the token, the residue
+    // joiners the local judgement lacked.
+    let path_chain = folded.contains('\\');
+    let delimiter_material = folded.contains(['&', ';', ',', '|', '?']);
+    if !badge_material && !path_chain && !(key_segment && delimiter_material) {
+        return token.to_string();
+    }
+    if token
+        .chars()
+        .take(crabby_redact::MAX_SCAN_CHARS + 1)
+        .count()
+        > crabby_redact::MAX_SCAN_CHARS
+    {
+        return crabby_redact::REDACTED.to_string();
+    }
+    crabby_redact::supplement::supplement_token(token)
 }
 
 /// Whether `text` carries a secret shape, judged by the
@@ -27726,5 +27878,54 @@ mod remy_mustfix_bundle_tests {
             "{}",
             out.chars().count()
         );
+    }
+
+    #[test]
+    fn firewall_supplement_routes_shared_home() {
+        // Union supplement keys joined by a residue
+        // delimiter and a credential tail behind a
+        // backslash chain arm through the shared home;
+        // benign badge/path/prose neighbours and benign
+        // marker neighbours stand exact in every sink.
+        for shape in [
+            "bindpw-plainsecret&y=2",
+            "psk-plainsecret&y=2",
+            "colleague\\menu\\hunter2",
+            "bindpw-plainsecret",
+            "colleague\u{2605}plainsecret",
+        ] {
+            let out = redact_secret_tokens(shape);
+            assert!(
+                !out.contains("plainsecret") && !out.contains("hunter2"),
+                "{shape} -> {out}"
+            );
+            assert!(contains_secret(shape), "{shape}");
+            assert!(
+                !redact_before_cap(shape, 64).contains("plainsecret"),
+                "{shape}"
+            );
+        }
+        for benign in [
+            "colleague#menu",
+            "theme#dark",
+            "monkey=banana",
+            "theme=dark",
+            "menu today",
+            "path/to/file",
+            "https://host/theme/dark",
+            "/home/user/app",
+            "user@example.com",
+            "theme=dark&y=[redacted]",
+            "--verbose",
+        ] {
+            assert_eq!(redact_secret_tokens(benign), benign, "{benign}");
+        }
+        // Bounded: a gated-token flood judges once per
+        // token and stays linear.
+        let flood = "bindpw-plainsecret&y=2 ".repeat(2_000);
+        let start = std::time::Instant::now();
+        let out = redact_secret_tokens(&flood);
+        assert!(!out.contains("plainsecret"));
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 }
