@@ -739,7 +739,11 @@ pub fn lower_within_layer(
 ) -> Vec<u64> {
     let valid: std::collections::HashSet<u64> = windows.iter().map(|w| w.id).collect();
     let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
-    let mut order: Vec<u64> = Vec::with_capacity(current.len());
+    // Output holds at most one entry per window; reserving
+    // for a forged current list would allocate for ids that
+    // are all dropped as duplicates/unknown.
+    let mut order: Vec<u64> =
+        Vec::with_capacity(current.len().min(windows.len().saturating_add(1)));
     if valid.contains(&id) {
         seen.insert(id);
         order.push(id);

@@ -267,6 +267,20 @@ pub fn load_suite_data(paths: &SuitePaths, now_unix: i64, offset_min: i32) -> Su
 
 // ---------- Crabby Notes store ----------
 
+/// Escape-shape validation without materialising the
+/// field: bodies/attachments/tags are shape-checked and
+/// discarded, but unescaping them allocated a full copy
+/// of a hostile megabyte field (twice, on aux records).
+fn valid_notes_escapes(s: &str) -> bool {
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && !matches!(chars.next(), Some('\\' | 't' | 'n' | 'r')) {
+            return false;
+        }
+    }
+    true
+}
+
 fn unescape_notes_field(s: &str) -> Result<String, String> {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -298,7 +312,8 @@ fn valid_reminder_repeat(
     canon_u64: &dyn Fn(&str) -> Option<u64>,
     canon_i64: &dyn Fn(&str) -> Option<i64>,
 ) -> bool {
-    let f: Vec<&str> = text.split(':').collect();
+    // Bounded split: a colon flood collected unboundedly.
+    let f: Vec<&str> = text.split(':').take(6).collect();
     if f.len() != 5 || !matches!(f[0], "daily" | "weekly" | "monthly" | "yearly") {
         return false;
     }
@@ -317,6 +332,11 @@ fn valid_reminder_repeat(
 /// flags are all a glance needs, and note bodies stay out of
 /// the widget surface.
 pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
+    // Same byte cap the file reader enforces: direct
+    // callers must not split/collect unbounded text.
+    if text.len() as u64 > MAX_SUITE_BYTES {
+        return Err("notes store: over the read cap".into());
+    }
     // Exact LF grammar (proof155): lines() would silently
     // strip CR and repair a CRLF file the writer never emits
     // (field CRs are escaped). One trailing LF ends the file.
@@ -339,9 +359,12 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
         title: String,
     }
     let mut rows: Vec<Row> = Vec::new();
-    let mut seen_ids: Vec<u64> = Vec::new();
-    let mut seen_notebooks: Vec<u64> = Vec::new();
-    let mut seen_reminders: Vec<u64> = Vec::new();
+    // HashSets, not Vec::contains: within the 8 MiB cap
+    // a forged store holds ~200k minimal note records,
+    // and linear duplicate scans made parsing quadratic.
+    let mut seen_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut seen_notebooks: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut seen_reminders: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut seen_next_id = false;
     let mut next_id: Option<u64> = None;
     // Cross-references validated after the loop (record
@@ -351,7 +374,8 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
     let mut aux_note_refs: Vec<u64> = Vec::new();
     let mut seen_bodies: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let canon_u64 = |s: &str| -> Option<u64> {
-        if s.is_empty()
+        if s.len() > 20
+            || s.is_empty()
             || !s.bytes().all(|b| b.is_ascii_digit())
             || (s.len() > 1 && s.starts_with('0'))
         {
@@ -362,7 +386,8 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
     };
     let canon_i64 = |s: &str| -> Option<i64> {
         let digits = s.strip_prefix('-').unwrap_or(s);
-        if digits.is_empty()
+        if digits.len() > 19
+            || digits.is_empty()
             || !digits.bytes().all(|b| b.is_ascii_digit())
             || (digits.len() > 1 && digits.starts_with('0'))
             || s == "-0"
@@ -390,10 +415,9 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                 let id = canon_u64(f[0])
                     .filter(|v| *v != 0)
                     .ok_or_else(|| format!("notes store line {}: bad id", n + 2))?;
-                if seen_ids.contains(&id) {
+                if !seen_ids.insert(id) {
                     return Err(format!("notes store line {}: duplicate note id", n + 2));
                 }
-                seen_ids.push(id);
                 if f[1] != "-" {
                     match canon_u64(f[1]).filter(|v| *v != 0) {
                         Some(nb) => note_notebooks.push(nb),
@@ -413,7 +437,9 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                         n + 2
                     ));
                 }
-                unescape_notes_field(f[7])?;
+                if !valid_notes_escapes(f[7]) {
+                    return Err(format!("notes store line {}: bad tags escape", n + 2));
+                }
                 // Validate the title escape even for hidden
                 // rows: a corrupt archived record is still a
                 // corrupt store, not a clean summary.
@@ -469,10 +495,10 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                                 && f[1]
                                     .bytes()
                                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                                && unescape_notes_field(f[2]).is_ok()
+                                && valid_notes_escapes(f[2])
                         }
                         "body" | "note-tag" | "revision-tag" => {
-                            f.len() == 2 && id(f[0]).is_some() && unescape_notes_field(f[1]).is_ok()
+                            f.len() == 2 && id(f[0]).is_some() && valid_notes_escapes(f[1])
                         }
                         "note-reminder" => {
                             // Exact reminder grammar (proof155):
@@ -500,7 +526,7 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                                 && id(f[0]).is_some()
                                 && id(f[1]).is_some()
                                 && canon_u64(f[2]).is_some()
-                                && f[3..].iter().all(|v| unescape_notes_field(v).is_ok())
+                                && f[3..].iter().all(|v| valid_notes_escapes(v))
                         }
                         "revision" => {
                             f.len() == 6
@@ -508,14 +534,14 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                                 && id(f[1]).is_some()
                                 && canon_i64(f[2]).is_some()
                                 && (f[3] == "-" || id(f[3]).is_some())
-                                && unescape_notes_field(f[4]).is_ok()
-                                && unescape_notes_field(f[5]).is_ok()
+                                && valid_notes_escapes(f[4])
+                                && valid_notes_escapes(f[5])
                         }
                         "revision-meta" => {
                             f.len() == 3
                                 && id(f[0]).is_some()
                                 && matches!(f[1], "0" | "1")
-                                && unescape_notes_field(f[2]).is_ok()
+                                && valid_notes_escapes(f[2])
                         }
                         _ => false,
                     };
@@ -531,12 +557,12 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                 }
                 if kind == "notebook" {
                     if let Some(v) = id(f[0]) {
-                        seen_notebooks.push(v);
+                        seen_notebooks.insert(v);
                     }
                 }
                 if kind == "note-reminder" {
                     if let Some(v) = id(f[0]) {
-                        seen_reminders.push(v);
+                        seen_reminders.insert(v);
                     }
                 }
                 if kind == "body" && !seen_bodies.insert(id(f[0]).unwrap()) {
@@ -545,9 +571,10 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                 if kind == "body" || kind == "attachment" {
                     aux_note_refs.push(id(f[0]).unwrap());
                 }
-                for field in &f[1..] {
-                    unescape_notes_field(field)?;
-                }
+                // Every field's escapes were already
+                // validated in the shape check above; a
+                // second unescape pass allocated each
+                // discarded field again for nothing.
             }
             Some(other) => {
                 return Err(format!(
@@ -596,6 +623,9 @@ pub fn parse_clock_alarms(
     now_unix: i64,
     offset_min: i32,
 ) -> Result<ClockSummary, String> {
+    if text.len() as u64 > MAX_SUITE_BYTES {
+        return Err("clock alarms: over the read cap".into());
+    }
     // Exact writer grammar (proof155): LF lines, header and
     // records unpadded, no blank lines; trim()/lines() repair
     // of CRLF/Unicode padding is a second spelling.
@@ -616,7 +646,7 @@ pub fn parse_clock_alarms(
         enabled: bool,
     }
     let mut alarms: Vec<Alarm> = Vec::new();
-    let mut seen_alarm_ids: Vec<u64> = Vec::new();
+    let mut seen_alarm_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for (n, line) in lines.enumerate() {
         let bad = |what: &str| format!("clock alarms line {}: bad {what}", n + 2);
         if alarms.len() >= 4096 {
@@ -642,10 +672,9 @@ pub fn parse_clock_alarms(
             })
             .filter(|v| *v != 0 && *v != u64::MAX)
             .ok_or_else(|| bad("id"))?;
-        if seen_alarm_ids.contains(&id) {
+        if !seen_alarm_ids.insert(id) {
             return Err(bad("duplicate id"));
         }
-        seen_alarm_ids.push(id);
         let (hour, minute) = parts
             .next()
             .and_then(|v| {
@@ -746,6 +775,16 @@ pub fn parse_clock_alarms(
 // ---------- Crabby Calendar ICS ----------
 
 fn unescape_ics_text(s: &str) -> String {
+    // Bounded: the only consumer sanitises to a 120-char
+    // card title scanning at most 16,384 chars, so
+    // unescaping a hostile megabyte SUMMARY whole first
+    // was pure allocation. 32k source chars cover the
+    // sanitiser's examined budget even if every kept
+    // char arrived escaped.
+    let s = match s.char_indices().nth(32_768) {
+        Some((byte, _)) => &s[..byte],
+        None => s,
+    };
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(ch) = chars.next() {
@@ -953,6 +992,9 @@ pub fn parse_calendar_ics(
     now_unix: i64,
     offset_min: i32,
 ) -> Result<CalendarSummary, String> {
+    if text.len() as u64 > MAX_SUITE_BYTES {
+        return Err("ics: over the read cap".into());
+    }
     // Unfold continuation lines (RFC 5545: CRLF + one WSP).
     let mut logical: Vec<String> = Vec::new();
     for raw in text.lines() {
@@ -1074,12 +1116,18 @@ pub fn parse_calendar_ics(
             ambiguous = false;
             continue;
         }
-        if in_event && line.to_ascii_uppercase().starts_with("BEGIN:") {
+        if in_event
+            && line
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("BEGIN:"))
+        {
             nested += 1;
             continue;
         }
         if in_event
-            && line.to_ascii_uppercase().starts_with("END:")
+            && line
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("END:"))
             && !line.eq_ignore_ascii_case("END:VEVENT")
             && !line.eq_ignore_ascii_case("END:VCALENDAR")
         {
@@ -1189,16 +1237,18 @@ pub fn parse_calendar_ics(
                 end_seen = true;
                 if duration_seen {
                     // DTEND and DURATION together are
-                    // conflicting evidence (proof17).
+                    // conflicting evidence (proof17), in
+                    // either order.
                     cancelled = true;
+                    ambiguous = true;
                 }
                 end = parse_dtstart(params, value, offset_min);
                 if end.is_none() {
                     // Present but unparseable end is
                     // incoherent evidence: drop the event.
-                    // `ambiguous` too, so a later
-                    // STATUS:CONFIRMED cannot resurrect it
-                    // by clearing `cancelled`.
+                    // `cancelled` is sticky (STATUS only
+                    // ever adds to it), so a later
+                    // STATUS:CONFIRMED cannot resurrect it.
                     cancelled = true;
                     ambiguous = true;
                 }
@@ -1231,8 +1281,13 @@ pub fn parse_calendar_ics(
                 uid_seen = true;
                 let value = value.trim();
                 // An empty UID is no identity, not an identity
-                // every such event shares.
-                if !value.is_empty() {
+                // every such event shares. An over-long UID
+                // is conflicting evidence, not an identity
+                // to clone into every outcome/duplicate set.
+                if value.len() > 4096 {
+                    cancelled = true;
+                    ambiguous = true;
+                } else if !value.is_empty() {
                     uid = Some(value.to_string());
                 }
             }
@@ -1257,8 +1312,15 @@ pub fn parse_calendar_ics(
                 // First status wins (both sides): a forged
                 // STATUS:CONFIRMED cannot un-cancel, nor a
                 // forged CANCELLED hide a confirmed event.
+                // STATUS may only add a cancellation, never
+                // clear one: conflicting evidence seen
+                // before it (over-long/duplicate UID,
+                // duplicate or unparseable DTEND/DURATION,
+                // DTEND+DURATION) already dropped the
+                // event, and drops are order-independent
+                // (remy_2610).
                 status_seen = true;
-                cancelled = value.trim().eq_ignore_ascii_case("CANCELLED");
+                cancelled |= value.trim().eq_ignore_ascii_case("CANCELLED");
             }
             // Duplicate STATUS is conflicting evidence: a
             // later CANCELLED must not be hidden by
@@ -2089,5 +2151,117 @@ mod proof1711_tests {
         let long_fallback = "é".repeat(500);
         let out = sanitize_card_title("", &long_fallback);
         assert_eq!(out.chars().count(), MAX_CARD_TITLE_CHARS);
+    }
+}
+
+#[cfg(test)]
+mod hostile_suite_data_tests {
+    use super::*;
+    const NOW: i64 = 1_797_372_330;
+    const OFFSET: i32 = -300;
+
+    #[test]
+    fn parsers_refuse_over_cap_text_whole() {
+        let big = "x".repeat(MAX_SUITE_BYTES as usize + 1);
+        assert!(parse_notes_store(&big).is_err());
+        assert!(parse_clock_alarms(&big, NOW, OFFSET).is_err());
+        assert!(parse_calendar_ics(&big, NOW, OFFSET).is_err());
+    }
+
+    #[test]
+    fn notes_many_records_and_discarded_field_escapes() {
+        // Many minimal records: duplicate detection is
+        // hash-based, and a bad escape in a discarded
+        // body field is still a corrupt store.
+        let mut text = String::from("crabby-notes-store\tv1\n");
+        for id in 1..=20_000u64 {
+            text.push_str(&format!("note\t{id}\t-\t0\t0\t0\t0\t{id}\t\tN{id}\n"));
+        }
+        let s = parse_notes_store(&text).unwrap();
+        assert_eq!(s.active, 20_000);
+        let bad = "crabby-notes-store\tv1\nnote\t1\t-\t0\t0\t0\t0\t1\t\tT\nbody\t1\tbad\\qescape\n";
+        assert!(parse_notes_store(bad).is_err());
+        // Over-long canonical numbers refuse, not scan.
+        let bad = format!(
+            "crabby-notes-store\tv1\nnote\t{}\t-\t0\t0\t0\t0\t1\t\tT\n",
+            "9".repeat(100_000)
+        );
+        assert!(parse_notes_store(&bad).is_err());
+    }
+
+    #[test]
+    fn ics_overlong_uid_dropped_and_summary_bounded() {
+        let text = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{}\r\nSUMMARY:{}\r\nDTSTART:20261216T140000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            "u".repeat(5000),
+            "x".repeat(100_000)
+        );
+        let s = parse_calendar_ics(&text, NOW, OFFSET).unwrap();
+        assert_eq!(s.total_events, 0);
+        assert!(s.upcoming.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod remy_2610_tests {
+    use super::*;
+    const NOW: i64 = 1_797_372_330;
+    const OFFSET: i32 = -300;
+
+    fn event(body: &str) -> CalendarSummary {
+        let text = format!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Meet\n\
+             DTSTART:20261220T120000Z\n{body}END:VEVENT\nEND:VCALENDAR\n"
+        );
+        parse_calendar_ics(&text, NOW, OFFSET).expect("calendar")
+    }
+
+    #[test]
+    fn remy_2610_conflicting_evidence_drop_is_order_independent() {
+        // An over-long UID drops the event whether or not
+        // STATUS follows it: STATUS:CONFIRMED must not
+        // clear a cancellation set by conflicting
+        // evidence and resurrect the event in the total.
+        let overlong_uid = format!("UID:{}\n", "u".repeat(5000));
+        for body in [
+            overlong_uid.clone(),
+            format!("{overlong_uid}STATUS:CONFIRMED\n"),
+            format!("STATUS:CONFIRMED\n{overlong_uid}"),
+        ] {
+            let s = event(&body);
+            assert_eq!(s.total_events, 0, "over-long UID counted: {body:.40}");
+            assert!(s.upcoming.is_empty());
+        }
+        // Same class, every other conflicting-evidence
+        // drop, in both orders against STATUS:CONFIRMED.
+        for fragment in [
+            "UID:first\nUID:second\n",
+            "DTEND:20261220T130000Z\nDTEND:20261220T140000Z\n",
+            "DTEND:garbage\n",
+            "DURATION:PT1H\nDURATION:PT2H\n",
+            "DURATION:banana\n",
+            "DTEND:20261220T130000Z\nDURATION:PT1H\n",
+            "DURATION:PT1H\nDTEND:20261220T130000Z\n",
+        ] {
+            for body in [
+                fragment.to_string(),
+                format!("{fragment}STATUS:CONFIRMED\n"),
+                format!("STATUS:CONFIRMED\n{fragment}"),
+            ] {
+                let s = event(&body);
+                assert_eq!(s.total_events, 0, "dropped event counted: {body:?}");
+                assert!(s.upcoming.is_empty(), "dropped event upcoming: {body:?}");
+            }
+        }
+        // Benign neighbours stand: confirmed and tentative
+        // events count and list; cancelled counts nowhere.
+        for status in ["STATUS:CONFIRMED\n", "STATUS:TENTATIVE\n", ""] {
+            let s = event(status);
+            assert_eq!(s.total_events, 1, "benign event lost: {status:?}");
+            assert_eq!(s.upcoming.len(), 1, "benign event unlisted: {status:?}");
+        }
+        let s = event("STATUS:CANCELLED\n");
+        assert_eq!(s.total_events, 0);
+        assert!(s.upcoming.is_empty());
     }
 }

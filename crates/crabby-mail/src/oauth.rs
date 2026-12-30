@@ -932,26 +932,29 @@ pub fn build_form_post(host: &str, path: &str, body: &str) -> String {
 /// status line is not treated as an error here: OAuth error
 /// JSON rides in 400 bodies and is parsed by the caller.
 pub fn parse_http_response(raw: &[u8]) -> Result<String, String> {
-    let text = String::from_utf8_lossy(raw);
-    let Some(split) = text.find("\r\n\r\n") else {
+    // Bytes, not lossy &str: chunk sizes are wire counts and
+    // a boundary inside a multibyte character must not
+    // panic on a str slice.
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err("token endpoint returned a malformed HTTP response".into());
     };
-    let (head, body) = text.split_at(split + 4);
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let body = &raw[split + 4..];
     let chunked = head.lines().any(|line| {
         let lower = line.to_ascii_lowercase();
         lower.starts_with("transfer-encoding:") && lower.contains("chunked")
     });
     if !chunked {
-        return Ok(body.to_string());
+        return Ok(String::from_utf8_lossy(body).into_owned());
     }
-    let mut out = String::new();
+    let mut out: Vec<u8> = Vec::new();
     let mut rest = body;
     loop {
-        let Some(line_end) = rest.find("\r\n") else {
+        let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") else {
             return Err("malformed chunked token response".into());
         };
-        let size_text = rest[..line_end].split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_text, 16)
+        let size_text = String::from_utf8_lossy(&rest[..line_end]);
+        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
             .map_err(|_| "malformed chunk size in token response".to_string())?;
         rest = &rest[line_end + 2..];
         if size == 0 {
@@ -960,10 +963,10 @@ pub fn parse_http_response(raw: &[u8]) -> Result<String, String> {
         if rest.len() < size {
             return Err("truncated chunked token response".into());
         }
-        out.push_str(&rest[..size]);
-        rest = rest[size..].strip_prefix("\r\n").unwrap_or(&rest[size..]);
+        out.extend_from_slice(&rest[..size]);
+        rest = rest[size..].strip_prefix(b"\r\n").unwrap_or(&rest[size..]);
     }
-    Ok(out)
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Exchange an authorization code for tokens.
@@ -1549,5 +1552,21 @@ mod tests {
             "p".repeat(MAX_TOKEN_RESPONSE_BYTES)
         );
         assert!(parse_token_response(&json, 0, None).is_err());
+    }
+
+    #[test]
+    fn chunked_boundary_inside_multibyte_char_does_not_panic() {
+        // Chunk sizes are wire byte counts; a boundary
+        // inside a UTF-8 char used to panic on a str slice.
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n".to_vec();
+        raw.push(0xc3);
+        raw.extend_from_slice(b"\r\n1\r\n");
+        raw.push(0xa9);
+        raw.extend_from_slice(b"\r\n0\r\n\r\n");
+        let body = parse_http_response(&raw).unwrap();
+        assert!(!body.is_empty());
+        // Benign multibyte chunk still round-trips.
+        let ok = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\u{e9}\r\n0\r\n\r\n";
+        assert_eq!(parse_http_response(ok.as_bytes()).unwrap(), "\u{e9}");
     }
 }

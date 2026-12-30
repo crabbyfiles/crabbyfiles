@@ -547,10 +547,14 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                 let mut tags: Vec<String> = if version2 {
                     Vec::new()
                 } else {
+                    // Sentinel past the cap: a comma-flooded
+                    // field must not materialise millions of
+                    // tag strings before the cap check below.
                     unescape(fields[8])?
                         .split(',')
                         .map(normalize_tag)
                         .filter(|t| !t.is_empty())
+                        .take(MAX_TAGS_PER_RECORD + 1)
                         .collect()
                 };
                 if tags.len() > MAX_TAGS_PER_RECORD {

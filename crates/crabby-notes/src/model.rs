@@ -226,7 +226,9 @@ impl ReminderRepeat {
         )
     }
     pub fn decode(text: &str) -> Option<ReminderRepeat> {
-        let f: Vec<&str> = text.trim().split(':').collect();
+        // Six fields is already malformed (five expected);
+        // a colon flood must not collect whole first.
+        let f: Vec<&str> = text.trim().split(':').take(6).collect();
         if f.len() != 5 {
             return None;
         }
@@ -2675,5 +2677,13 @@ mod tests {
         s.next_id = u64::MAX;
         let _ = s.create_note("A", "body", None, 10);
         assert_eq!(s.next_id, u64::MAX);
+    }
+
+    #[test]
+    fn reminder_repeat_decode_bounds_colon_flood() {
+        assert!(ReminderRepeat::decode(&":".repeat(100_000)).is_none());
+        // Benign neighbour round-trips.
+        let repeat = ReminderRepeat::decode("daily:1:-:-:1").unwrap();
+        assert_eq!(ReminderRepeat::decode(&repeat.encode()), Some(repeat));
     }
 }

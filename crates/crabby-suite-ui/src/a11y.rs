@@ -492,6 +492,19 @@ impl SuiteA11y {
         // order for Tab comes from the focus registry, which is
         // exact. AT browse order grouping is the better trade.
         children.extend(group_nodes.into_iter().map(|(_, g)| g));
+        // Window bounds are caller geometry: NaN/inf/
+        // negative/astronomical bounds poison every AT
+        // union downstream (control rects are already
+        // capped by the Hits registry). Fail closed.
+        let bounds_ok = bounds.x().is_finite()
+            && bounds.y().is_finite()
+            && bounds.width().is_finite()
+            && bounds.height().is_finite()
+            && bounds.x().abs() <= 1_000_000.0
+            && bounds.y().abs() <= 1_000_000.0
+            && (0.0..=1_000_000.0).contains(&bounds.width())
+            && (0.0..=1_000_000.0).contains(&bounds.height());
+        let bounds = if bounds_ok { bounds } else { Rect::ZERO };
         SemanticNode::new(Role::Window, crate::chrome::sanitize_at_text(title), bounds)
             .state(A11yState {
                 focused: true,
@@ -632,6 +645,9 @@ fn parse_reduce_motion_env(v: &str) -> Option<Preference> {
 
 pub fn settings_from_shared_config(text: &str) -> AccessibilitySettings {
     let mut s = AccessibilitySettings::default();
+    if text.len() > crate::density::MAX_CONFIG_BYTES {
+        return s.clamped();
+    }
     let Ok(cfg) = foundation::Config::parse(text) else {
         return s;
     };
@@ -1375,6 +1391,33 @@ mod proof1711_tests {
         assert_eq!(
             tree.children[1999].action_id.as_deref(),
             Some("group:G1999")
+        );
+    }
+}
+
+#[cfg(test)]
+mod hostile_a11y_tests {
+    use super::*;
+
+    #[test]
+    fn semantic_bounds_and_oversized_config_fail_closed() {
+        let a = SuiteA11y::default();
+        for bounds in [
+            Rect::new(f32::NAN, 0.0, 800.0, 600.0),
+            Rect::new(0.0, 0.0, -1.0, 600.0),
+            Rect::new(0.0, 0.0, f32::MAX, 600.0),
+        ] {
+            assert_eq!(a.semantic_tree("T", bounds).bounds, Rect::ZERO);
+        }
+        let ok = Rect::new(0.0, 0.0, 800.0, 600.0);
+        assert_eq!(a.semantic_tree("T", ok).bounds, ok);
+        let mut text = String::from("[accessibility]\nhigh_contrast = true\n");
+        while text.len() <= crate::density::MAX_CONFIG_BYTES {
+            text.push_str("# padding padding padding\n");
+        }
+        assert_eq!(
+            settings_from_shared_config(&text).contrast,
+            AccessibilitySettings::default().contrast
         );
     }
 }

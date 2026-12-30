@@ -739,6 +739,10 @@ pub fn tiling_rects(s: &TilingSettings, work_area: Rect, n: usize) -> Vec<Rect> 
     if n == 0 {
         return Vec::new();
     }
+    // Same tile bound as the WM layout pass: a forged window
+    // count must not force an unbounded rect allocation (or
+    // BSP recursion) from one settings read.
+    let n = n.min(512);
     let outer = if s.smart_gaps && n == 1 {
         0
     } else {
@@ -4455,5 +4459,22 @@ mod proof29_tests {
         assert!(!out.contains("~other"), "path leaked: {out}");
         assert!(!out.contains("C:\\Users"), "path leaked: {out}");
         assert!(out.contains("done"), "plain words kept: {out}");
+    }
+}
+
+#[cfg(test)]
+mod lane3_1511_tests {
+    use super::*;
+
+    #[test]
+    fn tiling_count_is_capped() {
+        let area = Rect::new(0, 0, 1600, 900);
+        for algorithm in TilingAlgorithm::ALL {
+            let s = TilingSettings {
+                algorithm,
+                ..Default::default()
+            };
+            assert_eq!(tiling_rects(&s, area, usize::MAX).len(), 512);
+        }
     }
 }

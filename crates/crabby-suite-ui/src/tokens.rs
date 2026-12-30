@@ -46,6 +46,22 @@ use crate::chrome::type_scale;
 use crate::density::{metrics, Metrics};
 use foundation::Point;
 
+/// Magnitude ceiling for token geometry, matching the
+/// Hits registry: finite-but-astronomical nominals are
+/// hostile geometry, not design tokens, and must fail
+/// closed like NaN/inf already did.
+const MAX_TOKEN_PX: f32 = 1_000_000.0;
+
+fn nominal_ok(nominal: f32, allow_zero: bool) -> bool {
+    nominal.is_finite()
+        && nominal <= MAX_TOKEN_PX
+        && if allow_zero {
+            nominal >= 0.0
+        } else {
+            nominal > 0.0
+        }
+}
+
 /// `elevation.shadow.alpha.*` scale: the exact shadow
 /// opacities the system apps already drew, named by surface
 /// role so a future reconciliation has one place to land.
@@ -298,7 +314,7 @@ pub mod stroke {
 /// applies UI scale downstream). Non-finite or negative
 /// widths fail closed to a zero-width (invisible) stroke.
 pub fn stroke_token(nominal: f32) -> f32 {
-    if !nominal.is_finite() || nominal < 0.0 {
+    if !nominal_ok(nominal, true) {
         return 0.0;
     }
     nominal
@@ -359,7 +375,7 @@ pub mod breakpoint {
 /// minimum-size guard's width arm only if the caller
 /// compares that way — callers keep their comparison).
 pub fn breakpoint_token(nominal: f32) -> f32 {
-    if !nominal.is_finite() || nominal < 0.0 {
+    if !nominal_ok(nominal, true) {
         return 0.0;
     }
     nominal
@@ -374,7 +390,7 @@ fn resolve_token(token: f32, base: f32, nominal: f32) -> f32 {
         return 0.0;
     }
     let resolved = token + (nominal - base) * (token / base);
-    if resolved.is_finite() && resolved >= 0.0 {
+    if resolved.is_finite() && (0.0..=MAX_TOKEN_PX).contains(&resolved) {
         resolved
     } else {
         0.0
@@ -500,7 +516,7 @@ pub fn type_token_with(scale: f32, nominal: f32) -> f32 {
         type_scale::MICRO
     };
     let resolved = (base + (nominal - base)) * scale;
-    if resolved.is_finite() && resolved >= 0.0 {
+    if resolved.is_finite() && (0.0..=MAX_TOKEN_PX).contains(&resolved) {
         resolved
     } else {
         0.0
@@ -638,7 +654,7 @@ pub mod elevation {
 /// painter applies UI scale downstream). Non-finite or
 /// negative components fail closed to a zero shadow.
 pub fn elevation_token(offset_y: f32, blur: f32) -> Elevation {
-    if !offset_y.is_finite() || offset_y < 0.0 || !blur.is_finite() || blur < 0.0 {
+    if !nominal_ok(offset_y, true) || !nominal_ok(blur, true) {
         return Elevation::new(0.0, 0.0);
     }
     Elevation::new(offset_y, blur)
@@ -665,7 +681,7 @@ pub mod content {
 /// Non-finite or non-positive widths fail closed to a
 /// zero-width cap.
 pub fn content_token(nominal: f32) -> f32 {
-    if !nominal.is_finite() || nominal <= 0.0 {
+    if !nominal_ok(nominal, false) {
         return 0.0;
     }
     nominal
@@ -759,7 +775,7 @@ pub mod dialog {
 /// Non-finite or non-positive components fail closed to a
 /// zero-size dialog.
 pub fn dialog_token(width: f32, height: f32) -> DialogSize {
-    if !width.is_finite() || width <= 0.0 || !height.is_finite() || height <= 0.0 {
+    if !nominal_ok(width, false) || !nominal_ok(height, false) {
         return DialogSize::new(0.0, 0.0);
     }
     DialogSize::new(width, height)
@@ -881,7 +897,7 @@ pub mod panel_size {
 /// preserving it exactly. Non-finite or non-positive
 /// dimensions fail closed to zero.
 pub fn panel_token(nominal: f32) -> f32 {
-    if !nominal.is_finite() || nominal <= 0.0 {
+    if !nominal_ok(nominal, false) {
         return 0.0;
     }
     nominal
@@ -1016,7 +1032,7 @@ pub fn row_pitch_token_with(m: Metrics, nominal: f32) -> f32 {
         return 0.0;
     }
     let resolved = nominal / 40.0 * m.row_h;
-    if resolved.is_finite() && resolved >= 0.0 {
+    if resolved.is_finite() && (0.0..=MAX_TOKEN_PX).contains(&resolved) {
         resolved
     } else {
         0.0
@@ -1658,5 +1674,30 @@ mod tests {
         let m = UiDensity::default().metrics();
         assert_eq!(space_token_with(m, 18.0), 18.0);
         assert_eq!(row_pitch_token_with(m, 46.0), 46.0);
+    }
+}
+
+#[cfg(test)]
+mod hostile_token_tests {
+    use super::*;
+    use crate::density::UiDensity;
+
+    #[test]
+    fn astronomical_nominals_fail_closed() {
+        for nominal in [1e30, f32::MAX] {
+            assert_eq!(stroke_token(nominal), 0.0);
+            assert_eq!(breakpoint_token(nominal), 0.0);
+            assert_eq!(content_token(nominal), 0.0);
+            assert_eq!(panel_token(nominal), 0.0);
+            assert_eq!(elevation_token(nominal, 4.0), Elevation::new(0.0, 0.0));
+            assert_eq!(dialog_token(nominal, 100.0), DialogSize::new(0.0, 0.0));
+            let m = UiDensity::default().metrics();
+            assert_eq!(space_token_with(m, nominal), 0.0);
+            assert_eq!(row_pitch_token_with(m, nominal), 0.0);
+            assert_eq!(type_token_with(1e30, 14.0), 0.0);
+        }
+        // Ordinary nominals are preserved exactly.
+        assert_eq!(stroke_token(2.0), 2.0);
+        assert_eq!(content_token(1720.0), 1720.0);
     }
 }

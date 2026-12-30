@@ -138,7 +138,7 @@ impl ToolCaps {
 }
 
 fn argv(parts: &[&str]) -> Vec<String> {
-    parts.iter().map(|s| s.to_string()).collect()
+    foundation::text::argv_strings(parts)
 }
 
 fn plan(

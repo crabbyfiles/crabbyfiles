@@ -204,8 +204,12 @@ pub fn sort_entries(entries: &mut [DesktopEntry], mode: SortMode) {
 /// the whole directory: a Desktop with 100k files previously
 /// allocated and sorted 100k entries to display 120. The heap
 /// keeps the smallest 120 by (sort key, scan index), which is
-/// exactly stable-sort-then-truncate output. (Metadata is
-/// still read per entry: folder/size/date ordering needs it.)
+/// exactly stable-sort-then-truncate output within the scanned
+/// prefix: at most the first 65,536 directory entries are
+/// scanned (error entries count against that budget), so a
+/// larger directory is truncated to that prefix, not sorted
+/// whole. (Metadata is still read per entry: folder/size/date
+/// ordering needs it.)
 pub fn scan_desktop(dir: &Path, mode: SortMode) -> Vec<DesktopEntry> {
     const MAX_DESKTOP_ENTRIES: usize = 120;
     struct HeapItem {
@@ -234,7 +238,11 @@ pub fn scan_desktop(dir: &Path, mode: SortMode) -> Vec<DesktopEntry> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    for e in rd.flatten() {
+    // Bounded scan: metadata is read per entry, so a planted
+    // hundred-thousand-file Desktop cannot stall the shell
+    // refresh indefinitely; the top-120 heap still applies
+    // to everything scanned.
+    for e in rd.take(65_536).flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
@@ -353,7 +361,21 @@ pub fn desktop_dir() -> PathBuf {
 /// First free name for a new item: `New folder`, `New folder 2`, …
 /// (with `ext` appended after the number for files).
 pub fn unique_new_name(existing: &[String], base: &str, ext: &str) -> String {
-    let taken = |n: &str| existing.iter().any(|e| e.eq_ignore_ascii_case(n));
+    // Index once: rescanning `existing` per candidate was
+    // quadratic when many numbered names were taken. The
+    // fold is ASCII-only, matching eq_ignore_ascii_case.
+    // Only a name that could equal a candidate is folded:
+    // candidates are `base+ext` or `base N ext` with N at
+    // most existing.len()+1, so anything longer than that
+    // shape is length-rejected in O(1) instead of folding
+    // (and allocating) a megabyte existing name per call.
+    let max_candidate = base.len() + 1 + (existing.len() + 1).to_string().len() + ext.len();
+    let taken_set: std::collections::HashSet<String> = existing
+        .iter()
+        .filter(|e| e.len() <= max_candidate)
+        .map(|e| e.to_ascii_lowercase())
+        .collect();
+    let taken = |n: &str| taken_set.contains(&n.to_ascii_lowercase());
     let first = format!("{base}{ext}");
     if !taken(&first) {
         return first;
@@ -802,7 +824,7 @@ pub fn battery_label(capacity: Option<u8>, status: &str) -> Option<String> {
 
 pub fn read_battery() -> Option<(u8, String)> {
     let rd = std::fs::read_dir("/sys/class/power_supply").ok()?;
-    for e in rd.flatten() {
+    for e in rd.take(4096).flatten() {
         let kind = crate::read_text_capped(&e.path().join("type"), 4 * 1024).unwrap_or_default();
         if kind.trim() != "Battery" {
             continue;
@@ -811,7 +833,8 @@ pub fn read_battery() -> Option<(u8, String)> {
             .trim()
             .parse()
             .ok()?;
-        let status = crate::read_text_capped(&e.path().join("status"), 4 * 1024).unwrap_or_default();
+        let status =
+            crate::read_text_capped(&e.path().join("status"), 4 * 1024).unwrap_or_default();
         return Some((cap.min(100), status.trim().to_string()));
     }
     None
@@ -1147,6 +1170,40 @@ mod proof12_tests {
         assert_eq!(
             battery_label(Some(100), "Full").as_deref(),
             Some("100% full")
+        );
+    }
+}
+
+#[cfg(test)]
+mod lane3_1511_tests {
+    use super::*;
+
+    #[test]
+    fn unique_new_name_many_taken_case_insensitive() {
+        let mut existing: Vec<String> = vec!["new folder".into()];
+        for i in 2..5000 {
+            existing.push(format!("NEW FOLDER {i}"));
+        }
+        assert_eq!(
+            unique_new_name(&existing, "New folder", ""),
+            "New folder 5000"
+        );
+    }
+
+    #[test]
+    fn remy_2615_unique_new_name_skips_overlong_existing() {
+        // Megabyte existing names are length-rejected before
+        // folding; numbering still resolves case-insensitively.
+        let existing = vec![
+            "x".repeat(1_000_000),
+            "new folder".to_string(),
+            "NEW FOLDER 2".to_string(),
+            "y".repeat(1_000_000),
+        ];
+        assert_eq!(unique_new_name(&existing, "New folder", ""), "New folder 3");
+        assert_eq!(
+            unique_new_name(&existing, "New file", ".txt"),
+            "New file.txt"
         );
     }
 }

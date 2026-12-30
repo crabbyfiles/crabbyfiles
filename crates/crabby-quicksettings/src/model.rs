@@ -1453,7 +1453,16 @@ impl QuickState {
 /// moving backwards) focusable node. None when nothing is
 /// focusable.
 pub fn next_focus(nodes: &[AccessNode], current: Option<&str>, forward: bool) -> Option<String> {
-    let focusable: Vec<&AccessNode> = nodes.iter().filter(|n| n.focusable).collect();
+    // Bounded scan and id length: node ids are short
+    // positional strings, so a forged megabyte `current`
+    // (compared against every node) or node list cannot
+    // amplify one Tab press.
+    let current = current.filter(|id| id.len() <= 256);
+    let focusable: Vec<&AccessNode> = nodes
+        .iter()
+        .take(8192)
+        .filter(|n| n.focusable && n.id.len() <= 256)
+        .collect();
     if focusable.is_empty() {
         return None;
     }
@@ -2105,6 +2114,33 @@ mod proof23_tests {
         assert!(
             changes.contains(&Change::Toggle(Toggle::Wifi, false)),
             "radios-off claimed already matched with wifi on: {changes:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod lane3_1511_tests {
+    use super::*;
+
+    fn node(id: &str) -> AccessNode {
+        AccessNode {
+            id: id.into(),
+            role: AccessRole::Button,
+            label: id.into(),
+            value: String::new(),
+            detail: String::new(),
+            enabled: true,
+            focusable: true,
+        }
+    }
+
+    #[test]
+    fn next_focus_forged_ids() {
+        let nodes = vec![node("a"), node(&"x".repeat(100_000)), node("b")];
+        assert_eq!(next_focus(&nodes, Some("a"), true).as_deref(), Some("b"));
+        assert_eq!(
+            next_focus(&nodes, Some(&"y".repeat(100_000)), true).as_deref(),
+            Some("a")
         );
     }
 }

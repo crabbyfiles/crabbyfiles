@@ -886,7 +886,7 @@ pub enum VerifyOutcome {
 }
 
 fn argv(parts: &[&str]) -> Vec<String> {
-    parts.iter().map(|s| s.to_string()).collect()
+    foundation::text::argv_strings(parts)
 }
 
 /// Normalize a tool's printed scalar for comparison:

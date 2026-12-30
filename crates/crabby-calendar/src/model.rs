@@ -3961,9 +3961,17 @@ impl CalendarStore {
         let suppression = self.override_suppression();
         // Aggregate budget during collection, not after: many
         // dense series must not materialise unbounded
-        // occurrences before the store cap applies.
+        // occurrences before the store cap applies. The
+        // examined counter matters as much as the output
+        // cap: suppression (a RANGE=THISANDFUTURE override)
+        // can hide every master occurrence, so `out` may
+        // stay empty while per-event expansions multiply
+        // across thousands of imported series. Mirrors the
+        // aggregate budget in `reminders_between`.
+        const MAX_EXAMINED_PER_STORE_QUERY: usize = 2_000_000;
+        let mut examined = 0usize;
         let mut out: Vec<Occurrence> = Vec::new();
-        for e in self.events.iter().filter(|e| {
+        'events: for e in self.events.iter().filter(|e| {
             self.calendar(&e.calendar_id)
                 .map(|c| c.visible)
                 .unwrap_or(true)
@@ -3972,6 +3980,10 @@ impl CalendarStore {
                 break;
             }
             for o in e.occurrences_between(range_start, range_end) {
+                examined += 1;
+                if examined > MAX_EXAMINED_PER_STORE_QUERY {
+                    break 'events;
+                }
                 if out.len() >= MAX_OCCURRENCES_PER_STORE_QUERY {
                     break;
                 }
@@ -7376,5 +7388,58 @@ mod range_future_tests {
         let dtstart = Date::new(2026, 1, 15).unwrap();
         assert!(month_candidate_dates(&[], &[], dtstart, 2026, 13).is_empty());
         assert!(month_candidate_dates(&[], &[], dtstart, 2026, 0).is_empty());
+    }
+
+    #[test]
+    fn store_query_examined_budget_bounds_suppressed_dense_series() {
+        // Many secondly masters, each fully suppressed by a
+        // cancelled RANGE=THISANDFUTURE override: output
+        // stays empty, so only the aggregate examined
+        // budget bounds the expansion work. A normal event
+        // after the flood is past the budget and does not
+        // appear; without the flood it does (benign
+        // neighbour).
+        let start = at(1, 0);
+        let end = at(3, 0);
+        let mut store = CalendarStore::new();
+        store
+            .calendars
+            .push(Calendar::new("cal", "Work", "#3366cc"));
+        for i in 0..41 {
+            let mut master =
+                Event::new(format!("m{i}"), "cal", "Dense", start, start.add_seconds(1));
+            master.recurrence = Some(RecurrenceRule::new(Frequency::Secondly));
+            store.events.push(master);
+            let mut over = Event::new(
+                format!("m{i}-over"),
+                "cal",
+                "Dense (cancelled)",
+                start,
+                start.add_seconds(1),
+            );
+            over.uid = format!("m{i}");
+            over.recurrence_id = Some(start);
+            over.recurrence_id_range_future = true;
+            over.status = EventStatus::Cancelled;
+            store.events.push(over);
+        }
+        store
+            .events
+            .push(Event::new("normal", "cal", "Normal", at(2, 9), at(2, 10)));
+        let out = store.occurrences_between(start, end);
+        assert!(
+            out.iter().all(|o| o.title != "Normal"),
+            "examined budget must stop the flood before the tail event"
+        );
+        let mut benign = CalendarStore::new();
+        benign
+            .calendars
+            .push(Calendar::new("cal", "Work", "#3366cc"));
+        benign
+            .events
+            .push(Event::new("normal", "cal", "Normal", at(2, 9), at(2, 10)));
+        let out = benign.occurrences_between(start, end);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].title, "Normal");
     }
 }

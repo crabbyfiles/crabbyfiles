@@ -63,7 +63,7 @@ pub fn density_scaled(value: f32, canonical: f32, metric: f32) -> f32 {
         return 0.0;
     }
     let scaled = value / canonical * metric;
-    if scaled.is_finite() && scaled >= 0.0 {
+    if scaled.is_finite() && (0.0..=1_000_000.0).contains(&scaled) {
         scaled
     } else {
         0.0
@@ -2676,7 +2676,15 @@ pub fn dialog_rect(w: f32, h: f32, dw: f32, dh: f32) -> Rect {
     // used to centre the dialog partly offscreen, and NaN /
     // negative sizes produced non-finite or inverted rects
     // callers then placed buttons into.
-    let dim = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    // Magnitude cap too: a finite 3e38 window produced a
+    // dialog rect no hit registry will accept.
+    let dim = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1_000_000.0)
+        } else {
+            0.0
+        }
+    };
     let (w, h) = (dim(w), dim(h));
     let avail = |v: f32| if v > 32.0 { v - 32.0 } else { v };
     let dw = dim(dw).min(avail(w));
@@ -2853,6 +2861,17 @@ pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
 /// widgets; archive/media/notes/pdf keep their scaled or
 /// gapped local geometries.)
 pub fn theme_segment_rects(w: f32, header_h: f32, right_pad: f32) -> [Rect; 3] {
+    // Sanitise like dialog_rect: NaN header height made
+    // NaN segment rects, astronomical widths placed the
+    // switcher beyond any hit registry's magnitude cap.
+    let dim = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1_000_000.0)
+        } else {
+            0.0
+        }
+    };
+    let (w, header_h, right_pad) = (dim(w), dim(header_h), dim(right_pad));
     let seg_w = if w < 900.0 { 52.0 } else { 62.0 };
     let track_w = seg_w * 3.0 + 6.0;
     let x = (w - right_pad - track_w).max(0.0);
@@ -4066,6 +4085,24 @@ mod proof2211_tests {
                 "captured {} chars",
                 s.chars().count()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod hostile_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn dialog_and_theme_rects_sanitise_magnitude() {
+        let d = dialog_rect(f32::MAX, f32::MAX, f32::MAX, 100.0);
+        assert!(d.x().is_finite() && d.width() <= 1_000_000.0);
+        assert_eq!(density_scaled(1e30, 1.0, 1.0), 0.0);
+        for r in theme_segment_rects(f32::NAN, f32::NAN, f32::INFINITY) {
+            assert!(r.x().is_finite() && r.y().is_finite(), "{r:?}");
+        }
+        for r in theme_segment_rects(f32::MAX, 56.0, 16.0) {
+            assert!(r.right() <= 1_000_000.0, "{r:?}");
         }
     }
 }

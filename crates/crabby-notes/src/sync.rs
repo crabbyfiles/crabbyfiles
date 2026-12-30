@@ -382,8 +382,13 @@ fn unescape(s: &str) -> Result<String> {
     Ok(out)
 }
 
-/// Split on unescaped commas (the clock / hash list separator).
-fn split_unescaped_commas(s: &str) -> Vec<&str> {
+/// Split on unescaped commas (the clock / hash list
+/// separator), collecting at most `limit` parts: callers
+/// cap the entry count, and a comma flood must not
+/// materialise every slice before that cap can fire. A
+/// result of exactly `limit` parts may be truncated; the
+/// caller's cap check rejects it either way.
+fn split_unescaped_commas(s: &str, limit: usize) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0;
     let bytes = s.as_bytes();
@@ -393,6 +398,9 @@ fn split_unescaped_commas(s: &str) -> Vec<&str> {
             b'\\' => i += 2,
             b',' => {
                 parts.push(&s[start..i]);
+                if parts.len() >= limit {
+                    return parts;
+                }
                 start = i + 1;
                 i += 1;
             }
@@ -480,7 +488,7 @@ pub fn parse_manifest(text: &str) -> Result<SyncManifest> {
                 }
                 let mut clock = VectorClock::new();
                 if !fields[5].is_empty() {
-                    for part in split_unescaped_commas(fields[5]) {
+                    for part in split_unescaped_commas(fields[5], MAX_CLOCK_ENTRIES + 1) {
                         if clock.len() >= MAX_CLOCK_ENTRIES {
                             return Err(SyncError(format!(
                                 "more than {MAX_CLOCK_ENTRIES} clock entries for {sync_id}"
@@ -521,7 +529,13 @@ pub fn parse_manifest(text: &str) -> Result<SyncManifest> {
                 let attachment_hashes: Vec<String> = if fields[6].is_empty() {
                     Vec::new()
                 } else {
-                    fields[6].split(',').map(str::to_string).collect()
+                    // Sentinel past the cap, checked below:
+                    // never collect a comma flood whole.
+                    fields[6]
+                        .split(',')
+                        .take(MAX_ATTACHMENT_HASHES + 1)
+                        .map(str::to_string)
+                        .collect()
                 };
                 if attachment_hashes.len() > MAX_ATTACHMENT_HASHES {
                     return Err(SyncError(format!(
@@ -2394,5 +2408,32 @@ mod tests {
         // b's content (remote) and f2 (remote blob) absent.
         assert_eq!(out, vec![a_hash, "f1".to_string()]);
         assert!(blobs_to_upload(&local, &remote, &[]).is_empty());
+    }
+
+    #[test]
+    fn manifest_comma_floods_refuse_without_collecting_whole() {
+        let hash = "a".repeat(64);
+        // Attachment-hash flood in one record field.
+        let text = format!(
+            "{MANIFEST_HEADER}\ndevice\tlaptop\t100\n\
+             record\tnote-1\t{hash}\t100\t0\t\t{}\n",
+            "b,".repeat(100_000)
+        );
+        assert!(parse_manifest(&text).is_err());
+        // Vector-clock flood in one record field.
+        let clock: Vec<String> = (0..100_000).map(|i| format!("dev{i}=1")).collect();
+        let text = format!(
+            "{MANIFEST_HEADER}\ndevice\tlaptop\t100\n\
+             record\tnote-1\t{hash}\t100\t0\t{}\t\n",
+            clock.join(",")
+        );
+        assert!(parse_manifest(&text).is_err());
+        // Benign neighbour parses.
+        let text = format!(
+            "{MANIFEST_HEADER}\ndevice\tlaptop\t100\n\
+             record\tnote-1\t{hash}\t100\t0\tlaptop=1\t{hash}\n"
+        );
+        let parsed = parse_manifest(&text).unwrap();
+        assert_eq!(parsed.records.len(), 1);
     }
 }

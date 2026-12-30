@@ -67,7 +67,17 @@ pub fn from_config(cfg: &Config) -> UiScaleSettings {
     UiScaleSettings::new(density, ui, text)
 }
 
+/// Byte cap for shared-settings config text, matching
+/// the capped file read: the `*_from_config_str` entry
+/// points must not parse (and allocate for) unbounded
+/// text a direct caller hands them. Oversized text is
+/// ignored whole, never parsed partially.
+pub(crate) const MAX_CONFIG_BYTES: usize = 256 * 1024;
+
 pub fn from_config_str(text: &str) -> UiScaleSettings {
+    if text.len() > MAX_CONFIG_BYTES {
+        return UiScaleSettings::default();
+    }
     Config::parse(text)
         .map(|c| from_config(&c))
         .unwrap_or_default()
@@ -156,7 +166,7 @@ pub fn shared_settings_path() -> std::path::PathBuf {
 /// Missing/unreadable/non-UTF-8 -> empty (defaults).
 pub(crate) fn read_shared_settings_text() -> String {
     use std::io::Read;
-    const MAX_SETTINGS_BYTES: u64 = 256 * 1024;
+    const MAX_SETTINGS_BYTES: u64 = MAX_CONFIG_BYTES as u64;
     let path = shared_settings_path();
     // Regular files only: File::open on a planted FIFO
     // blocks before the capped read ever runs, and a device
@@ -536,7 +546,9 @@ pub fn radius_token_with(m: Metrics, nominal: f32) -> f32 {
         return 0.0;
     }
     let resolved = token + (nominal - base) * (token / base);
-    if resolved.is_finite() && resolved >= 0.0 {
+    // Finite-but-astronomical nominals resolved to
+    // astronomical geometry; cap like the Hits registry.
+    if resolved.is_finite() && (0.0..=1_000_000.0).contains(&resolved) {
         resolved
     } else {
         0.0
@@ -953,5 +965,23 @@ mod proof156_tests {
         );
         assert_eq!(s.density, Density::Compact);
         assert_eq!(s.ui_scale_pct, 150);
+    }
+}
+
+#[cfg(test)]
+mod hostile_config_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_config_text_ignored_whole() {
+        let mut text = String::from("[appearance]\nui_scale_pct = 150\n");
+        while text.len() <= MAX_CONFIG_BYTES {
+            text.push_str("# padding padding padding\n");
+        }
+        assert_eq!(from_config_str(&text).ui_scale_pct, 100);
+        // Astronomical nominal radius fails closed.
+        let m = UiDensity::default().metrics();
+        assert_eq!(radius_token_with(m, 1e30), 0.0);
+        assert_eq!(radius_token_with(m, 16.0), 16.0);
     }
 }

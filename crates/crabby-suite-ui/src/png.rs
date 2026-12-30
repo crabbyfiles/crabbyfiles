@@ -44,19 +44,59 @@ impl BitWriter {
         }
     }
     pub fn bits(&mut self, value: u32, n: u32) {
-        self.acc |= value << self.nbits;
-        self.nbits += n;
+        // Public fields / caller counts are hostile input:
+        // nbits >= 32 panicked on the shift (debug) or
+        // wrapped it (release), n > 32 claimed bits the
+        // u32 value cannot carry, and unmasked high bits
+        // of `value` leaked into later fields. Normalise
+        // forged pending state first (at most the 32 bits
+        // `acc` can hold are real), mask to n, and carry
+        // through u64 so a full 32-bit field at a non-zero
+        // bit offset loses nothing.
+        self.flush_pending();
+        let n = n.min(32);
+        let masked = if n == 32 {
+            value
+        } else {
+            value & ((1u32 << n) - 1)
+        };
+        let mut combined = u64::from(self.acc) | (u64::from(masked) << self.nbits);
+        let mut total = self.nbits + n;
+        while total >= 8 {
+            self.out.push((combined & 0xff) as u8);
+            combined >>= 8;
+            total -= 8;
+        }
+        self.acc = combined as u32;
+        self.nbits = total;
+    }
+    /// Flush whole pending bytes, clamping a forged
+    /// `nbits` to the bits `acc` can actually hold.
+    fn flush_pending(&mut self) {
+        self.nbits = self.nbits.min(32);
         while self.nbits >= 8 {
             self.out.push((self.acc & 0xff) as u8);
             self.acc >>= 8;
             self.nbits -= 8;
         }
+        // Bits above the pending count are not part of
+        // the stream; drop them so they cannot leak.
+        if self.nbits < 32 {
+            self.acc &= (1u32 << self.nbits) - 1;
+        }
     }
     /// Huffman codes go out most-significant-bit first.
     pub fn code(&mut self, code: u32, n: u32) {
+        // n == 0 shifted by 32 (panic/wrap); n > 32 is
+        // clamped by bits() to the code's real width.
+        let n = n.min(32);
+        if n == 0 {
+            return;
+        }
         self.bits(code.reverse_bits() >> (32 - n), n);
     }
     pub fn finish(mut self) -> Vec<u8> {
+        self.flush_pending();
         if self.nbits > 0 {
             self.out.push((self.acc & 0xff) as u8);
         }
@@ -365,5 +405,41 @@ mod tests {
         let mut w = BitWriter::new();
         w.code(0x30, 8);
         assert_eq!(w.finish(), vec![0x0c]);
+    }
+}
+
+#[cfg(test)]
+mod hostile_bit_writer_tests {
+    use super::*;
+
+    #[test]
+    fn bit_writer_hostile_counts_and_forged_state() {
+        // Zero-width code is a no-op, not a shift panic.
+        let mut w = BitWriter::new();
+        w.code(0x1ff, 0);
+        w.bits(0xff, 4);
+        // High bits above n are masked, not leaked.
+        assert_eq!(w.finish(), vec![0x0f]);
+        // A full 32-bit field at a bit offset keeps all
+        // bits (u64 carry), and n > 32 clamps.
+        let mut w = BitWriter::new();
+        w.bits(1, 1);
+        w.bits(0xffff_ffff, 100);
+        assert_eq!(w.finish(), vec![0xff, 0xff, 0xff, 0xff, 0x01]);
+        // Forged pending state flushes whole bytes and
+        // drops bits above the pending count.
+        let w = BitWriter {
+            out: Vec::new(),
+            acc: 0xffff_ffff,
+            nbits: u32::MAX,
+        };
+        assert_eq!(w.finish(), vec![0xff, 0xff, 0xff, 0xff]);
+        let mut w = BitWriter {
+            out: Vec::new(),
+            acc: 0b1111_0000,
+            nbits: 4,
+        };
+        w.bits(0b101, 3);
+        assert_eq!(w.finish(), vec![0b0101_0000]);
     }
 }

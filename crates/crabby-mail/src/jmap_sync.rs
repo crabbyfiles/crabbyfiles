@@ -184,12 +184,94 @@ impl JmapAuth {
 
 // ---------------------------------------------------------------- transport
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct JmapHttpRequest {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+/// True only for the small set of header names whose
+/// values are safe to show in diagnostics. Fail-closed:
+/// a credential-category name list can never enumerate
+/// every spelling a server or future caller chooses
+/// (`X-Private-Key`, `Passphrase`, `X-JWT`, ...), so
+/// every non-allowlisted value is redacted.
+fn header_value_is_benign(name: &str) -> bool {
+    [
+        "content-type",
+        "content-length",
+        "accept",
+        "accept-encoding",
+        "accept-language",
+    ]
+    .iter()
+    .any(|benign| name.eq_ignore_ascii_case(benign))
+}
+
+/// Scheme, host, and path only: userinfo, query, and
+/// fragment can all carry credentials and never reach a
+/// log line via `{:?}`. Anything that is not a
+/// `scheme://authority` URL is redacted whole.
+fn redacted_url_for_debug(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<redacted>".to_string();
+    };
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return "<redacted>".to_string();
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    let path = if rest[authority_end..].starts_with('/') {
+        let path_end = rest[authority_end..]
+            .find(['?', '#'])
+            .map(|at| authority_end + at)
+            .unwrap_or(rest.len());
+        &rest[authority_end..path_end]
+    } else {
+        ""
+    };
+    format!("{scheme}://{host}{path}")
+}
+
+impl std::fmt::Debug for JmapHttpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The Authorization header carries a bearer token or
+        // base64 basic credentials, and the body can carry
+        // message content: neither may reach a log line via
+        // `{:?}`. Header names stay visible; values are
+        // shown only for the benign allowlist, and the URL
+        // is reduced to scheme, host, and path.
+        let headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str(),
+                    if header_value_is_benign(name) {
+                        value.as_str()
+                    } else {
+                        "<redacted>"
+                    },
+                )
+            })
+            .collect();
+        f.debug_struct("JmapHttpRequest")
+            .field("method", &self.method)
+            .field("url", &redacted_url_for_debug(&self.url))
+            .field("headers", &headers)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -448,13 +530,17 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             return Ok(out);
         }
+        // Bound the claimed size before any length math on
+        // it: `size + 2` wraps for a chunk size near
+        // `usize::MAX`, which used to pass the truncation
+        // check and panic on the slice (abort in release).
+        if size > MAX_JMAP_RESPONSE_BYTES || out.len() + size > MAX_JMAP_RESPONSE_BYTES {
+            return Err("JMAP response exceeds the size cap".into());
+        }
         if rest.len() < size + 2 {
             return Err("truncated chunked JMAP response".into());
         }
         out.extend_from_slice(&rest[..size]);
-        if out.len() > MAX_JMAP_RESPONSE_BYTES {
-            return Err("JMAP response exceeds the size cap".into());
-        }
         rest = &rest[size + 2..];
     }
 }
@@ -1076,8 +1162,7 @@ pub fn sync_jmap_account_with_progress(
     // mail and loses only the stale remote mapping.
     // Membership only (duplicate server mailbox ids
     // collapse, as `Vec::contains` membership meant).
-    let server_mailbox_ids: HashSet<&str> =
-        mailboxes.iter().map(|m| m.id.as_str()).collect();
+    let server_mailbox_ids: HashSet<&str> = mailboxes.iter().map(|m| m.id.as_str()).collect();
     let mut pruned_folder_ids: Vec<String> = Vec::new();
     for folder in store
         .folders
@@ -1719,11 +1804,10 @@ fn push_jmap_edits(
         // Membership sets (duplicate settled/conflicted ids
         // collapse; retain order unchanged).
         let settled_set: HashSet<&str> = settled.iter().map(String::as_str).collect();
-        let conflicted_set: HashSet<&str> =
-            conflicted.iter().map(|(id, _)| id.as_str()).collect();
-        store.pending_jmap_edits.retain(|e| {
-            !(e.account_id == account_id && settled_set.contains(e.email_id.as_str()))
-        });
+        let conflicted_set: HashSet<&str> = conflicted.iter().map(|(id, _)| id.as_str()).collect();
+        store
+            .pending_jmap_edits
+            .retain(|e| !(e.account_id == account_id && settled_set.contains(e.email_id.as_str())));
         remaining.retain(|e| {
             !settled_set.contains(e.email_id.as_str())
                 && !conflicted_set.contains(e.email_id.as_str())
@@ -1854,11 +1938,12 @@ fn push_jmap_edits(
     }
     // Second stateMismatch in a row: named conflict, queued.
     let reason = "JMAP Email/set kept hitting stateMismatch (another client is changing this mailbox); edits stay queued".to_string();
-    let remaining_ids: HashSet<&str> =
-        remaining.iter().map(|r| r.email_id.as_str()).collect();
-    for edit in store.pending_jmap_edits.iter_mut().filter(|e| {
-        e.account_id == account_id && remaining_ids.contains(e.email_id.as_str())
-    }) {
+    let remaining_ids: HashSet<&str> = remaining.iter().map(|r| r.email_id.as_str()).collect();
+    for edit in store
+        .pending_jmap_edits
+        .iter_mut()
+        .filter(|e| e.account_id == account_id && remaining_ids.contains(e.email_id.as_str()))
+    {
         edit.attempts += 1;
         edit.last_error = Some(reason.clone());
     }
@@ -4271,5 +4356,72 @@ mod tests {
             assert!(!body.contains("EmailSubmission/set"), "{body}");
             assert!(!req.url.contains("/upload/"), "{}", req.url);
         }
+    }
+
+    #[test]
+    fn chunked_size_overflow_and_request_debug_redaction() {
+        // Claimed size near usize::MAX: `size + 2` used to
+        // wrap, pass the truncation check, and panic.
+        assert!(decode_chunked(b"ffffffffffffffff\r\nhello\r\n0\r\n\r\n").is_err());
+        // Second chunk pushing the total past the cap.
+        let big = format!("{:x}\r\n", MAX_JMAP_RESPONSE_BYTES);
+        assert!(decode_chunked(format!("5\r\nhello\r\n{big}").as_bytes()).is_err());
+        // Benign neighbour still decodes.
+        assert_eq!(
+            decode_chunked(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap(),
+            b"hello world"
+        );
+        let request = JmapHttpRequest {
+            method: "POST".into(),
+            url: "https://jmap.example.com/api".into(),
+            headers: vec![
+                ("Authorization".into(), "Bearer secret-token-value".into()),
+                ("X-Api-Key".into(), "key-material".into()),
+                ("Content-Type".into(), "application/json".into()),
+            ],
+            body: b"message content".to_vec(),
+        };
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("secret-token-value"), "{shown}");
+        assert!(!shown.contains("key-material"), "{shown}");
+        assert!(!shown.contains("message content"), "{shown}");
+        assert!(shown.contains("application/json"), "{shown}");
+        assert!(shown.contains("body_len"), "{shown}");
+        // Fail-closed: credential-category names outside any
+        // fixed vocabulary, and credentials in the URL
+        // userinfo/query/fragment, must not leak either.
+        let request = JmapHttpRequest {
+            method: "GET".into(),
+            url: "https://user:hunter2@jmap.example.com/api?access_token=query-secret#frag-secret"
+                .into(),
+            headers: vec![
+                ("X-Private-Key".into(), "private-key-material".into()),
+                ("X-Signing-Key".into(), "signing-key-material".into()),
+                ("Access-Key".into(), "access-key-material".into()),
+                ("Passphrase".into(), "passphrase-material".into()),
+                ("Bearer".into(), "bearer-material".into()),
+                ("X-JWT".into(), "jwt-material".into()),
+                ("X-Cred".into(), "cred-material".into()),
+                ("Accept".into(), "application/json".into()),
+            ],
+            body: Vec::new(),
+        };
+        let shown = format!("{request:?}");
+        for leaked in [
+            "hunter2",
+            "query-secret",
+            "frag-secret",
+            "private-key-material",
+            "signing-key-material",
+            "access-key-material",
+            "passphrase-material",
+            "bearer-material",
+            "jwt-material",
+            "cred-material",
+        ] {
+            assert!(!shown.contains(leaked), "{leaked} in {shown}");
+        }
+        assert!(shown.contains("https://jmap.example.com/api"), "{shown}");
+        assert!(shown.contains("application/json"), "{shown}");
     }
 }

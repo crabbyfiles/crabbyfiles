@@ -73,6 +73,12 @@ pub const MAX_ENEX_TOTAL_RESOURCE_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_ENML_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XML_DEPTH: usize = 64;
 const MAX_XML_ELEMENTS: usize = 2_000_000;
+/// Most text runs / skipped constructs (comments, PIs,
+/// CDATA, DOCTYPE) in one document. These bypassed the
+/// element cap: `<!---->a` repeated turned 8 input bytes
+/// into a DOM text child each, ~16M children from a
+/// 128 MiB file. Adjacent text also coalesces in the DOM.
+const MAX_XML_TEXT_EVENTS: usize = 2_000_000;
 const MAX_ATTRS_PER_ELEMENT: usize = 64;
 const MAX_ATTR_BYTES: usize = 16 * 1024;
 const MAX_TITLE_BYTES: usize = 4_096;
@@ -235,6 +241,7 @@ struct XmlReader<'a> {
     src: &'a str,
     pos: usize,
     elements: usize,
+    text_events: usize,
     /// Synthetic `End` queued by a self-closing tag.
     pending_end: Option<String>,
 }
@@ -245,6 +252,7 @@ impl<'a> XmlReader<'a> {
             src,
             pos: 0,
             elements: 0,
+            text_events: 0,
             pending_end: None,
         }
     }
@@ -338,6 +346,16 @@ impl<'a> XmlReader<'a> {
         Ok(out)
     }
 
+    fn count_text_event(&mut self) -> Result<(), EnexError> {
+        self.text_events += 1;
+        if self.text_events > MAX_XML_TEXT_EVENTS {
+            return Err(EnexError::TooLarge(format!(
+                "more than {MAX_XML_TEXT_EVENTS} XML text/comment events"
+            )));
+        }
+        Ok(())
+    }
+
     /// Next event, or `None` at end of input. Comments, processing
     /// instructions and a plain DOCTYPE are skipped; a DOCTYPE
     /// with an internal subset declaring entities is rejected.
@@ -357,6 +375,7 @@ impl<'a> XmlReader<'a> {
                     return Err(fmt_err("stray CDATA terminator in text"));
                 }
                 self.pos += end;
+                self.count_text_event()?;
                 return Ok(Some(XmlEvent::Text(Self::decode_entities(raw)?)));
             }
             if let Some(after) = rest.strip_prefix("<!--") {
@@ -364,6 +383,7 @@ impl<'a> XmlReader<'a> {
                     .find("-->")
                     .ok_or_else(|| fmt_err("unterminated XML comment"))?;
                 self.pos += 4 + end + 3;
+                self.count_text_event()?;
                 continue;
             }
             if let Some(after) = rest.strip_prefix("<![CDATA[") {
@@ -372,6 +392,7 @@ impl<'a> XmlReader<'a> {
                     .ok_or_else(|| fmt_err("unterminated CDATA section"))?;
                 let text = after[..end].to_string();
                 self.pos += 9 + end + 3;
+                self.count_text_event()?;
                 return Ok(Some(XmlEvent::Text(text)));
             }
             if rest.starts_with("<!DOCTYPE") || rest.starts_with("<!doctype") {
@@ -408,6 +429,7 @@ impl<'a> XmlReader<'a> {
                     return Err(fmt_err("DOCTYPE entity declarations are not accepted"));
                 }
                 self.pos += i + 1;
+                self.count_text_event()?;
                 continue;
             }
             if rest.starts_with("<!") {
@@ -418,6 +440,7 @@ impl<'a> XmlReader<'a> {
                     .find("?>")
                     .ok_or_else(|| fmt_err("unterminated processing instruction"))?;
                 self.pos += 2 + end + 2;
+                self.count_text_event()?;
                 continue;
             }
             // A real tag: find its '>' respecting quoted attrs.
@@ -641,7 +664,13 @@ fn parse_dom(src: &str) -> Result<Node, EnexError> {
             }
             XmlEvent::Text(text) => {
                 if let Some(parent) = stack.last_mut() {
-                    parent.children.push(Child::Text(text));
+                    // Coalesce with the previous text child:
+                    // comment/CDATA splits must not multiply
+                    // DOM nodes for one logical text run.
+                    match parent.children.last_mut() {
+                        Some(Child::Text(prev)) => prev.push_str(&text),
+                        _ => parent.children.push(Child::Text(text)),
+                    }
                 } else if !text.trim().is_empty() {
                     return Err(fmt_err("text outside the root element"));
                 }
@@ -916,6 +945,14 @@ fn escape_continuation_lines(text: &str) -> String {
 
 fn safe_link_target(href: &str) -> Option<String> {
     let href = href.trim();
+    // Bound before copying: an uncapped source-url was
+    // lowercased, percent-encoded, then appended twice to
+    // the note body, expanding a bounded ENEX into
+    // hundreds of MiB of retained markdown. Matches the
+    // markdown link-destination cap.
+    if href.len() > 8192 {
+        return None;
+    }
     let lower = href.to_ascii_lowercase();
     if (lower.starts_with("https://")
         || lower.starts_with("http://")
@@ -3127,5 +3164,22 @@ mod tests {
         assert_eq!(store.notebooks.len(), MAX_NOTEBOOKS, "existing reused");
         assert!(dir.join("map.png").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dom_text_events_capped_and_coalesced() {
+        // Adjacent text split by a comment is one DOM child.
+        let root = parse_dom("<r>a<!--x-->b</r>").unwrap();
+        assert_eq!(root.children.len(), 1);
+        assert_eq!(root.text(), "ab");
+        // Comment+text flood past the text-event cap is
+        // refused instead of building millions of children.
+        let flood = format!("<r>{}</r>", "<!---->a".repeat(MAX_XML_TEXT_EVENTS / 2 + 1));
+        assert!(matches!(parse_dom(&flood), Err(EnexError::TooLarge(_))));
+        // Over-long link targets / source URLs are dropped
+        // before copying, benign ones kept.
+        assert!(safe_link_target("https://example.com/x").is_some());
+        let huge = format!("https://example.com/{}", "a".repeat(8192));
+        assert!(safe_link_target(&huge).is_none());
     }
 }

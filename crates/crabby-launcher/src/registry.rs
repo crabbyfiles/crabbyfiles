@@ -670,10 +670,19 @@ impl Registry {
 
     /// First-entry-per-id index for bulk lookups; resolution
     /// matches [`Registry::get`] exactly (first match wins).
-    fn by_id_index(&self) -> std::collections::HashMap<&str, &AppEntry> {
-        let mut by_id = std::collections::HashMap::with_capacity(self.apps.len());
-        for a in &self.apps {
-            by_id.entry(a.id.as_str()).or_insert(a);
+    pub(crate) fn by_id_index(&self) -> std::collections::HashMap<&str, &AppEntry> {
+        // Bounded like the registry itself: a forged registry
+        // past MAX_REGISTRY_APPS, or with megabyte ids, must
+        // not reserve/hash unbounded state for one lookup
+        // table. Clean ids are at most MAX_ID_CHARS, so an id
+        // past the byte ceiling below can never be looked up
+        // by a clean caller and is skipped before hashing.
+        let mut by_id =
+            std::collections::HashMap::with_capacity(self.apps.len().min(MAX_REGISTRY_APPS));
+        for a in self.apps.iter().take(MAX_REGISTRY_APPS) {
+            if a.id.len() <= crate::persist::MAX_ID_CHARS * 4 {
+                by_id.entry(a.id.as_str()).or_insert(a);
+            }
         }
         by_id
     }
@@ -822,17 +831,18 @@ impl Registry {
 
     /// Pinned entries in pin order (stale ids skipped).
     pub fn pinned_apps(&self) -> Vec<&AppEntry> {
-        // Index once (first entry per id wins, exactly like
-        // `get`'s linear find): pin-by-pin `get` was
-        // pins x apps string compares per derived rebuild.
-        let mut by_id: std::collections::HashMap<&str, &AppEntry> =
-            std::collections::HashMap::with_capacity(self.apps.len());
-        for a in &self.apps {
-            by_id.entry(a.id.as_str()).or_insert(a);
-        }
+        // Bounded shared index (first entry per id wins,
+        // exactly like `get`'s linear find): a forged
+        // registry must not reserve/hash unbounded apps or
+        // pins for one call, so the pin scan is capped at
+        // MAX_PINS and overlong ids are length-rejected
+        // before hashing, as in `suggested`.
+        let by_id = self.by_id_index();
         let mut seen = std::collections::HashSet::new();
         self.pinned
             .iter()
+            .take(crate::persist::MAX_PINS)
+            .filter(|id| id.len() <= crate::persist::MAX_ID_CHARS * 4)
             .filter(|id| seen.insert(id.as_str()))
             .filter_map(|id| by_id.get(id.as_str()).copied())
             .collect()
@@ -854,37 +864,59 @@ impl Registry {
     /// Most recently launched first (ties: more launches, then name).
     pub fn recent(&self, limit: usize) -> Vec<&AppEntry> {
         let by_id = self.by_id_index();
-        let mut rows: Vec<(&AppEntry, Usage)> = self
+        // Overlong usage ids are length-rejected before the
+        // hash lookup (they can never be in the bounded
+        // index), and the name tie-break uses the capped
+        // fold key, as in `suggested`, so a forged megabyte
+        // name is never compared whole per comparison.
+        let mut rows: Vec<(&AppEntry, Usage, String)> = self
             .usage
             .iter()
-            .filter(|(_, u)| u.launches > 0 && u.last_launched_unix > 0)
-            .filter_map(|(id, u)| by_id.get(id.as_str()).map(|a| (*a, *u)))
+            .take(crate::persist::MAX_USAGE_ROWS)
+            .filter(|(id, u)| {
+                id.len() <= crate::persist::MAX_ID_CHARS * 4
+                    && u.launches > 0
+                    && u.last_launched_unix > 0
+            })
+            .filter_map(|(id, u)| {
+                by_id
+                    .get(id.as_str())
+                    .map(|a| (*a, *u, fold_name_capped(&a.name)))
+            })
             .collect();
         rows.sort_by(|a, b| {
             b.1.last_launched_unix
                 .cmp(&a.1.last_launched_unix)
                 .then(b.1.launches.cmp(&a.1.launches))
-                .then(a.0.name.cmp(&b.0.name))
+                .then_with(|| a.2.cmp(&b.2))
         });
-        rows.into_iter().take(limit).map(|(a, _)| a).collect()
+        rows.into_iter().take(limit).map(|(a, _, _)| a).collect()
     }
 
     /// Most frequently launched first (ties: more recent, then name).
     pub fn frequent(&self, limit: usize) -> Vec<&AppEntry> {
         let by_id = self.by_id_index();
-        let mut rows: Vec<(&AppEntry, Usage)> = self
+        // Same bounds as `recent`: overlong usage ids are
+        // length-rejected before hashing, name tie-break on
+        // the capped fold key.
+        let mut rows: Vec<(&AppEntry, Usage, String)> = self
             .usage
             .iter()
-            .filter(|(_, u)| u.launches > 0)
-            .filter_map(|(id, u)| by_id.get(id.as_str()).map(|a| (*a, *u)))
+            .take(crate::persist::MAX_USAGE_ROWS)
+            .filter(|(id, u)| id.len() <= crate::persist::MAX_ID_CHARS * 4 && u.launches > 0)
+            .filter_map(|(id, u)| {
+                by_id
+                    .get(id.as_str())
+                    .map(|a| (*a, *u, fold_name_capped(&a.name)))
+            })
             .collect();
         rows.sort_by(|a, b| {
             b.1.launches
                 .cmp(&a.1.launches)
                 .then(b.1.last_launched_unix.cmp(&a.1.last_launched_unix))
-                .then(a.0.name.cmp(&b.0.name))
+                .then_with(|| a.2.cmp(&b.2))
         });
-        rows.into_iter().take(limit).map(|(a, _)| a).collect()
+        rows.into_iter().take(limit).map(|(a, _, _)| a).collect()
     }
 
     /// Suggested apps for the Home / Recommended section: frecency
@@ -894,14 +926,27 @@ impl Registry {
     /// their own section); never-launched apps are not suggested.
     pub fn suggested(&self, limit: usize, now_unix: i64) -> Vec<&AppEntry> {
         let by_id = self.by_id_index();
-        let pinned: std::collections::HashSet<&str> =
-            self.pinned.iter().map(String::as_str).collect();
+        let pinned: std::collections::HashSet<&str> = self
+            .pinned
+            .iter()
+            .take(crate::persist::MAX_PINS)
+            .filter(|id| id.len() <= crate::persist::MAX_ID_CHARS * 4)
+            .map(String::as_str)
+            .collect();
         // Fold each name once for the tiebreak instead of
         // re-lowercasing both names on every comparison.
         let mut rows: Vec<(f64, String, &AppEntry)> = self
             .usage
             .iter()
-            .filter(|(id, u)| u.launches > 0 && !pinned.contains(id.as_str()))
+            .take(crate::persist::MAX_USAGE_ROWS)
+            .filter(|(id, u)| {
+                // Length gate first: an overlong id can never
+                // be in the filtered pinned set, and hashing
+                // it whole is the sink being bounded.
+                id.len() <= crate::persist::MAX_ID_CHARS * 4
+                    && u.launches > 0
+                    && !pinned.contains(id.as_str())
+            })
             .filter_map(|(id, u)| {
                 by_id
                     .get(id.as_str())
@@ -1947,5 +1992,84 @@ mod chief1141_tests {
         for id in ["desktop:wd-over", "desktop:wd-spoof", "desktop:wd-huge"] {
             assert!(reg.get(id).is_none(), "{id}");
         }
+    }
+}
+
+#[cfg(test)]
+mod remy_2615_tests {
+    use super::*;
+
+    fn entry(id: &str, name: String) -> AppEntry {
+        AppEntry {
+            id: id.into(),
+            name,
+            description: String::new(),
+            category: Category::Other,
+            keywords: String::new(),
+            argv: Vec::new(),
+            working_dir: None,
+            icon: IconGlyph::Generic,
+            icon_name: String::new(),
+            source: AppSource::DesktopFile,
+            terminal: false,
+            launchable: false,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn remy_2615_recent_frequent_suggested_gate_overlong_usage_ids() {
+        let mut reg = Registry::default();
+        // Names share a prefix past the 256-char fold cap and
+        // differ only after it: the capped tie-break key is
+        // equal, so stable order (usage id order) decides.
+        // A whole-name compare would put "aaa" first.
+        reg.apps.push(entry(
+            "desktop:aaa",
+            format!("{}b{}", "x".repeat(300), "y".repeat(100_000)),
+        ));
+        reg.apps.push(entry(
+            "desktop:bbb",
+            format!("{}a{}", "x".repeat(300), "y".repeat(100_000)),
+        ));
+        let usage = Usage {
+            launches: 2,
+            last_launched_unix: 1_000,
+        };
+        reg.usage.insert("desktop:aaa".into(), usage);
+        reg.usage.insert("desktop:bbb".into(), usage);
+        // Megabyte usage ids: length-rejected before any
+        // hash lookup in recent/frequent/suggested.
+        reg.usage.insert("u".repeat(1_000_000), usage);
+        reg.pinned = vec!["p".repeat(1_000_000)];
+        let recent: Vec<&str> = reg.recent(10).iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(recent, vec!["desktop:aaa", "desktop:bbb"]);
+        let frequent: Vec<&str> = reg.frequent(10).iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(frequent, vec!["desktop:aaa", "desktop:bbb"]);
+        assert_eq!(reg.suggested(10, 2_000).len(), 2);
+    }
+
+    #[test]
+    fn remy_2615_pinned_apps_bounded_index_and_pin_scan() {
+        let mut reg = Registry::with_suite();
+        let first = reg.apps[0].id.clone();
+        let second = reg.apps[1].id.clone();
+        // Megabyte pins are length-rejected before hashing;
+        // duplicates collapse; order is pin order.
+        reg.pinned = vec![
+            "p".repeat(1_000_000),
+            second.clone(),
+            first.clone(),
+            second.clone(),
+        ];
+        let pinned: Vec<&str> = reg.pinned_apps().iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(pinned, vec![second.as_str(), first.as_str()]);
+        // Pin scan capped at MAX_PINS: a valid pin past the
+        // cap is not reached.
+        reg.pinned = (0..crate::persist::MAX_PINS)
+            .map(|i| format!("desktop:missing{i}"))
+            .collect();
+        reg.pinned.push(first);
+        assert!(reg.pinned_apps().is_empty());
     }
 }

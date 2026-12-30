@@ -1553,7 +1553,13 @@ pub fn alt_tab_filter(wm: &Wm, query: &str) -> Vec<u64> {
     let q: String = sanitize_display_text(query, MAX_TITLE_CHARS).to_lowercase();
     // A non-empty raw query that sanitises empty (spoof-only)
     // matches nothing (proof24), not the full MRU.
-    if q.is_empty() && !query.trim().is_empty() {
+    // Bounded non-whitespace probe: trim() on a megabyte of
+    // spaces scanned the whole hostile query. Past the probe
+    // bound the query is treated as non-empty (matches
+    // nothing), never as the empty query that lists all.
+    let query_blank = query.chars().take(4097).all(|c| c.is_whitespace())
+        && query.chars().take(4098).count() <= 4097;
+    if q.is_empty() && !query_blank {
         return Vec::new();
     }
     // Forged MRU duplicates/dangling ids are one/no window
@@ -2586,5 +2592,22 @@ mod wm_depth_d_tests {
         let (_wm, report) = load_wm(&path);
         assert!(!report.is_clean(), "hardlinked session loaded clean");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lane3_1511_tests {
+    use super::*;
+    use crate::model::demo_wm;
+
+    #[test]
+    fn alt_tab_filter_huge_blank_query_matches_nothing() {
+        let wm = demo_wm();
+        assert!(!alt_tab_filter(&wm, "").is_empty());
+        assert!(alt_tab_filter(&wm, &" ".repeat(1_000_000)).is_empty());
+        // Exact blank-probe boundary: 4,097 spaces is blank
+        // (lists MRU), 4,098 spaces matches nothing.
+        assert!(!alt_tab_filter(&wm, &" ".repeat(4097)).is_empty());
+        assert!(alt_tab_filter(&wm, &" ".repeat(4098)).is_empty());
     }
 }

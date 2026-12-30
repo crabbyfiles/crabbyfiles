@@ -210,6 +210,12 @@ pub fn parse_desktop(text: &str) -> Option<DesktopApp> {
 /// Strip freedesktop field codes (%f %F %u %U %i %c %k ...) from Exec
 /// and split into argv (simple quote handling).
 pub fn exec_argv(exec: &str) -> Vec<String> {
+    // A forged Exec line past the .desktop field cap is
+    // refused whole: truncating it could launch a different
+    // program/argv than the entry declares.
+    if exec.len() > 8192 {
+        return Vec::new();
+    }
     let mut argv = Vec::new();
     let mut cur = String::new();
     let mut chars = exec.chars().peekable();
@@ -256,22 +262,32 @@ pub fn discover_apps() -> Vec<DesktopApp> {
     discover_apps_in(&app_dirs())
 }
 
-/// Bounded discovery: at most 64 dirs scanned, 2,000 apps kept,
-/// each entry file read with a 256 KiB cap enforced while
-/// reading (a planted multi-GB .desktop cannot OOM startup),
-/// hash-set dedup instead of a quadratic scan.
+/// Bounded discovery: at most 64 dirs scanned, 8,192 directory
+/// entries scanned in total across all dirs (error entries
+/// count against the budget, as in `scan_desktop`, so a dir
+/// full of invalid or duplicate-name .desktop files that never
+/// reaches the kept cap still stops), 2,000 apps kept, each
+/// entry file read with a 256 KiB cap enforced while reading
+/// (a planted multi-GB .desktop cannot OOM startup), hash-set
+/// dedup instead of a quadratic scan.
 pub fn discover_apps_in(dirs: &[PathBuf]) -> Vec<DesktopApp> {
     const MAX_APPS: usize = 2000;
+    const MAX_SCANNED_ENTRIES: usize = 8192;
     let mut apps: Vec<DesktopApp> = Vec::new();
     let mut seen: std::collections::HashSet<String> = Default::default();
+    let mut scanned = 0usize;
     'outer: for dir in dirs.iter().take(64) {
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
         };
-        for e in rd.flatten() {
-            if apps.len() >= MAX_APPS {
+        for e in rd {
+            if apps.len() >= MAX_APPS || scanned >= MAX_SCANNED_ENTRIES {
                 break 'outer;
             }
+            scanned += 1;
+            let Ok(e) = e else {
+                continue;
+            };
             let p = e.path();
             if p.extension().is_some_and(|x| x == "desktop") {
                 let text = crate::core::read_text_bounded(&p, 256 * 1024);
@@ -295,16 +311,22 @@ pub fn discover_apps_in(dirs: &[PathBuf]) -> Vec<DesktopApp> {
 }
 
 pub fn filter_apps<'a>(apps: &'a [DesktopApp], query: &str) -> Vec<&'a DesktopApp> {
+    // Bounded query scan (an overlong query matches nothing,
+    // never a truncated prefix), bounded app scan, and a
+    // field past the .desktop field cap is not folded whole
+    // per keystroke: forged megabyte fields cannot amplify
+    // one search into repeated megabyte lowercasings.
+    if query.chars().take(257).count() > 256 {
+        return Vec::new();
+    }
     let q = query.trim().to_lowercase();
+    let apps = &apps[..apps.len().min(8192)];
     if q.is_empty() {
         return apps.iter().collect();
     }
+    let hit = |field: &str| field.len() <= 8192 && field.to_lowercase().contains(&q);
     apps.iter()
-        .filter(|a| {
-            a.name.to_lowercase().contains(&q)
-                || a.comment.to_lowercase().contains(&q)
-                || a.categories.to_lowercase().contains(&q)
-        })
+        .filter(|a| hit(&a.name) || hit(&a.comment) || hit(&a.categories))
         .collect()
 }
 
@@ -349,7 +371,8 @@ pub fn list_processes() -> Vec<ProcInfo> {
     let Ok(rd) = std::fs::read_dir("/proc") else {
         return out;
     };
-    for e in rd.flatten() {
+    // Bounded scan, error entries included in the budget.
+    for e in rd.take(65_536).flatten() {
         let name = e.file_name();
         let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
             continue;
@@ -412,7 +435,8 @@ pub fn sys_info() -> SysInfo {
 pub fn net_interfaces() -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
-        for e in rd.flatten() {
+        // Bounded scan, error entries included in the budget.
+        for e in rd.take(4096).flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if name == "lo" {
                 continue;
@@ -1410,10 +1434,18 @@ impl ClipboardHistory {
         self.entries.clear();
     }
     pub fn search(&self, query: &str) -> Vec<&String> {
+        // Bounded query scan, as in filter_apps: an overlong
+        // query matches nothing, never a truncated prefix.
+        // A megabyte of spaces must not trim to empty and
+        // fail open to every entry. Entries past the push
+        // cap (forged state) are not folded whole either.
+        if query.chars().take(257).count() > 256 {
+            return Vec::new();
+        }
         let q = query.trim().to_lowercase();
         self.entries
             .iter()
-            .filter(|e| q.is_empty() || e.to_lowercase().contains(&q))
+            .filter(|e| q.is_empty() || (e.len() <= 64 * 1024 && e.to_lowercase().contains(&q)))
             .collect()
     }
 }
@@ -2331,5 +2363,72 @@ mod proof23_tests {
         c2.upsert(old);
         c2.expire(i64::MAX, 60);
         assert!(c2.get(9).is_none(), "expire wrapped and kept ancient row");
+    }
+}
+
+#[cfg(test)]
+mod lane3_1511_tests {
+    use super::*;
+
+    #[test]
+    fn filter_and_exec_bounds() {
+        let app = parse_desktop(
+            "[Desktop Entry]\nType=Application\nName=Files\nExec=files\nComment=Browse\n",
+        )
+        .unwrap();
+        let apps = vec![app];
+        assert_eq!(filter_apps(&apps, "file").len(), 1);
+        assert!(filter_apps(&apps, &"x".repeat(1_000_000)).is_empty());
+        assert!(exec_argv(&"x".repeat(8193)).is_empty());
+        // Exactly at the 8,192-byte cap: parsed, not refused.
+        assert_eq!(exec_argv(&"x".repeat(8192)), vec!["x".repeat(8192)]);
+        assert_eq!(exec_argv("files %U"), vec!["files".to_string()]);
+    }
+
+    #[test]
+    fn discover_apps_scan_budget_stops() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-discover-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let flooded = base.join("flooded");
+        let valid = base.join("valid");
+        std::fs::create_dir_all(&flooded).unwrap();
+        std::fs::create_dir_all(&valid).unwrap();
+        // More invalid entries than the 8,192 total scan budget.
+        for i in 0..8193 {
+            std::fs::write(
+                flooded.join(format!("bad{i}.desktop")),
+                "not a desktop entry",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            valid.join("good.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Good\nExec=good\n",
+        )
+        .unwrap();
+        // The valid entry is discoverable on its own...
+        assert_eq!(discover_apps_in(std::slice::from_ref(&valid)).len(), 1);
+        // ...but the flooded first dir exhausts the budget, so
+        // the scan stops before ever reaching the second dir.
+        assert!(discover_apps_in(&[flooded, valid]).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remy_2615_clipboard_search_overlong_query_fails_closed() {
+        let mut h = ClipboardHistory::new(10);
+        assert!(h.push("hello world"));
+        assert!(h.push("another entry"));
+        assert_eq!(h.search("hello").len(), 1);
+        assert_eq!(h.search("").len(), 2);
+        // A megabyte of spaces trims to empty but must not
+        // fail open to every entry.
+        assert!(h.search(&" ".repeat(1_000_000)).is_empty());
+        assert!(h.search(&"x".repeat(257)).is_empty());
+        // Exactly 256 chars is scanned, not refused.
+        let mut h2 = ClipboardHistory::new(10);
+        assert!(h2.push(&"a".repeat(300)));
+        assert_eq!(h2.search(&"a".repeat(256)).len(), 1);
     }
 }

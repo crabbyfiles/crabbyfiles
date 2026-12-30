@@ -754,55 +754,110 @@ fn ics_escape(value: &str) -> String {
         .replace(';', "\\;")
 }
 
+/// Most physical lines one invite parse examines before
+/// giving up. The first VEVENT ends the parse, so a real
+/// invite is far below this; a sender-controlled flood of
+/// bare lines must not be collected line by line (this
+/// parse runs in the message-view draw path).
+const MAX_INVITE_LINES: usize = 100_000;
+/// Longest unfolded property line retained. Longer values
+/// are truncated at this bound rather than copied whole
+/// into the invite on every redraw.
+const MAX_INVITE_LINE_BYTES: usize = 256 * 1024;
+
+/// Apply one unfolded line; returns true at `END:VEVENT`.
+fn apply_invite_line(
+    line: &str,
+    invite: &mut CalendarInvite,
+    in_event: &mut bool,
+    saw_event: &mut bool,
+) -> bool {
+    let Some((name_params, value)) = line.split_once(':') else {
+        return false;
+    };
+    let name = name_params
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let value = value.trim();
+    match name.as_str() {
+        "METHOD" => invite.method = value.to_ascii_uppercase(),
+        "BEGIN" if value.eq_ignore_ascii_case("VEVENT") => {
+            *in_event = true;
+            *saw_event = true;
+        }
+        "END" if value.eq_ignore_ascii_case("VEVENT") => return true,
+        _ if !*in_event => {}
+        "UID" => invite.uid = value.to_string(),
+        "SUMMARY" => invite.summary = ics_unescape(value),
+        "ORGANIZER" => {
+            invite.organizer = value
+                .strip_prefix("mailto:")
+                .or_else(|| value.strip_prefix("MAILTO:"))
+                .unwrap_or(value)
+                .to_string()
+        }
+        "LOCATION" => invite.location = ics_unescape(value),
+        "DTSTART" => invite.dtstart = value.to_string(),
+        "DTEND" => invite.dtend = value.to_string(),
+        "SEQUENCE" => invite.sequence = value.parse().unwrap_or(0),
+        "DESCRIPTION" => invite.description = ics_unescape(value),
+        _ => {}
+    }
+    false
+}
+
 /// Parse the first VEVENT of an iCalendar document. Line
 /// unfolding (leading space/tab) and `NAME;PARAM=...:value`
 /// forms are handled; unknown properties are ignored.
+/// Streaming: lines are unfolded and applied one at a time
+/// (never collected), bounded by [`MAX_INVITE_LINES`] and
+/// [`MAX_INVITE_LINE_BYTES`].
 pub fn parse_calendar_invite(ics: &str) -> Option<CalendarInvite> {
-    let mut lines: Vec<String> = Vec::new();
-    for raw in ics.lines() {
-        if (raw.starts_with(' ') || raw.starts_with('\t')) && !lines.is_empty() {
-            lines.last_mut().unwrap().push_str(raw[1..].trim_end());
-        } else {
-            lines.push(raw.trim_end().to_string());
-        }
-    }
     let mut invite = CalendarInvite::default();
     let mut in_event = false;
     let mut saw_event = false;
-    for line in &lines {
-        let Some((name_params, value)) = line.split_once(':') else {
-            continue;
-        };
-        let name = name_params
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        let value = value.trim();
-        match name.as_str() {
-            "METHOD" => invite.method = value.to_ascii_uppercase(),
-            "BEGIN" if value.eq_ignore_ascii_case("VEVENT") => {
-                in_event = true;
-                saw_event = true;
-            }
-            "END" if value.eq_ignore_ascii_case("VEVENT") => break,
-            _ if !in_event => {}
-            "UID" => invite.uid = value.to_string(),
-            "SUMMARY" => invite.summary = ics_unescape(value),
-            "ORGANIZER" => {
-                invite.organizer = value
-                    .strip_prefix("mailto:")
-                    .or_else(|| value.strip_prefix("MAILTO:"))
-                    .unwrap_or(value)
-                    .to_string()
-            }
-            "LOCATION" => invite.location = ics_unescape(value),
-            "DTSTART" => invite.dtstart = value.to_string(),
-            "DTEND" => invite.dtend = value.to_string(),
-            "SEQUENCE" => invite.sequence = value.parse().unwrap_or(0),
-            "DESCRIPTION" => invite.description = ics_unescape(value),
-            _ => {}
+    let mut current: Option<String> = None;
+    let mut examined = 0usize;
+    for raw in ics.lines() {
+        examined += 1;
+        if examined > MAX_INVITE_LINES {
+            return None;
         }
+        if (raw.starts_with(' ') || raw.starts_with('\t')) && current.is_some() {
+            let line = current.as_mut().unwrap();
+            if line.len() < MAX_INVITE_LINE_BYTES {
+                let room = MAX_INVITE_LINE_BYTES - line.len();
+                let piece = raw[1..].trim_end();
+                let take = piece
+                    .char_indices()
+                    .take_while(|(i, _)| *i < room)
+                    .last()
+                    .map(|(i, c)| i + c.len_utf8())
+                    .unwrap_or(0)
+                    .min(piece.len());
+                line.push_str(&piece[..take]);
+            }
+            continue;
+        }
+        if let Some(line) = current.take() {
+            if apply_invite_line(&line, &mut invite, &mut in_event, &mut saw_event) {
+                return saw_event.then_some(invite);
+            }
+        }
+        let trimmed = raw.trim_end();
+        let take = trimmed
+            .char_indices()
+            .take_while(|(i, _)| *i < MAX_INVITE_LINE_BYTES)
+            .last()
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0)
+            .min(trimmed.len());
+        current = Some(trimmed[..take].to_string());
+    }
+    if let Some(line) = current.take() {
+        apply_invite_line(&line, &mut invite, &mut in_event, &mut saw_event);
     }
     saw_event.then_some(invite)
 }
@@ -1159,5 +1214,29 @@ mod tests {
             rfc2822_date(1_797_000_000),
             "Fri, 11 Dec 2026 14:40:00 +0000"
         );
+    }
+
+    #[test]
+    fn invite_parse_bounds_line_flood_and_field_size() {
+        // Bare-line flood before any VEVENT: refused, and
+        // never collected into millions of Strings.
+        let flood = "a\n".repeat(MAX_INVITE_LINES + 1);
+        assert!(parse_calendar_invite(&flood).is_none());
+        // Benign invite still parses, fields intact.
+        let ics = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\n\
+                   UID:u1\r\nSUMMARY:Team sync\r\nORGANIZER:mailto:ada@example.com\r\n\
+                   DTSTART:20261230T150000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let invite = parse_calendar_invite(ics).unwrap();
+        assert_eq!(invite.uid, "u1");
+        assert_eq!(invite.summary, "Team sync");
+        assert_eq!(invite.method, "REQUEST");
+        // An over-long folded description is truncated at
+        // the line bound, not retained whole.
+        let huge = format!(
+            "BEGIN:VEVENT\nUID:u2\nDESCRIPTION:{}\nEND:VEVENT\n",
+            "x".repeat(MAX_INVITE_LINE_BYTES * 2)
+        );
+        let invite = parse_calendar_invite(&huge).unwrap();
+        assert!(invite.description.len() <= MAX_INVITE_LINE_BYTES);
     }
 }

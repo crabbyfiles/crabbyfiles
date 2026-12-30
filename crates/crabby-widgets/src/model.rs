@@ -800,20 +800,20 @@ impl Board {
         let mut out = Vec::with_capacity(self.widgets.len().min(MAX_WIDGETS));
         // Dedupe before cap (proof18): duplicate ids must
         // not crowd distinct widgets out of the layout or
-        // be placed repeatedly.
-        let mut seen: Vec<u64> = Vec::new();
-        for w in self
-            .widgets
-            .iter()
-            .filter(|w| {
-                let first = !seen.contains(&w.id);
-                if first {
-                    seen.push(w.id);
-                }
-                first
-            })
-            .take(MAX_WIDGETS)
-        {
+        // be placed repeatedly. A HashSet plus stopping at
+        // the cap keeps `seen` bounded by MAX_WIDGETS: the
+        // old Vec::contains filter scanned (and stored)
+        // every distinct id on a forged over-cap board
+        // before `take` ever applied, which is quadratic
+        // time and unbounded memory for a 24-widget layout.
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for w in &self.widgets {
+            if out.len() >= MAX_WIDGETS {
+                break;
+            }
+            if !seen.insert(w.id) {
+                continue;
+            }
             let (cs, rs) = w.size.span();
             let cs = cs.min(columns);
             let placed: Option<(usize, usize)>;
@@ -1622,5 +1622,36 @@ mod proof1711_tests {
         let again = cfg.clone().sanitised();
         assert_eq!(again, cfg);
         assert_eq!(sanitise_title(&" ".repeat(100_000)), "");
+    }
+}
+
+#[cfg(test)]
+mod hostile_layout_tests {
+    use super::*;
+
+    #[test]
+    fn layout_dedupe_bounded_and_distinct_after_duplicates() {
+        // Forged over-cap board: duplicate flood must not
+        // crowd out distinct widgets, and layout stops at
+        // the cap instead of storing every distinct id.
+        let mut board = Board::new();
+        for _ in 0..10_000 {
+            board
+                .widgets
+                .push(WidgetInstance::new(1, WidgetKind::Clock));
+        }
+        for id in 2..=100u64 {
+            board
+                .widgets
+                .push(WidgetInstance::new(id, WidgetKind::Clock));
+        }
+        let placements = board.layout(BOARD_COLUMNS);
+        assert_eq!(placements.len(), MAX_WIDGETS);
+        assert_eq!(placements[0].id, 1);
+        assert_eq!(placements[1].id, 2);
+        let mut ids: Vec<u64> = placements.iter().map(|p| p.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), MAX_WIDGETS);
     }
 }

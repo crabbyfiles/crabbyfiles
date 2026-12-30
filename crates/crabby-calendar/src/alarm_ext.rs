@@ -23,6 +23,12 @@ pub const MAX_ALARM_FIELD_BYTES: usize = 8 * 1024;
 /// (a runaway client can mint RELATED-TO cycles; planning must
 /// terminate).
 pub const MAX_SNOOZE_DEPTH: usize = 32;
+/// Most unknown properties / relations retained per alarm.
+/// Preservation is best-effort (as in `participant`): past
+/// the cap extra lines are dropped, so one VALARM filled
+/// with `X:y` lines cannot retain hundreds of thousands
+/// of strings from a 1 MiB fragment or re-emit them.
+pub const MAX_ALARM_PRESERVED_PER_ALARM: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlarmExtError {
@@ -233,7 +239,9 @@ pub fn parse_extended_alarms(raw: &str) -> AlarmExtResult<Vec<ExtendedAlarm>> {
             return Err(AlarmExtError::FieldTooLarge);
         }
         let Some((name, params, value)) = split_property(line.trim()) else {
-            alarm.unknown_properties.push(line.trim().to_string());
+            if alarm.unknown_properties.len() < MAX_ALARM_PRESERVED_PER_ALARM {
+                alarm.unknown_properties.push(line.trim().to_string());
+            }
             continue;
         };
         match name.as_str() {
@@ -250,16 +258,21 @@ pub fn parse_extended_alarms(raw: &str) -> AlarmExtResult<Vec<ExtendedAlarm>> {
                     .find(|(k, _)| k == "RELTYPE")
                     .map(|(_, v)| v.to_ascii_uppercase())
                     .unwrap_or_else(|| "PARENT".to_string());
-                alarm.related_to.push(AlarmRelation {
-                    reltype,
-                    uid: value.trim().to_string(),
-                });
+                if alarm.related_to.len() < MAX_ALARM_PRESERVED_PER_ALARM {
+                    alarm.related_to.push(AlarmRelation {
+                        reltype,
+                        uid: value.trim().to_string(),
+                    });
+                }
             }
             "REPEAT" => alarm.repeat = Some(value.trim().to_string()),
             "DURATION" => alarm.duration = Some(value.trim().to_string()),
             _ => {
                 let upper = line.trim().to_ascii_uppercase();
-                if !upper.starts_with("BEGIN:") && !upper.starts_with("END:") {
+                if !upper.starts_with("BEGIN:")
+                    && !upper.starts_with("END:")
+                    && alarm.unknown_properties.len() < MAX_ALARM_PRESERVED_PER_ALARM
+                {
                     alarm.unknown_properties.push(line.trim().to_string());
                 }
             }
@@ -799,5 +812,27 @@ mod tests {
         let mut exact = String::new();
         fold_line(&"x".repeat(75), &mut exact);
         assert_eq!(exact, format!("{}\r\n", "x".repeat(75)));
+    }
+
+    #[test]
+    fn preserved_properties_and_relations_are_capped_per_alarm() {
+        let mut raw = String::from("BEGIN:VALARM\nACTION:DISPLAY\n");
+        for i in 0..200 {
+            raw.push_str(&format!("X-CUSTOM-{i}:v\n"));
+            raw.push_str(&format!("RELATED-TO:uid-{i}\n"));
+        }
+        raw.push_str("END:VALARM\n");
+        let alarms = parse_extended_alarms(&raw).unwrap();
+        assert_eq!(alarms.len(), 1);
+        assert_eq!(
+            alarms[0].unknown_properties.len(),
+            MAX_ALARM_PRESERVED_PER_ALARM
+        );
+        assert_eq!(alarms[0].related_to.len(), MAX_ALARM_PRESERVED_PER_ALARM);
+        // Benign neighbour: a couple of each are preserved.
+        let benign = "BEGIN:VALARM\nACTION:DISPLAY\nX-ONE:1\nRELATED-TO:u1\nEND:VALARM\n";
+        let alarms = parse_extended_alarms(benign).unwrap();
+        assert_eq!(alarms[0].unknown_properties.len(), 1);
+        assert_eq!(alarms[0].related_to.len(), 1);
     }
 }

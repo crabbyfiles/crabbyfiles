@@ -53,6 +53,9 @@ pub const MAX_COORDINATE: i32 = 1_000_000;
 /// (with an ellipsis when truncated). Pure and total: any
 /// input, however hostile, yields a safe single-line label.
 pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
+    // No caller needs a label past this; a forged huge cap
+    // must not turn the bounded scan into an unbounded one.
+    let max_chars = max_chars.min(8192);
     let mut out = String::new();
     let mut chars = 0usize;
     let mut pending_space = false;
@@ -110,6 +113,7 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
 /// most `max_chars` characters (diagnostics use this to flag
 /// names that had to be sanitised).
 pub fn is_clean_label(text: &str, max_chars: usize) -> bool {
+    let max_chars = max_chars.min(8192);
     // Bounded scan: a char is at most 4 bytes, so a longer
     // byte string is over the cap without walking it; the
     // char count itself stops at max_chars + 1.
@@ -1873,5 +1877,25 @@ mod wm9_tests {
         };
         assert!(is_healthy(&vec![info.clone(); MAX_SHELL_SCAN]));
         assert!(!is_healthy(&vec![info; MAX_SHELL_SCAN + 1]));
+    }
+}
+
+#[cfg(test)]
+mod lane3_1511_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_cap_is_bounded() {
+        let huge = "x".repeat(1_000_000);
+        assert!(sanitize_display_text(&huge, usize::MAX).chars().count() <= 8192);
+        assert!(!is_clean_label(&huge, usize::MAX));
+        // Exactly at the 8,192-char cap: kept whole, no ellipsis.
+        let exact = "x".repeat(8192);
+        assert_eq!(sanitize_display_text(&exact, usize::MAX), exact);
+        assert!(is_clean_label(&exact, usize::MAX));
+        // One past: truncated to the cap with an ellipsis.
+        let over = sanitize_display_text(&"x".repeat(8193), usize::MAX);
+        assert_eq!(over.chars().count(), 8192);
+        assert!(over.ends_with('…'));
     }
 }

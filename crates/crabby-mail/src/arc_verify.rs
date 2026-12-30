@@ -439,6 +439,37 @@ fn find_header<'a>(headers: &'a [RawHeader], name: &str, instance: u32) -> Optio
     })
 }
 
+/// Most header names one `h=` list may carry. Each name
+/// rescans the header list and appends canonicalized bytes,
+/// so an unbounded sender-controlled list (`h=from:x:x:...`
+/// with millions of names inside the raw cap) is a
+/// quadratic flood that needs no valid key: the body hash
+/// is attacker-computable and key lookup runs after the
+/// scan. Real signers list a few dozen names at most.
+pub(crate) const MAX_SIGNED_HEADER_NAMES: usize = 256;
+
+/// Parse an `h=` signed-header list, refusing lists past
+/// [`MAX_SIGNED_HEADER_NAMES`] instead of collecting them.
+pub(crate) fn signed_header_names(tags: &BTreeMap<String, String>) -> Option<Vec<String>> {
+    let mut signed = Vec::new();
+    for name in tags
+        .get("h")
+        .map(String::as_str)
+        .unwrap_or_default()
+        .split(':')
+    {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if signed.len() >= MAX_SIGNED_HEADER_NAMES {
+            return None;
+        }
+        signed.push(name.to_ascii_lowercase());
+    }
+    Some(signed)
+}
+
 pub(crate) fn key_name(selector: &str, domain: &str) -> String {
     format!(
         "{selector}._domainkey.{}",
@@ -691,14 +722,12 @@ fn verify_ams(
             false,
         ));
     }
-    let signed: Vec<String> = tags
-        .get("h")
-        .cloned()
-        .unwrap_or_default()
-        .split(':')
-        .map(|h| h.trim().to_ascii_lowercase())
-        .filter(|h| !h.is_empty())
-        .collect();
+    let Some(signed) = signed_header_names(tags) else {
+        return Err((
+            format!("AMS h= lists more than {MAX_SIGNED_HEADER_NAMES} header names"),
+            false,
+        ));
+    };
     if !signed.iter().any(|h| h == "from") {
         return Err(("AMS h= does not sign From".into(), false));
     }
@@ -884,5 +913,26 @@ mod tests {
         // b= emptying does not touch bh=.
         assert_eq!(empty_b_value(" i=1; bh=abc; b=xyz;"), " i=1; bh=abc; b=;");
         assert_eq!(empty_b_value(" i=1; b=xyz"), " i=1; b=");
+    }
+
+    #[test]
+    fn signed_header_name_list_is_capped() {
+        let mut tags = BTreeMap::new();
+        tags.insert("h".to_string(), "from:subject:date".to_string());
+        assert_eq!(
+            signed_header_names(&tags).unwrap(),
+            vec!["from", "subject", "date"]
+        );
+        // A sender-controlled flood of names is refused
+        // before collection, not scanned quadratically.
+        let flood = format!("from{}", ":x".repeat(MAX_SIGNED_HEADER_NAMES));
+        tags.insert("h".to_string(), flood);
+        assert!(signed_header_names(&tags).is_none());
+        let at_cap = format!("from{}", ":x".repeat(MAX_SIGNED_HEADER_NAMES - 1));
+        tags.insert("h".to_string(), at_cap);
+        assert_eq!(
+            signed_header_names(&tags).unwrap().len(),
+            MAX_SIGNED_HEADER_NAMES
+        );
     }
 }

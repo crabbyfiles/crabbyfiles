@@ -282,7 +282,7 @@ impl ApplyOutcome {
 }
 
 fn argv(parts: &[&str]) -> Vec<String> {
-    parts.iter().map(|s| s.to_string()).collect()
+    foundation::text::argv_strings(parts)
 }
 
 /// Execute a plan. Confirmation-gated plans refuse unconfirmed.

@@ -751,7 +751,7 @@ impl TrayItem {
         // A spoof-only query is not an empty query, and an
         // overlong query must not prefix-match by truncation
         // (proof16): both match nothing.
-        if query.chars().count() > 128 {
+        if query.chars().take(129).count() > 128 {
             return false;
         }
         let q: String = query
@@ -1125,6 +1125,11 @@ impl TrayRegistry {
 
     /// Overflow-flyout search, in display order.
     pub fn search(&self, query: &str) -> Vec<&TrayItem> {
+        // Refuse an overlong query once, with a bounded scan,
+        // instead of re-counting it for every tray item.
+        if query.chars().take(129).count() > 128 {
+            return Vec::new();
+        }
         self.ordered()
             .into_iter()
             .filter(|i| i.matches_query(query))
@@ -2451,5 +2456,17 @@ mod chief0311_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lane3_1511_tests {
+    use super::*;
+
+    #[test]
+    fn search_overlong_query_matches_nothing() {
+        let reg = demo_registry();
+        assert!(reg.search(&"x".repeat(1_000_000)).is_empty());
+        assert!(!reg.search("").is_empty());
     }
 }

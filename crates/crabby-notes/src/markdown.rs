@@ -582,13 +582,36 @@ fn parse_inline_depth(src: &str, depth: usize, refs: &ReferenceDefs) -> Vec<Span
             };
             let is_url = starts("https://") || starts("http://") || starts("www.");
             if is_url {
+                // Same destination cap as every other link
+                // form: an over-cap bare URL stays plain
+                // text instead of becoming a megabyte link
+                // span (and the scan itself is bounded).
                 let mut end = i;
                 while end < chars.len()
+                    && end - i <= MAX_LINK_DEST_CHARS
                     && !chars[end].is_whitespace()
                     && chars[end] != '<'
                     && chars[end] != '>'
                 {
                     end += 1;
+                }
+                if end - i > MAX_LINK_DEST_CHARS {
+                    // Emit the whole over-cap token as plain
+                    // text in one pass. Resuming one char in
+                    // would let every nested word-boundary
+                    // start inside the same token (e.g. a
+                    // repeated `(https://`) rescan up to the
+                    // cap, which is quadratic in token length.
+                    while end < chars.len()
+                        && !chars[end].is_whitespace()
+                        && chars[end] != '<'
+                        && chars[end] != '>'
+                    {
+                        end += 1;
+                    }
+                    buf.push_str(&slice(i, end));
+                    i = end;
+                    continue;
                 }
                 // Trailing sentence punctuation is not part of the URL.
                 let mut trimmed = end;
@@ -846,6 +869,9 @@ fn link_destination(
                 &raw_ref
             });
             let (dest, title) = refs.get(&key)?;
+            if dest.chars().take(MAX_LINK_DEST_CHARS + 1).count() > MAX_LINK_DEST_CHARS {
+                return None;
+            }
             Some((dest.clone(), title.clone(), ref_close + 1))
         }
         _ => {
@@ -853,6 +879,9 @@ fn link_destination(
                 return None;
             }
             let (dest, title) = refs.get(&normalize_ref_label(label))?;
+            if dest.chars().take(MAX_LINK_DEST_CHARS + 1).count() > MAX_LINK_DEST_CHARS {
+                return None;
+            }
             Some((dest.clone(), title.clone(), close + 1))
         }
     }
@@ -905,9 +934,17 @@ pub fn split_link_target(raw: &str) -> (String, Option<String>) {
 /// Split a table row on unescaped `|`, dropping the optional
 /// leading/trailing pipes. `\|` inside a cell stays a literal pipe.
 fn split_table_row(line: &str) -> Vec<String> {
+    // Collect only a sentinel past the column cap: callers
+    // reject/truncate rows wider than MAX_TABLE_COLUMNS, so
+    // materialising every cell of a pipe-flooded line first
+    // (millions of Strings) bought nothing. The sentinel
+    // keeps over-wide rows recognisably over-wide after the
+    // leading/trailing empty-cell trim below.
+    const MAX_CELLS_COLLECTED: usize = MAX_TABLE_COLUMNS + 2;
     let mut cells = Vec::new();
     let mut cur = String::new();
     let mut chars = line.trim().chars().peekable();
+    let mut truncated = false;
     while let Some(c) = chars.next() {
         match c {
             '\\' if matches!(chars.peek(), Some('|') | Some('\\')) => {
@@ -919,11 +956,17 @@ fn split_table_row(line: &str) -> Vec<String> {
             '|' => {
                 cells.push(cur.trim().to_string());
                 cur = String::new();
+                if cells.len() >= MAX_CELLS_COLLECTED {
+                    truncated = true;
+                    break;
+                }
             }
             _ => cur.push(c),
         }
     }
-    cells.push(cur.trim().to_string());
+    if !truncated {
+        cells.push(cur.trim().to_string());
+    }
     if cells.first().is_some_and(|c| c.is_empty()) {
         cells.remove(0);
     }
@@ -1011,7 +1054,13 @@ fn parse_reference_def(line: &str) -> Option<(String, String, Option<String>)> {
             None => (unescape_punct(after), None),
         }
     };
-    if dest.is_empty() {
+    if dest.is_empty() || dest.chars().take(MAX_LINK_DEST_CHARS + 1).count() > MAX_LINK_DEST_CHARS {
+        // An over-cap destination can never become a link
+        // (`safe_dest` rejects it at every use), so storing
+        // it only lets each reference use clone megabytes
+        // before rejection: one 8 MiB definition plus
+        // millions of `[r]` uses is a quadratic clone flood
+        // from a single legal-sized body. Not a definition.
         return None;
     }
     Some((normalize_ref_label(&label), dest, title))
@@ -2244,5 +2293,75 @@ mod tests {
             }
             assert_roundtrip(&src);
         }
+    }
+
+    #[test]
+    fn reference_destination_cap_and_table_cell_cap() {
+        // Benign neighbour: a normal reference link resolves.
+        let blocks = parse_markdown("[site][r]\n\n[r]: https://example.com/x\n");
+        let linked = blocks.iter().any(|b| match b {
+            Block::Paragraph { spans } => spans
+                .iter()
+                .any(|s| s.link.as_deref() == Some("https://example.com/x")),
+            _ => false,
+        });
+        assert!(linked, "{blocks:?}");
+        // Over-cap destination: not a definition, and many
+        // uses stay literal instead of cloning it per use.
+        let huge = format!(
+            "{}\n\n[r]: https://example.com/{}\n",
+            "[r]".repeat(10_000),
+            "a".repeat(MAX_LINK_DEST_CHARS + 1)
+        );
+        let blocks = parse_markdown(&huge);
+        assert!(blocks.iter().all(|b| match b {
+            Block::Paragraph { spans } => spans.iter().all(|s| s.link.is_none()),
+            _ => true,
+        }));
+        // Pipe flood: no table wider than the column cap is
+        // materialised, and the row is not collected whole.
+        let flood = format!("{}\n{}\n", "|a".repeat(100_000), "|-".repeat(100_000));
+        let blocks = parse_markdown(&flood);
+        assert!(blocks.iter().all(|b| !matches!(b, Block::Table { .. })));
+        assert!(split_table_row(&"|a".repeat(100_000)).len() <= MAX_TABLE_COLUMNS + 2);
+        // Benign table still parses.
+        let blocks = parse_markdown("| a | b |\n| - | - |\n| 1 | 2 |\n");
+        assert!(blocks.iter().any(|b| matches!(b, Block::Table { .. })));
+    }
+
+    #[test]
+    fn over_cap_bare_url_token_stays_plain_without_nested_rescan() {
+        // Repeated nested starts inside one over-cap token:
+        // each `(https://` is a fresh word-boundary start, so
+        // resuming inside the token rescans the cap per start.
+        // The whole token stays plain text, preserved verbatim.
+        let src = "(https://".repeat(40_000);
+        let blocks = parse_markdown(&src);
+        let mut text = String::new();
+        for block in &blocks {
+            if let Block::Paragraph { spans } = block {
+                for span in spans {
+                    assert!(span.link.is_none(), "{span:?}");
+                    text.push_str(&span.text);
+                }
+            }
+        }
+        assert_eq!(text, src);
+        // Benign neighbour: a normal bare URL still links,
+        // including after an over-cap token.
+        let blocks = parse_markdown(&format!(
+            "https://example.com/{} https://example.com/ok",
+            "a".repeat(MAX_LINK_DEST_CHARS + 1)
+        ));
+        let links: Vec<&str> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Paragraph { spans } => Some(spans),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|s| s.link.as_deref())
+            .collect();
+        assert_eq!(links, ["https://example.com/ok"]);
     }
 }

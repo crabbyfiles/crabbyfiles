@@ -219,26 +219,27 @@ pub fn cpu_busy_percent(prev: &CpuTimes, now: &CpuTimes) -> Option<f32> {
     if pairs.iter().any(|(a, b)| b < a) {
         return None;
     }
-    let total_delta = now.total().checked_sub(prev.total())?;
+    // u128 sums, not the saturating u64 total()/idle_all():
+    // counters near u64::MAX saturated both totals to the
+    // same value, so a real interval read as no elapsed
+    // ticks (or, when idle alone kept growing past the
+    // saturation point, as a false 0% busy). Every counter
+    // is already proven monotonic above, so each delta is
+    // exact and idle can never outgrow total.
+    let delta = |p: u64, n: u64| u128::from(n - p);
+    let total_delta = delta(prev.user, now.user)
+        + delta(prev.nice, now.nice)
+        + delta(prev.system, now.system)
+        + delta(prev.idle, now.idle)
+        + delta(prev.iowait, now.iowait)
+        + delta(prev.irq, now.irq)
+        + delta(prev.softirq, now.softirq)
+        + delta(prev.steal, now.steal);
     if total_delta == 0 {
         return None;
     }
-    // Every counter is monotonic; one going backwards (or idle
-    // outgrowing total) is an inconsistent pair, not 0% busy.
-    for (p, n) in [
-        (prev.user, now.user),
-        (prev.nice, now.nice),
-        (prev.system, now.system),
-        (prev.idle, now.idle),
-        (prev.iowait, now.iowait),
-        (prev.irq, now.irq),
-        (prev.softirq, now.softirq),
-        (prev.steal, now.steal),
-    ] {
-        n.checked_sub(p)?;
-    }
-    let idle_delta = now.idle_all().checked_sub(prev.idle_all())?;
-    let busy = total_delta.checked_sub(idle_delta)?;
+    let idle_delta = delta(prev.idle, now.idle) + delta(prev.iowait, now.iowait);
+    let busy = total_delta - idle_delta;
     Some((busy as f64 / total_delta as f64 * 100.0) as f32)
 }
 
@@ -1436,5 +1437,33 @@ mod proof1711_tests {
         let ifaces = parse_net_dev(dev);
         assert_eq!(ifaces.len(), 1);
         assert_eq!(ifaces[0].name, "wlan0");
+    }
+}
+
+#[cfg(test)]
+mod hostile_cpu_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_busy_percent_exact_near_u64_max() {
+        // Saturating totals made this interval read as
+        // no elapsed ticks / false 0%: user +1000 and
+        // idle +1000 near u64::MAX is exactly 50% busy.
+        let prev = CpuTimes {
+            user: u64::MAX - 1000,
+            nice: 0,
+            system: 0,
+            idle: 0,
+            iowait: 0,
+            irq: 0,
+            softirq: 0,
+            steal: 0,
+        };
+        let now = CpuTimes {
+            user: u64::MAX,
+            idle: 1000,
+            ..prev
+        };
+        assert_eq!(cpu_busy_percent(&prev, &now), Some(50.0));
     }
 }

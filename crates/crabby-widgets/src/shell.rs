@@ -169,7 +169,10 @@ pub fn access_descriptors(board: &Board, columns: usize) -> Vec<WidgetAccess> {
             // Sanitise like every other agent/screen-reader
             // label: forged pub titles carried controls, bidi
             // spoofing and unbounded length into descriptors.
-            let title = crate::model::sanitise_title(w.display_title());
+            // Sanitise the raw field, not display_title():
+            // its trim() scans a forged megabyte title whole
+            // before the bounded cleaner ever runs.
+            let title = crate::model::sanitise_title(&w.config.title);
             let label = if title.is_empty() || title == w.kind.title() {
                 w.kind.title().to_string()
             } else {
@@ -268,7 +271,9 @@ pub fn layout_report(board: &Board, columns: usize, viewport_rows: Option<usize>
     LayoutReport {
         columns,
         rows,
-        widget_count: board.widgets.len(),
+        // Placements actually laid out, not the forged
+        // board length layout itself caps/dedupes away.
+        widget_count: placements.len(),
         occupied_cells,
         total_cells: rows * columns,
         holes,
@@ -304,7 +309,13 @@ pub fn validate_placements(placements: &[Placement], columns: usize) -> Vec<Stri
         if p.col_span == 0 || p.row_span == 0 {
             problems.push(format!("widget {} has a zero span", p.id));
         }
-        if p.col.saturating_add(p.col_span) > columns {
+        // checked, not saturating: col=usize::MAX with a
+        // span saturated to usize::MAX and passed a
+        // columns=usize::MAX bound it plainly exceeds.
+        if p.col
+            .checked_add(p.col_span)
+            .is_none_or(|end| end > columns)
+        {
             problems.push(format!("widget {} extends past column {columns}", p.id));
         }
     }
@@ -314,7 +325,15 @@ pub fn validate_placements(placements: &[Placement], columns: usize) -> Vec<Stri
                 problems.push("further problems truncated".to_string());
                 break 'overlaps;
             }
-            let overlap = a.col < b.col.saturating_add(b.col_span)
+            // A zero-span placement has no area and cannot
+            // overlap anything (it is already reported
+            // above); the interval test alone flagged an
+            // empty rect sitting inside another widget.
+            let overlap = a.col_span > 0
+                && a.row_span > 0
+                && b.col_span > 0
+                && b.row_span > 0
+                && a.col < b.col.saturating_add(b.col_span)
                 && b.col < a.col.saturating_add(a.col_span)
                 && a.row < b.row.saturating_add(b.row_span)
                 && b.row < a.row.saturating_add(a.row_span);
@@ -349,7 +368,19 @@ pub fn compaction_suggestion(board: &Board, columns: usize) -> Option<Vec<u64>> 
     }
     let mut best: Option<(usize, Vec<u64>)> = None;
     for key in 0..2 {
-        let mut widgets = board.widgets.clone();
+        // Layout reads only id/kind/size: cloning whole
+        // configs copied forged megabyte titles/notes/
+        // to-do lists twice for a packing suggestion.
+        let mut widgets: Vec<crate::model::WidgetInstance> = board
+            .widgets
+            .iter()
+            .map(|w| crate::model::WidgetInstance {
+                id: w.id,
+                kind: w.kind,
+                size: w.size,
+                config: Default::default(),
+            })
+            .collect();
         // Stable sort, descending by the strategy key.
         widgets.sort_by_key(|w| {
             let (cs, rs) = w.size.span();
@@ -395,9 +426,20 @@ pub fn board_health(board: &Board) -> BoardHealth {
     // layout cap philosophy). Legit boards hold <= MAX_WIDGETS.
     const MAX_HEALTH_WIDGETS: usize = 4096;
     let examined = &board.widgets[..board.widgets.len().min(MAX_HEALTH_WIDGETS)];
+    // Sanitised (bounded-scan, capped) titles: cloning
+    // raw forged titles for the sort was an unbounded
+    // allocation per widget, and titles differing only
+    // by spoof characters are duplicates as displayed.
     let mut titles: Vec<String> = examined
         .iter()
-        .map(|w| w.display_title().to_string())
+        .map(|w| {
+            let title = crate::model::sanitise_title(&w.config.title);
+            if title.is_empty() {
+                w.kind.title().to_string()
+            } else {
+                title
+            }
+        })
         .collect();
     titles.sort();
     let mut duplicate_titles: Vec<String> = Vec::new();
@@ -428,7 +470,19 @@ pub fn board_health(board: &Board) -> BoardHealth {
             .iter()
             .filter(|w| {
                 w.kind == WidgetKind::Notes
-                    && w.config.note.trim().is_empty()
+                    // Bounded emptiness scan: trim() walked
+                    // a forged megabyte note whole. Empty
+                    // is only proven when the whole note
+                    // was examined within the budget and
+                    // is whitespace: an all-whitespace
+                    // prefix with unexamined chars beyond
+                    // it is unknown (content may follow),
+                    // never reported empty (remy_2610).
+                    && {
+                        let mut chars = w.config.note.chars();
+                        chars.by_ref().take(16_384).all(|c| c.is_whitespace())
+                            && chars.next().is_none()
+                    }
                     && w.config.todos.is_empty()
             })
             .map(|w| w.id)
@@ -477,12 +531,25 @@ pub fn scroll_offset_for_row(
     {
         return 0.0;
     }
-    let pitch = row_h + gap.max(0.0);
-    let top = row as f32 * pitch;
-    let bottom = top + row_span.max(1) as f32 * row_h + (row_span.max(1) - 1) as f32 * gap.max(0.0);
-    let content_h = total_rows as f32 * row_h + (total_rows - 1) as f32 * gap.max(0.0);
+    // f64 intermediates: finite-but-huge row_h/row counts
+    // overflowed f32 to infinity and the clamp returned
+    // an infinite scroll offset. Non-finite geometry
+    // fails closed; the result is always finite.
+    let (row_h, gap, viewport_h) = (
+        f64::from(row_h),
+        f64::from(gap.max(0.0)),
+        f64::from(viewport_h),
+    );
+    let pitch = row_h + gap;
+    let span = row_span.max(1) as f64;
+    let top = row as f64 * pitch;
+    let bottom = top + span * row_h + (span - 1.0) * gap;
+    let content_h = total_rows as f64 * row_h + (total_rows - 1) as f64 * gap;
     let max_scroll = (content_h - viewport_h).max(0.0);
-    let mut scroll = current_scroll.clamp(0.0, max_scroll);
+    if !top.is_finite() || !bottom.is_finite() || !max_scroll.is_finite() {
+        return 0.0;
+    }
+    let mut scroll = f64::from(current_scroll).clamp(0.0, max_scroll);
     if top < scroll {
         scroll = top;
     } else if bottom > scroll + viewport_h {
@@ -493,7 +560,14 @@ pub fn scroll_offset_for_row(
             bottom - viewport_h
         };
     }
-    scroll.clamp(0.0, max_scroll)
+    let scroll = scroll.clamp(0.0, max_scroll);
+    // The f64 result can still exceed f32 range (finite
+    // f32 row_h near f32::MAX): casting minted infinity.
+    if scroll.is_finite() && scroll <= f64::from(f32::MAX) {
+        scroll as f32
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -970,5 +1044,160 @@ mod proof1711_tests {
         }
         // Ordinary geometry still scrolls.
         assert!(scroll_offset_for_row(9, 1, 10, 50.0, 8.0, 200.0, 0.0) > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod hostile_shell_tests {
+    use super::*;
+    use crate::model::{WidgetConfig, WidgetInstance};
+
+    #[test]
+    fn validate_placements_checked_bounds_and_zero_span() {
+        let huge = Placement {
+            id: 1,
+            col: usize::MAX,
+            row: 0,
+            col_span: 1,
+            row_span: 1,
+        };
+        let problems = validate_placements(&[huge], usize::MAX);
+        assert!(
+            problems.iter().any(|p| p.contains("extends past")),
+            "{problems:?}"
+        );
+        // Zero-span inside another widget: reported as
+        // zero span, not as an overlap.
+        let empty = Placement {
+            id: 2,
+            col: 0,
+            row: 0,
+            col_span: 0,
+            row_span: 1,
+        };
+        let solid = Placement {
+            id: 3,
+            col: 0,
+            row: 0,
+            col_span: 2,
+            row_span: 2,
+        };
+        let problems = validate_placements(&[empty, solid], 4);
+        assert!(problems.iter().any(|p| p.contains("zero span")));
+        assert!(
+            !problems.iter().any(|p| p.contains("overlap")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn layout_report_and_health_use_sanitised_bounded_values() {
+        let mut board = Board::new();
+        for _ in 0..100 {
+            board
+                .widgets
+                .push(WidgetInstance::new(7, WidgetKind::Notes));
+        }
+        let report = layout_report(&board, BOARD_COLUMNS, None);
+        assert_eq!(report.widget_count, 1);
+        // Titles differing only by a spoof char duplicate
+        // as displayed; megabyte titles are capped.
+        let mut board = Board::new();
+        for title in [
+            format!("{}Same", "\u{202e}".repeat(1000)),
+            "Same".to_string(),
+            "x".repeat(100_000),
+        ] {
+            let mut w = WidgetInstance::new(board.widgets.len() as u64 + 1, WidgetKind::Notes);
+            w.config = WidgetConfig {
+                title,
+                note: " ".repeat(100_000),
+                ..Default::default()
+            };
+            board.widgets.push(w);
+        }
+        let health = board_health(&board);
+        assert_eq!(health.duplicate_titles, ["Same"]);
+        // 100k-space notes exceed the examined budget:
+        // unknown, not proven empty (remy_2610).
+        assert!(health.empty_notes_ids.is_empty());
+    }
+
+    #[test]
+    fn scroll_offset_never_infinite() {
+        for (row, span, total, row_h, gap, view, cur) in [
+            (usize::MAX, usize::MAX, usize::MAX, 50.0, 8.0, 200.0, 0.0),
+            (9, 1, 10, f32::MAX, f32::MAX, 200.0, 0.0),
+            (9, 1, 10, 50.0, 8.0, 200.0, f32::MAX),
+        ] {
+            let s = scroll_offset_for_row(row, span, total, row_h, gap, view, cur);
+            assert!(s.is_finite() && s >= 0.0, "{s}");
+        }
+        assert_eq!(
+            scroll_offset_for_row(9, 1, 10, f32::MAX, 8.0, 200.0, 0.0),
+            0.0
+        );
+    }
+}
+
+#[cfg(test)]
+mod remy_2610_tests {
+    use super::*;
+    use crate::model::{TodoItem, WidgetConfig, WidgetInstance};
+
+    fn health_for_notes(notes: Vec<(String, Vec<TodoItem>)>) -> BoardHealth {
+        let mut board = Board::new();
+        for (i, (note, todos)) in notes.into_iter().enumerate() {
+            let mut w = WidgetInstance::new(i as u64 + 1, WidgetKind::Notes);
+            w.config = WidgetConfig {
+                note,
+                todos,
+                ..Default::default()
+            };
+            board.widgets.push(w);
+        }
+        board_health(&board)
+    }
+
+    #[test]
+    fn remy_2610_bounded_scan_never_proves_empty_beyond_budget() {
+        // Content after 20,000 spaces stands: the bounded
+        // scan cannot call it empty. A megabyte of pure
+        // whitespace is likewise unknown, not proven
+        // empty; one char past the budget is already
+        // unexamined.
+        for note in [
+            format!("{}real content", " ".repeat(20_000)),
+            " ".repeat(1_000_000),
+            " ".repeat(16_385),
+            format!("{}\u{2003}", " ".repeat(16_384)),
+        ] {
+            let health = health_for_notes(vec![(note, Vec::new())]);
+            assert!(
+                health.empty_notes_ids.is_empty(),
+                "over-budget note reported empty"
+            );
+        }
+        // Genuinely empty, short-whitespace, and
+        // exactly-at-budget whitespace notes are proven
+        // empty and still reported.
+        for note in [String::new(), "  \n\t ".to_string(), " ".repeat(16_384)] {
+            let health = health_for_notes(vec![(note, Vec::new())]);
+            assert_eq!(health.empty_notes_ids, [1]);
+        }
+        // Benign neighbours stand: content within the
+        // budget, and an empty note with to-dos, are not
+        // empty notes.
+        let health = health_for_notes(vec![
+            ("hello".to_string(), Vec::new()),
+            (
+                String::new(),
+                vec![TodoItem {
+                    text: "a".to_string(),
+                    done: false,
+                }],
+            ),
+        ]);
+        assert!(health.empty_notes_ids.is_empty());
     }
 }

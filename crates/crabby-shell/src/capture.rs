@@ -183,7 +183,10 @@ pub fn crop_pixels(
     let y = y.min(height);
     let w = w.min(width - x);
     let h = h.min(height - y);
-    let mut out = Vec::with_capacity(w as usize * h as usize);
+    let Some(capacity) = (w as usize).checked_mul(h as usize) else {
+        return (Vec::new(), 0, 0);
+    };
+    let mut out = Vec::with_capacity(capacity);
     for row in y..y + h {
         let start = (u64::from(row) * u64::from(width) + u64::from(x)) as usize;
         out.extend_from_slice(&pixels[start..start + w as usize]);
@@ -1272,5 +1275,18 @@ mod proof25_tests {
             ),
         ];
         assert!(parse_portal_response(&single).is_err());
+    }
+}
+
+#[cfg(test)]
+mod lane3_1511_tests {
+    use super::*;
+
+    #[test]
+    fn crop_huge_geometry_short_slice() {
+        assert_eq!(
+            crop_pixels(&[0xff00_0000], u32::MAX, u32::MAX, 0, 0, u32::MAX, u32::MAX),
+            (Vec::new(), 0, 0)
+        );
     }
 }

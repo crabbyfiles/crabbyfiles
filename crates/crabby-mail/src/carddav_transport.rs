@@ -532,15 +532,33 @@ impl<S: Read + Write> CardDavSession<S> {
                 .map_err(|_| DavTransportError::MalformedResponse("bad chunk size".into()))?;
                 if size == 0 {
                     // Trailer part ends with an empty line.
+                    // Bound the trailer flood as well as each
+                    // line: endless trailer lines otherwise
+                    // hold the session forever.
+                    let mut trailer_lines = 0usize;
+                    let mut trailer_bytes = 0usize;
                     loop {
                         let trailer = self.read_until(b"\r\n", MAX_DAV_HEADER_BYTES)?;
                         if trailer == b"\r\n" {
                             break;
                         }
+                        trailer_lines += 1;
+                        trailer_bytes += trailer.len();
+                        if trailer_lines > 256 || trailer_bytes > MAX_DAV_HEADER_BYTES {
+                            return Err(DavTransportError::TooLarge);
+                        }
                     }
                     break;
                 }
-                if body.len() + size > MAX_CARDDAV_BYTES {
+                // Checked: a claimed size near `usize::MAX`
+                // after a first chunk wrapped the sum under
+                // the cap and streamed into `read_exact`
+                // without bound.
+                if body
+                    .len()
+                    .checked_add(size)
+                    .is_none_or(|total| total > MAX_CARDDAV_BYTES)
+                {
                     return Err(DavTransportError::TooLarge);
                 }
                 body.extend_from_slice(&self.read_exact(size)?);
@@ -1699,5 +1717,43 @@ mod tests {
         assert!(report.fell_back_to_full_listing);
         assert!(report.token_advanced);
         assert_eq!(state.sync_token, "");
+    }
+
+    #[test]
+    fn chunked_size_overflow_and_trailer_flood_refused() {
+        let request = DavRequest {
+            method: "REPORT".into(),
+            href: "/books/".into(),
+            headers: vec![],
+            body: String::new(),
+        };
+        // First chunk makes body non-empty, then a claimed
+        // size near usize::MAX wrapped the cap sum under.
+        let hostile = "HTTP/1.1 207 Multi\r\nTransfer-Encoding: chunked\r\n\r\n\
+                       5\r\nhello\r\nffffffffffffffff\r\n"
+            .to_string();
+        let mut s = session(vec![hostile]);
+        assert!(matches!(
+            s.execute(&request),
+            Err(DavTransportError::TooLarge)
+        ));
+        // Endless trailer lines are bounded too.
+        let mut trailers =
+            "HTTP/1.1 207 Multi\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n".to_string();
+        for _ in 0..300 {
+            trailers.push_str("X-Trailer: y\r\n");
+        }
+        trailers.push_str("\r\n");
+        let mut s = session(vec![trailers]);
+        assert!(matches!(
+            s.execute(&request),
+            Err(DavTransportError::TooLarge)
+        ));
+        // Benign neighbour: one trailer line is fine.
+        let benign = "HTTP/1.1 207 Multi\r\nTransfer-Encoding: chunked\r\n\r\n\
+                      2\r\nok\r\n0\r\nX-Trailer: y\r\n\r\n"
+            .to_string();
+        let mut s = session(vec![benign]);
+        assert_eq!(s.execute(&request).unwrap().body, "ok");
     }
 }

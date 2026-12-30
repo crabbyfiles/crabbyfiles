@@ -401,26 +401,48 @@ impl FocusRing {
             self.index = self.len - 1;
         }
     }
+    /// Normalise forged pub state before any arithmetic:
+    /// `len`/`index`/`cols` are all pub, so `index` may be
+    /// `usize::MAX` and `cols` may be 0 or `usize::MAX`.
+    /// Returns false when the ring is empty.
+    fn normalise(&mut self) -> bool {
+        if self.len == 0 {
+            self.index = 0;
+            return false;
+        }
+        self.index %= self.len;
+        self.cols = self.cols.max(1);
+        true
+    }
     pub fn set_len(&mut self, len: usize) {
         self.len = len;
         self.clamp();
     }
     pub fn next(&mut self) -> Option<usize> {
-        if self.len == 0 {
+        if !self.normalise() {
             return None;
         }
-        self.index = (self.index + 1) % self.len;
+        self.index = if self.index + 1 >= self.len {
+            0
+        } else {
+            self.index + 1
+        };
         Some(self.index)
     }
     pub fn prev(&mut self) -> Option<usize> {
-        if self.len == 0 {
+        if !self.normalise() {
             return None;
         }
-        self.index = (self.index + self.len - 1) % self.len;
+        self.index = if self.index == 0 {
+            self.len - 1
+        } else {
+            self.index - 1
+        };
         Some(self.index)
     }
     pub fn home(&mut self) -> Option<usize> {
         if self.len == 0 {
+            self.index = 0;
             return None;
         }
         self.index = 0;
@@ -428,6 +450,7 @@ impl FocusRing {
     }
     pub fn end(&mut self) -> Option<usize> {
         if self.len == 0 {
+            self.index = 0;
             return None;
         }
         self.index = self.len - 1;
@@ -436,17 +459,17 @@ impl FocusRing {
     /// Grid Down: same column, next row; clamps at the last
     /// row (no wrap, matching Start/Explorer icon grids).
     pub fn down(&mut self) -> Option<usize> {
-        if self.len == 0 {
+        if !self.normalise() {
             return None;
         }
-        let target = self.index + self.cols;
+        let target = self.index.saturating_add(self.cols);
         if target < self.len {
             self.index = target;
         }
         Some(self.index)
     }
     pub fn up(&mut self) -> Option<usize> {
-        if self.len == 0 {
+        if !self.normalise() {
             return None;
         }
         if self.index >= self.cols {
@@ -455,15 +478,15 @@ impl FocusRing {
         Some(self.index)
     }
     pub fn page_down(&mut self, rows: usize) -> Option<usize> {
-        if self.len == 0 {
+        if !self.normalise() {
             return None;
         }
         let step = self.cols.saturating_mul(rows.max(1));
-        self.index = (self.index + step).min(self.len - 1);
+        self.index = self.index.saturating_add(step).min(self.len - 1);
         Some(self.index)
     }
     pub fn page_up(&mut self, rows: usize) -> Option<usize> {
-        if self.len == 0 {
+        if !self.normalise() {
             return None;
         }
         let step = self.cols.saturating_mul(rows.max(1));
@@ -477,10 +500,25 @@ impl FocusRing {
         if labels.is_empty() || prefix.is_empty() {
             return None;
         }
+        // Bounded prefix scan; an overlong prefix matches
+        // nothing rather than a truncated spelling. A label
+        // past the display cap is skipped, not folded whole
+        // on every keystroke.
+        if prefix.chars().take(65).count() > 64 {
+            return None;
+        }
         let needle = prefix.to_lowercase();
+        // Cap the label count as well as each label's length:
+        // a forged slice of a million short labels must not be
+        // lowercased whole on every keystroke. The index is
+        // reduced against the capped length, preserving
+        // wrap-once semantics inside the cap.
+        let labels = &labels[..labels.len().min(8192)];
         for step in 1..=labels.len() {
-            let i = (self.index + step) % labels.len();
-            if labels[i].to_lowercase().starts_with(&needle) {
+            // `index` is pub state: reduce it before adding
+            // so a forged usize::MAX cannot overflow.
+            let i = (self.index % labels.len() + step) % labels.len();
+            if labels[i].len() <= 2048 && labels[i].to_lowercase().starts_with(&needle) {
                 self.len = labels.len();
                 self.index = i;
                 return Some(i);
@@ -4616,5 +4654,54 @@ mod chief1011_tests {
         let mut h = LaunchHistory::new();
         assert_eq!(h.prune(&refs), 0);
         assert_eq!(h.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod lane3_1511_tests {
+    use super::*;
+
+    #[test]
+    fn typeahead_forged_index_and_bounds() {
+        let labels = ["Files", "Mail", "Media"];
+        let mut r = FocusRing::new(3, 1);
+        r.index = usize::MAX;
+        assert!(r.typeahead(&labels, "m").is_some());
+        assert_eq!(r.typeahead(&labels, &"m".repeat(1_000_000)), None);
+        let huge = "M".to_string() + &"x".repeat(100_000);
+        let labels2: Vec<&str> = vec![huge.as_str()];
+        assert_eq!(r.typeahead(&labels2, "m"), None);
+        // Label-count cap: a match past 8,192 labels is not
+        // reached; a match inside the cap still is.
+        let mut past: Vec<&str> = vec!["apple"; 8192];
+        past.push("banana");
+        let mut r = FocusRing::new(past.len(), 1);
+        assert_eq!(r.typeahead(&past, "b"), None);
+        let mut inside: Vec<&str> = vec!["apple"; 8192];
+        inside[8191] = "banana";
+        let mut r = FocusRing::new(inside.len(), 1);
+        assert_eq!(r.typeahead(&inside, "b"), Some(8191));
+    }
+
+    #[test]
+    fn focus_ring_forged_index_and_cols_never_overflow() {
+        // usize::MAX % 3 == 0, so every method starts from 0.
+        let forged = || {
+            let mut r = FocusRing::new(3, 1);
+            r.index = usize::MAX;
+            r.cols = usize::MAX;
+            r
+        };
+        assert_eq!(forged().next(), Some(1));
+        assert_eq!(forged().prev(), Some(2));
+        assert_eq!(forged().down(), Some(0));
+        assert_eq!(forged().up(), Some(0));
+        assert_eq!(forged().page_down(usize::MAX), Some(2));
+        assert_eq!(forged().page_up(usize::MAX), Some(0));
+        // cols forged to 0 behaves as a single row.
+        let mut r = FocusRing::new(3, 1);
+        r.cols = 0;
+        r.index = usize::MAX;
+        assert_eq!(r.down(), Some(1));
     }
 }

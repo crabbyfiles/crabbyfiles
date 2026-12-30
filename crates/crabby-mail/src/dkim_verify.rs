@@ -27,8 +27,9 @@ use std::collections::BTreeMap;
 use foundation::crypto::sha256;
 
 use crate::arc_verify::{
-    canon_body, canon_header, empty_b_value, key_name, parse_canon, parse_tags, split_message,
-    verify_dkim_signature, Canon, MAX_ARC_VERIFY_MESSAGE_BYTES,
+    canon_body, canon_header, empty_b_value, key_name, parse_canon, parse_tags,
+    signed_header_names, split_message, verify_dkim_signature, Canon, MAX_ARC_VERIFY_MESSAGE_BYTES,
+    MAX_SIGNED_HEADER_NAMES,
 };
 use crate::authentication::domains_aligned;
 use crate::base64_encode;
@@ -322,14 +323,11 @@ fn check_one(
     if base64_encode(&sha256(&canonical_body)) != *bh {
         return fail("body hash mismatch (body changed after signing)".into());
     }
-    let signed: Vec<String> = tags
-        .get("h")
-        .cloned()
-        .unwrap_or_default()
-        .split(':')
-        .map(|h| h.trim().to_ascii_lowercase())
-        .filter(|h| !h.is_empty())
-        .collect();
+    let Some(signed) = signed_header_names(tags) else {
+        return fail(format!(
+            "h= lists more than {MAX_SIGNED_HEADER_NAMES} header names"
+        ));
+    };
     if !signed.iter().any(|h| h == "from") {
         return fail("h= does not sign From (RFC 6376 requires it)".into());
     }

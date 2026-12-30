@@ -203,6 +203,9 @@ pub fn accent_from_config(cfg: &Config) -> AccentChoice {
 /// Accent from shared-settings config text (pure; unit-tested).
 /// Unparseable text yields the coral default.
 pub fn accent_from_config_str(text: &str) -> AccentChoice {
+    if text.len() > crate::density::MAX_CONFIG_BYTES {
+        return AccentChoice::default();
+    }
     Config::parse(text)
         .map(|c| accent_from_config(&c))
         .unwrap_or_default()
@@ -1235,5 +1238,23 @@ mod tests {
             None
         );
         assert_eq!(AccentChoice::from_setting(&"x".repeat(100_000)), None);
+    }
+}
+
+#[cfg(test)]
+mod hostile_palette_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_accent_config_ignored_whole() {
+        let mut text = String::from("[appearance]\naccent = \"teal\"\n");
+        while text.len() <= crate::density::MAX_CONFIG_BYTES {
+            text.push_str("# padding padding padding\n");
+        }
+        assert_eq!(accent_from_config_str(&text), AccentChoice::Coral);
+        assert_eq!(
+            accent_from_config_str("[appearance]\naccent = \"teal\"\n"),
+            AccentChoice::Teal
+        );
     }
 }
